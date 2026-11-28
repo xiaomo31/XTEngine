@@ -1,4 +1,3 @@
-#include "rhi/platform/vulkan_wsi.h"
 #include "vk_internal.h"
 
 #include <algorithm>
@@ -295,9 +294,8 @@ Result CreateVulkanDevice(const DeviceDesc& desc, std::unique_ptr<Device>& out) 
     out.reset();
     VkInstance inst = VK_NULL_HANDLE;
     VkInstanceProcs ip{};
-    const auto wsiCfg = platform::GetVulkanWsiConfig();
-    Result r = CreateTempVulkanInstance(desc.appName, wsiCfg.enablePresentation,
-                                        wsiCfg.requiredInstanceExtensions, inst, ip);
+    Result r = CreateTempVulkanInstance(desc.appName, desc.enablePresentation,
+                                        desc.requiredInstanceExtensions, inst, ip);
     if (!r.ok()) return r;
 
     uint32_t pdCount = 0;
@@ -405,7 +403,7 @@ Result CreateVulkanDevice(const DeviceDesc& desc, std::unique_ptr<Device>& out) 
     bool hasSwapchainExt = HasExtension(devExts, "VK_KHR_swapchain");
     std::vector<const char*> enabledDevExts;
     bool swapchainExtEnabled = false;
-    if (wsiCfg.enablePresentation) {
+    if (desc.enablePresentation) {
         if (!hasSwapchainExt) {
             ip.vkDestroyInstance(inst, nullptr);
             return Result::Failure(ErrorCode::Unsupported,
@@ -1192,21 +1190,6 @@ Result VulkanDevice::CreateTransientPool(const TransientPoolDesc& desc,
     return Result::Success();
 }
 
-Result VulkanDevice::RegisterSwapChain(SwapChain* platformOwned, Handle<SwapChain>& out) {
-    out = {};
-    Result r = CheckUsable();
-    if (!r.ok()) return r;
-    if (!platformOwned) return Result::Failure(ErrorCode::InvalidArgument, "SwapChain is null");
-    {
-        std::lock_guard<std::mutex> lock(scMutex_);
-        if (!registeredSwapChains_.insert(platformOwned).second) {
-            return Result::Failure(ErrorCode::AlreadyInUse, "SwapChain already registered");
-        }
-    }
-    out = swapChains_.Allocate(id_, std::unique_ptr<SwapChain>(platformOwned));
-    return Result::Success();
-}
-
 uint32_t VulkanDevice::AllocateSwapChainQueueId() {
     std::lock_guard<std::mutex> lock(scMutex_);
     uint32_t id = nextScQueueId_++;
@@ -1466,11 +1449,7 @@ Result VulkanDevice::Destroy(Handle<SwapChain> h) {
     if (isShutdown_.load(std::memory_order_acquire)) return Result::Failure(ErrorCode::InvalidState);
     VkQueueWatermark wms[kMaxQueues];
     uint32_t n = CaptureQueueWatermarks(wms);
-    return swapChains_.MarkPendingDelete(h, id_, wms, n, false, [&](SwapChain& sc) {
-        std::lock_guard<std::mutex> lock(scMutex_);
-        registeredSwapChains_.erase(&sc);
-        return Result::Success();
-    });
+    return swapChains_.MarkPendingDelete(h, id_, wms, n);
 }
 Result VulkanDevice::Destroy(Handle<TransientResourcePool> h) {
     if (isShutdown_.load(std::memory_order_acquire)) return Result::Failure(ErrorCode::InvalidState);

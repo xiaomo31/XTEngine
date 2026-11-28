@@ -1,6 +1,5 @@
 #include "rhi/core/rhi.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/platform/null_swapchain.h"
 #include "../renderer/minimal_renderer.h"
 #include "test_framework.h"
 
@@ -18,11 +17,12 @@ static void TestMinimalDrawLoopAndFallback_M2_T07() {
     RHI_EXPECT_OK(CreateDevice(dd, dev));
 
     Handle<SwapChain> sch;
-    platform::NullSwapChainCreateDesc scd{};
+    SwapChainDesc scd{};
     scd.width = 640;
     scd.height = 480;
     scd.imageCount = 2;
-    RHI_EXPECT_OK(platform::CreateNullSwapChain(*dev, scd, sch));
+    scd.format = Format::RGBA8Unorm;
+    RHI_EXPECT_OK(dev->CreateSwapChain(scd, sch));
 
     {
         renderer::MinimalRenderer mr(*dev, sch);
@@ -51,7 +51,7 @@ static void TestMinimalDrawLoopAndFallback_M2_T07() {
         std::unique_ptr<Device> dev2;
         RHI_EXPECT_OK(CreateDevice(dd, dev2));
         Handle<SwapChain> sch2;
-        RHI_EXPECT_OK(platform::CreateNullSwapChain(*dev2, scd, sch2));
+        RHI_EXPECT_OK(dev2->CreateSwapChain(scd, sch2));
         renderer::MinimalRenderer mr(*dev2, sch2);
         RHI_EXPECT_OK(mr.Initialize());
         RHI_EXPECT(!mr.UsedComputePath());

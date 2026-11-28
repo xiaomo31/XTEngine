@@ -930,7 +930,7 @@ public:
                                     Handle<RayTracingPipeline>& out) override;
     Result CreateShaderBindingTable(const ShaderBindingTableDesc&,
                                     Handle<ShaderBindingTable>& out) override;
-    Result RegisterSwapChain(SwapChain* platformOwned, Handle<SwapChain>& out) override;
+    Result CreateSwapChain(const SwapChainDesc&, Handle<SwapChain>& out) override;
     Result GetAccelerationStructureBuildSizes(const AccelerationStructureDesc&,
                                               AccelerationStructureBuildFlags flags,
                                               AccelerationStructureBuildSizes* out) const override;
@@ -1118,7 +1118,6 @@ private:
     uint32_t nextSwapChainQueueId_ = 1000;
     std::map<uint32_t, FenceValue> scLastIssued_;
     std::set<std::pair<uint32_t, FenceValue>> scConsumed_;
-    std::unordered_set<const SwapChain*> registeredSwapChains_;
 
     // Bindless / Transient / AS 地址与缓存管理
     std::atomic<uint32_t> nextBindlessHeapId_{1};
