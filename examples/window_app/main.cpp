@@ -1,18 +1,178 @@
+#include <array>
+#include <chrono>
 #include <iostream>
 #include <memory>
+#include <string>
 
-#include "renderer/minimal_renderer.h"
+#include "renderer/scene_renderer.h"
 #include "rhi/core/rhi.h"
-#include "rhi/platform/vulkan_wsi.h"
-#include "rhi/platform/window_host.h"
+#include "rhi/platform/platform.h"
+
+namespace {
+
+// 常用跨平台键值约定（兼容 ASCII / GLFW 大写键码）
+constexpr uint32_t kKeyW = 'W';
+constexpr uint32_t kKeyS = 'S';
+constexpr uint32_t kKeyA = 'A';
+constexpr uint32_t kKeyD = 'D';
+constexpr uint32_t kKeyE = 'E';
+constexpr uint32_t kKeyQ = 'Q';
+constexpr uint32_t kKeyShift = 340u;
+constexpr uint32_t kKeyEnter = 257u;
+constexpr uint32_t kKeyEscape = 256u;
+
+struct AppInputTracker {
+    bool keyW = false;
+    bool keyS = false;
+    bool keyA = false;
+    bool keyD = false;
+    bool keyE = false;
+    bool keyQ = false;
+    bool keyShift = false;
+    bool windowFocused = true;
+
+    renderer::scene::CameraInputState ConsumeFrameInput(
+        rhi::platform::WindowHost& window, rhi::platform::InputController& input,
+        rhi::platform::TextAndClipboardService& textSvc,
+        const rhi::platform::GamepadSubsystem& gamepad) {
+        renderer::scene::CameraInputState state{};
+
+        for (const auto& ev : input.GetEvents()) {
+            switch (ev.type) {
+                case rhi::platform::InputEventType::FocusLost:
+                    windowFocused = false;
+                    keyW = keyS = keyA = keyD = keyE = keyQ = keyShift = false;
+                    break;
+                case rhi::platform::InputEventType::FocusGained:
+                    windowFocused = true;
+                    break;
+                case rhi::platform::InputEventType::KeyDown:
+                case rhi::platform::InputEventType::KeyUp: {
+                    const bool down = (ev.type == rhi::platform::InputEventType::KeyDown);
+                    // IME 激活期间不把字母键当作移动热键（窗口文档 C-08）
+                    if (textSvc.IsTextInputActive() && ev.keyCode != kKeyEnter &&
+                        ev.keyCode != kKeyEscape) {
+                        break;
+                    }
+                    if (ev.keyCode == kKeyW || ev.keyCode == 'w') keyW = down;
+                    else if (ev.keyCode == kKeyS || ev.keyCode == 's') keyS = down;
+                    else if (ev.keyCode == kKeyA || ev.keyCode == 'a') keyA = down;
+                    else if (ev.keyCode == kKeyD || ev.keyCode == 'd') keyD = down;
+                    else if (ev.keyCode == kKeyE || ev.keyCode == 'e') keyE = down;
+                    else if (ev.keyCode == kKeyQ || ev.keyCode == 'q') keyQ = down;
+                    else if (ev.keyCode == kKeyShift) keyShift = down;
+                    else if (down && ev.keyCode == kKeyEnter) {
+                        if (textSvc.IsTextInputActive()) {
+                            textSvc.EndTextInput(window);
+                            (void)input.SetPointerLock(window, true);
+                        } else {
+                            (void)input.SetPointerLock(window, false);
+                            textSvc.BeginTextInput(window, {16, 170, 360, 28});
+                        }
+                    } else if (down && ev.keyCode == kKeyEscape && textSvc.IsTextInputActive()) {
+                        textSvc.EndTextInput(window);
+                    }
+                    break;
+                }
+                case rhi::platform::InputEventType::MouseRawDelta:
+                    if (!textSvc.IsTextInputActive()) {
+                        state.rawMouseDx += ev.x;
+                        state.rawMouseDy += ev.y;
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
+
+        if (keyW) state.moveForward += 1.0f;
+        if (keyS) state.moveForward -= 1.0f;
+        if (keyD) state.moveRight += 1.0f;
+        if (keyA) state.moveRight -= 1.0f;
+        if (keyE) state.moveUp += 1.0f;
+        if (keyQ) state.moveUp -= 1.0f;
+        state.sprint = keyShift || ((input.GetEvents().empty() ? false : false));
+
+        rhi::platform::GamepadState gp{};
+        if (!textSvc.IsTextInputActive() && gamepad.PollGamepad(0, windowFocused, gp) &&
+            gp.connected) {
+            state.moveRight += gp.leftStickX;
+            state.moveForward += gp.leftStickY;
+            state.rawMouseDx += gp.rightStickX * 18.0f;
+            state.rawMouseDy += gp.rightStickY * 18.0f;
+            state.moveUp += (gp.rightTrigger - gp.leftTrigger);
+        }
+        return state;
+    }
+};
+
+void InjectHeadlessDemoScenario(uint64_t frameIndex, rhi::platform::WindowHost& host,
+                                rhi::platform::InputController& input,
+                                rhi::platform::TextAndClipboardService& textSvc,
+                                rhi::platform::GamepadSubsystem& gamepad) {
+    const uint64_t tsBase = (frameIndex + 1) * 16666667ull;
+    if (frameIndex == 0) {
+        // 第 0 帧：按下 W 键 + 原始鼠标向右微转视角
+        rhi::platform::InputEvent kd{};
+        kd.type = rhi::platform::InputEventType::KeyDown;
+        kd.timestampNs = tsBase;
+        kd.keyCode = kKeyW;
+        input.InjectEvent(host, kd);
+        input.InjectRawMouseSample(host, 45.0f, -12.0f, tsBase + 100);
+    } else if (frameIndex == 1) {
+        // 第 1 帧：叠加手柄摇杆平移与视角转动
+        rhi::platform::GamepadState gs{};
+        gs.connected = true;
+        gs.leftStickX = 0.5f;
+        gs.leftStickY = 0.8f;
+        gs.rightStickX = -0.3f;
+        gs.timestampNs = tsBase;
+        gamepad.SimulateGamepadState(0, gs);
+    } else if (frameIndex == 2) {
+        // 第 2 帧：松开 W，回车打开自绘 UI 的 IME 文本输入框并注入拼音预编辑串
+        rhi::platform::GamepadState gs{};
+        gs.connected = false;
+        gamepad.SimulateGamepadState(0, gs);
+
+        rhi::platform::InputEvent ku{};
+        ku.type = rhi::platform::InputEventType::KeyUp;
+        ku.timestampNs = tsBase;
+        ku.keyCode = kKeyW;
+        input.InjectEvent(host, ku);
+
+        rhi::platform::InputEvent enterEv{};
+        enterEv.type = rhi::platform::InputEventType::KeyDown;
+        enterEv.timestampNs = tsBase + 200;
+        enterEv.keyCode = kKeyEnter;
+        input.InjectEvent(host, enterEv);
+    } else if (frameIndex == 3) {
+        // 第 3 帧：IME 组合预编辑显示在 DebugHudOverlay 上
+        (void)textSvc.SimulateImeComposition(host, "nihao_rhi", 5, 4);
+    } else if (frameIndex == 4) {
+        // 第 4 帧：提交 UTF-8 文本并关闭 IME，恢复 FPS 指针锁定漫游
+        (void)textSvc.SimulateTextCommit(host, "Hello RHI Scene!");
+        (void)textSvc.SetClipboardText("Hello RHI Scene!");
+        textSvc.EndTextInput(host);
+        (void)input.SetPointerLock(host, true);
+
+        std::array<std::string, 1> dropped{"assets/cube_scene.gltf"};
+        textSvc.SimulateFileDrop(host, dropped);
+    } else if (frameIndex == 5) {
+        // 第 5 帧：模拟窗口 DPI / 尺寸动态调整以验证 SwapChain Resize 与 ResourcePool 冷裁剪
+        host.SimulateDpiScale(1.25f);
+        host.SimulateResize(1280, 720);
+    }
+}
+
+}  // namespace
 
 int main() {
-    // 1. 创建平台窗口宿主（编译期自动选择 GLFW / SDL2，无窗口库时回退 Headless）
+    // 1. 创建平台窗口宿主与配套显示/输入/文本/电源子系统
     rhi::platform::WindowDesc winDesc{};
     winDesc.width = 1280;
     winDesc.height = 720;
-    winDesc.title = "RHI v1.0 Window Loop Demo";
-    winDesc.headlessMaxFrames = 5;
+    winDesc.title = "RHI SceneRenderer End-to-End Demo";
+    winDesc.headlessMaxFrames = 8;
 
     std::unique_ptr<rhi::platform::WindowHost> host;
     rhi::Result r = rhi::platform::CreateWindowHost(winDesc, host);
@@ -21,19 +181,48 @@ int main() {
         return 1;
     }
 
+    std::unique_ptr<rhi::platform::DisplayManager> displayMgr;
+    std::unique_ptr<rhi::platform::InputController> inputCtrl;
+    std::unique_ptr<rhi::platform::GamepadSubsystem> gamepadSub;
+    std::unique_ptr<rhi::platform::TextAndClipboardService> textSvc;
+    std::unique_ptr<rhi::platform::PlatformPowerAndPresent> powerSvc;
+
+    if (!rhi::platform::CreateDisplayManager(displayMgr).ok() ||
+        !rhi::platform::CreateInputController(inputCtrl).ok() ||
+        !rhi::platform::CreateGamepadSubsystem(gamepadSub).ok() ||
+        !rhi::platform::CreateTextAndClipboardService(textSvc).ok() ||
+        !rhi::platform::CreatePlatformPowerAndPresent(powerSvc).ok()) {
+        std::cerr << "Failed to initialize platform services\n";
+        return 1;
+    }
+
+    inputCtrl->AttachWindow(*host);
+    textSvc->AttachWindow(*host, inputCtrl.get());
+    (void)inputCtrl->SetRawMouseInput(*host, true);
+    (void)inputCtrl->SetPointerLock(*host, true);
+
+    rhi::platform::PowerAndDisplayPolicy powerPolicy{};
+    powerPolicy.preventScreensaver = true;
+    powerPolicy.preventSystemSleep = true;
+    powerPolicy.pauseOnFocusLost = true;
+    (void)powerSvc->ApplyPowerPolicy(powerPolicy);
+
     const bool hasRealWindow = (host->GetBackend() != rhi::platform::WindowBackend::Headless);
     const char* winName = (host->GetBackend() == rhi::platform::WindowBackend::Glfw)
                               ? "GLFW"
                               : (host->GetBackend() == rhi::platform::WindowBackend::Sdl2
                                      ? "SDL2"
                                      : "Headless");
-    std::cout << "[WindowApp] Window backend: " << winName << "\n";
+    uint32_t displayCount = 0;
+    (void)displayMgr->EnumerateDisplays({}, &displayCount);
+    std::cout << "[WindowApp] Window backend: " << winName
+              << " | Displays: " << displayCount << "\n";
 
     // 2. 配置呈现扩展并创建 RHI Device
     rhi::DeviceDesc devDesc{};
     devDesc.framesInFlight = 2;
     devDesc.enableStats = true;
-    devDesc.appName = "RHI_Window_Demo";
+    devDesc.appName = "RHI_Scene_Window_Demo";
 
     if (hasRealWindow) {
         devDesc.backend = rhi::BackendType::Vulkan;
@@ -43,17 +232,28 @@ int main() {
         devDesc.backend = rhi::BackendType::Null;
     }
 
+    const std::array<rhi::QueueType, 2> requestedQueues{
+        rhi::QueueType::Graphics,
+        rhi::QueueType::Compute,
+    };
+    devDesc.requestedQueues = requestedQueues;
+
     std::unique_ptr<rhi::Device> device;
     r = rhi::CreateDevice(devDesc, device);
+    if (!r.ok() && r.code == rhi::ErrorCode::Unsupported) {
+        devDesc.requestedQueues = {};
+        r = rhi::CreateDevice(devDesc, device);
+    }
     if (!r.ok()) {
         std::cerr << "CreateDevice failed: " << r.message << "\n";
         return 1;
     }
     std::cout << "[WindowApp] RHI Device: " << device->GetAdapterInfo().name
               << " (apiVersion=" << device->GetCaps().apiVersion
-              << ", dynamicRendering=" << (device->GetCaps().dynamicRendering ? "on" : "off") << ")\n";
+              << ", computeQueue=" << (device->GetCaps().computeQueue ? "on" : "off")
+              << ", indirectDraw=" << (device->GetCaps().indirectDraw ? "on" : "off") << ")\n";
 
-    // 3. 平台层创建 Surface（若有真窗口）并经统一接口 Device::CreateSwapChain 创建交换链
+    // 3. 创建 Surface（真窗口下）与 SwapChain
     rhi::Handle<rhi::SwapChain> swapChain{};
     const rhi::Extent2D fbSize = host->GetFramebufferSize();
     rhi::SwapChainDesc scDesc{};
@@ -80,7 +280,7 @@ int main() {
             return 1;
         }
         scDesc.nativeSurface = vkSurface;
-        scDesc.ownsSurface = true;  // 保证 SwapChain 先于 VkSurfaceKHR 与 VkInstance 销毁
+        scDesc.ownsSurface = true;
     }
     r = device->CreateSwapChain(scDesc, swapChain);
     if (!r.ok()) {
@@ -89,38 +289,75 @@ int main() {
         return 1;
     }
 
-    // 4. 初始化渲染器（renderer 层零原生类型）
-    renderer::MinimalRenderer renderer(*device, swapChain);
-    r = renderer.Initialize();
+    // 4. 初始化新一代多通道场景渲染器（RenderGraph + GPU-Driven + StageSplit DescriptorCache + HUD）
+    renderer::SceneRendererConfig sceneCfg{};
+    sceneCfg.instanceCount = 64;
+    sceneCfg.workerContextCount = 2;
+    sceneCfg.useSecondaryInOpaquePass = true;
+    sceneCfg.enableHudOverlay = true;
+    sceneCfg.enableCulledDiagnosticPass = true;
+
+    renderer::SceneRenderer sceneRenderer(*device, swapChain, sceneCfg);
+    r = sceneRenderer.Initialize();
     if (!r.ok()) {
-        std::cerr << "MinimalRenderer::Initialize failed: " << r.message << "\n";
+        std::cerr << "SceneRenderer::Initialize failed: " << r.message << "\n";
         (void)device->Shutdown();
         return 1;
     }
 
-    // 5. 窗口主循环（含最小化跳过、Resize 与 SwapChainOutOfDate 恢复）
+    // 5. 端到端主循环（输入采样 -> FPS 相机推进 -> IME/文本叠加同步 -> RenderGraph 多通道渲染）
+    AppInputTracker inputTracker{};
     uint64_t frameIndex = 0;
+    auto prevTime = std::chrono::steady_clock::now();
+
     while (true) {
         host->PollEvents();
         if (host->ShouldClose()) break;
 
+        if (!hasRealWindow) {
+            InjectHeadlessDemoScenario(frameIndex, *host, *inputCtrl, *textSvc, *gamepadSub);
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        float dtSeconds = std::chrono::duration<float>(now - prevTime).count();
+        prevTime = now;
+        if (!hasRealWindow || dtSeconds <= 0.0f || dtSeconds > 0.25f) {
+            dtSeconds = 1.0f / 60.0f;
+        }
+
         rhi::SwapChain* sc = device->GetSwapChain(swapChain);
         if (host->ConsumeResized()) {
-            rhi::Extent2D sz = host->GetFramebufferSize();
+            const rhi::Extent2D sz = host->GetFramebufferSize();
             (void)sc->Resize(sz.width, sz.height);
+            sceneRenderer.OnResize(sz.width, sz.height);
         }
-        // 最小化时跳过绘制（4.9 & Q-129）
         if (sc->GetExtent().width == 0 || sc->GetExtent().height == 0) {
             continue;
         }
 
-        r = renderer.RenderFrame(frameIndex);
+        // 推进 FPS 漫游相机与自绘 IME 文本叠加层状态
+        const auto camInput =
+            inputTracker.ConsumeFrameInput(*host, *inputCtrl, *textSvc, *gamepadSub);
+        sceneRenderer.UpdateCamera(camInput, dtSeconds);
+
+        renderer::SceneFrameTextState textOverlay{};
+        textOverlay.imeActive = textSvc->IsTextInputActive();
+        const auto comp = textSvc->GetCurrentComposition();
+        if (comp.preeditUtf8) textOverlay.imePreedit = comp.preeditUtf8;
+        textOverlay.imeCursorOffset = comp.cursorByteOffset;
+        textOverlay.imeSelectionLength = comp.selectionLength;
+        textOverlay.committedText = textSvc->GetLastCommittedText();
+        textOverlay.droppedFileCount = static_cast<uint32_t>(textSvc->GetDroppedFiles().size());
+        sceneRenderer.SetTextOverlayState(textOverlay);
+
+        r = sceneRenderer.RenderFrame(frameIndex, dtSeconds);
         if (r.code == rhi::ErrorCode::Timeout || r.code == rhi::ErrorCode::NotReady) {
             continue;
         }
         if (r.code == rhi::ErrorCode::SwapChainOutOfDate) {
-            rhi::Extent2D sz = host->GetFramebufferSize();
+            const rhi::Extent2D sz = host->GetFramebufferSize();
             (void)sc->Resize(sz.width, sz.height);
+            sceneRenderer.OnResize(sz.width, sz.height);
             continue;
         }
         if (r.code == rhi::ErrorCode::DeviceLost) {
@@ -134,13 +371,27 @@ int main() {
         ++frameIndex;
     }
 
-    std::cout << "[WindowApp] Rendered " << frameIndex << " frames cleanly.\n";
+    const auto st = sceneRenderer.GetLastFrameStats();
+    const auto camPos = sceneRenderer.GetCamera().GetPosition();
+    std::cout << "[WindowApp] Rendered " << frameIndex << " frames cleanly | "
+              << "LivePasses=" << st.graph.livePasses
+              << " (Culled=" << st.graph.culledPasses << ")"
+              << ", Batches=" << st.graph.submissionBatches
+              << ", AsyncOverlapPasses=" << st.graph.asyncOverlapPasses
+              << ", Visible=" << st.visibleInstances << "/" << st.totalInstances
+              << ", CamPos=(" << camPos.x << "," << camPos.y << "," << camPos.z << ")"
+              << ", CommittedText=\"" << textSvc->GetLastCommittedText() << "\"\n";
 
-    // 6. 显式退出协议（WaitIdle -> Shutdown -> reset，见 3.3 & C-28）
-    renderer.ShutdownResources();
+    // 6. 显式退出协议（释放电源抑制 -> 销毁渲染器资源 -> WaitIdle -> Shutdown）
+    powerSvc.reset();
+    sceneRenderer.ShutdownResources();
     (void)device->WaitIdle();
     (void)device->Shutdown();
     device.reset();
+    textSvc.reset();
+    gamepadSub.reset();
+    inputCtrl.reset();
+    displayMgr.reset();
     host.reset();
     return 0;
 }

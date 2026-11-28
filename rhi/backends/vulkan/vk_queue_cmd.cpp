@@ -876,11 +876,9 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
     }
 
     device_->globalStates_ = std::move(stagedStates);
-    if (auto* um = dynamic_cast<VulkanUploadManager*>(device_->GetUploadManager())) {
-        um->RetireFlushedStaging();
-    }
     for (VulkanCommandList* cl : lists) {
         cl->MarkSubmitted(this, signaledVal);
+        cl->RetireFlushedStagingBuffers();
         for (VulkanCommandList* sec : cl->GetReferencedSecondaries()) {
             if (sec) sec->MarkSubmitted(this, signaledVal);
         }
@@ -931,10 +929,22 @@ VulkanCommandList::VulkanCommandList(VulkanDevice* device, const CommandListDesc
 }
 
 VulkanCommandList::~VulkanCommandList() {
+    RetireFlushedStagingBuffers();
     if (cmdPool_ && device_ && device_->GetVkDevice()) {
         device_->Dp().vkDestroyCommandPool(device_->GetVkDevice(), cmdPool_, nullptr);
         cmdPool_ = VK_NULL_HANDLE;
         cmdBuf_ = VK_NULL_HANDLE;
+    }
+}
+
+void VulkanCommandList::RetireFlushedStagingBuffers() {
+    if (flushedStagingBuffers_.empty()) return;
+    std::vector<Handle<Buffer>> toDestroy;
+    toDestroy.swap(flushedStagingBuffers_);
+    if (device_ && !device_->IsShutdown()) {
+        for (auto h : toDestroy) {
+            (void)device_->Destroy(h);
+        }
     }
 }
 
@@ -1005,6 +1015,7 @@ Result VulkanCommandList::Reset() {
         submittedQueue_->GetCompletedValue() < submittedValue_) {
         return Result::Failure(ErrorCode::AlreadyInUse, "CommandList still in flight");
     }
+    RetireFlushedStagingBuffers();
     state_ = CommandListState::Initial;
     submittedQueue_ = nullptr;
     submittedValue_ = 0;
@@ -1486,19 +1497,7 @@ VulkanUploadManager::~VulkanUploadManager() = default;
 void VulkanUploadManager::DestroyPendingStaging() {
     std::lock_guard<std::mutex> lock(mutex_);
     pending_.clear();
-    flushedStaging_.clear();
     pendingBytes_.store(0, std::memory_order_release);
-}
-
-void VulkanUploadManager::RetireFlushedStaging() {
-    std::vector<Handle<Buffer>> toDestroy;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        toDestroy.swap(flushedStaging_);
-    }
-    for (auto h : toDestroy) {
-        (void)device_->Destroy(h);
-    }
 }
 
 Result VulkanUploadManager::UploadBuffer(const UploadBufferDesc& desc,
@@ -1616,14 +1615,8 @@ Result VulkanUploadManager::Flush(CommandList& list) {
         } else {
             cl->CopyBufferToTexture(op.texCopy);
         }
-        // stagingBuf 走延迟销毁水位：将在本次 Submit 完成后由 CollectGarbage 回收！
-        // 注：在 Submit 之前标记 PendingDelete 需捕获至少本次提交后的水位，
-        // 为避免提前释放，先保留至下次 CollectGarbage 或显式挂接在提交完成前；
-        // 这里直接交给 Device::Destroy 前由调用方提交即可安全回收。
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            flushedStaging_.push_back(op.stagingBuf);
-        }
+        // 将 stagingBuf 绑定至该特定 CommandList，仅在该 CommandList 完成 vkQueueSubmit2 后按水位延迟回收
+        cl->AddFlushedStagingBuffer(op.stagingBuf);
     }
     return Result::Success();
 }

@@ -144,6 +144,7 @@ Result NullQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
     // 拷贝全局状态快照以便失败时完整回滚
     std::lock_guard<std::mutex> stateLock(device_->stateMutex_);
     auto stagedStates = device_->globalStates_;
+    auto stagedTransientInit = device_->transientInitializedSubresources_;
     auto stagedPendingBlas = device_->pendingBlasWritesPerQueue_[queueId_ % kMaxQueues];
     std::vector<EmittedBarrier> emittedBarriers;
 
@@ -190,6 +191,37 @@ Result NullQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
         std::set<std::pair<UsageEvent::Kind, uint32_t>> aliasBarrierEmitted;
 
         for (const UsageEvent& ev : cl->GetUsageEvents()) {
+            // 瞬态纹理首次使用禁止 LoadOp::Load（C-37）：在提交顺序中精确核验前序通道是否已初始化
+            if (!ev.isManualBarrier && ev.kind == UsageEvent::Kind::Texture) {
+                if (ev.isTransientLoadOpLoad) {
+                    NullDevice::TransientSubresourceKey tk{
+                        ev.resourceSlot,
+                        ev.range.baseMip,
+                        ev.range.baseArrayLayer,
+                    };
+                    if (stagedTransientInit.count(tk) == 0) {
+                        rollbackAs();
+                        const char* msg =
+                            "Transient aliased resource forbids LoadOp::Load on initial use (C-37)";
+                        device_->GetDebugLayer()->ReportMessage(Severity::Error, "validation", msg);
+                        return Result::Failure(ErrorCode::ValidationFailed, msg);
+                    }
+                }
+                if (ev.isWrite || (ev.isTransientTexture && !ev.isTransientLoadOpLoad)) {
+                    const uint32_t mipCnt = std::max<uint32_t>(1u, ev.range.mipCount);
+                    const uint32_t layerCnt = std::max<uint32_t>(1u, ev.range.arrayLayerCount);
+                    for (uint32_t m = 0; m < mipCnt; ++m) {
+                        for (uint32_t l = 0; l < layerCnt; ++l) {
+                            stagedTransientInit.insert(NullDevice::TransientSubresourceKey{
+                                ev.resourceSlot,
+                                ev.range.baseMip + m,
+                                ev.range.baseArrayLayer + l,
+                            });
+                        }
+                    }
+                }
+            }
+
             // 瞬态池手动模式纯别名内存屏障（4.15 契约 8 & Q-145）
             if (!isAuto && ev.isTransientAliased) {
                 auto aliasKey = std::make_pair(ev.kind, ev.resourceSlot);
@@ -432,6 +464,7 @@ Result NullQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
         device_->TryConsumeSwapChainToken(scTok);
     }
     device_->globalStates_ = std::move(stagedStates);
+    device_->transientInitializedSubresources_ = std::move(stagedTransientInit);
     device_->pendingBlasWritesPerQueue_[queueId_ % kMaxQueues] = std::move(stagedPendingBlas);
     device_->lastSubmitBarriers_ = emittedBarriers;
 

@@ -1,0 +1,100 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "rhi/core/rhi.h"
+
+namespace renderer::passes {
+
+struct HudOverlayData {
+    uint64_t frameIndex = 0;
+    float deltaTimeMs = 16.67f;
+
+    float cameraPos[3] = {0.0f, 0.0f, 0.0f};
+    float cameraYawDeg = 0.0f;
+    float cameraPitchDeg = 0.0f;
+
+    uint32_t totalInstances = 0;
+    uint32_t visibleInstances = 0;
+    uint32_t livePasses = 0;
+    uint32_t culledPasses = 0;
+    uint32_t submissionBatches = 0;
+    uint32_t asyncOverlapPasses = 0;
+
+    uint64_t cmdPoolHits = 0;
+    uint64_t descCacheHits = 0;
+    uint64_t resPoolHits = 0;
+
+    bool gpuDrivenActive = false;
+    bool parallelRecording = false;
+
+    // 自绘文本 / IME 输入叠加状态（由上层从 TextAndClipboardService 同步）
+    bool imeActive = false;
+    std::string imePreedit;
+    uint32_t imeCursorOffset = 0;
+    uint32_t imeSelectionLength = 0;
+    std::string committedText;
+    uint32_t droppedFileCount = 0;
+};
+
+struct HudVertex {
+    float x = 0.0f;
+    float y = 0.0f;
+    float u = 0.0f;
+    float v = 0.0f;
+    float r = 1.0f;
+    float g = 1.0f;
+    float b = 1.0f;
+    float a = 1.0f;
+};
+static_assert(sizeof(HudVertex) == 32, "HudVertex must be tightly packed 32 bytes");
+
+class DebugHudPass {
+public:
+    DebugHudPass() = default;
+    ~DebugHudPass();
+
+    [[nodiscard]] rhi::Result Initialize(rhi::Device& device, rhi::Format targetFormat);
+    [[nodiscard]] rhi::Result EnsureTargetFormat(rhi::Format targetFormat);
+    void Shutdown();
+
+    rhi::Handle<rhi::Texture> GetFontAtlasTexture() const noexcept { return fontAtlasTex_; }
+    void MarkAtlasUploaded() noexcept { atlasNeedsInitialBarrier_ = false; }
+    uint32_t GetLastVertexCount() const noexcept { return lastVertexCount_; }
+
+    // 生成本帧 2D 面板与 5x7 位图字符顶点，并从 ResourcePool 获取并填充 Upload 顶点缓冲
+    [[nodiscard]] rhi::Result PrepareFrameVertices(rhi::ResourcePool& resourcePool,
+                                                   uint32_t fbWidth, uint32_t fbHeight,
+                                                   const HudOverlayData& data,
+                                                   rhi::Handle<rhi::Buffer>& outPooledVb);
+
+    // 在目标颜色附件视图上以 Alpha 混合叠加绘制自绘调试面板与 IME 文本框
+    [[nodiscard]] rhi::Result RecordOverlay(rhi::CommandList& cmd,
+                                            rhi::DescriptorCache& descriptorCache,
+                                            rhi::Handle<rhi::TextureView> targetView,
+                                            uint32_t fbWidth, uint32_t fbHeight,
+                                            rhi::Handle<rhi::Buffer> vertexBuffer);
+
+private:
+    [[nodiscard]] rhi::Result RebuildPipeline(rhi::Format targetFormat);
+
+    rhi::Device* device_ = nullptr;
+    rhi::Format currentTargetFormat_ = rhi::Format::Undefined;
+    bool atlasNeedsInitialBarrier_ = false;
+    uint32_t lastVertexCount_ = 0;
+
+    std::vector<HudVertex> cpuVertices_;
+
+    rhi::Handle<rhi::Texture> fontAtlasTex_{};
+    rhi::Handle<rhi::TextureView> fontAtlasView_{};
+    rhi::Handle<rhi::Sampler> nearestSampler_{};
+    rhi::Handle<rhi::Shader> hudVs_{};
+    rhi::Handle<rhi::Shader> hudFs_{};
+    rhi::Handle<rhi::BindingLayout> bindingLayout_{};
+    rhi::Handle<rhi::PipelineLayout> pipelineLayout_{};
+    rhi::Handle<rhi::Pipeline> pipeline_{};
+};
+
+}  // namespace renderer::passes

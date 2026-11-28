@@ -442,6 +442,8 @@ struct UsageEvent {
     bool isManualBarrier = false;
     ResourceState manualBefore = ResourceState::Undefined;
     bool isTransientAliased = false;
+    bool isTransientTexture = false;
+    bool isTransientLoadOpLoad = false;
     bool isGlobalAsSync = false;
     uint32_t commandOrdinal = 0;
 };
@@ -1047,6 +1049,16 @@ public:
         ResourceState state = ResourceState::Undefined;
         bool lastWasWrite = false;
     };
+    struct TransientSubresourceKey {
+        uint32_t resourceSlot = 0;
+        uint32_t mip = 0;
+        uint32_t arrayLayer = 0;
+        bool operator<(const TransientSubresourceKey& o) const {
+            if (resourceSlot != o.resourceSlot) return resourceSlot < o.resourceSlot;
+            if (mip != o.mip) return mip < o.mip;
+            return arrayLayer < o.arrayLayer;
+        }
+    };
 
     // 测试/观测钩子
     void SetAutoComplete(bool enabled) { autoComplete_.store(enabled, std::memory_order_release); }
@@ -1086,6 +1098,7 @@ public:
     // 状态表与统计（供 NullQueue::Submit 更新）
     mutable std::mutex stateMutex_;
     std::map<StateKey, TrackedState> globalStates_;
+    std::set<TransientSubresourceKey> transientInitializedSubresources_;
     std::unordered_set<uint32_t> pendingBlasWritesPerQueue_[kMaxQueues];
     std::vector<EmittedBarrier> lastSubmitBarriers_;
 

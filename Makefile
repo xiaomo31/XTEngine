@@ -48,11 +48,15 @@ PLATFORM_SRCS := \
 
 RENDERER_SRCS := \
 	renderer/minimal_renderer.cpp \
+	renderer/scene_renderer.cpp \
 	renderer/graph/render_graph.cpp \
-	renderer/passes/gpu_driven_culler.cpp
+	renderer/passes/gpu_driven_culler.cpp \
+	renderer/passes/debug_hud_pass.cpp \
+	renderer/scene/fps_camera.cpp
 
 LIB_SRCS := $(CORE_SRCS) $(NULL_SRCS) $(VULKAN_SRCS) $(PLATFORM_SRCS) $(RENDERER_SRCS)
 LIB_OBJS := $(patsubst %.cpp,build/%.o,$(LIB_SRCS))
+LIB_DEPS := $(LIB_OBJS:.o=.d)
 
 TEST_BINS := \
 	build/test_m1_core_device \
@@ -61,7 +65,8 @@ TEST_BINS := \
 	build/test_m8_m9_bindless_transient_rt \
 	build/test_vulkan_backend \
 	build/test_graphics_architecture \
-	build/test_window_platform
+	build/test_window_platform \
+	build/test_scene_renderer
 
 .PHONY: all test ci clean
 
@@ -69,7 +74,7 @@ all: $(TEST_BINS) build/window_app
 
 build/%.o: %.cpp
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
+	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
 
 build/librhi.a: $(LIB_OBJS)
 	@mkdir -p $(dir $@)
@@ -82,6 +87,8 @@ build/test_%: tests/test_%.cpp build/librhi.a
 build/window_app: examples/window_app/main.cpp build/librhi.a
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $< build/librhi.a $(LDFLAGS) -o $@
+
+-include $(LIB_DEPS)
 
 test: all ci
 	@for bin in $(TEST_BINS); do \

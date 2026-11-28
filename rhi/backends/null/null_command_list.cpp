@@ -526,10 +526,6 @@ void NullCommandList::BeginRenderPass(const RenderPassDesc& desc) {
             ReportValidation("validation", "RenderPass attachment view must have mipCount==1 and non-Cube type");
             return false;
         }
-        if (tex->isTransient && att.loadOp == LoadOp::Load) {
-            ReportValidation("validation", "Transient aliased resource forbids LoadOp::Load (C-37)");
-            return false;
-        }
         if (!isDepth) {
             if (att.readOnly) {
                 ReportValidation("validation", "Color attachment cannot set readOnly=true (C-53)");
@@ -629,6 +625,7 @@ void NullCommandList::BeginRenderPass(const RenderPassDesc& desc) {
             rev.isWrite = true;
             rev.isRenderPassAttachment = false;  // Pass 入口转换
             rev.isTransientAliased = rtex->isAliasedReuse;
+            rev.isTransientTexture = rtex->isTransient;
             RecordUsage(rev);
         }
 
@@ -649,6 +646,8 @@ void NullCommandList::BeginRenderPass(const RenderPassDesc& desc) {
         }
         ev.isRenderPassAttachment = false;  // Pass 入口需要与 Pass 外清屏同步（Q-74）
         ev.isTransientAliased = tex->isAliasedReuse;
+        ev.isTransientTexture = tex->isTransient;
+        ev.isTransientLoadOpLoad = (tex->isTransient && att.loadOp == LoadOp::Load);
         RecordUsage(ev);
         return true;
     };

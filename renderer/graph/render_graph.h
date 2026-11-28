@@ -57,6 +57,8 @@ struct RenderGraphStats {
     uint32_t livePasses = 0;
     uint32_t culledPasses = 0;
     uint32_t submissionBatches = 0;
+    uint32_t crossQueueSyncCount = 0;
+    uint32_t asyncOverlapPasses = 0;
     uint64_t emittedBarriers = 0;
     uint64_t redundantBarriersEliminated = 0;
     uint64_t transientPeakBytes = 0;
@@ -76,6 +78,12 @@ public:
     virtual uint32_t ImportExternalBuffer(rhi::Handle<rhi::Buffer> buf,
                                           rhi::ResourceState initialState,
                                           rhi::ResourceState finalState) = 0;
+
+    // 导入交换链当前帧后备缓冲：自动按需挂载 imageReady 等待信号，并在帧末转换至 Present 及录制 PrepareForPresent
+    virtual uint32_t ImportSwapChainImage(rhi::Handle<rhi::SwapChain> swapChain,
+                                          rhi::Handle<rhi::Texture> backbufferTex,
+                                          uint32_t imageIndex,
+                                          const rhi::SubmissionToken& imageReadyToken = {}) = 0;
 
     virtual void AddPass(const char* name, rhi::QueueType queue,
                          std::span<const PassResourceUsage> usages,
@@ -110,6 +118,10 @@ public:
     uint32_t ImportExternalBuffer(rhi::Handle<rhi::Buffer> buf,
                                   rhi::ResourceState initialState,
                                   rhi::ResourceState finalState) override;
+    uint32_t ImportSwapChainImage(rhi::Handle<rhi::SwapChain> swapChain,
+                                  rhi::Handle<rhi::Texture> backbufferTex,
+                                  uint32_t imageIndex,
+                                  const rhi::SubmissionToken& imageReadyToken = {}) override;
 
     void AddPass(const char* name, rhi::QueueType queue,
                  std::span<const PassResourceUsage> usages,
@@ -120,7 +132,7 @@ public:
         std::function<void(rhi::CommandList&, const RenderGraphPassResources&)> recordFn,
         bool hasSideEffects = false) override;
 
-    // 1. 裁剪无输出贡献的死 Pass；2. 拓扑排序；3. 计算瞬态资源 [firstUse, lastUse]；4. 生成批合并屏障计划
+    // 1. 裁剪无输出贡献的死 Pass；2. 队列感知拓扑排序（R-01）；3. 计算瞬态寿命；4. 生成屏障与精确跨队列等待计划
     [[nodiscard]] rhi::Result Compile(rhi::Device& device);
 
     // 驱动 RHI TransientResourcePool 分配别名资源、录制屏障并按拓扑批次提交执行
@@ -134,6 +146,9 @@ public:
 
     LifetimeInterval GetResourceLifetime(uint32_t virtualResourceId) const;
     std::vector<std::string> GetCompiledPassNames() const;
+    std::span<const rhi::SubmissionToken> GetLastSubmittedTokens() const noexcept {
+        return lastSubmittedTokens_;
+    }
     RenderGraphStats GetStats() const { return stats_; }
 
 private:
@@ -152,6 +167,9 @@ private:
         rhi::Handle<rhi::Buffer> externalBuf{};
         rhi::ResourceState initialState = rhi::ResourceState::Undefined;
         rhi::ResourceState finalState = rhi::ResourceState::Undefined;
+        rhi::Handle<rhi::SwapChain> swapChain{};
+        uint32_t swapChainImageIndex = 0;
+        rhi::SubmissionToken acquireWaitToken{};
     };
 
     struct PassNode {
@@ -173,13 +191,15 @@ private:
         uint32_t originalPassIndex = 0;
         rhi::QueueType resolvedQueue = rhi::QueueType::Graphics;
         std::vector<PlannedBarrier> preBarriers;
+        std::vector<PlannedBarrier> postBarriers;
     };
 
     struct SubmissionBatch {
         rhi::QueueType queue = rhi::QueueType::Graphics;
         uint32_t firstCompiledPass = 0;
         uint32_t passCount = 0;
-        bool waitPreviousBatch = false;
+        std::vector<uint32_t> waitBatchIndices;
+        std::vector<uint32_t> acquireWaitResourceIds;
     };
 
     struct CompiledPlan {
@@ -188,6 +208,8 @@ private:
         std::vector<LifetimeInterval> lifetimes;
         std::vector<PlannedBarrier> epilogueBarriers;
         std::vector<SubmissionBatch> batches;
+        uint32_t crossQueueSyncCount = 0;
+        uint32_t asyncOverlapPasses = 0;
         uint64_t emittedBarriers = 0;
         uint64_t redundantEliminated = 0;
     };
@@ -209,6 +231,7 @@ private:
     CompiledPlan plan_{};
     bool hasCachedPlan_ = false;
     CompiledPlan cachedPlan_{};
+    std::vector<rhi::SubmissionToken> lastSubmittedTokens_;
     RenderGraphStats stats_{};
 };
 
