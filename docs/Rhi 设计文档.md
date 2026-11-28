@@ -135,11 +135,11 @@ RHI 是渲染器与具体图形 API 之间的唯一屏障。渲染器通过 RHI 
 | 模块 | 内容 | 允许依赖 |
 | --- | --- | --- |
 | `rhi/core` | 句柄、`Result`、描述结构、状态枚举、契约校验以及 Device/资源抽象接口声明 | 标准库 |
-| `rhi/backends/vulkan` | Vulkan 实现 | `rhi/core`、Vulkan SDK |
-| `rhi/backends/d3d12` | D3D12 实现 | `rhi/core`、D3D12 SDK |
-| `rhi/backends/metal` | Metal 实现 | `rhi/core`、Metal SDK |
-| `rhi/backends/null` | 契约验证用空后端 | `rhi/core` |
-| `rhi/platform` | SwapChain、WSI 扩展配置、原生窗口宿主（GLFW/SDL2/Headless）（除工具层外唯一允许原生类型的目录） | `rhi/core` + 平台 SDK |
+| `rhi/backends/vulkan` | Vulkan 实现（含 `VulkanSwapChain`） | `rhi/core`、Vulkan SDK |
+| `rhi/backends/d3d12` | D3D12 实现（含 DXGI SwapChain） | `rhi/core`、D3D12 SDK |
+| `rhi/backends/metal` | Metal 实现（含 `CAMetalLayer` SwapChain） | `rhi/core`、Metal SDK |
+| `rhi/backends/null` | 契约验证用空后端（含 `NullSwapChain`） | `rhi/core` |
+| `rhi/platform` | WSI 表面桥接与原生窗口宿主（GLFW/SDL2/Headless）（除工具层外唯一允许原生类型的目录） | `rhi/core` + 平台 SDK |
 | `rhi/tools` | 调试/分析工具（受控泄漏白名单） | `rhi/core`、`rhi/platform` |
 | `renderer` | 通用渲染逻辑 | `rhi/core` |
 
@@ -295,7 +295,9 @@ struct DeviceDesc {
     bool enableAutomaticBarriersDefault = true; // CommandListDesc 未显式设置时采用
     bool enableDebugLayer = false;      // Release 默认关闭；开启不改变合法路径行为
     bool enableStats = false;           // 对应 StatsSnapshot::enabled
+    bool enablePresentation = false;    // 启用窗口呈现时置 true
     std::span<const QueueType> requestedQueues; // 为空表示只要 Graphics
+    std::span<const char* const> requiredInstanceExtensions; // 呈现场合由窗口宿主提供
     const char* appName = "";
 };
 
@@ -633,7 +635,8 @@ struct Caps {
 ### 4.2 Device
 
 ```cpp
-class SwapChain;                 // 定义见 4.9；RegisterSwapChain 仅接收平台层已创建的对象
+struct SwapChainDesc;            // 定义见 4.9
+class SwapChain;                 // 定义见 4.9；由后端通过 Device::CreateSwapChain 创建并持有
 struct NativeTextureImportDesc;  // 定义见 4.11；WrapNativeTexture 的导入描述
 
 // 资源句柄的只读信息快照；desc 中的 span 字段不在信息结构中保留
@@ -704,8 +707,8 @@ public:
                                                           Handle<RayTracingPipeline>& out) = 0;
     [[nodiscard]] virtual Result CreateShaderBindingTable(const ShaderBindingTableDesc&,
                                                           Handle<ShaderBindingTable>& out) = 0;
-    // 仅平台适配层调用；把平台层已创建的 SwapChain 注册到 Device 槽位表，所有权转移给 Device
-    [[nodiscard]] virtual Result RegisterSwapChain(SwapChain* platformOwned, Handle<SwapChain>& out) = 0;
+    // 由后端创建并注册 SwapChain，所有权归 Device；平台层仅通过 SwapChainDesc::nativeSurface 传入表面句柄
+    [[nodiscard]] virtual Result CreateSwapChain(const SwapChainDesc&, Handle<SwapChain>& out) = 0;
     // 查询 AS 构建所需尺寸；scratch 由 RHI 内部池按此预留，用于容量规划与观测
     [[nodiscard]] virtual Result GetAccelerationStructureBuildSizes(
         const AccelerationStructureDesc&, AccelerationStructureBuildFlags flags,
@@ -813,7 +816,7 @@ public:
 - `CreateAccelerationStructure` 要求 `Caps.rayTracing=true`；`allowUpdate=true` 需 `Caps.rayTracingUpdate`，`allowCompaction=true` 需 `Caps.rayTracingCompaction`，不满足返回 `Unsupported`。
 - `CreateRayTracingPipeline` 要求 `Caps.rayTracing=true`，`groups` 至少含一个 RayGen 组；`maxRecursionDepth == 0` 返回 `InvalidArgument`，大于 `Caps.maxRayRecursionDepth` 返回 `Unsupported`。
 - `CreateShaderBindingTable` 要求 `Caps.rayTracing=true`，且 `pipeline` 有效并处于 `Ready`；区域计数为 0 的区域合法，但 RayGen 区域计数必须 ≥ 1，否则 `InvalidArgument`。
-- `RegisterSwapChain` 仅平台适配层可调用；`platformOwned` 为空或已注册返回 `InvalidArgument`/`AlreadyInUse`；注册成功后所有权归 Device，调用者不得再 delete 原生对象或重复注册同一切换链。
+- `CreateSwapChain` 由后端内部实现并注册入 `Device` 槽位表：`width == 0 || height == 0 || imageCount == 0` 或启用呈现的真实后端传入空 `nativeSurface` 返回 `InvalidArgument`；不支持的 `PresentMode` 返回 `Unsupported`；创建成功后所有权归 `Device`。
 - `Destroy(Handle<CommandList>)` 对 `Recording` 状态的列表先标记 `Invalid` 并丢弃录制内容（Debug 告警），对 `Submitted` 未完成的列表按提交水位延迟回收；对 `Initial/Executable` 直接回收。
 - `Fence` 仅作为队列内部时间线存在，由队列拥有并随 `Device::Shutdown()` 统一释放（不提供独立的 `CreateFence`/`GetFence`/`Destroy(Handle<Fence>)`）；CPU 侧完成性查询与等待统一经 `SubmissionToken` 与 `IsTokenComplete`/`WaitForToken`。
 - `GetAccelerationStructureBuildSizes` 只读、任意线程可调用；`out` 不得为空，否则 `InvalidArgument`。`Shutdown` 后调用返回 `InvalidState`。
@@ -1319,10 +1322,22 @@ struct AcquireResult {
 // 呈现模式；Fifo 为所有后端必须支持的模式
 enum class PresentMode : uint32_t { Fifo, Mailbox, Immediate };
 
+struct SwapChainDesc {
+    void* nativeSurface = nullptr;  // 平台层创建的原生表面句柄（Null 后端可为空）
+    uint32_t width = 1280;
+    uint32_t height = 720;
+    uint32_t imageCount = 2;
+    Format format = Format::BGRA8Unorm;
+    PresentMode presentMode = PresentMode::Fifo;
+    TextureUsage extraUsage = TextureUsage::None;
+    bool ownsSurface = false;  // true 时随 SwapChain 销毁自动释放传入的原生表面
+    const char* debugName = nullptr;
+};
+
 class SwapChain {
 public:
     // 获取下一张可写图像；timeoutNs==0 表示非阻塞，超时返回 Timeout
-    // 成功时 out.imageReady.IsValid() 为 true（后端无时间线时由平台层模拟）
+    // 成功时 out.imageReady.IsValid() 为 true（后端无时间线时由交换链内部模拟）
     [[nodiscard]] virtual Result AcquireNextImage(AcquireResult& out, uint64_t timeoutNs = 0) = 0;
     [[nodiscard]] virtual Result Present(Queue& queue, uint32_t imageIndex,
                                          const SubmissionToken& renderComplete) = 0;
@@ -1342,7 +1357,7 @@ public:
 
 规则：
 
-- SwapChain 由平台适配层创建，经 `Device::RegisterSwapChain` 注册后所有权归 Device；渲染器只持有 `Handle<SwapChain>`，需要 `SwapChain*` 时必须经 `Device::GetSwapChain(handle)` 获取且不得跨帧保存，不得 delete 原生对象。
+- SwapChain 由各后端通过 `Device::CreateSwapChain` 创建并由 `Device` 拥有（平台层仅提供 `nativeSurface`）；渲染器只持有 `Handle<SwapChain>`，需要 `SwapChain*` 时必须经 `Device::GetSwapChain(handle)` 获取且不得跨帧保存，不得 delete 原生对象。
 - `AcquireNextImage` 返回的图像在下一次 `Present` 前由调用者独占写权限；未 `Present` 不得再次获取同一图像。`timeoutNs == 0` 为非阻塞，未就绪或超时均统一返回 `Timeout`（Vulkan 下 `VK_NOT_READY` 与 `VK_TIMEOUT` 均映射为 `Timeout`，且失败时不得提前推进内部获取信号量游标）；常规 FIFO 渲染循环应传入有限阻塞超时（如 `1s`，见 5.4），避免在显示队列满时触发无意义的非阻塞失败；返回 `SwapChainOutOfDate` 时先 `Resize` 再重新获取。
 - `AcquireResult.imageReady` 必须作为该帧首次提交的 `waitTokens` 元素；token 归 SwapChain 所有，调用者不得手工构造或伪造，也不得保存超过本帧。
 - `imageReady` 由 SwapChain 内部使用 Device 保留的 `queueId`（不等于任何 `Queue` 的 id）签发，作为**一次性提交等待凭据**（对齐 Vulkan 二元信号量一次性消费语义）：仅允许作为该帧首次渲染提交的 `SubmitDesc::waitTokens` 元素消费一次（若该次 `Queue::Submit` 在提交期校验失败并回滚，不得标记为已消费，允许修正后重试），禁止重复放入多次提交（返回 `InvalidState`）、禁止传入 `Device::WaitForToken`（返回 `InvalidArgument`），`Device::IsTokenComplete` 对其一律返回 `false`；渲染器不得假设其 `queueId` 对应某个 `Queue`，也不得用它比较时间线或查找 `Fence`。
@@ -2397,7 +2412,7 @@ public:
 | QueryPool | Device | Device::Destroy | 使用该池的提交 token | 所有使用该池的 token 完成 |
 | CommandList | Device | Device::Destroy | 引用它的全部提交 token 中最大者 | 所有 token 完成 |
 | Fence | Queue（内部时间线） | 无（随 Device::Shutdown） | — | — |
-| SwapChain | 平台适配层（经 `RegisterSwapChain`） | Device::Destroy | Present 完成 | Resize/重建 |
+| SwapChain | Device（经 `CreateSwapChain`） | Device::Destroy | Present 完成 | Resize/重建 |
 | BindlessHeap | Device | Device::Destroy | 引用该堆的提交 token + 槽位 Free 水位 | 所有 token 完成 |
 | TransientResourcePool | Device | Device::Destroy（活动帧先强制收尾） | 帧 token + 旧帧全部队列完成 | 下一帧 BeginFrame 前 |
 | AccelerationStructure | Device | Device::Destroy | 构建/引用 token 水位 | 所有相关 token 完成 |
@@ -2423,7 +2438,7 @@ public:
 | Device::GetSwapChain | 是 | 返回 Device 拥有的稳定指针；句柄销毁后立即失效 |
 | Device::GetLastError / IsTokenComplete / WaitForToken / GetFormatInfo / GetBufferInfo / GetTextureInfo | 是 | 只读快照/阻塞等待；按值返回，无裸指针；`WaitForToken` 可被多线程并发调用 |
 | Device 只读查询与子对象指针获取（`GetId`/`IsLost`/`GetAdapterInfo`/`GetNativeHandle`/`GetReflection`/`GetPipelineStatus`/`GetQueue`/`GetUploadManager`/`GetReadbackManager`/`GetDebugLayer`/`GetBindlessHeap`/`GetTransientPool`/`GetRayTracingPipeline`/`GetShaderBindingTable`） | 是 | 只读快照或返回 Device 拥有的稳定指针；对应句柄销毁后指针立即失效 |
-| Device::RegisterSwapChain | 否 | 仅平台适配层在帧外调用；同一 SwapChain 只能注册一次 |
+| Device::CreateSwapChain | 是 | 由后端创建并注册进 Device 槽位表；同一 `nativeSurface` 不可重复建链 |
 | Device::QueryExtension / WrapNativeTexture | 否 | 平台适配层在帧外调用；不得与相关资源销毁并发 |
 | DebugLayer 全部接口 | 是 | 内部加锁保护诊断环形缓冲 |
 | CommandList 录制 | 否 | 单线程独占；不得跨线程并发 |
@@ -2884,7 +2899,7 @@ SbtLayout ComputeSbtLayout(const ShaderBindingTableDesc& d, uint32_t handleSize)
 | C-49 | 光追组：RayGen/Miss/Callable 必须提供 `shader`，Hit 组不得提供；`RayTracingPipelineDesc.layout` 使用 `Handle<PipelineLayout>`；Compact 目标必须提供 `compactSource` | 强制 | 管线创建负例 + 描述校验 |
 | C-50 | Bindless ABI 固定为 4 数组、按类型独立索引；每专用 Bindless `BindingLayout` 仅含一个 `BindlessTable`（多堆走不同 `setSlot`），`SetBindlessHeap` 以基址绑定并占用 4 个连续槽位；跨堆/跨类型索引按固定顺序拒绝 | 强制 | 着色器 ABI 快照 + 多堆负例 |
 | C-51 | 格式与对齐：块尺寸/块字节数经 `GetFormatInfo` 查询；`optimal*Alignment` 不得用于合法性硬校验；`min*Alignment`（含 `minBufferCopyOffsetAlignment`/`minBufferCopyRowPitchAlignment`）与拷贝块对齐为硬性要求 | 强制 | 上传/拷贝负例 + 格式表驱动测试 |
-| C-52 | SwapChain 必须经 `RegisterSwapChain` 注册后由 Device 拥有；`Present` 前须在 RenderPass 外调用 `PrepareForPresent`（自动模式插入 `→ Present` 转换，手动模式配套显式屏障）；`AcquireNextImage`/`Present` 统一返回 `SwapChainOutOfDate`；不支持的 `PresentMode` 返回 `Unsupported` | 强制 | 平台层注册测试 + PrepareForPresent 与 Resize/OutOfDate 注入 |
+| C-52 | SwapChain 必须经 `Device::CreateSwapChain` 由后端创建并交由 Device 拥有；`Present` 前须在 RenderPass 外调用 `PrepareForPresent`（自动模式插入 `→ Present` 转换，手动模式配套显式屏障）；`AcquireNextImage`/`Present` 统一返回 `SwapChainOutOfDate`；不支持的 `PresentMode` 返回 `Unsupported` | 强制 | `CreateSwapChain` 参数校验 + PrepareForPresent 与 Resize/OutOfDate 注入 |
 | C-53 | 只读深度/模板附件必须显式 `readOnly=true`，其 `loadOp` 必须为 `LoadOp::Load`、`storeOp` 必须为 `StoreOp::Store`（禁止 `Clear`/`DontCare`）且 `resolveView` 必须为空，Pass 内按 `DepthRead` 处理且禁止深度写与模板写；颜色附件设置 `readOnly` 必须被拒 | 强制 | 只读深度/模板负例 + Debug 校验 |
 | C-54 | 深度/模板的上传、回读、拷贝、解析与采样视图必须显式 `aspect`；非深度模板格式只能为 `All`；组合深度/模板格式渲染附件须用 `All`，而采样视图、上传、回读及缓冲↔纹理拷贝禁止使用 `All`；`aspect` 必须落在源/目标格式包含的平面内，尺寸与对齐按 `GetFormatInfo(format, aspect)` 推导 | 强制 | 平面选择负例 + 组合深度/模板 `All` 拒绝负例 + 格式表驱动测试 |
 | C-55 | `Device::MapBuffer`/`UnmapBuffer` 仅允许 `MemoryType::Upload` 缓冲，禁止重复映射与跨在飞 GPU 读取区间写入，`UnmapBuffer` 时及持久映射下于 `Submit` 时均保证写入对 GPU 可见 | 强制 | Upload 缓冲映射/持久映射/重复映射/非 Upload 拒绝负例与可见性测试 |
@@ -2925,7 +2940,7 @@ SbtLayout ComputeSbtLayout(const ShaderBindingTableDesc& d, uint32_t handleSize)
 - 光追组：RayGen/Miss/Callable 未提供 `shader` 时必须被拒；Hit 组携带 `shader` 时被拒；Compact 目标缺少 `compactSource` 时被拒。
 - Bindless ABI：4 数组固定顺序与按类型独立索引在着色器中可寻址；每专用 Bindless `BindingLayout` 仅含一个 `BindlessTable`，同一管线多个 Bindless 堆通过不同 `setSlot` 正确绑定；跨堆索引被拒。
 - 格式与对齐：`GetFormatInfo` 覆盖全部压缩/深度格式；满足 `minBufferCopy*Alignment` 与块对齐但低于 `optimal*Alignment` 的"非最优但合法"拷贝成功；不满足 `minBufferCopy*Alignment` 或块尺寸硬性要求的拷贝被拒。
-- SwapChain：经 `RegisterSwapChain` 注册后可正常运行；`PrepareForPresent` 正确闭合自动/手动呈现转换；`AcquireNextImage`/`Present` 的 `OutOfDate` 路径可恢复；`Mailbox` 不支持时返回 `Unsupported` 而非静默降级。
+- SwapChain：经 `Device::CreateSwapChain` 创建后可正常运行；`PrepareForPresent` 正确闭合自动/手动呈现转换；`AcquireNextImage`/`Present` 的 `OutOfDate` 路径可恢复；`Mailbox` 不支持时返回 `Unsupported` 而非静默降级。
 - Upload 缓冲映射：`Device::MapBuffer`/`UnmapBuffer` 仅接受 `MemoryType::Upload` 缓冲，拒绝 `GpuOnly`/`Readback` 与重复映射，写入数据在提交后 GPU 可见。
 - 只读深度/模板：`readOnly=true` 的深度/模板附件在 Pass 内按 `DepthRead` 处理，`loadOp != LoadOp::Load`、`storeOp != StoreOp::Store`、带 `resolveView`、`depthWrite=true` 或启用的模板写入均被拒绝；颜色附件设置 `readOnly` 被拒绝。
 - 深度/模板上传、回读、拷贝、解析与采样：`aspect` 选择正确平面；非深度模板格式设置非 `All` 被拒绝；组合深度/模板格式以 `All` 做采样视图、上传、回读或缓冲↔纹理拷贝被拒绝。
@@ -2970,7 +2985,7 @@ SbtLayout ComputeSbtLayout(const ShaderBindingTableDesc& d, uint32_t handleSize)
 | T-34 | 光追组与布局测试 | RayGen/Miss/Callable 缺 `shader` 被拒；Hit 组携带 `shader` 被拒；RT 管线 layout 句柄校验；Compact 缺 `compactSource` 被拒 |
 | T-35 | Bindless ABI/多堆测试 | 4 数组顺序与索引空间固定；每专用布局单 `BindlessTable`、多堆走不同 `setSlot` 绑定；跨堆/跨类型索引被拒；`Free` 多 token 生效 |
 | T-36 | 格式对齐测试 | 满足 `minBufferCopy*Alignment` 与块对齐但非最优的拷贝成功；未按 `minBufferCopy*Alignment`/块尺寸/4 字节对齐的拷贝被拒；`optimal*` 不参与硬校验 |
-| T-37 | SwapChain 注册与呈现测试 | `RegisterSwapChain` 重复注册被拒；`PrepareForPresent` 在 RenderPass 内调用被拒且自动/手动呈现转换正确；`Acquire`/`Present` 的 `OutOfDate` 可恢复；不支持的 `PresentMode` 返回 `Unsupported` |
+| T-37 | SwapChain 创建与呈现测试 | `Device::CreateSwapChain` 非法参数/空 `nativeSurface` 被拒；`PrepareForPresent` 在 RenderPass 内调用被拒且自动/手动呈现转换正确；`Acquire`/`Present` 的 `OutOfDate` 可恢复；不支持的 `PresentMode` 返回 `Unsupported` |
 | T-38 | 只读深度/模板附件测试 | `readOnly=true` 且 `loadOp == Load`、`storeOp == Store`、无 `resolveView`、无深度/模板写时通过；`Clear`/`DontCare`、带 `resolveView`、`depthWrite=true`、模板写入或颜色附件 `readOnly` 均被拒 |
 | T-39 | 深度/模板 aspect 测试 | `aspect` 为 `DepthOnly/StencilOnly` 时按 `GetFormatInfo(format, aspect)` 只读写对应平面；非深度模板格式设置非 `All` 被拒；组合深度/模板格式以 `All` 做采样/上传/回读/缓冲↔纹理拷贝被拒 |
 | T-40 | Upload 缓冲映射测试 | `MapBuffer` 拒绝 `GpuOnly`/`Readback` 与重复映射；`UnmapBuffer` 后及持久映射状态下于 `Submit` 时提交，GPU 读取结果均与 CPU 写入一致 |
@@ -3133,7 +3148,7 @@ SbtLayout ComputeSbtLayout(const ShaderBindingTableDesc& d, uint32_t handleSize)
 | Q-30 | 瞬态池如何把 pass 序号映射到命令位置 | 增加 `BeginPass/EndPass` 显式推进；`[firstUse,lastUse]` 必须落在已声明 pass 内 | v0.9（已由 Q-35 修订） |
 | Q-31 | SBT 每帧局部数据的更新路径 | 增加 `allowLocalDataUpdate` 与 `UpdateLocalData`，避免整表重建 | v0.9（4.17、5.19、C-41） |
 | Q-32 | 格式块信息与最优对齐的误用 | 增加 `FormatInfo`/`GetFormatInfo`；`optimal*Alignment` 仅性能建议，不参与硬校验 | v0.9（4.1、4.2、C-51） |
-| Q-33 | SwapChain 归属与呈现模式 | 平台层创建后经 `RegisterSwapChain` 注册；统一 `OutOfDate`；以 `PresentMode` 取代 `SetVSync(bool)` | v0.9（4.2、4.9、C-52） |
+| Q-33 | SwapChain 归属与呈现模式 | 由各后端经 `Device::CreateSwapChain` 创建并交由 Device 拥有（平台层仅提供 `nativeSurface`）；统一 `OutOfDate`；以 `PresentMode` 取代 `SetVSync(bool)` | v0.9 / v1.1（4.2、4.9、C-52） |
 | Q-34 | Metal 是否作为必测后端 | 定位为可选后端：按 Caps 抽测；光追与网格着色均不实现（`Caps.rayTracing=false`、`Caps.meshShader=false`）；不作为 M9 退出条件 | v0.9（7.4） |
 | Q-35 | 瞬态池如何支持跨 pass 寿命 | 新增 `DeclarePasses(passCount)` 声明整帧 pass 范围；`BeginPass/EndPass` 仅作括号校验 | v0.9-r2（4.15、5.17、C-36） |
 | Q-36 | 只读深度附件如何声明 | 新增 `RenderPassAttachment.readOnly`；Pass 内按 `DepthRead`，要求 `depthWrite=false` | v0.9-r2（4.3、4.10、C-53） |
@@ -3256,8 +3271,8 @@ SbtLayout ComputeSbtLayout(const ShaderBindingTableDesc& d, uint32_t handleSize)
 | Q-153 | 4.3 `BeginRenderPass` 隐含允许同一 Pass 内附件尺寸不一致，与 D3D12 `OMSetRenderTargets` 硬性约束冲突 | 要求同一 `RenderPassDesc` 全部有效附件在对应 mip 层具有完全相同的 `(width, height)`（不一致返回 `InvalidArgument`） | v0.9-r43（4.3） |
 | Q-154 | 4.1 允许 Vulkan/Metal `minBufferCopyOffsetAlignment` 为 1，导致 `StencilOnly`/`D16Unorm` 传入非 4 字节对齐 `bufferOffset`，违反 Vulkan `VkBufferImageCopy` 4 字节硬约束 | 明确 Vulkan/Metal 下 `minBufferCopyOffsetAlignment >= 4`，并在 4.3/4.5/4.6 补充深度/模板拷贝与回读 `bufferOffset` 须满足 4 字节对齐 | v0.9-r43（4.1、4.3、4.5、4.6） |
 | Q-155 | 4.8 遗漏 `PipelineType::Compute` 对 `Caps.computeShader == true` 及 `workgroupSize` 超限返回 `Unsupported` 的显式校验 | 补齐 4.8 `PipelineType::Compute` 能力位与上限返回 `Unsupported` 校验（对齐 Q-59） | v0.9-r43（4.8） |
-| Q-156 | 物理分离 `include/` 与 `src/` 增加跨模块维护与跳转成本 | 约定按模块就近放置（`.h`/`.cpp` 同目录共存，`rhi/{core,api,platform,backends}/`）+ 统一 `-I.` 包含路径，由 CI 正则扫描守卫分层边界 | v1.1（2.1） |
-| Q-157 | Vulkan 窗口呈现缺少 WSI 扩展注入、表面所有权顺序与非阻塞呈现信号量约定 | 平台层引入 `VulkanWsiConfig` / `WindowHost`；`SwapChain` 托管 `VkSurfaceKHR` 时保证先销交换链再销表面；`Submit` 关联 GPU 二元 `renderFinished` 信号量供 `vkQueuePresentKHR` 等待 | v1.1（2.1、4.9） |
+| Q-156 | 物理分离 `include/` 与 `src/` 增加跨模块维护与跳转成本 | 约定按模块就近放置（`.h`/`.cpp` 同目录共存，`rhi/{core,platform,backends}/`）+ 统一 `-I.` 包含路径，由 CI 正则扫描守卫分层边界 | v1.1（2.1） |
+| Q-157 | Vulkan 窗口呈现缺少 WSI 扩展注入、表面所有权顺序与非阻塞呈现信号量约定 | 平台层引入 `WindowHost` / `vulkan_wsi` 并将所需扩展经 `DeviceDesc` 注入；各后端经 `Device::CreateSwapChain` 创建交换链，`SwapChain` 托管 `VkSurfaceKHR` 时保证先销交换链再销表面；`Submit` 关联 GPU 二元 `renderFinished` 信号量供 `vkQueuePresentKHR` 等待 | v1.1（2.1、4.9） |
 | Q-158 | 桌面端 `BGRA8Unorm` + `IDENTITY` + `OPAQUE` 硬编码在 Android/Adreno 移动端可能不被表面支持或触发 `SUBOPTIMAL` | 交换链创建前强制查询 `SurfaceFormats` 与 `SurfaceCapabilities`，不支持请求格式时回退至表面实际支持格式（如 `RGBA8Unorm`），并按 `currentTransform` 与 `supportedCompositeAlpha` 协商参数 | v1.1（4.9、附录 A） |
 | Q-159 | Adreno 840 + GLFW FIFO 实机运行第 4 帧时，非阻塞 `AcquireNextImage(acq, 0)` 返回 `VK_NOT_READY`（`VkResult=1`）导致渲染循环误中止 | 5.4 推荐帧循环改为有限阻塞超时（如 `1s`）；Vulkan 平台层将 `VK_NOT_READY`/`VK_TIMEOUT` 统一映射为 `Timeout` 且仅在 `VK_SUCCESS` 推进信号量游标；主循环对 `Timeout`/`NotReady` 跳过重试 | v1.1（4.9、5.4） |
 | Q-160 | 两阶段 IR 模型下 `UploadManager::Flush` 若在录制期释放暂存缓冲，会导致 `Submit` 录制 `vkCmdCopyBuffer` 访问已销毁缓冲 | 明确 `Flush` 暂存缓冲必须延迟至 `Queue::Submit` 完成后再按队列时间线水位挂入 5.1 延迟销毁队列 | v1.1（5.4、5.5） |
@@ -3290,7 +3305,7 @@ SbtLayout ComputeSbtLayout(const ShaderBindingTableDesc& d, uint32_t handleSize)
 | 时间线同步 | Vulkan 1.2+ Core Timeline Semaphore + 1.3+ Core Sync2（<1.3 自动回退 `VK_KHR_timeline_semaphore` / `VK_KHR_synchronization2` + `*KHR` 入口） | `ID3D12Fence` | `MTLSharedEvent` | `Fence` + `FenceValue` |
 | 命令缓冲 | `VkCommandBuffer` | `ID3D12GraphicsCommandList` | `MTLCommandBuffer` | `CommandList`，可并行录制 |
 | 内存类型 | Memory Heap + Type | Heap Type | StorageMode | `MemoryType` 三分类；后端自行选择具体 heap |
-| 交换链 | `VkSwapchainKHR`（协商 `SurfaceFormats`/`preTransform`/`compositeAlpha`；GPU 二元信号量呈现；`VK_NOT_READY`/`VK_TIMEOUT` → `Timeout`） | DXGI SwapChain | `CAMetalLayer` | 平台适配层创建后经 `RegisterSwapChain` 交给 Device；`PresentMode` 统一 FIFO/Mailbox/Immediate；FIFO 推荐有限阻塞超时 |
+| 交换链 | `VkSwapchainKHR`（协商 `SurfaceFormats`/`preTransform`/`compositeAlpha`；GPU 二元信号量呈现；`VK_NOT_READY`/`VK_TIMEOUT` → `Timeout`） | DXGI SwapChain | `CAMetalLayer` | 平台层提供 `nativeSurface` 后由后端经 `Device::CreateSwapChain` 创建并交给 Device；`PresentMode` 统一 FIFO/Mailbox/Immediate；FIFO 推荐有限阻塞超时 |
 | 着色器字节码 | SPIR-V | DXIL | MSL | 由 `Caps.shaderLanguage` 声明，渲染器按后端提供；RHI 不转换 |
 | 绕序与正面 | 视口 Y 向下（默认）；NDC Y 向下 | 视口 Y 向下；NDC Y 向上 | 视口 Y 向下；NDC Y 向上 | `FrontFace` 语义按"窗口坐标 Y 向下"定义；NDC Y 方向差异由后端翻转，禁止渲染器感知 |
 | 深度范围 | `[0,1]`（可配） | `[0,1]` | `[0,1]` | 统一 `[0,1]`；三大后端原生一致，无需额外转换（见 1.3 约定 7） |
