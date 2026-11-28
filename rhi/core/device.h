@@ -64,8 +64,8 @@ public:
         const RayTracingPipelineDesc&, Handle<RayTracingPipeline>& out) = 0;
     [[nodiscard]] virtual Result CreateShaderBindingTable(
         const ShaderBindingTableDesc&, Handle<ShaderBindingTable>& out) = 0;
-    [[nodiscard]] virtual Result RegisterSwapChain(SwapChain* platformOwned,
-                                                   Handle<SwapChain>& out) = 0;
+    [[nodiscard]] virtual Result CreateSwapChain(const SwapChainDesc&,
+                                                 Handle<SwapChain>& out) = 0;
     [[nodiscard]] virtual Result GetAccelerationStructureBuildSizes(
         const AccelerationStructureDesc&, AccelerationStructureBuildFlags flags,
         AccelerationStructureBuildSizes* out) const = 0;

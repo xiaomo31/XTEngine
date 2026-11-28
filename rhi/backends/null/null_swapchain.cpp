@@ -1,37 +1,40 @@
-#include "rhi/platform/null_swapchain.h"
+#include "rhi/backends/null/null_internal.h"
+#include "rhi/backends/null/null_backend.h"
 
-#include "../backends/null/null_internal.h"
+#include <optional>
+#include <vector>
 
-namespace rhi::platform {
+namespace rhi::null_backend {
 
 class NullSwapChainImpl : public SwapChain {
 public:
-    NullSwapChainImpl(null_backend::NullDevice* device, const NullSwapChainCreateDesc& desc)
+    NullSwapChainImpl(NullDevice* device, const SwapChainDesc& desc)
         : device_(device),
-          format_(desc.format),
+          format_(desc.format == Format::Undefined ? Format::RGBA8Unorm : desc.format),
           extent_{desc.width, desc.height},
           imageCount_(desc.imageCount),
           presentMode_(desc.presentMode),
-          allowMailbox_(desc.allowMailbox),
-          allowImmediate_(desc.allowImmediate),
           extraUsage_(desc.extraUsage),
           scQueueId_(device->AllocateSwapChainQueueId()) {
         AllocateImages();
     }
 
-    ~NullSwapChainImpl() override {
-        ReleaseImages();
-    }
+    ~NullSwapChainImpl() override { ReleaseImages(); }
 
     void SetHandle(Handle<SwapChain> h) { handle_ = h; }
     void SetInjectOutOfDate(bool v) { outOfDate_ = v; }
+    void SetPresentModeSupport(bool allowMailbox, bool allowImmediate) {
+        allowMailbox_ = allowMailbox;
+        allowImmediate_ = allowImmediate;
+    }
 
     Result AcquireNextImage(AcquireResult& out, uint64_t /*timeoutNs*/) override {
         out = {};
         Result r = device_->CheckUsable();
         if (!r.ok()) return r;
         if (outOfDate_ || (extent_.width == 0 && extent_.height == 0)) {
-            return Result::Failure(ErrorCode::SwapChainOutOfDate, "SwapChain out of date or minimized");
+            return Result::Failure(ErrorCode::SwapChainOutOfDate,
+                                   "SwapChain out of date or minimized");
         }
         if (acquiredIndex_.has_value()) {
             return Result::Failure(ErrorCode::InvalidState,
@@ -50,7 +53,8 @@ public:
         Result r = device_->CheckUsable();
         if (!r.ok()) return r;
         if (outOfDate_ || (extent_.width == 0 && extent_.height == 0)) {
-            return Result::Failure(ErrorCode::SwapChainOutOfDate, "SwapChain out of date or minimized");
+            return Result::Failure(ErrorCode::SwapChainOutOfDate,
+                                   "SwapChain out of date or minimized");
         }
         if (queue.GetQueueType() != QueueType::Graphics) {
             return Result::Failure(ErrorCode::Unsupported, "Present only allowed on Graphics queue");
@@ -145,7 +149,7 @@ private:
         views_.clear();
     }
 
-    null_backend::NullDevice* device_ = nullptr;
+    NullDevice* device_ = nullptr;
     Format format_ = Format::RGBA8Unorm;
     Extent2D extent_{};
     uint32_t imageCount_ = 2;
@@ -162,21 +166,17 @@ private:
     bool outOfDate_ = false;
 };
 
-Result CreateNullSwapChain(Device& device, const NullSwapChainCreateDesc& desc,
-                           Handle<SwapChain>& out) {
+Result NullDevice::CreateSwapChain(const SwapChainDesc& desc, Handle<SwapChain>& out) {
     out = {};
-    auto* nd = dynamic_cast<null_backend::NullDevice*>(&device);
-    if (!nd) return Result::Failure(ErrorCode::Unsupported, "Device is not NullDevice");
+    Result r = CheckUsable();
+    if (!r.ok()) return r;
     if (desc.width == 0 || desc.height == 0 || desc.imageCount == 0) {
         return Result::Failure(ErrorCode::InvalidArgument, "Invalid SwapChain dimensions/imageCount");
     }
-    auto* sc = new NullSwapChainImpl(nd, desc);
-    Result r = nd->RegisterSwapChain(sc, out);
-    if (!r.ok()) {
-        delete sc;
-        return r;
-    }
-    sc->SetHandle(out);
+    auto sc = std::make_unique<NullSwapChainImpl>(this, desc);
+    auto* raw = sc.get();
+    out = swapChains_.Allocate(id_, std::move(sc));
+    raw->SetHandle(out);
     return Result::Success();
 }
 
@@ -186,4 +186,11 @@ void InjectSwapChainOutOfDate(SwapChain& swapChain, bool outOfDate) {
     }
 }
 
-}  // namespace rhi::platform
+void SetNullSwapChainPresentModeSupport(SwapChain& swapChain, bool allowMailbox,
+                                        bool allowImmediate) {
+    if (auto* impl = dynamic_cast<NullSwapChainImpl*>(&swapChain)) {
+        impl->SetPresentModeSupport(allowMailbox, allowImmediate);
+    }
+}
+
+}  // namespace rhi::null_backend

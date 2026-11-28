@@ -1,5 +1,4 @@
 #include "rhi/core/rhi.h"
-#include "rhi/platform/vulkan_swapchain.h"
 #include "rhi/platform/vulkan_wsi.h"
 #include "test_framework.h"
 
@@ -217,24 +216,21 @@ static void TestVulkanBackendEndToEnd() {
 
 static void TestVulkanWsiExtensionsAndSkeleton() {
     // 1. 启用呈现模式（VK_KHR_surface + 平台表面扩展 + VK_KHR_swapchain）在 llvmpipe 上创建设备
-    platform::VulkanWsiConfig cfg{};
-    cfg.enablePresentation = true;
-    platform::SetVulkanWsiConfig(cfg);
-
     std::unique_ptr<Device> dev;
     DeviceDesc dd{};
     dd.backend = BackendType::Vulkan;
     dd.adapterIndex = 0;
     dd.framesInFlight = 2;
+    dd.enablePresentation = true;
     RHI_EXPECT_OK(CreateDevice(dd, dev));
     RHI_EXPECT(dev != nullptr);
     RHI_EXPECT(dev->GetAdapterInfo().supportsPresent);
 
-    // 2. 校验 CreateVulkanSwapChain 对空 surface 的参数拒绝
+    // 2. 校验 Device::CreateSwapChain 对空 surface 的参数拒绝
     Handle<SwapChain> badSc;
-    platform::VulkanSwapChainCreateDesc scd{};
-    scd.vkSurfaceKHR = nullptr;
-    RHI_EXPECT_ERR(platform::CreateVulkanSwapChain(*dev, scd, badSc), ErrorCode::InvalidArgument);
+    SwapChainDesc scd{};
+    scd.nativeSurface = nullptr;
+    RHI_EXPECT_ERR(dev->CreateSwapChain(scd, badSc), ErrorCode::InvalidArgument);
 
     // 3. 校验 CreateVulkanSurfaceFromNativeWindow 对空窗口句柄的参数拒绝
     void* surf = nullptr;
@@ -248,15 +244,11 @@ static void TestVulkanWsiExtensionsAndSkeleton() {
 
     // 4. 请求不存在的强制 Instance 扩展时必须按契约返回 Unsupported 且无泄漏
     const char* fakeExts[] = {"VK_FAKE_nonexistent_surface_ext"};
-    cfg.enablePresentation = false;
-    cfg.requiredInstanceExtensions = fakeExts;
-    platform::SetVulkanWsiConfig(cfg);
+    dd.enablePresentation = false;
+    dd.requiredInstanceExtensions = fakeExts;
     std::unique_ptr<Device> badDev;
     RHI_EXPECT_ERR(CreateDevice(dd, badDev), ErrorCode::Unsupported);
     RHI_EXPECT(badDev == nullptr);
-
-    // 恢复默认离屏配置
-    platform::SetVulkanWsiConfig({});
 }
 
 

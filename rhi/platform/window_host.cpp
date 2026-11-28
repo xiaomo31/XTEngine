@@ -3,7 +3,7 @@
 #include <string>
 #include <vector>
 
-#include "rhi/backends/vulkan/vk_internal.h"
+#include "vulkan/vulkan_abi.h"
 
 #if !defined(RHI_USE_GLFW) && !defined(RHI_USE_SDL2) && !defined(RHI_FORCE_HEADLESS)
 #if __has_include(<GLFW/glfw3.h>)
@@ -96,7 +96,9 @@ public:
         VkResult vr = glfwCreateWindowSurface(reinterpret_cast<VkInstance>(nh.handle), window_,
                                               nullptr, &surf);
         if (vr != VK_SUCCESS) {
-            return vulkan_backend::VkResultToRhi(vr, "glfwCreateWindowSurface");
+            return Result::Failure(ErrorCode::InternalError,
+                                   "glfwCreateWindowSurface failed (VkResult=" + std::to_string(vr) +
+                                       ")");
         }
         *outVkSurfaceKHR = surf;
         return Result::Success();

@@ -703,7 +703,7 @@ public:
                                     Handle<RayTracingPipeline>& out) override;
     Result CreateShaderBindingTable(const ShaderBindingTableDesc&,
                                     Handle<ShaderBindingTable>& out) override;
-    Result RegisterSwapChain(SwapChain* platformOwned, Handle<SwapChain>& out) override;
+    Result CreateSwapChain(const SwapChainDesc&, Handle<SwapChain>& out) override;
     Result GetAccelerationStructureBuildSizes(const AccelerationStructureDesc&,
                                               AccelerationStructureBuildFlags flags,
                                               AccelerationStructureBuildSizes* out) const override;
@@ -862,7 +862,6 @@ private:
     uint32_t nextScQueueId_ = 2000;
     std::map<uint32_t, FenceValue> scLastIssued_;
     std::map<std::pair<uint32_t, FenceValue>, VkSemaphore> scPendingSemaphores_;
-    std::unordered_set<const SwapChain*> registeredSwapChains_;
     std::map<uint32_t, std::vector<VkSemaphore>> scRenderFinishedSems_;
     std::map<std::pair<uint32_t, FenceValue>, VkSemaphore> tokenPresentWaitSems_;
     bool swapchainExtEnabled_ = false;

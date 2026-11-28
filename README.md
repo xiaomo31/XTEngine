@@ -6,9 +6,9 @@
 
 - `rhi/core/`：句柄、错误码、基础枚举、`Caps` 完整性校验、`FormatInfo`、全量描述结构及全部纯虚接口定义（仅依赖标准库）
 - `rhi/backends/device_factory.cpp`：后端路由分发（`Null` / `Vulkan` / `Auto`）
-- `rhi/backends/null/`：完整覆盖 M1～M9 契约的 Null 后端
-- `rhi/backends/vulkan/`：真实 Vulkan 1.3 后端（支持 `VK_KHR_surface` / `VK_KHR_swapchain`、Timeline Semaphore、`vkQueueSubmit2`、`vkCmdPipelineBarrier2`、Dynamic Rendering）
-- `rhi/platform/`：受控平台层 `NullSwapChain`、`VulkanSwapChain`、`vulkan_wsi` 表面桥接与 `window_host`（自动适配 GLFW / SDL2 / Headless）
+- `rhi/backends/null/`：完整覆盖 M1～M9 契约的 Null 后端（含 `NullSwapChain`）
+- `rhi/backends/vulkan/`：真实 Vulkan 1.3 后端（支持 `VK_KHR_surface` / `VK_KHR_swapchain`、`VulkanSwapChain`、Timeline Semaphore、`vkQueueSubmit2`、`vkCmdPipelineBarrier2`、Dynamic Rendering）
+- `rhi/platform/`：受控平台层 `vulkan_wsi` 表面桥接与 `window_host`（自动适配 GLFW / SDL2 / Headless）
 - `renderer/`：M2 最小绘制闭环 `MinimalRenderer`（零原生类型、帧内零 `WaitIdle`）
 - `examples/window_app/main.cpp`：完整窗口主循环示例（含最小化跳过、Resize、`SwapChainOutOfDate` 与 `DeviceLost` 处理）
 - `scripts/ci_check.py`：T-01 原生类型与 `WaitIdle` CI 扫描脚本

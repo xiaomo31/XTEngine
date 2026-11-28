@@ -62,4 +62,9 @@ struct DynamicStateSnapshot {
 };
 DynamicStateSnapshot GetCommandListDynamicState(const CommandList& list);
 
+// 测试辅助：注入下次 AcquireNextImage / Present 返回 SwapChainOutOfDate（T-37）
+void InjectSwapChainOutOfDate(SwapChain& swapChain, bool outOfDate);
+void SetNullSwapChainPresentModeSupport(SwapChain& swapChain, bool allowMailbox,
+                                        bool allowImmediate);
+
 }  // namespace rhi::null_backend

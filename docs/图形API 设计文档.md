@@ -113,7 +113,7 @@
 | `rhi/backends/d3d12` | DirectX 12 实现（Descriptor Heap、ResourceBarrier、ExecuteIndirect） | `rhi/core`、D3D12 SDK |
 | `rhi/backends/metal` | Metal 实现（Argument Buffer、Hazard Tracking、CommandBuffer） | `rhi/core`、Metal SDK |
 | `rhi/backends/null` | 空后端与契约/IR 校验验证引擎 | `rhi/core` |
-| `rhi/platform` | SwapChain 与窗口表面桥接（受控泄漏唯一出口） | `rhi/core` + 平台 SDK |
+| `rhi/platform` | WSI 表面与窗口宿主桥接（受控泄漏唯一出口，不耦合后端私有实现） | `rhi/core` + 平台 SDK |
 | `renderer/graph` | Render Graph（Pass DAG 构建、依赖裁剪、自动屏障与瞬态别名） | `rhi/core` |
 | `renderer/passes` | 场景渲染、材质、光照、后处理与 GPU-Driven 剔除/绘制通道 | `renderer/graph`、`rhi/core` |
 
