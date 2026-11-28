@@ -4,8 +4,7 @@
 
 ## 目录结构
 
-- `rhi/core/`：句柄、错误码、基础枚举、`Caps` 完整性校验、`FormatInfo`、全量描述结构（仅依赖标准库）
-- `rhi/api/`：全部纯虚接口定义（仅依赖 `rhi/core`）
+- `rhi/core/`：句柄、错误码、基础枚举、`Caps` 完整性校验、`FormatInfo`、全量描述结构及全部纯虚接口定义（仅依赖标准库）
 - `rhi/backends/device_factory.cpp`：后端路由分发（`Null` / `Vulkan` / `Auto`）
 - `rhi/backends/null/`：完整覆盖 M1～M9 契约的 Null 后端
 - `rhi/backends/vulkan/`：真实 Vulkan 1.3 后端（支持 `VK_KHR_surface` / `VK_KHR_swapchain`、Timeline Semaphore、`vkQueueSubmit2`、`vkCmdPipelineBarrier2`、Dynamic Rendering）

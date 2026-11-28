@@ -14,7 +14,7 @@
 #include <unordered_set>
 #include <vector>
 
-#include "rhi/api/rhi.h"
+#include "rhi/core/rhi.h"
 #include "rhi/core/format_info.h"
 #include "vk_convert.h"
 #include "vk_loader.h"

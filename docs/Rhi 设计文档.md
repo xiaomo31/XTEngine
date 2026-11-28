@@ -134,24 +134,23 @@ RHI 是渲染器与具体图形 API 之间的唯一屏障。渲染器通过 RHI 
 
 | 模块 | 内容 | 允许依赖 |
 | --- | --- | --- |
-| `rhi/core` | 句柄、`Result`、描述结构、状态枚举、契约校验 | 标准库 |
-| `rhi/api` | Device 及资源接口声明 | `rhi/core` |
-| `rhi/backends/vulkan` | Vulkan 实现 | `rhi/api`、Vulkan SDK |
-| `rhi/backends/d3d12` | D3D12 实现 | `rhi/api`、D3D12 SDK |
-| `rhi/backends/metal` | Metal 实现 | `rhi/api`、Metal SDK |
-| `rhi/backends/null` | 契约验证用空后端 | `rhi/api` |
-| `rhi/platform` | SwapChain、WSI 扩展配置、原生窗口宿主（GLFW/SDL2/Headless）（除工具层外唯一允许原生类型的目录） | `rhi/api` + 平台 SDK |
-| `rhi/tools` | 调试/分析工具（受控泄漏白名单） | `rhi/api`、`rhi/platform` |
-| `renderer` | 通用渲染逻辑 | `rhi/api`、`rhi/core` |
+| `rhi/core` | 句柄、`Result`、描述结构、状态枚举、契约校验以及 Device/资源抽象接口声明 | 标准库 |
+| `rhi/backends/vulkan` | Vulkan 实现 | `rhi/core`、Vulkan SDK |
+| `rhi/backends/d3d12` | D3D12 实现 | `rhi/core`、D3D12 SDK |
+| `rhi/backends/metal` | Metal 实现 | `rhi/core`、Metal SDK |
+| `rhi/backends/null` | 契约验证用空后端 | `rhi/core` |
+| `rhi/platform` | SwapChain、WSI 扩展配置、原生窗口宿主（GLFW/SDL2/Headless）（除工具层外唯一允许原生类型的目录） | `rhi/core` + 平台 SDK |
+| `rhi/tools` | 调试/分析工具（受控泄漏白名单） | `rhi/core`、`rhi/platform` |
+| `renderer` | 通用渲染逻辑 | `rhi/core` |
 
-> 目录组织约定（v1.1，Q-156）：推荐采用按模块就近放置（头文件 `.h` 与源文件 `.cpp` 同目录共存，如 `rhi/core/`、`rhi/api/`、`rhi/platform/`、`rhi/backends/vulkan/`），以仓库根为统一包含路径（`-I.`），避免 `include/` 与 `src/` 物理割裂，同时由 CI 静态扫描继续严格守卫模块边界。
+> 目录组织约定（v1.1，Q-156）：推荐采用按模块就近放置（头文件 `.h` 与源文件 `.cpp` 同目录共存，如 `rhi/core/`、`rhi/platform/`、`rhi/backends/vulkan/`），以仓库根为统一包含路径（`-I.`），避免 `include/` 与 `src/` 物理割裂，同时由 CI 静态扫描继续严格守卫模块边界。
 
 ### 2.2 禁止事项
 
 - 渲染器头文件中不得包含后端原生头文件。
 - RHI 通用接口不得返回原生对象指针，除非通过显式 `GetNativeHandle()` 受控接口。
 - 后端实现不得回调渲染器逻辑。
-- `rhi/core`、`rhi/api` 不得包含任何后端 SDK 头文件。
+- `rhi/core` 不得包含任何后端 SDK 头文件。
 - 渲染器不得持有 `Queue*`、`Fence*` 等 Raw 指针跨帧保存；需要持久引用时使用句柄或由 Device 查询。
 
 ### 2.3 受控泄漏的四种形式
@@ -163,7 +162,7 @@ RHI 是渲染器与具体图形 API 之间的唯一屏障。渲染器通过 RHI 
 | 互操作导入接口（`Device::WrapNativeTexture`，见 4.2/4.11） | 与外部引擎/视频解码共享纹理 | 仅平台适配层；导入对象的所有权与同步需显式声明 |
 | 后端专属扩展接口（`Device::QueryExtension(name, version, out)`，见 4.2/4.11） | 某后端独有能力 | 必须有非原生回退路径，否则只能通过 Caps 关闭 |
 
-CI 规则：对 `renderer/` 与 `rhi/core` 做正则扫描，命中 `Vk`、`ID3D12`、`MTL`、`GetNativeHandle`、`QueryExtension`、`WrapNativeTexture`、`#include <vulkan` 等模式即失败；`rhi/platform` 与 `rhi/tools` 使用白名单放行，且白名单文件需评审签字。
+CI 规则：对 `renderer/` 与 `rhi/core` 做正则扫描，命中 `Vk`、`ID3D12`、`MTL`、`#include <vulkan` 等原生模式即失败，且除 `rhi/core/device.h` 声明受控泄漏虚接口外禁止出现 `GetNativeHandle`、`QueryExtension`、`WrapNativeTexture`；`rhi/platform` 与 `rhi/tools` 使用白名单放行，且白名单文件需评审签字。
 
 ---
 

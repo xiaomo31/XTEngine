@@ -4,7 +4,7 @@
 #include <memory>
 #include <span>
 
-#include "rhi/api/device.h"
+#include "rhi/core/device.h"
 
 namespace rhi::platform {
 

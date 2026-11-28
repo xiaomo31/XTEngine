@@ -1,4 +1,4 @@
-#include "rhi/api/rhi.h"
+#include "rhi/core/rhi.h"
 #include "rhi/platform/vulkan_swapchain.h"
 #include "rhi/platform/vulkan_wsi.h"
 #include "test_framework.h"

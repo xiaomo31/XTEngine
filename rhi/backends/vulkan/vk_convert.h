@@ -1,6 +1,6 @@
 #pragma once
 
-#include "rhi/api/rhi.h"
+#include "rhi/core/rhi.h"
 #include "vk_loader.h"
 
 namespace rhi::vulkan_backend {
