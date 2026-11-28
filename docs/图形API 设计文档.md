@@ -614,11 +614,11 @@ struct GpuCullDispatchDesc {
 
 | 阶段 | 内容 | 退出条件 |
 | --- | --- | --- |
-| M1 | 确立三层架构边界、RHI 抽象核心与 CI 原生类型隔离门禁 | `MinimalRenderer` 零原生类型跑通；`T-01`/`T-02` 通过 |
-| M2 | 落地每上下文独立命令管理器（`CommandContext`）与持久化命令池、多线程并行录制与 `Secondary` 抽象 | `T-03`/`T-04` 通过；稳态帧命令池复用率 100% |
-| M3 | 落地 `ResourcePool` 帧内回收、两阶段屏障批处理与 `DescriptorCache`（支持 Vertex/Fragment 阶段拆分） | `T-05` 通过；验证层零同步警告；描述符缓存命中率 ≥ 95% |
-| M4 | 在 `renderer/` 上层落地声明式 `RenderGraph`（DAG 编译、死通道裁剪、瞬态别名接入 `TransientResourcePool`） | `T-06` 通过；复杂多 Pass 管线零手写屏障正确运行 |
-| M5 | 接入 GPU-Driven 剔除与 `DrawIndexedIndirect` 管线，并验证多后端能力回退路径 | `T-07`/`T-08` 通过；千级图元绘制 CPU 开销达标 |
+| M1 | 确立三层架构边界、RHI 抽象核心与 CI 原生类型隔离门禁 | `MinimalRenderer` 零原生类型跑通；`T-01`/`T-02` 通过（**已达成**） |
+| M2 | 落地每上下文独立命令管理器（`CommandContext`）与持久化命令池、多线程并行录制与 `Secondary` 抽象 | `T-03`/`T-04` 通过；稳态帧命令池复用率 100%（**已达成**） |
+| M3 | 落地 `ResourcePool` 帧内回收、两阶段屏障批处理与 `DescriptorCache`（支持 Vertex/Fragment 阶段拆分） | `T-05` 通过；验证层零同步警告；描述符缓存命中率 ≥ 95%（**已达成**） |
+| M4 | 在 `renderer/` 上层落地声明式 `RenderGraph`（DAG 编译、死通道裁剪、瞬态别名接入 `TransientResourcePool`） | `T-06` 通过；复杂多 Pass 管线零手写屏障正确运行（**已达成**） |
+| M5 | 接入 GPU-Driven 剔除与 `DrawIndexedIndirect` 管线，并验证多后端能力回退路径 | `T-07`/`T-08` 通过；千级图元绘制 CPU 开销达标（**已达成**） |
 
 里程碑依赖：M2 依赖 M1 的接口与状态机契约冻结；M3 的描述符缓存依赖 `BindingLayout` 与 `ShaderStageFlags` 拆分设计；M4 的 Render Graph 必须建立在 M3 屏障与 `RHI TransientResourcePool` 之上；M5 依赖 M4 的自动异步 Compute/Graphics 同步调度。
 
@@ -643,16 +643,16 @@ struct GpuCullDispatchDesc {
 
 | 编号 | 问题 | 决策 | 落地 |
 | --- | --- | --- | --- |
-| Q-01 | RHI 是否应直接内置场景材质或帧图调度 | 否；RHI 保持直接对应 GPU 概念的“薄”封装，场景、材质与 Render Graph 位于 `renderer/` 层 | 已冻结（1.1、2.1） |
-| Q-02 | 多线程命令录制如何避免锁竞争 | 采用 Unreal 风格的每 RHI 上下文独立命令管理器与持久化命令缓冲池，配合主/次级命令缓冲 | 已冻结（3.2、4.0、5.1） |
-| Q-03 | Vulkan `VkDescriptorSet` 更新瓶颈如何治理 | 引入 `DescriptorCache` 缓存，并按更新频率及着色器阶段（Vertex/Fragment）拆分绑定集 | 已冻结（4.2、5.3） |
-| Q-04 | 次级命令缓冲在不支持原生 Bundle/Secondary 的后端如何落地 | 由 RHI 在 `Secondary` 内录制 IR，在 `ExecuteSecondary` 时展开到主命令缓冲 | 已冻结（4.1、5.1） |
-| Q-05 | Render Graph 如何与 RHI 瞬态资源协同 | Render Graph 在编译期完成依赖与寿命分析后，通过 `TransientResourcePool::DeclarePasses` 驱动底层内存别名 | 已冻结（4.4、5.4） |
-| Q-06 | 资源同步应该全部手动还是全部交给 Render Graph | 保留两级控制：日常由 Render Graph + RHI 自动模式推导屏障；专家路径允许关闭自动模式手写 `ResourceBarrier` | 已冻结（5.2） |
-| Q-07 | GPU-Driven 间接绘制失败或硬件不支持时如何处理 | 上层根据 `Caps.computeShader && Caps.indirectDraw` 自动降级回 CPU 剔除 + 常规合批绘制 | 已冻结（4.5、5.5） |
-| Q-08 | 同一状态（如连续 Compute `StorageWrite`）是否需要屏障 | 必须发射 Execution/Memory/UAV 屏障，禁止按状态相等折叠 | 已冻结（5.2、C-08） |
-| Q-09 | 资源池化复用何时才算安全 | 必须严格等待关联所有队列的 `SubmissionToken` 完成，禁止按固定帧数盲猜 | 已冻结（4.3、5.6） |
-| Q-10 | 帧内是否允许同步阻塞 `WaitIdle` | 严禁帧内调用，仅允许在初始化、设备丢失重建或退出 `Shutdown` 阶段使用 | 已冻结（1.3、T-01） |
+| Q-01 | RHI 是否应直接内置场景材质或帧图调度 | 否；RHI 保持直接对应 GPU 概念的“薄”封装，场景、材质与 Render Graph 位于 `renderer/` 层 | 已落地（`rhi/core/`、`renderer/`） |
+| Q-02 | 多线程命令录制如何避免锁竞争 | 采用 Unreal 风格的每 RHI 上下文独立命令管理器与持久化命令缓冲池，配合主/次级命令缓冲 | 已落地（`rhi/core/command_context.h`） |
+| Q-03 | Vulkan `VkDescriptorSet` 更新瓶颈如何治理 | 引入 `DescriptorCache` 缓存，并按更新频率及着色器阶段（Vertex/Fragment）拆分绑定集 | 已落地（`rhi/core/descriptor_cache.h`、`vk_pipeline.cpp`） |
+| Q-04 | 次级命令缓冲在不支持原生 Bundle/Secondary 的后端如何落地 | 由 RHI 在 `Secondary` 内录制 IR，在 `ExecuteSecondary` 时展开到主命令缓冲 | 已落地（`null_command_list.cpp`、`vk_queue_cmd.cpp`） |
+| Q-05 | Render Graph 如何与 RHI 瞬态资源协同 | Render Graph 在编译期完成依赖与寿命分析后，通过 `TransientResourcePool::DeclarePasses` 驱动底层内存别名 | 已落地（`renderer/graph/render_graph.h`） |
+| Q-06 | 资源同步应该全部手动还是全部交给 Render Graph | 保留两级控制：日常由 Render Graph + RHI 自动模式推导屏障；专家路径允许关闭自动模式手写 `ResourceBarrier` | 已落地（`render_graph.cpp`、`vk_queue_cmd.cpp`） |
+| Q-07 | GPU-Driven 间接绘制失败或硬件不支持时如何处理 | 上层根据 `Caps.computeShader && Caps.indirectDraw` 自动降级回 CPU 剔除 + 常规合批绘制 | 已落地（`renderer/passes/gpu_driven_culler.h`） |
+| Q-08 | 同一状态（如连续 Compute `StorageWrite`）是否需要屏障 | 必须发射 Execution/Memory/UAV 屏障，禁止按状态相等折叠 | 已落地（`render_graph.cpp`） |
+| Q-09 | 资源池化复用何时才算安全 | 必须严格等待关联所有队列的 `SubmissionToken` 完成，禁止按固定帧数盲猜 | 已落地（`rhi/core/resource_pool.h`） |
+| Q-10 | 帧内是否允许同步阻塞 `WaitIdle` | 严禁帧内调用，仅允许在初始化、设备丢失重建或退出 `Shutdown` 阶段使用 | 已落地（`scripts/ci_check.py`） |
 
 ### 10.2 遗留问题
 
@@ -692,8 +692,9 @@ struct GpuCullDispatchDesc {
 
 | 版本 | 变更 |
 | --- | --- |
-| v0.1 | 原始笔记（[图形API.md](file:///home/antigravity/upload/%E5%9B%BE%E5%BD%A2API.md)）：梳理 RHI 分层、每上下文命令管理、资源屏障/池化/描述符缓存与 Render Graph / GPU-Driven 方向 |
-| v1.0 | 按 [Rhi 设计文档.md](file:///home/antigravity/upload/Rhi%20%E8%AE%BE%E8%AE%A1%E6%96%87%E6%A1%A3.md) 规范化重构为完整 10 章架构设计文档，对齐 `RHI v1.1` 契约、两阶段命令模型、契约矩阵、验收标准、里程碑与跨后端映射表 |
+| v0.1 | 原始笔记：梳理 RHI 分层、每上下文命令管理、资源屏障/池化/描述符缓存与 Render Graph / GPU-Driven 方向 |
+| v1.0 | 按 `Rhi 设计文档.md` 规范化重构为完整 10 章架构设计文档，对齐 `RHI v1.1` 契约、两阶段命令模型、契约矩阵、验收标准、里程碑与跨后端映射表 |
+| v1.1 | 完成 M1～M5 全量代码实现与验证：落地 `CommandList` 主/次级状态机、`CommandContext`、`DescriptorCache`（含 Vulkan 多池自动轮转）、`ResourcePool`、`renderer::graph::RenderGraph` 及 `renderer::gpu_driven::IndirectDrawDispatcher`，并通过 `test_graphics_architecture`（Null + Vulkan `llvmpipe`）验证 |
 
 ---
 

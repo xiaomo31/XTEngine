@@ -172,11 +172,26 @@ struct ResolveTextureDesc {
     Extent3D extent{};
 };
 
+enum class CommandListLevel : uint32_t {
+    Primary = 0,    // 可直接提交至 Queue::Submit，可开启/结束 RenderPass 并执行 Secondary
+    Secondary = 1,  // 用于 RenderPass 内多线程并行录制，由 Primary::ExecuteSecondary 按序汇入
+};
+
+struct RenderPassInheritanceDesc {
+    std::span<const Format> colorFormats;
+    Format depthStencilFormat = Format::Undefined;
+    uint32_t sampleCount = 1;
+    bool depthReadOnly = false;
+    Rect renderArea{};
+};
+
 struct CommandListDesc {
     QueueType queueType = QueueType::Graphics;
     AutomaticBarrierMode automaticBarriers = AutomaticBarrierMode::Inherit;
     bool enableDebugLabels = true;
     const char* debugName = nullptr;
+    CommandListLevel level = CommandListLevel::Primary;
+    const RenderPassInheritanceDesc* inheritance = nullptr;
 };
 
 // ============================================================================

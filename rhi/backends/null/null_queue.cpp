@@ -109,6 +109,10 @@ Result NullQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
         }
         auto* cl = dynamic_cast<NullCommandList*>(raw);
         if (!cl) return Result::Failure(ErrorCode::InvalidArgument, "Foreign CommandList");
+        if (cl->GetLevel() != CommandListLevel::Primary) {
+            return Result::Failure(ErrorCode::ValidationFailed,
+                                   "Secondary CommandList cannot be submitted directly to Queue");
+        }
         if (cl->GetState() == CommandListState::Submitted) {
             return Result::Failure(ErrorCode::AlreadyInUse, "CommandList already Submitted");
         }
@@ -558,6 +562,9 @@ Result NullQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
             }
         }
         cl->MarkSubmitted(this, signaledVal);
+        for (NullCommandList* sec : cl->GetReferencedSecondaries()) {
+            if (sec) sec->MarkSubmitted(this, signaledVal);
+        }
     }
 
     if (device_->statsEnabled_) {

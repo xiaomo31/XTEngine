@@ -101,6 +101,10 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
     for (CommandList* raw : desc.commandLists) {
         auto* cl = dynamic_cast<VulkanCommandList*>(raw);
         if (!cl) return Result::Failure(ErrorCode::InvalidArgument, "Null or foreign CommandList");
+        if (cl->GetLevel() != CommandListLevel::Primary) {
+            return Result::Failure(ErrorCode::ValidationFailed,
+                                   "Secondary CommandList cannot be submitted directly to Queue");
+        }
         if (cl->GetState() == CommandListState::Submitted) {
             return Result::Failure(ErrorCode::AlreadyInUse, "CommandList already Submitted");
         }
@@ -121,7 +125,7 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
         lists.push_back(cl);
     }
 
-    // 3. 两阶段 IR Finalize 到真实 VkCommandBuffer + 插入 vkCmdPipelineBarrier2
+    // 3. 两阶段 IR Finalize 到真实 VkCommandBuffer + 批合并 vkCmdPipelineBarrier2
     std::lock_guard<std::mutex> stateLock(device_->stateMutex_);
     auto stagedStates = device_->globalStates_;
     std::vector<VkCommandBufferSubmitInfo> cmdInfos;
@@ -145,7 +149,24 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
         vr = dp.vkBeginCommandBuffer(cb, &bi);
         if (vr != VK_SUCCESS) return VkResultToRhi(vr, "vkBeginCommandBuffer");
 
-        auto emitBufferTransition = [&](Handle<Buffer> bh, ResourceState target, bool isWrite) {
+        std::vector<VkBufferMemoryBarrier2> pendingBufBarriers;
+        std::vector<VkImageMemoryBarrier2> pendingImgBarriers;
+
+        auto flushBatchedBarriers = [&]() {
+            if (pendingBufBarriers.empty() && pendingImgBarriers.empty()) return;
+            VkDependencyInfo di{};
+            di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            di.bufferMemoryBarrierCount = static_cast<uint32_t>(pendingBufBarriers.size());
+            di.pBufferMemoryBarriers = pendingBufBarriers.empty() ? nullptr : pendingBufBarriers.data();
+            di.imageMemoryBarrierCount = static_cast<uint32_t>(pendingImgBarriers.size());
+            di.pImageMemoryBarriers = pendingImgBarriers.empty() ? nullptr : pendingImgBarriers.data();
+            dp.vkCmdPipelineBarrier2(cb, &di);
+            barrierCount += pendingBufBarriers.size() + pendingImgBarriers.size();
+            pendingBufBarriers.clear();
+            pendingImgBarriers.clear();
+        };
+
+        auto queueBufferTransition = [&](Handle<Buffer> bh, ResourceState target, bool isWrite) {
             if (!isAuto) return;
             auto* b = device_->buffers_.Get(bh, device_->GetId());
             if (!b) return;
@@ -167,19 +188,14 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                 bmb.buffer = b->buffer;
                 bmb.offset = 0;
                 bmb.size = VK_WHOLE_SIZE;
-                VkDependencyInfo di{};
-                di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-                di.bufferMemoryBarrierCount = 1;
-                di.pBufferMemoryBarriers = &bmb;
-                dp.vkCmdPipelineBarrier2(cb, &di);
-                ++barrierCount;
+                pendingBufBarriers.push_back(bmb);
             }
             stagedStates[key] = {target, isWrite};
         };
 
-        auto emitImageTransition = [&](Handle<Texture> th, uint32_t baseMip, uint32_t mipCnt,
-                                       uint32_t baseLayer, uint32_t layerCnt, TextureAspect aspect,
-                                       ResourceState target, bool isWrite) {
+        auto queueImageTransition = [&](Handle<Texture> th, uint32_t baseMip, uint32_t mipCnt,
+                                        uint32_t baseLayer, uint32_t layerCnt, TextureAspect aspect,
+                                        ResourceState target, bool isWrite) {
             if (!isAuto) return;
             auto* t = device_->textures_.Get(th, device_->GetId());
             if (!t) return;
@@ -206,21 +222,77 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                 imb.subresourceRange.levelCount = mipCnt;
                 imb.subresourceRange.baseArrayLayer = baseLayer;
                 imb.subresourceRange.layerCount = layerCnt;
-                VkDependencyInfo di{};
-                di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-                di.imageMemoryBarrierCount = 1;
-                di.pImageMemoryBarriers = &imb;
-                dp.vkCmdPipelineBarrier2(cb, &di);
-                ++barrierCount;
+                pendingImgBarriers.push_back(imb);
             }
             stagedStates[key] = {target, isWrite};
+        };
+
+        auto emitBufferTransition = [&](Handle<Buffer> bh, ResourceState target, bool isWrite) {
+            queueBufferTransition(bh, target, isWrite);
+            flushBatchedBarriers();
+        };
+
+        auto emitImageTransition = [&](Handle<Texture> th, uint32_t baseMip, uint32_t mipCnt,
+                                       uint32_t baseLayer, uint32_t layerCnt, TextureAspect aspect,
+                                       ResourceState target, bool isWrite) {
+            queueImageTransition(th, baseMip, mipCnt, baseLayer, layerCnt, aspect, target, isWrite);
+            flushBatchedBarriers();
+        };
+
+        auto queueBindingSetTransitions = [&](Handle<BindingSet> bsh) {
+            if (!isAuto) return;
+            auto* bs = device_->bindingSets_.Get(bsh, device_->GetId());
+            if (!bs) return;
+            auto* bl = device_->bindingLayouts_.Get(bs->layout, device_->GetId());
+            if (!bl) return;
+            for (const auto& item : bs->items) {
+                const BindingLayoutItem* li = nullptr;
+                for (const auto& cand : bl->items) {
+                    if (cand.binding == item.binding) {
+                        li = &cand;
+                        break;
+                    }
+                }
+                if (!li) continue;
+                switch (li->type) {
+                    case BindingType::UniformBuffer:
+                        queueBufferTransition(item.buffer, ResourceState::ConstantBuffer, false);
+                        break;
+                    case BindingType::ReadOnlyStorageBuffer:
+                        queueBufferTransition(item.buffer, ResourceState::StorageRead, false);
+                        break;
+                    case BindingType::StorageBuffer:
+                        queueBufferTransition(item.buffer, ResourceState::StorageReadWrite, true);
+                        break;
+                    case BindingType::SampledTexture:
+                    case BindingType::CombinedTextureSampler:
+                        if (auto* tv = device_->textureViews_.Get(item.textureView, device_->GetId())) {
+                            queueImageTransition(tv->texture, tv->baseMip, tv->mipCount,
+                                                 tv->baseArrayLayer, tv->arrayLayerCount,
+                                                 tv->aspect, ResourceState::ShaderRead, false);
+                        }
+                        break;
+                    case BindingType::StorageTexture:
+                        if (auto* tv = device_->textureViews_.Get(item.textureView, device_->GetId())) {
+                            queueImageTransition(tv->texture, tv->baseMip, tv->mipCount,
+                                                 tv->baseArrayLayer, tv->arrayLayerCount,
+                                                 tv->aspect, ResourceState::StorageReadWrite, true);
+                        }
+                        break;
+                    default:
+                        break;
+                }
+            }
         };
 
         VkPipelineBindPoint activeBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
         Handle<PipelineLayout> activeLayout{};
         Extent2D currentPassExtent{0, 0};
+        bool insideRendering = false;
+        const auto& cmds = cl->GetCommands();
 
-        for (const auto& cmd : cl->GetCommands()) {
+        for (size_t cmdIdx = 0; cmdIdx < cmds.size(); ++cmdIdx) {
+            const auto& cmd = cmds[cmdIdx];
             switch (cmd.type) {
                 case VkIrCommand::Type::SetPipeline: {
                     if (auto* p = device_->pipelines_.Get(cmd.pipeline, device_->GetId())) {
@@ -233,6 +305,10 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                     break;
                 }
                 case VkIrCommand::Type::SetBindingSet: {
+                    if (!insideRendering) {
+                        queueBindingSetTransitions(cmd.bindingSet);
+                        flushBatchedBarriers();
+                    }
                     auto* bs = device_->bindingSets_.Get(cmd.bindingSet, device_->GetId());
                     auto* pl = device_->pipelineLayouts_.Get(activeLayout, device_->GetId());
                     if (bs && pl) {
@@ -252,7 +328,9 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                     break;
                 }
                 case VkIrCommand::Type::SetVertexBuffer: {
-                    emitBufferTransition(cmd.bufA, ResourceState::VertexBuffer, false);
+                    if (!insideRendering) {
+                        emitBufferTransition(cmd.bufA, ResourceState::VertexBuffer, false);
+                    }
                     if (auto* b = device_->buffers_.Get(cmd.bufA, device_->GetId())) {
                         VkDeviceSize off = cmd.offsetA;
                         dp.vkCmdBindVertexBuffers(cb, cmd.u32A, 1, &b->buffer, &off);
@@ -260,7 +338,9 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                     break;
                 }
                 case VkIrCommand::Type::SetIndexBuffer: {
-                    emitBufferTransition(cmd.bufA, ResourceState::IndexBuffer, false);
+                    if (!insideRendering) {
+                        emitBufferTransition(cmd.bufA, ResourceState::IndexBuffer, false);
+                    }
                     if (auto* b = device_->buffers_.Get(cmd.bufA, device_->GetId())) {
                         VkIndexType it = (cmd.u32A == static_cast<uint32_t>(IndexFormat::UInt16))
                                              ? VK_INDEX_TYPE_UINT16
@@ -296,6 +376,22 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                     break;
                 }
                 case VkIrCommand::Type::BeginRenderPass: {
+                    // 预扫描当前 RenderPass 内部用到的缓冲区/纹理并提前在 vkCmdBeginRendering 之前批合并屏障
+                    for (size_t look = cmdIdx + 1; look < cmds.size(); ++look) {
+                        const auto& sub = cmds[look];
+                        if (sub.type == VkIrCommand::Type::EndRenderPass) break;
+                        if (sub.type == VkIrCommand::Type::SetVertexBuffer) {
+                            queueBufferTransition(sub.bufA, ResourceState::VertexBuffer, false);
+                        } else if (sub.type == VkIrCommand::Type::SetIndexBuffer) {
+                            queueBufferTransition(sub.bufA, ResourceState::IndexBuffer, false);
+                        } else if (sub.type == VkIrCommand::Type::DrawIndirect ||
+                                   sub.type == VkIrCommand::Type::DrawIndexedIndirect) {
+                            queueBufferTransition(sub.bufA, ResourceState::IndirectArgument, false);
+                        } else if (sub.type == VkIrCommand::Type::SetBindingSet) {
+                            queueBindingSetTransitions(sub.bindingSet);
+                        }
+                    }
+
                     std::vector<VkRenderingAttachmentInfo> colorAtts;
                     VkRenderingAttachmentInfo depthAtt{};
                     bool hasDepth = false;
@@ -309,9 +405,9 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                             ext = {std::max<uint32_t>(1, tex->info.extent.width >> tv->baseMip),
                                    std::max<uint32_t>(1, tex->info.extent.height >> tv->baseMip)};
                         }
-                        emitImageTransition(tv->texture, tv->baseMip, 1, tv->baseArrayLayer,
-                                            tv->arrayLayerCount, tv->aspect,
-                                            ResourceState::RenderTarget, true);
+                        queueImageTransition(tv->texture, tv->baseMip, 1, tv->baseArrayLayer,
+                                             tv->arrayLayerCount, tv->aspect,
+                                             ResourceState::RenderTarget, true);
 
                         VkRenderingAttachmentInfo rai{};
                         rai.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
@@ -325,9 +421,9 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                         rai.clearValue.color.float32[3] = ca.clear.color.a;
                         if (ca.resolveView.IsValid()) {
                             if (auto* rtv = device_->textureViews_.Get(ca.resolveView, device_->GetId())) {
-                                emitImageTransition(rtv->texture, rtv->baseMip, 1,
-                                                    rtv->baseArrayLayer, rtv->arrayLayerCount,
-                                                    rtv->aspect, ResourceState::RenderTarget, true);
+                                queueImageTransition(rtv->texture, rtv->baseMip, 1,
+                                                     rtv->baseArrayLayer, rtv->arrayLayerCount,
+                                                     rtv->aspect, ResourceState::RenderTarget, true);
                                 rai.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
                                 rai.resolveImageView = rtv->view;
                                 rai.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -345,9 +441,9 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                             ResourceState dstSt = cmd.passDepth.readOnly
                                                       ? ResourceState::DepthRead
                                                       : ResourceState::DepthReadWrite;
-                            emitImageTransition(tv->texture, tv->baseMip, 1, tv->baseArrayLayer,
-                                                tv->arrayLayerCount, tv->aspect, dstSt,
-                                                !cmd.passDepth.readOnly);
+                            queueImageTransition(tv->texture, tv->baseMip, 1, tv->baseArrayLayer,
+                                                 tv->arrayLayerCount, tv->aspect, dstSt,
+                                                 !cmd.passDepth.readOnly);
                             depthAtt.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
                             depthAtt.imageView = tv->view;
                             depthAtt.imageLayout =
@@ -362,6 +458,9 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                         }
                     }
 
+                    // 在进入 Dynamic Rendering 前一次性发射本 Pass 合并后的全部屏障
+                    flushBatchedBarriers();
+
                     currentPassExtent = ext;
                     Rect area = cmd.passArea;
                     if (area.width == 0 && area.height == 0) {
@@ -375,6 +474,7 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                     ri.pColorAttachments = colorAtts.data();
                     if (hasDepth) ri.pDepthAttachment = &depthAtt;
                     dp.vkCmdBeginRendering(cb, &ri);
+                    insideRendering = true;
 
                     // C-30: BeginRenderPass 自动重置视口和裁剪为当前 renderArea
                     VkViewport vp{static_cast<float>(area.x),
@@ -388,6 +488,7 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                 }
                 case VkIrCommand::Type::EndRenderPass: {
                     dp.vkCmdEndRendering(cb);
+                    insideRendering = false;
                     break;
                 }
                 case VkIrCommand::Type::Draw: {
@@ -401,7 +502,9 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                     break;
                 }
                 case VkIrCommand::Type::DrawIndirect: {
-                    emitBufferTransition(cmd.bufA, ResourceState::IndirectArgument, false);
+                    if (!insideRendering) {
+                        emitBufferTransition(cmd.bufA, ResourceState::IndirectArgument, false);
+                    }
                     if (auto* b = device_->buffers_.Get(cmd.bufA, device_->GetId())) {
                         dp.vkCmdDrawIndirect(cb, b->buffer, cmd.offsetA, cmd.u32A, cmd.u32B);
                         ++drawCount;
@@ -409,7 +512,9 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                     break;
                 }
                 case VkIrCommand::Type::DrawIndexedIndirect: {
-                    emitBufferTransition(cmd.bufA, ResourceState::IndirectArgument, false);
+                    if (!insideRendering) {
+                        emitBufferTransition(cmd.bufA, ResourceState::IndirectArgument, false);
+                    }
                     if (auto* b = device_->buffers_.Get(cmd.bufA, device_->GetId())) {
                         dp.vkCmdDrawIndexedIndirect(cb, b->buffer, cmd.offsetA, cmd.u32A, cmd.u32B);
                         ++drawCount;
@@ -642,62 +747,84 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                     break;
                 }
                 case VkIrCommand::Type::ResourceBarrier: {
-                    const auto& bd = cmd.barrier;
-                    auto srcM = ToVkStateMapping(bd.before);
-                    auto dstM = ToVkStateMapping(bd.after);
-                    if (bd.buffer.IsValid()) {
-                        if (auto* b = device_->buffers_.Get(bd.buffer, device_->GetId())) {
-                            VkBufferMemoryBarrier2 bmb{};
-                            bmb.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
-                            bmb.srcStageMask = srcM.stageMask;
-                            bmb.srcAccessMask = srcM.accessMask;
-                            bmb.dstStageMask = dstM.stageMask;
-                            bmb.dstAccessMask = dstM.accessMask;
-                            bmb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                            bmb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                            bmb.buffer = b->buffer;
-                            bmb.offset = 0;
-                            bmb.size = VK_WHOLE_SIZE;
-                            VkDependencyInfo di{};
-                            di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-                            di.bufferMemoryBarrierCount = 1;
-                            di.pBufferMemoryBarriers = &bmb;
-                            dp.vkCmdPipelineBarrier2(cb, &di);
-                            stagedStates[{0, bd.buffer.index, 0, 0, queueId_}] = {bd.after, false};
-                            ++barrierCount;
+                    std::vector<VkBufferMemoryBarrier2> manualBufBarriers;
+                    std::vector<VkImageMemoryBarrier2> manualImgBarriers;
+                    size_t endIdx = cmdIdx;
+                    while (endIdx < cmds.size() &&
+                           cmds[endIdx].type == VkIrCommand::Type::ResourceBarrier) {
+                        const auto& bd = cmds[endIdx].barrier;
+                        auto srcM = ToVkStateMapping(bd.before);
+                        auto dstM = ToVkStateMapping(bd.after);
+                        bool afterIsWrite =
+                            (bd.after == ResourceState::StorageWrite ||
+                             bd.after == ResourceState::StorageReadWrite ||
+                             bd.after == ResourceState::CopyDst ||
+                             bd.after == ResourceState::RenderTarget ||
+                             bd.after == ResourceState::DepthWrite ||
+                             bd.after == ResourceState::DepthReadWrite);
+                        if (bd.buffer.IsValid()) {
+                            if (auto* b = device_->buffers_.Get(bd.buffer, device_->GetId())) {
+                                VkBufferMemoryBarrier2 bmb{};
+                                bmb.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+                                bmb.srcStageMask = srcM.stageMask;
+                                bmb.srcAccessMask = srcM.accessMask;
+                                bmb.dstStageMask = dstM.stageMask;
+                                bmb.dstAccessMask = dstM.accessMask;
+                                bmb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                                bmb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                                bmb.buffer = b->buffer;
+                                bmb.offset = 0;
+                                bmb.size = VK_WHOLE_SIZE;
+                                manualBufBarriers.push_back(bmb);
+                                stagedStates[{0, bd.buffer.index, 0, 0, queueId_}] = {
+                                    bd.after, afterIsWrite};
+                            }
+                        } else if (bd.texture.IsValid()) {
+                            if (auto* t = device_->textures_.Get(bd.texture, device_->GetId())) {
+                                uint32_t mCnt = (bd.range.mipCount == 0)
+                                                    ? (t->info.mipLevels - bd.range.baseMip)
+                                                    : bd.range.mipCount;
+                                uint32_t lCnt =
+                                    (bd.range.arrayLayerCount == 0)
+                                        ? (t->info.arrayLayers - bd.range.baseArrayLayer)
+                                        : bd.range.arrayLayerCount;
+                                VkImageMemoryBarrier2 imb{};
+                                imb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                                imb.srcStageMask = srcM.stageMask;
+                                imb.srcAccessMask = srcM.accessMask;
+                                imb.dstStageMask = dstM.stageMask;
+                                imb.dstAccessMask = dstM.accessMask;
+                                imb.oldLayout = srcM.layout;
+                                imb.newLayout = dstM.layout;
+                                imb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                                imb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                                imb.image = t->image;
+                                imb.subresourceRange = {
+                                    ToVkImageAspect(t->info.format, TextureAspect::All),
+                                    bd.range.baseMip, mCnt, bd.range.baseArrayLayer, lCnt};
+                                manualImgBarriers.push_back(imb);
+                                stagedStates[{1, bd.texture.index, bd.range.baseMip,
+                                              bd.range.baseArrayLayer, queueId_}] = {
+                                    bd.after, afterIsWrite};
+                            }
                         }
-                    } else if (bd.texture.IsValid()) {
-                        if (auto* t = device_->textures_.Get(bd.texture, device_->GetId())) {
-                            uint32_t mCnt = (bd.range.mipCount == 0)
-                                                ? (t->info.mipLevels - bd.range.baseMip)
-                                                : bd.range.mipCount;
-                            uint32_t lCnt = (bd.range.arrayLayerCount == 0)
-                                                ? (t->info.arrayLayers - bd.range.baseArrayLayer)
-                                                : bd.range.arrayLayerCount;
-                            VkImageMemoryBarrier2 imb{};
-                            imb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-                            imb.srcStageMask = srcM.stageMask;
-                            imb.srcAccessMask = srcM.accessMask;
-                            imb.dstStageMask = dstM.stageMask;
-                            imb.dstAccessMask = dstM.accessMask;
-                            imb.oldLayout = srcM.layout;
-                            imb.newLayout = dstM.layout;
-                            imb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                            imb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                            imb.image = t->image;
-                            imb.subresourceRange = {ToVkImageAspect(t->info.format, TextureAspect::All),
-                                                    bd.range.baseMip, mCnt, bd.range.baseArrayLayer,
-                                                    lCnt};
-                            VkDependencyInfo di{};
-                            di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-                            di.imageMemoryBarrierCount = 1;
-                            di.pImageMemoryBarriers = &imb;
-                            dp.vkCmdPipelineBarrier2(cb, &di);
-                            stagedStates[{1, bd.texture.index, bd.range.baseMip,
-                                          bd.range.baseArrayLayer, queueId_}] = {bd.after, false};
-                            ++barrierCount;
-                        }
+                        ++endIdx;
                     }
+                    if (!manualBufBarriers.empty() || !manualImgBarriers.empty()) {
+                        VkDependencyInfo di{};
+                        di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                        di.bufferMemoryBarrierCount =
+                            static_cast<uint32_t>(manualBufBarriers.size());
+                        di.pBufferMemoryBarriers =
+                            manualBufBarriers.empty() ? nullptr : manualBufBarriers.data();
+                        di.imageMemoryBarrierCount =
+                            static_cast<uint32_t>(manualImgBarriers.size());
+                        di.pImageMemoryBarriers =
+                            manualImgBarriers.empty() ? nullptr : manualImgBarriers.data();
+                        dp.vkCmdPipelineBarrier2(cb, &di);
+                        barrierCount += manualBufBarriers.size() + manualImgBarriers.size();
+                    }
+                    cmdIdx = endIdx - 1;
                     break;
                 }
             }
@@ -754,6 +881,9 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
     }
     for (VulkanCommandList* cl : lists) {
         cl->MarkSubmitted(this, signaledVal);
+        for (VulkanCommandList* sec : cl->GetReferencedSecondaries()) {
+            if (sec) sec->MarkSubmitted(this, signaledVal);
+        }
     }
     if (device_->statsEnabled_) {
         device_->statBarriers_.fetch_add(barrierCount, std::memory_order_relaxed);
@@ -773,19 +903,31 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
 // ============================================================================
 VulkanCommandList::VulkanCommandList(VulkanDevice* device, const CommandListDesc& desc,
                                      bool autoBarriers, uint32_t familyIndex)
-    : device_(device), queueType_(desc.queueType), autoBarriers_(autoBarriers) {
-    VkCommandPoolCreateInfo cpci{};
-    cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-    cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    cpci.queueFamilyIndex = familyIndex;
-    (void)device_->Dp().vkCreateCommandPool(device_->GetVkDevice(), &cpci, nullptr, &cmdPool_);
+    : device_(device),
+      queueType_(desc.queueType),
+      level_(desc.level),
+      autoBarriers_(autoBarriers) {
+    if (level_ == CommandListLevel::Primary) {
+        VkCommandPoolCreateInfo cpci{};
+        cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        cpci.queueFamilyIndex = familyIndex;
+        (void)device_->Dp().vkCreateCommandPool(device_->GetVkDevice(), &cpci, nullptr, &cmdPool_);
 
-    VkCommandBufferAllocateInfo cbai{};
-    cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    cbai.commandPool = cmdPool_;
-    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cbai.commandBufferCount = 1;
-    (void)device_->Dp().vkAllocateCommandBuffers(device_->GetVkDevice(), &cbai, &cmdBuf_);
+        VkCommandBufferAllocateInfo cbai{};
+        cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cbai.commandPool = cmdPool_;
+        cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cbai.commandBufferCount = 1;
+        (void)device_->Dp().vkAllocateCommandBuffers(device_->GetVkDevice(), &cbai, &cmdBuf_);
+    } else if (desc.inheritance) {
+        inheritedColorFormats_.assign(desc.inheritance->colorFormats.begin(),
+                                      desc.inheritance->colorFormats.end());
+        inheritedDepthFormat_ = desc.inheritance->depthStencilFormat;
+        inheritedSampleCount_ = desc.inheritance->sampleCount;
+        inheritedDepthReadOnly_ = desc.inheritance->depthReadOnly;
+        inheritedRenderArea_ = desc.inheritance->renderArea;
+    }
 }
 
 VulkanCommandList::~VulkanCommandList() {
@@ -797,7 +939,8 @@ VulkanCommandList::~VulkanCommandList() {
 }
 
 bool VulkanCommandList::EnsureRecording(const char* op) {
-    if (state_ != CommandListState::Recording) {
+    if (state_ != CommandListState::Recording &&
+        state_ != CommandListState::InsideRenderPass) {
         ReportError("validation", std::string(op) + " outside Recording state");
         return false;
     }
@@ -811,25 +954,53 @@ void VulkanCommandList::ReportError(const char* cat, const std::string& msg) {
 }
 
 Result VulkanCommandList::Begin() {
+    if (state_ == CommandListState::Invalid) return Result::Failure(ErrorCode::InvalidState);
     if (state_ == CommandListState::Submitted) return Result::Failure(ErrorCode::AlreadyInUse);
     if (state_ != CommandListState::Initial) return Result::Failure(ErrorCode::InvalidState);
-    state_ = CommandListState::Recording;
     hasError_ = false;
     lastError_.clear();
-    inRenderPass_ = false;
     commands_.clear();
+    referencedSecondaries_.clear();
+    if (level_ == CommandListLevel::Secondary) {
+        state_ = CommandListState::InsideRenderPass;
+        inRenderPass_ = true;
+        currentPassColorFormats_ = inheritedColorFormats_;
+        currentPassDepthFormat_ = inheritedDepthFormat_;
+        currentPassSampleCount_ = inheritedSampleCount_;
+        currentPassDepthReadOnly_ = inheritedDepthReadOnly_;
+        currentPassArea_ = inheritedRenderArea_;
+    } else {
+        state_ = CommandListState::Recording;
+        inRenderPass_ = false;
+    }
     return Result::Success();
 }
 
 Result VulkanCommandList::End() {
-    if (state_ != CommandListState::Recording) return Result::Failure(ErrorCode::InvalidState);
-    if (inRenderPass_) return Result::Failure(ErrorCode::InvalidState, "RenderPass still open");
+    if (state_ == CommandListState::Invalid) return Result::Failure(ErrorCode::InvalidState);
+    if (state_ == CommandListState::Submitted) return Result::Failure(ErrorCode::AlreadyInUse);
+    if (level_ == CommandListLevel::Primary) {
+        if (inRenderPass_ || state_ == CommandListState::InsideRenderPass) {
+            return Result::Failure(ErrorCode::InvalidState, "RenderPass still open");
+        }
+        if (state_ != CommandListState::Recording) return Result::Failure(ErrorCode::InvalidState);
+    } else {
+        if (state_ != CommandListState::InsideRenderPass) {
+            return Result::Failure(ErrorCode::InvalidState,
+                                   "Secondary End requires InsideRenderPass state");
+        }
+    }
+    inRenderPass_ = false;
     state_ = CommandListState::Executable;
     return Result::Success();
 }
 
 Result VulkanCommandList::Reset() {
     if (state_ == CommandListState::Invalid) return Result::Failure(ErrorCode::InvalidState);
+    if (level_ == CommandListLevel::Primary && state_ == CommandListState::InsideRenderPass) {
+        return Result::Failure(ErrorCode::InvalidState,
+                               "Cannot Reset Primary CommandList while InsideRenderPass");
+    }
     if (state_ == CommandListState::Submitted && submittedQueue_ &&
         submittedQueue_->GetCompletedValue() < submittedValue_) {
         return Result::Failure(ErrorCode::AlreadyInUse, "CommandList still in flight");
@@ -841,6 +1012,7 @@ Result VulkanCommandList::Reset() {
     hasError_ = false;
     lastError_.clear();
     commands_.clear();
+    referencedSecondaries_.clear();
     return Result::Success();
 }
 
@@ -926,11 +1098,51 @@ void VulkanCommandList::SetBlendConstants(std::span<const float, 4> rgba) {
 }
 void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc) {
     if (!EnsureRecording("BeginRenderPass")) return;
+    if (level_ != CommandListLevel::Primary) {
+        ReportError("validation", "Secondary CommandList cannot call BeginRenderPass");
+        return;
+    }
     if (inRenderPass_) {
         ReportError("validation", "Nested BeginRenderPass");
         return;
     }
+    currentPassColorFormats_.clear();
+    currentPassDepthFormat_ = Format::Undefined;
+    currentPassSampleCount_ = 1;
+    currentPassDepthReadOnly_ = false;
+    Extent2D ext{0, 0};
+    for (const auto& ca : desc.colorAttachments) {
+        if (auto* tv = device_->textureViews_.Get(ca.view, device_->GetId())) {
+            currentPassColorFormats_.push_back(tv->format);
+            if (auto* tex = device_->textures_.Get(tv->texture, device_->GetId())) {
+                currentPassSampleCount_ = tex->info.sampleCount;
+                if (ext.width == 0) {
+                    ext = {std::max<uint32_t>(1, tex->info.extent.width >> tv->baseMip),
+                           std::max<uint32_t>(1, tex->info.extent.height >> tv->baseMip)};
+                }
+            }
+        }
+    }
+    if (desc.hasDepthStencil) {
+        if (auto* tv = device_->textureViews_.Get(desc.depthStencil.view, device_->GetId())) {
+            currentPassDepthFormat_ = tv->format;
+            currentPassDepthReadOnly_ = desc.depthStencil.readOnly;
+            if (auto* tex = device_->textures_.Get(tv->texture, device_->GetId())) {
+                currentPassSampleCount_ = tex->info.sampleCount;
+                if (ext.width == 0) {
+                    ext = {std::max<uint32_t>(1, tex->info.extent.width >> tv->baseMip),
+                           std::max<uint32_t>(1, tex->info.extent.height >> tv->baseMip)};
+                }
+            }
+        }
+    }
+    currentPassArea_ = desc.renderArea;
+    if (currentPassArea_.width == 0 && currentPassArea_.height == 0) {
+        currentPassArea_ = {0, 0, ext.width, ext.height};
+    }
+
     inRenderPass_ = true;
+    state_ = CommandListState::InsideRenderPass;
     VkIrCommand c{};
     c.type = VkIrCommand::Type::BeginRenderPass;
     c.passColors.assign(desc.colorAttachments.begin(), desc.colorAttachments.end());
@@ -941,17 +1153,92 @@ void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc) {
 }
 void VulkanCommandList::EndRenderPass() {
     if (!EnsureRecording("EndRenderPass")) return;
+    if (level_ != CommandListLevel::Primary) {
+        ReportError("validation", "Secondary CommandList cannot call EndRenderPass");
+        return;
+    }
     if (!inRenderPass_) {
         ReportError("validation", "EndRenderPass without BeginRenderPass");
         return;
     }
     inRenderPass_ = false;
+    state_ = CommandListState::Recording;
     VkIrCommand c{};
     c.type = VkIrCommand::Type::EndRenderPass;
     commands_.push_back(std::move(c));
 }
+void VulkanCommandList::ExecuteSecondary(std::span<CommandList* const> secondaries) {
+    if (!EnsureRecording("ExecuteSecondary")) return;
+    if (level_ != CommandListLevel::Primary) {
+        ReportError("validation", "ExecuteSecondary forbidden inside Secondary CommandList");
+        return;
+    }
+    if (!inRenderPass_) {
+        ReportError("validation", "ExecuteSecondary requires active RenderPass");
+        return;
+    }
+    for (CommandList* raw : secondaries) {
+        if (!raw) {
+            ReportError("validation", "ExecuteSecondary received null CommandList");
+            return;
+        }
+        auto* sec = dynamic_cast<VulkanCommandList*>(raw);
+        if (!sec || sec->device_ != device_) {
+            ReportError("validation", "ExecuteSecondary received foreign CommandList");
+            return;
+        }
+        if (sec->GetLevel() != CommandListLevel::Secondary) {
+            ReportError("validation", "ExecuteSecondary requires Secondary CommandList");
+            return;
+        }
+        if (sec->GetState() != CommandListState::Executable) {
+            ReportError("validation", "Secondary CommandList not in Executable state");
+            return;
+        }
+        if (sec->HasRecordingError()) {
+            ReportError("validation",
+                        "Secondary CommandList has error: " + sec->LastRecordingError());
+            return;
+        }
+        if (sec->inheritedColorFormats_ != currentPassColorFormats_ ||
+            sec->inheritedDepthFormat_ != currentPassDepthFormat_ ||
+            sec->inheritedSampleCount_ != currentPassSampleCount_ ||
+            sec->inheritedDepthReadOnly_ != currentPassDepthReadOnly_) {
+            ReportError("validation",
+                        "Secondary RenderPassInheritanceDesc mismatches Primary RenderPass");
+            return;
+        }
+
+        // 进入每个 Secondary 前按通道 renderArea 重置动态视口/裁剪，保持独立录制隔离
+        if (currentPassArea_.width > 0 && currentPassArea_.height > 0) {
+            VkIrCommand vpCmd{};
+            vpCmd.type = VkIrCommand::Type::SetViewport;
+            vpCmd.viewport = Viewport{static_cast<float>(currentPassArea_.x),
+                                      static_cast<float>(currentPassArea_.y),
+                                      static_cast<float>(currentPassArea_.width),
+                                      static_cast<float>(currentPassArea_.height),
+                                      0.0f,
+                                      1.0f};
+            commands_.push_back(std::move(vpCmd));
+
+            VkIrCommand scCmd{};
+            scCmd.type = VkIrCommand::Type::SetScissor;
+            scCmd.scissor = currentPassArea_;
+            commands_.push_back(std::move(scCmd));
+        }
+
+        for (const auto& scmd : sec->commands_) {
+            commands_.push_back(scmd);
+        }
+        referencedSecondaries_.push_back(sec);
+    }
+}
 void VulkanCommandList::Draw(uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) {
     if (!EnsureRecording("Draw")) return;
+    if (!inRenderPass_) {
+        ReportError("validation", "Draw must be called inside RenderPass");
+        return;
+    }
     VkIrCommand c{};
     c.type = VkIrCommand::Type::Draw;
     c.u32A = vc; c.u32B = ic; c.u32C = fv; c.u32D = fi;
@@ -959,6 +1246,10 @@ void VulkanCommandList::Draw(uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi)
 }
 void VulkanCommandList::DrawIndexed(uint32_t ic, uint32_t inst, uint32_t fi, int32_t vo, uint32_t finst) {
     if (!EnsureRecording("DrawIndexed")) return;
+    if (!inRenderPass_) {
+        ReportError("validation", "DrawIndexed must be called inside RenderPass");
+        return;
+    }
     VkIrCommand c{};
     c.type = VkIrCommand::Type::DrawIndexed;
     c.u32A = ic; c.u32B = inst; c.u32C = fi; c.i32A = vo; c.u32D = finst;
@@ -966,6 +1257,10 @@ void VulkanCommandList::DrawIndexed(uint32_t ic, uint32_t inst, uint32_t fi, int
 }
 void VulkanCommandList::DrawIndirect(Handle<Buffer> args, uint64_t off, uint32_t cnt, uint32_t stride) {
     if (!EnsureRecording("DrawIndirect")) return;
+    if (!inRenderPass_) {
+        ReportError("validation", "DrawIndirect must be called inside RenderPass");
+        return;
+    }
     VkIrCommand c{};
     c.type = VkIrCommand::Type::DrawIndirect;
     c.bufA = args; c.offsetA = off; c.u32A = cnt; c.u32B = stride;
@@ -973,6 +1268,10 @@ void VulkanCommandList::DrawIndirect(Handle<Buffer> args, uint64_t off, uint32_t
 }
 void VulkanCommandList::DrawIndexedIndirect(Handle<Buffer> args, uint64_t off, uint32_t cnt, uint32_t stride) {
     if (!EnsureRecording("DrawIndexedIndirect")) return;
+    if (!inRenderPass_) {
+        ReportError("validation", "DrawIndexedIndirect must be called inside RenderPass");
+        return;
+    }
     VkIrCommand c{};
     c.type = VkIrCommand::Type::DrawIndexedIndirect;
     c.bufA = args; c.offsetA = off; c.u32A = cnt; c.u32B = stride;
@@ -980,6 +1279,10 @@ void VulkanCommandList::DrawIndexedIndirect(Handle<Buffer> args, uint64_t off, u
 }
 void VulkanCommandList::Dispatch(uint32_t x, uint32_t y, uint32_t z) {
     if (!EnsureRecording("Dispatch")) return;
+    if (inRenderPass_) {
+        ReportError("validation", "Dispatch forbidden inside RenderPass / Secondary CommandList");
+        return;
+    }
     VkIrCommand c{};
     c.type = VkIrCommand::Type::Dispatch;
     c.u32A = x; c.u32B = y; c.u32C = z;
@@ -987,6 +1290,10 @@ void VulkanCommandList::Dispatch(uint32_t x, uint32_t y, uint32_t z) {
 }
 void VulkanCommandList::DispatchIndirect(Handle<Buffer> args, uint64_t off) {
     if (!EnsureRecording("DispatchIndirect")) return;
+    if (inRenderPass_) {
+        ReportError("validation", "DispatchIndirect forbidden inside RenderPass");
+        return;
+    }
     VkIrCommand c{};
     c.type = VkIrCommand::Type::DispatchIndirect;
     c.bufA = args; c.offsetA = off;
@@ -1018,6 +1325,10 @@ void VulkanCommandList::DispatchRaysIndirect(const DispatchRaysIndirectDesc&) {
 void VulkanCommandList::CopyBuffer(Handle<Buffer> dst, uint64_t dstOff, Handle<Buffer> src,
                                    uint64_t srcOff, uint64_t size) {
     if (!EnsureRecording("CopyBuffer")) return;
+    if (inRenderPass_) {
+        ReportError("validation", "CopyBuffer forbidden inside RenderPass / Secondary CommandList");
+        return;
+    }
     VkIrCommand c{};
     c.type = VkIrCommand::Type::CopyBuffer;
     c.bufA = dst; c.bufB = src; c.offsetA = dstOff; c.offsetB = srcOff; c.size = size;
@@ -1025,6 +1336,10 @@ void VulkanCommandList::CopyBuffer(Handle<Buffer> dst, uint64_t dstOff, Handle<B
 }
 void VulkanCommandList::CopyTexture(const CopyTextureDesc& d) {
     if (!EnsureRecording("CopyTexture")) return;
+    if (inRenderPass_) {
+        ReportError("validation", "CopyTexture forbidden inside RenderPass / Secondary CommandList");
+        return;
+    }
     VkIrCommand c{};
     c.type = VkIrCommand::Type::CopyTexture;
     c.copyTex = d;
@@ -1032,6 +1347,10 @@ void VulkanCommandList::CopyTexture(const CopyTextureDesc& d) {
 }
 void VulkanCommandList::CopyBufferToTexture(const CopyBufferTextureDesc& d) {
     if (!EnsureRecording("CopyBufferToTexture")) return;
+    if (inRenderPass_) {
+        ReportError("validation", "CopyBufferToTexture forbidden inside RenderPass");
+        return;
+    }
     VkIrCommand c{};
     c.type = VkIrCommand::Type::CopyBufferToTexture;
     c.copyBufTex = d;
@@ -1039,6 +1358,10 @@ void VulkanCommandList::CopyBufferToTexture(const CopyBufferTextureDesc& d) {
 }
 void VulkanCommandList::CopyTextureToBuffer(const CopyBufferTextureDesc& d) {
     if (!EnsureRecording("CopyTextureToBuffer")) return;
+    if (inRenderPass_) {
+        ReportError("validation", "CopyTextureToBuffer forbidden inside RenderPass");
+        return;
+    }
     VkIrCommand c{};
     c.type = VkIrCommand::Type::CopyTextureToBuffer;
     c.copyBufTex = d;
@@ -1046,6 +1369,10 @@ void VulkanCommandList::CopyTextureToBuffer(const CopyBufferTextureDesc& d) {
 }
 void VulkanCommandList::ResolveTexture(const ResolveTextureDesc& d) {
     if (!EnsureRecording("ResolveTexture")) return;
+    if (inRenderPass_) {
+        ReportError("validation", "ResolveTexture forbidden inside RenderPass");
+        return;
+    }
     VkIrCommand c{};
     c.type = VkIrCommand::Type::ResolveTexture;
     c.resolveTex = d;
@@ -1053,6 +1380,10 @@ void VulkanCommandList::ResolveTexture(const ResolveTextureDesc& d) {
 }
 void VulkanCommandList::ClearRenderTarget(Handle<TextureView> view, const ClearValue& cv) {
     if (!EnsureRecording("ClearRenderTarget")) return;
+    if (inRenderPass_) {
+        ReportError("validation", "ClearRenderTarget forbidden inside RenderPass");
+        return;
+    }
     VkIrCommand c{};
     c.type = VkIrCommand::Type::ClearRenderTarget;
     c.viewA = view; c.clearValue = cv;
@@ -1060,6 +1391,10 @@ void VulkanCommandList::ClearRenderTarget(Handle<TextureView> view, const ClearV
 }
 void VulkanCommandList::ClearDepthStencil(Handle<TextureView> view, float d, uint8_t s) {
     if (!EnsureRecording("ClearDepthStencil")) return;
+    if (inRenderPass_) {
+        ReportError("validation", "ClearDepthStencil forbidden inside RenderPass");
+        return;
+    }
     VkIrCommand c{};
     c.type = VkIrCommand::Type::ClearDepthStencil;
     c.viewA = view; c.clearDepth = d; c.clearStencil = s;
@@ -1067,6 +1402,10 @@ void VulkanCommandList::ClearDepthStencil(Handle<TextureView> view, float d, uin
 }
 void VulkanCommandList::ClearBuffer(Handle<Buffer> buf, uint64_t off, uint64_t sz, uint32_t val) {
     if (!EnsureRecording("ClearBuffer")) return;
+    if (inRenderPass_) {
+        ReportError("validation", "ClearBuffer forbidden inside RenderPass");
+        return;
+    }
     auto* b = device_->buffers_.Get(buf, device_->GetId());
     if (!b) return;
     uint64_t resolved = (sz == 0) ? (b->info.size - off) : sz;
@@ -1077,6 +1416,10 @@ void VulkanCommandList::ClearBuffer(Handle<Buffer> buf, uint64_t off, uint64_t s
 }
 void VulkanCommandList::ResetQueryPool(Handle<QueryPool> qp, uint32_t first, uint32_t count) {
     if (!EnsureRecording("ResetQueryPool")) return;
+    if (inRenderPass_) {
+        ReportError("validation", "ResetQueryPool forbidden inside RenderPass");
+        return;
+    }
     VkIrCommand c{};
     c.type = VkIrCommand::Type::ResetQueryPool;
     c.queryPool = qp; c.u32A = first; c.u32B = count;
@@ -1098,6 +1441,10 @@ void VulkanCommandList::EndQuery(Handle<QueryPool> qp, uint32_t idx) {
 }
 void VulkanCommandList::WriteTimestamp(Handle<QueryPool> qp, uint32_t idx, TimestampPoint pt) {
     if (!EnsureRecording("WriteTimestamp")) return;
+    if (inRenderPass_) {
+        ReportError("validation", "WriteTimestamp forbidden inside RenderPass");
+        return;
+    }
     VkIrCommand c{};
     c.type = VkIrCommand::Type::WriteTimestamp;
     c.queryPool = qp; c.u32A = idx; c.tsPoint = pt;
@@ -1105,6 +1452,10 @@ void VulkanCommandList::WriteTimestamp(Handle<QueryPool> qp, uint32_t idx, Times
 }
 void VulkanCommandList::PrepareForPresent(Handle<SwapChain> sc, uint32_t imgIdx) {
     if (!EnsureRecording("PrepareForPresent")) return;
+    if (inRenderPass_) {
+        ReportError("validation", "PrepareForPresent forbidden inside RenderPass");
+        return;
+    }
     VkIrCommand c{};
     c.type = VkIrCommand::Type::PrepareForPresent;
     c.swapChain = sc; c.u32A = imgIdx;
@@ -1112,6 +1463,10 @@ void VulkanCommandList::PrepareForPresent(Handle<SwapChain> sc, uint32_t imgIdx)
 }
 void VulkanCommandList::ResourceBarrier(const BarrierDesc& b) {
     if (!EnsureRecording("ResourceBarrier")) return;
+    if (inRenderPass_) {
+        ReportError("validation", "ResourceBarrier forbidden inside RenderPass");
+        return;
+    }
     VkIrCommand c{};
     c.type = VkIrCommand::Type::ResourceBarrier;
     c.barrier = b;

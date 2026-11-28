@@ -530,6 +530,7 @@ public:
     Result End() override;
     Result Reset() override;
     CommandListState GetState() const override { return state_; }
+    CommandListLevel GetLevel() const override { return level_; }
 
     void SetPipeline(Handle<Pipeline>) override;
     void SetBindingSet(uint32_t slot, Handle<BindingSet>) override;
@@ -545,6 +546,7 @@ public:
     void SetBlendConstants(std::span<const float, 4> rgba) override;
     void BeginRenderPass(const RenderPassDesc&) override;
     void EndRenderPass() override;
+    void ExecuteSecondary(std::span<CommandList* const> secondaries) override;
     void Draw(uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex,
               uint32_t firstInstance) override;
     void DrawIndexed(uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex,
@@ -587,6 +589,7 @@ public:
     QueueType GetQueueType() const { return queueType_; }
     bool IsAutomaticBarriers() const { return autoBarriers_; }
     bool IsInRenderPass() const { return inRenderPass_; }
+    void UpdateInheritedRenderArea(const Rect& area) { inheritedRenderArea_ = area; }
     void MarkSubmitted(NullQueue* q, FenceValue v) {
         state_ = CommandListState::Submitted;
         submittedQueue_ = q;
@@ -599,6 +602,9 @@ public:
     const std::vector<UsageEvent>& GetUsageEvents() const { return usageEvents_; }
     const std::vector<Handle<BindlessHeap>>& GetReferencedBindlessHeaps() const {
         return referencedBindlessHeaps_;
+    }
+    const std::vector<NullCommandList*>& GetReferencedSecondaries() const {
+        return referencedSecondaries_;
     }
     DynamicStateSnapshot GetDynamicState() const { return dynamicState_; }
     uint32_t GetRecordedDraws() const { return recordedDraws_; }
@@ -619,12 +625,20 @@ private:
 
     NullDevice* device_ = nullptr;
     QueueType queueType_ = QueueType::Graphics;
+    CommandListLevel level_ = CommandListLevel::Primary;
     bool autoBarriers_ = true;
     bool enableDebugLabels_ = true;
     std::string debugName_;
     CommandListState state_ = CommandListState::Initial;
     NullQueue* submittedQueue_ = nullptr;
     FenceValue submittedValue_ = 0;
+
+    // Secondary 继承参数
+    std::vector<Format> inheritedColorFormats_;
+    Format inheritedDepthFormat_ = Format::Undefined;
+    uint32_t inheritedSampleCount_ = 1;
+    bool inheritedDepthReadOnly_ = false;
+    Rect inheritedRenderArea_{};
 
     bool inRenderPass_ = false;
     bool hasValidationError_ = false;
@@ -660,6 +674,7 @@ private:
     std::vector<IrCommand> commands_;
     std::vector<UsageEvent> usageEvents_;
     std::vector<Handle<BindlessHeap>> referencedBindlessHeaps_;
+    std::vector<NullCommandList*> referencedSecondaries_;
 };
 
 // ============================================================================

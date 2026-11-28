@@ -8,13 +8,23 @@ namespace rhi::null_backend {
 NullCommandList::NullCommandList(NullDevice* device, const CommandListDesc& desc, bool autoBarriers)
     : device_(device),
       queueType_(desc.queueType),
+      level_(desc.level),
       autoBarriers_(autoBarriers),
       enableDebugLabels_(desc.enableDebugLabels) {
     if (desc.debugName) debugName_ = desc.debugName;
+    if (desc.level == CommandListLevel::Secondary && desc.inheritance) {
+        inheritedColorFormats_.assign(desc.inheritance->colorFormats.begin(),
+                                      desc.inheritance->colorFormats.end());
+        inheritedDepthFormat_ = desc.inheritance->depthStencilFormat;
+        inheritedSampleCount_ = desc.inheritance->sampleCount;
+        inheritedDepthReadOnly_ = desc.inheritance->depthReadOnly;
+        inheritedRenderArea_ = desc.inheritance->renderArea;
+    }
 }
 
 bool NullCommandList::EnsureRecording(const char* op) {
-    if (state_ != CommandListState::Recording) {
+    if (state_ != CommandListState::Recording &&
+        state_ != CommandListState::InsideRenderPass) {
         ReportValidation("validation", std::string(op) + " called outside Recording state");
         return false;
     }
@@ -42,13 +52,12 @@ Result NullCommandList::Begin() {
     if (state_ != CommandListState::Initial) {
         return Result::Failure(ErrorCode::InvalidState, "Begin requires Initial state");
     }
-    state_ = CommandListState::Recording;
     hasValidationError_ = false;
     lastValidationError_.clear();
     commands_.clear();
     usageEvents_.clear();
     referencedBindlessHeaps_.clear();
-    inRenderPass_ = false;
+    referencedSecondaries_.clear();
     queryActive_ = false;
     activeBindPoint_ = BindPoint::None;
     boundGraphicsPipeline_ = {};
@@ -62,6 +71,27 @@ Result NullCommandList::Begin() {
     nextOrdinal_ = 0;
     recordedDraws_ = 0;
     recordedDispatches_ = 0;
+
+    if (level_ == CommandListLevel::Secondary) {
+        state_ = CommandListState::InsideRenderPass;
+        inRenderPass_ = true;
+        currentPassColorFormats_ = inheritedColorFormats_;
+        currentPassDepthFormat_ = inheritedDepthFormat_;
+        currentPassSampleCount_ = inheritedSampleCount_;
+        currentPassDepthReadOnly_ = inheritedDepthReadOnly_;
+        uint32_t w = inheritedRenderArea_.width > 0 ? inheritedRenderArea_.width : 1u;
+        uint32_t h = inheritedRenderArea_.height > 0 ? inheritedRenderArea_.height : 1u;
+        currentPassExtent_ = {w, h};
+        Rect area = inheritedRenderArea_;
+        if (area.width == 0 && area.height == 0) area = {0, 0, w, h};
+        dynamicState_.viewport = Viewport{static_cast<float>(area.x), static_cast<float>(area.y),
+                                          static_cast<float>(area.width),
+                                          static_cast<float>(area.height), 0.0f, 1.0f};
+        dynamicState_.scissor = area;
+    } else {
+        state_ = CommandListState::Recording;
+        inRenderPass_ = false;
+    }
     return Result::Success();
 }
 
@@ -72,17 +102,25 @@ Result NullCommandList::End() {
     if (state_ == CommandListState::Submitted) {
         return Result::Failure(ErrorCode::AlreadyInUse, "CommandList is Submitted");
     }
-    if (state_ != CommandListState::Recording) {
-        return Result::Failure(ErrorCode::InvalidState, "End requires Recording state");
-    }
-    if (inRenderPass_) {
-        ReportValidation("validation", "CommandList::End called while RenderPass is still open");
-        return Result::Failure(ErrorCode::InvalidState, "RenderPass not closed before End");
+    if (level_ == CommandListLevel::Primary) {
+        if (inRenderPass_ || state_ == CommandListState::InsideRenderPass) {
+            ReportValidation("validation", "CommandList::End called while RenderPass is still open");
+            return Result::Failure(ErrorCode::InvalidState, "RenderPass not closed before End");
+        }
+        if (state_ != CommandListState::Recording) {
+            return Result::Failure(ErrorCode::InvalidState, "End requires Recording state");
+        }
+    } else {
+        if (state_ != CommandListState::InsideRenderPass) {
+            return Result::Failure(ErrorCode::InvalidState,
+                                   "Secondary CommandList::End requires InsideRenderPass state");
+        }
     }
     if (queryActive_) {
         ReportValidation("validation", "CommandList::End called while Query is still active");
         return Result::Failure(ErrorCode::InvalidState, "Query not ended before End");
     }
+    inRenderPass_ = false;
     state_ = CommandListState::Executable;
     return Result::Success();
 }
@@ -91,12 +129,17 @@ Result NullCommandList::Reset() {
     if (state_ == CommandListState::Invalid) {
         return Result::Failure(ErrorCode::InvalidState, "CommandList is Invalid");
     }
+    if (level_ == CommandListLevel::Primary && state_ == CommandListState::InsideRenderPass) {
+        return Result::Failure(ErrorCode::InvalidState,
+                               "Cannot Reset Primary CommandList while InsideRenderPass");
+    }
     if (state_ == CommandListState::Submitted) {
         if (submittedQueue_ && submittedQueue_->GetCompletedValue() < submittedValue_) {
             return Result::Failure(ErrorCode::AlreadyInUse,
                                    "Cannot Reset CommandList before submission completes");
         }
-    } else if (state_ == CommandListState::Recording) {
+    } else if (state_ == CommandListState::Recording ||
+               state_ == CommandListState::InsideRenderPass) {
         device_->GetDebugLayer()->ReportMessage(Severity::Warning, "validation",
                                                 "Reset called on Recording CommandList; discarding");
     }
@@ -110,6 +153,7 @@ Result NullCommandList::Reset() {
     commands_.clear();
     usageEvents_.clear();
     referencedBindlessHeaps_.clear();
+    referencedSecondaries_.clear();
     // 动态状态在 Reset 后恢复默认值（C-30 / T-21）
     dynamicState_ = DynamicStateSnapshot{};
     return Result::Success();
@@ -438,6 +482,10 @@ void NullCommandList::SetBlendConstants(std::span<const float, 4> rgba) {
 
 void NullCommandList::BeginRenderPass(const RenderPassDesc& desc) {
     if (!EnsureRecording("BeginRenderPass")) return;
+    if (level_ != CommandListLevel::Primary) {
+        ReportValidation("validation", "Secondary CommandList cannot call BeginRenderPass");
+        return;
+    }
     if (queueType_ != QueueType::Graphics) {
         ReportValidation("validation", "BeginRenderPass only allowed on Graphics queue");
         return;
@@ -634,6 +682,7 @@ void NullCommandList::BeginRenderPass(const RenderPassDesc& desc) {
                                       static_cast<float>(area.height), 0.0f, 1.0f};
     dynamicState_.scissor = area;
     inRenderPass_ = true;
+    state_ = CommandListState::InsideRenderPass;
 
     IrCommand cmd{};
     cmd.type = IrCommand::Type::BeginRenderPass;
@@ -643,6 +692,10 @@ void NullCommandList::BeginRenderPass(const RenderPassDesc& desc) {
 
 void NullCommandList::EndRenderPass() {
     if (!EnsureRecording("EndRenderPass")) return;
+    if (level_ != CommandListLevel::Primary) {
+        ReportValidation("validation", "Secondary CommandList cannot call EndRenderPass");
+        return;
+    }
     if (!inRenderPass_) {
         ReportValidation("validation", "EndRenderPass called without matching BeginRenderPass");
         return;
@@ -652,10 +705,80 @@ void NullCommandList::EndRenderPass() {
         return;
     }
     inRenderPass_ = false;
+    state_ = CommandListState::Recording;
     IrCommand cmd{};
     cmd.type = IrCommand::Type::EndRenderPass;
     cmd.ordinal = ++nextOrdinal_;
     commands_.push_back(std::move(cmd));
+}
+
+void NullCommandList::ExecuteSecondary(std::span<CommandList* const> secondaries) {
+    if (!EnsureRecording("ExecuteSecondary")) return;
+    if (level_ != CommandListLevel::Primary) {
+        ReportValidation("validation",
+                         "ExecuteSecondary cannot be nested inside a Secondary CommandList");
+        return;
+    }
+    if (!inRenderPass_) {
+        ReportValidation("validation", "ExecuteSecondary must be called inside RenderPass");
+        return;
+    }
+    for (CommandList* raw : secondaries) {
+        if (!raw) {
+            ReportValidation("validation", "ExecuteSecondary received null CommandList");
+            return;
+        }
+        auto* sec = dynamic_cast<NullCommandList*>(raw);
+        if (!sec || sec->device_ != device_) {
+            ReportValidation("validation", "ExecuteSecondary received foreign CommandList");
+            return;
+        }
+        if (sec->GetLevel() != CommandListLevel::Secondary) {
+            ReportValidation("validation", "ExecuteSecondary requires Secondary CommandList");
+            return;
+        }
+        if (sec->GetState() != CommandListState::Executable) {
+            ReportValidation("validation",
+                             "ExecuteSecondary requires Secondary CommandList in Executable state");
+            return;
+        }
+        if (sec->HasRecordingError()) {
+            ReportValidation("validation",
+                             "Secondary CommandList has validation error: " +
+                                 sec->LastRecordingError());
+            return;
+        }
+        if (sec->inheritedColorFormats_ != currentPassColorFormats_ ||
+            sec->inheritedDepthFormat_ != currentPassDepthFormat_ ||
+            sec->inheritedSampleCount_ != currentPassSampleCount_ ||
+            sec->inheritedDepthReadOnly_ != currentPassDepthReadOnly_) {
+            ReportValidation("validation",
+                             "Secondary RenderPassInheritanceDesc mismatches Primary RenderPass");
+            return;
+        }
+
+        uint32_t ordinalBase = nextOrdinal_;
+        for (const auto& scmd : sec->commands_) {
+            IrCommand copy = scmd;
+            copy.ordinal = ordinalBase + scmd.ordinal;
+            commands_.push_back(std::move(copy));
+        }
+        for (const auto& sev : sec->usageEvents_) {
+            UsageEvent copy = sev;
+            copy.commandOrdinal = ordinalBase + sev.commandOrdinal;
+            usageEvents_.push_back(copy);
+        }
+        nextOrdinal_ = ordinalBase + sec->nextOrdinal_ + 1;
+        recordedDraws_ += sec->recordedDraws_;
+        recordedDispatches_ += sec->recordedDispatches_;
+        for (auto bh : sec->referencedBindlessHeaps_) {
+            if (std::find(referencedBindlessHeaps_.begin(), referencedBindlessHeaps_.end(), bh) ==
+                referencedBindlessHeaps_.end()) {
+                referencedBindlessHeaps_.push_back(bh);
+            }
+        }
+        referencedSecondaries_.push_back(sec);
+    }
 }
 
 void NullCommandList::Draw(uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex,

@@ -8,6 +8,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_library(rhi_core STATIC
     rhi/core/format_info.cpp
     rhi/core/caps_validator.cpp
+    rhi/core/command_context.cpp
+    rhi/core/descriptor_cache.cpp
+    rhi/core/resource_pool.cpp
 )
 target_include_directories(rhi_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
@@ -36,6 +39,10 @@ target_link_libraries(rhi_backends PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
 add_library(rhi_platform STATIC
     rhi/platform/vulkan_wsi.cpp
     rhi/platform/window_host.cpp
+    rhi/platform/display_manager.cpp
+    rhi/platform/input_system.cpp
+    rhi/platform/text_clipboard.cpp
+    rhi/platform/power_present.cpp
 )
 target_include_directories(rhi_platform PRIVATE third_party)
 target_link_libraries(rhi_platform PUBLIC rhi_core ${CMAKE_DL_LIBS})
@@ -55,8 +62,10 @@ endif()
 
 add_library(minimal_renderer STATIC
     renderer/minimal_renderer.cpp
+    renderer/graph/render_graph.cpp
+    renderer/passes/gpu_driven_culler.cpp
 )
-target_link_libraries(minimal_renderer PUBLIC rhi_core)
+target_link_libraries(minimal_renderer PUBLIC rhi_core Threads::Threads)
 
 add_executable(window_app examples/window_app/main.cpp)
 target_link_libraries(window_app PRIVATE rhi_backends rhi_platform minimal_renderer)
@@ -66,12 +75,17 @@ foreach(test_name
     test_m1_core_device
     test_m2_m3_barriers_transfer
     test_m4_m7_pipeline_query_lost
-    test_m8_m9_bindless_transient_rt)
+    test_m8_m9_bindless_transient_rt
+    test_graphics_architecture)
     add_executable(${test_name} tests/${test_name}.cpp)
     target_link_libraries(${test_name} PRIVATE rhi_backends minimal_renderer)
     add_test(NAME ${test_name} COMMAND ${test_name})
 endforeach()
 
-add_executable(test_vulkan_backend tests/test_vulkan_backend.cpp)
-target_link_libraries(test_vulkan_backend PRIVATE rhi_backends rhi_platform minimal_renderer)
-add_test(NAME test_vulkan_backend COMMAND test_vulkan_backend)
+foreach(plat_test_name
+    test_vulkan_backend
+    test_window_platform)
+    add_executable(${plat_test_name} tests/${plat_test_name}.cpp)
+    target_link_libraries(${plat_test_name} PRIVATE rhi_backends rhi_platform minimal_renderer)
+    add_test(NAME ${plat_test_name} COMMAND ${plat_test_name})
+endforeach()

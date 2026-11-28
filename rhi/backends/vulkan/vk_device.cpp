@@ -1137,6 +1137,26 @@ Result VulkanDevice::CreateCommandList(const CommandListDesc& desc, Handle<Comma
     VulkanQueue* q = FindQueueByType(desc.queueType);
     if (!q) return Result::Failure(ErrorCode::Unsupported, "QueueType unavailable on VulkanDevice");
 
+    if (desc.level == CommandListLevel::Secondary) {
+        if (desc.queueType != QueueType::Graphics) {
+            return Result::Failure(ErrorCode::Unsupported,
+                                   "Secondary CommandList only supported on Graphics queue");
+        }
+        if (!desc.inheritance) {
+            return Result::Failure(ErrorCode::InvalidArgument,
+                                   "Secondary CommandList requires RenderPassInheritanceDesc");
+        }
+        const auto& inh = *desc.inheritance;
+        if (inh.colorFormats.empty() && inh.depthStencilFormat == Format::Undefined) {
+            return Result::Failure(ErrorCode::InvalidArgument,
+                                   "RenderPassInheritanceDesc requires at least one attachment format");
+        }
+        if (inh.sampleCount == 0 || (inh.sampleCount & (inh.sampleCount - 1)) != 0) {
+            return Result::Failure(ErrorCode::InvalidArgument,
+                                   "RenderPassInheritanceDesc sampleCount must be power of two");
+        }
+    }
+
     bool autoBar = defaultAutoBarriers_;
     if (desc.automaticBarriers == AutomaticBarrierMode::Enabled) autoBar = true;
     else if (desc.automaticBarriers == AutomaticBarrierMode::Disabled) autoBar = false;
@@ -1476,7 +1496,7 @@ void VulkanDevice::CollectGarbage() {
         if (s.sampler) dp_.vkDestroySampler(vkDev_, s.sampler, nullptr);
     });
     bindingSets_.CollectGarbage([&](VkBindingSetObj& bs) {
-        if (bs.pool) dp_.vkDestroyDescriptorPool(vkDev_, bs.pool, nullptr);
+        bs.poolChunk.reset();
     });
     pipelines_.CollectGarbage([](VkPipelineObj&) {});
     pipelineLayouts_.CollectGarbage([&](VkPipelineLayoutObj& pl) {
@@ -1518,8 +1538,12 @@ Result VulkanDevice::Shutdown() {
         if (qp.pool) dp_.vkDestroyQueryPool(vkDev_, qp.pool, nullptr);
     });
     bindingSets_.ClearAll([&](VkBindingSetObj& bs) {
-        if (bs.pool) dp_.vkDestroyDescriptorPool(vkDev_, bs.pool, nullptr);
+        bs.poolChunk.reset();
     });
+    {
+        std::lock_guard<std::mutex> lock(descPoolMutex_);
+        activeDescPool_.reset();
+    }
     pipelines_.ClearAll([&](VkPipelineObj& p) { ReleasePipelineEntryRefs(p); });
     {
         std::lock_guard<std::mutex> lock(pipelineCacheMutex_);
