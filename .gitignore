@@ -47,7 +47,7 @@ cmake-build-*/
 CMakeFiles/
 CMakeCache.txt
 cmake_install.cmake
-Makefile
+# Makefile (top-level Makefile is tracked as project build file)
 install_manifest.txt
 compile_commands.json
 
@@ -66,3 +66,8 @@ vcpkg_installed/
 # test output & cache
 Testing/
 .cache/
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/

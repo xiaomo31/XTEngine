@@ -1,0 +1,88 @@
+CXX ?= g++
+CXXFLAGS ?= -std=c++20 -Wall -Wextra -Wno-missing-field-initializers -O2 -pthread -I. -Ithird_party
+LDFLAGS ?= -ldl -pthread
+
+ifeq ($(USE_GLFW),1)
+CXXFLAGS += -DRHI_USE_GLFW=1
+LDFLAGS += -lglfw
+endif
+
+ifeq ($(USE_SDL2),1)
+CXXFLAGS += -DRHI_USE_SDL2=1
+LDFLAGS += -lSDL2
+endif
+
+CORE_SRCS := \
+	rhi/core/format_info.cpp \
+	rhi/core/caps_validator.cpp \
+	rhi/backends/device_factory.cpp
+
+NULL_SRCS := \
+	rhi/backends/null/null_device.cpp \
+	rhi/backends/null/null_queue.cpp \
+	rhi/backends/null/null_command_list.cpp \
+	rhi/backends/null/null_transfer.cpp \
+	rhi/backends/null/null_pipeline.cpp \
+	rhi/backends/null/null_bindless_transient.cpp \
+	rhi/backends/null/null_raytracing.cpp
+
+VULKAN_SRCS := \
+	rhi/backends/vulkan/vk_loader.cpp \
+	rhi/backends/vulkan/vk_convert.cpp \
+	rhi/backends/vulkan/vk_device.cpp \
+	rhi/backends/vulkan/vk_pipeline.cpp \
+	rhi/backends/vulkan/vk_queue_cmd.cpp
+
+PLATFORM_SRCS := \
+	rhi/platform/null_swapchain.cpp \
+	rhi/platform/vulkan_swapchain.cpp \
+	rhi/platform/vulkan_wsi.cpp \
+	rhi/platform/window_host.cpp
+
+RENDERER_SRCS := \
+	renderer/minimal_renderer.cpp
+
+LIB_SRCS := $(CORE_SRCS) $(NULL_SRCS) $(VULKAN_SRCS) $(PLATFORM_SRCS) $(RENDERER_SRCS)
+LIB_OBJS := $(patsubst %.cpp,build/%.o,$(LIB_SRCS))
+
+TEST_BINS := \
+	build/test_m1_core_device \
+	build/test_m2_m3_barriers_transfer \
+	build/test_m4_m7_pipeline_query_lost \
+	build/test_m8_m9_bindless_transient_rt \
+	build/test_vulkan_backend
+
+.PHONY: all test ci clean
+
+all: $(TEST_BINS) build/window_app
+
+build/%.o: %.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+build/librhi.a: $(LIB_OBJS)
+	@mkdir -p $(dir $@)
+	ar rcs $@ $^
+
+build/test_%: tests/test_%.cpp build/librhi.a
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $< build/librhi.a $(LDFLAGS) -o $@
+
+build/window_app: examples/window_app/main.cpp build/librhi.a
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $< build/librhi.a $(LDFLAGS) -o $@
+
+test: all ci
+	@for bin in $(TEST_BINS); do \
+		echo "=== Running $$bin ==="; \
+		./$$bin || exit 1; \
+	done
+	@echo "=== Running build/window_app ==="
+	./build/window_app
+	@echo "ALL RHI CONTRACT, VULKAN & WINDOW_APP TESTS PASSED!"
+
+ci:
+	python3 scripts/ci_check.py
+
+clean:
+	rm -rf build
