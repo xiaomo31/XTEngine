@@ -108,17 +108,16 @@
 
 | 模块 | 内容 | 允许依赖 |
 | --- | --- | --- |
-| `rhi/core` | 基础类型、句柄、`Result`、描述结构、状态枚举与契约校验 | 标准库 |
-| `rhi/api` | 设备、命令上下文、命令列表、队列、资源与描述符抽象接口 | `rhi/core` |
-| `rhi/backends/vulkan` | Vulkan 1.2/1.3/1.4 实现（Sync2、Dynamic Rendering、Descriptor Pool） | `rhi/api`、Vulkan ABI/SDK |
-| `rhi/backends/d3d12` | DirectX 12 实现（Descriptor Heap、ResourceBarrier、ExecuteIndirect） | `rhi/api`、D3D12 SDK |
-| `rhi/backends/metal` | Metal 实现（Argument Buffer、Hazard Tracking、CommandBuffer） | `rhi/api`、Metal SDK |
-| `rhi/backends/null` | 空后端与契约/IR 校验验证引擎 | `rhi/api` |
-| `rhi/platform` | SwapChain 与窗口表面桥接（受控泄漏唯一出口） | `rhi/api` + 平台 SDK |
-| `renderer/graph` | Render Graph（Pass DAG 构建、依赖裁剪、自动屏障与瞬态别名） | `rhi/api`、`rhi/core` |
-| `renderer/passes` | 场景渲染、材质、光照、后处理与 GPU-Driven 剔除/绘制通道 | `renderer/graph`、`rhi/api` |
+| `rhi/core` | 基础类型、句柄、`Result`、描述结构、状态枚举、契约校验及设备/命令/资源抽象接口 | 标准库 |
+| `rhi/backends/vulkan` | Vulkan 1.2/1.3/1.4 实现（Sync2、Dynamic Rendering、Descriptor Pool） | `rhi/core`、Vulkan ABI/SDK |
+| `rhi/backends/d3d12` | DirectX 12 实现（Descriptor Heap、ResourceBarrier、ExecuteIndirect） | `rhi/core`、D3D12 SDK |
+| `rhi/backends/metal` | Metal 实现（Argument Buffer、Hazard Tracking、CommandBuffer） | `rhi/core`、Metal SDK |
+| `rhi/backends/null` | 空后端与契约/IR 校验验证引擎 | `rhi/core` |
+| `rhi/platform` | SwapChain 与窗口表面桥接（受控泄漏唯一出口） | `rhi/core` + 平台 SDK |
+| `renderer/graph` | Render Graph（Pass DAG 构建、依赖裁剪、自动屏障与瞬态别名） | `rhi/core` |
+| `renderer/passes` | 场景渲染、材质、光照、后处理与 GPU-Driven 剔除/绘制通道 | `renderer/graph`、`rhi/core` |
 
-> 目录组织约定：遵循 `RHI v1.1`（`Q-156`）模块化就近布局，RHI 核心与后端采用 `.h`/`.cpp` 同目录存放，渲染器通过统一包含路径接入 `rhi/api` 与 `rhi/core`，由 CI 静态扫描保证物理边界。
+> 目录组织约定：遵循 `RHI v1.1`（`Q-156`）模块化就近布局，RHI 核心与后端采用 `.h`/`.cpp` 同目录存放，渲染器通过统一包含路径接入 `rhi/core`，由 CI 静态扫描保证物理边界。
 
 ### 2.2 禁止事项
 

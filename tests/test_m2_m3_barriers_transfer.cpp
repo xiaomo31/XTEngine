@@ -1,4 +1,4 @@
-#include "rhi/api/rhi.h"
+#include "rhi/core/rhi.h"
 #include "rhi/backends/null/null_backend.h"
 #include "rhi/platform/null_swapchain.h"
 #include "../renderer/minimal_renderer.h"

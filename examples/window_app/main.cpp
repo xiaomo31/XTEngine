@@ -2,7 +2,7 @@
 #include <memory>
 
 #include "renderer/minimal_renderer.h"
-#include "rhi/api/rhi.h"
+#include "rhi/core/rhi.h"
 #include "rhi/platform/null_swapchain.h"
 #include "rhi/platform/vulkan_swapchain.h"
 #include "rhi/platform/vulkan_wsi.h"

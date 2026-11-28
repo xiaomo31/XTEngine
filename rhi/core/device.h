@@ -2,11 +2,11 @@
 
 #include <memory>
 
-#include "rhi/api/command_list.h"
-#include "rhi/api/debug.h"
-#include "rhi/api/queue.h"
-#include "rhi/api/subsystems.h"
-#include "rhi/api/swapchain.h"
+#include "rhi/core/command_list.h"
+#include "rhi/core/debug.h"
+#include "rhi/core/queue.h"
+#include "rhi/core/subsystems.h"
+#include "rhi/core/swapchain.h"
 #include "rhi/core/caps.h"
 
 namespace rhi {

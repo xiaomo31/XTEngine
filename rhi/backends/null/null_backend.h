@@ -4,7 +4,7 @@
 #include <optional>
 #include <vector>
 
-#include "rhi/api/device.h"
+#include "rhi/core/device.h"
 
 namespace rhi::null_backend {
 

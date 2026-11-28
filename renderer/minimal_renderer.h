@@ -3,11 +3,11 @@
 #include <cstdint>
 #include <vector>
 
-#include "rhi/api/rhi.h"
+#include "rhi/core/rhi.h"
 
 namespace renderer {
 
-// M2 最小绘制闭环（5.11）：严格仅依赖 rhi/api 与 rhi/core，零原生类型，帧内零 WaitIdle
+// M2 最小绘制闭环（5.11）：严格仅依赖 rhi/core，零原生类型，帧内零 WaitIdle
 class MinimalRenderer {
 public:
     MinimalRenderer(rhi::Device& device, rhi::Handle<rhi::SwapChain> swapChain);
