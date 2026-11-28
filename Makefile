@@ -15,6 +15,9 @@ endif
 CORE_SRCS := \
 	rhi/core/format_info.cpp \
 	rhi/core/caps_validator.cpp \
+	rhi/core/command_context.cpp \
+	rhi/core/descriptor_cache.cpp \
+	rhi/core/resource_pool.cpp \
 	rhi/backends/device_factory.cpp
 
 NULL_SRCS := \
@@ -24,23 +27,29 @@ NULL_SRCS := \
 	rhi/backends/null/null_transfer.cpp \
 	rhi/backends/null/null_pipeline.cpp \
 	rhi/backends/null/null_bindless_transient.cpp \
-	rhi/backends/null/null_raytracing.cpp
+	rhi/backends/null/null_raytracing.cpp \
+	rhi/backends/null/null_swapchain.cpp
 
 VULKAN_SRCS := \
 	rhi/backends/vulkan/vk_loader.cpp \
 	rhi/backends/vulkan/vk_convert.cpp \
 	rhi/backends/vulkan/vk_device.cpp \
 	rhi/backends/vulkan/vk_pipeline.cpp \
-	rhi/backends/vulkan/vk_queue_cmd.cpp
+	rhi/backends/vulkan/vk_queue_cmd.cpp \
+	rhi/backends/vulkan/vk_swapchain.cpp
 
 PLATFORM_SRCS := \
-	rhi/platform/null_swapchain.cpp \
-	rhi/platform/vulkan_swapchain.cpp \
 	rhi/platform/vulkan_wsi.cpp \
-	rhi/platform/window_host.cpp
+	rhi/platform/window_host.cpp \
+	rhi/platform/display_manager.cpp \
+	rhi/platform/input_system.cpp \
+	rhi/platform/text_clipboard.cpp \
+	rhi/platform/power_present.cpp
 
 RENDERER_SRCS := \
-	renderer/minimal_renderer.cpp
+	renderer/minimal_renderer.cpp \
+	renderer/graph/render_graph.cpp \
+	renderer/passes/gpu_driven_culler.cpp
 
 LIB_SRCS := $(CORE_SRCS) $(NULL_SRCS) $(VULKAN_SRCS) $(PLATFORM_SRCS) $(RENDERER_SRCS)
 LIB_OBJS := $(patsubst %.cpp,build/%.o,$(LIB_SRCS))
@@ -50,7 +59,9 @@ TEST_BINS := \
 	build/test_m2_m3_barriers_transfer \
 	build/test_m4_m7_pipeline_query_lost \
 	build/test_m8_m9_bindless_transient_rt \
-	build/test_vulkan_backend
+	build/test_vulkan_backend \
+	build/test_graphics_architecture \
+	build/test_window_platform
 
 .PHONY: all test ci clean
 

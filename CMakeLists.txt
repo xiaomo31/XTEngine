@@ -8,6 +8,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_library(rhi_core STATIC
     rhi/core/format_info.cpp
     rhi/core/caps_validator.cpp
+    rhi/core/command_context.cpp
+    rhi/core/descriptor_cache.cpp
+    rhi/core/resource_pool.cpp
 )
 target_include_directories(rhi_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
@@ -20,41 +23,52 @@ add_library(rhi_backends STATIC
     rhi/backends/null/null_pipeline.cpp
     rhi/backends/null/null_bindless_transient.cpp
     rhi/backends/null/null_raytracing.cpp
+    rhi/backends/null/null_swapchain.cpp
     rhi/backends/vulkan/vk_loader.cpp
     rhi/backends/vulkan/vk_convert.cpp
     rhi/backends/vulkan/vk_device.cpp
     rhi/backends/vulkan/vk_pipeline.cpp
     rhi/backends/vulkan/vk_queue_cmd.cpp
-    rhi/platform/null_swapchain.cpp
-    rhi/platform/vulkan_swapchain.cpp
-    rhi/platform/vulkan_wsi.cpp
-    rhi/platform/window_host.cpp
+    rhi/backends/vulkan/vk_swapchain.cpp
 )
 target_include_directories(rhi_backends PRIVATE third_party)
 target_link_libraries(rhi_backends PUBLIC rhi_core)
 find_package(Threads REQUIRED)
 target_link_libraries(rhi_backends PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
 
+add_library(rhi_platform STATIC
+    rhi/platform/vulkan_wsi.cpp
+    rhi/platform/window_host.cpp
+    rhi/platform/display_manager.cpp
+    rhi/platform/input_system.cpp
+    rhi/platform/text_clipboard.cpp
+    rhi/platform/power_present.cpp
+)
+target_include_directories(rhi_platform PRIVATE third_party)
+target_link_libraries(rhi_platform PUBLIC rhi_core ${CMAKE_DL_LIBS})
+
 # 自动探测桌面 GLFW 或 SDL2 窗口库（均未安装时自动回退 Headless）
 find_package(glfw3 QUIET)
 if(glfw3_FOUND)
-    target_compile_definitions(rhi_backends PRIVATE RHI_USE_GLFW=1)
-    target_link_libraries(rhi_backends PUBLIC glfw)
+    target_compile_definitions(rhi_platform PRIVATE RHI_USE_GLFW=1)
+    target_link_libraries(rhi_platform PUBLIC glfw)
 else()
     find_package(SDL2 QUIET)
     if(SDL2_FOUND)
-        target_compile_definitions(rhi_backends PRIVATE RHI_USE_SDL2=1)
-        target_link_libraries(rhi_backends PUBLIC SDL2::SDL2)
+        target_compile_definitions(rhi_platform PRIVATE RHI_USE_SDL2=1)
+        target_link_libraries(rhi_platform PUBLIC SDL2::SDL2)
     endif()
 endif()
 
 add_library(minimal_renderer STATIC
     renderer/minimal_renderer.cpp
+    renderer/graph/render_graph.cpp
+    renderer/passes/gpu_driven_culler.cpp
 )
-target_link_libraries(minimal_renderer PUBLIC rhi_core)
+target_link_libraries(minimal_renderer PUBLIC rhi_core Threads::Threads)
 
 add_executable(window_app examples/window_app/main.cpp)
-target_link_libraries(window_app PRIVATE rhi_backends minimal_renderer)
+target_link_libraries(window_app PRIVATE rhi_backends rhi_platform minimal_renderer)
 
 enable_testing()
 foreach(test_name
@@ -62,8 +76,16 @@ foreach(test_name
     test_m2_m3_barriers_transfer
     test_m4_m7_pipeline_query_lost
     test_m8_m9_bindless_transient_rt
-    test_vulkan_backend)
+    test_graphics_architecture)
     add_executable(${test_name} tests/${test_name}.cpp)
     target_link_libraries(${test_name} PRIVATE rhi_backends minimal_renderer)
     add_test(NAME ${test_name} COMMAND ${test_name})
+endforeach()
+
+foreach(plat_test_name
+    test_vulkan_backend
+    test_window_platform)
+    add_executable(${plat_test_name} tests/${plat_test_name}.cpp)
+    target_link_libraries(${plat_test_name} PRIVATE rhi_backends rhi_platform minimal_renderer)
+    add_test(NAME ${plat_test_name} COMMAND ${plat_test_name})
 endforeach()

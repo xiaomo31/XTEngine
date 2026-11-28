@@ -5,7 +5,13 @@
 namespace rhi {
 
 enum class CommandListState : uint32_t {
-    Initial, Recording, Executable, Submitted, Invalid
+    Initial = 0,
+    ReadyForBegin = Initial,
+    Recording = 1,
+    InsideRenderPass = 2,
+    Executable = 3,
+    Submitted = 4,
+    Invalid = 5,
 };
 
 enum class TimestampPoint : uint32_t {
@@ -20,6 +26,7 @@ public:
     [[nodiscard]] virtual Result End() = 0;
     [[nodiscard]] virtual Result Reset() = 0;
     virtual CommandListState GetState() const = 0;
+    virtual CommandListLevel GetLevel() const = 0;
 
     virtual void SetPipeline(Handle<Pipeline>) = 0;
     virtual void SetBindingSet(uint32_t slot, Handle<BindingSet>) = 0;
@@ -41,6 +48,7 @@ public:
 
     virtual void BeginRenderPass(const RenderPassDesc&) = 0;
     virtual void EndRenderPass() = 0;
+    virtual void ExecuteSecondary(std::span<CommandList* const> secondaries) = 0;
 
     virtual void Draw(uint32_t vertexCount, uint32_t instanceCount,
                       uint32_t firstVertex, uint32_t firstInstance) = 0;

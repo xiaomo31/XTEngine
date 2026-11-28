@@ -1,4 +1,3 @@
-#include "rhi/platform/vulkan_wsi.h"
 #include "vk_internal.h"
 
 #include <algorithm>
@@ -295,9 +294,8 @@ Result CreateVulkanDevice(const DeviceDesc& desc, std::unique_ptr<Device>& out) 
     out.reset();
     VkInstance inst = VK_NULL_HANDLE;
     VkInstanceProcs ip{};
-    const auto wsiCfg = platform::GetVulkanWsiConfig();
-    Result r = CreateTempVulkanInstance(desc.appName, wsiCfg.enablePresentation,
-                                        wsiCfg.requiredInstanceExtensions, inst, ip);
+    Result r = CreateTempVulkanInstance(desc.appName, desc.enablePresentation,
+                                        desc.requiredInstanceExtensions, inst, ip);
     if (!r.ok()) return r;
 
     uint32_t pdCount = 0;
@@ -405,7 +403,7 @@ Result CreateVulkanDevice(const DeviceDesc& desc, std::unique_ptr<Device>& out) 
     bool hasSwapchainExt = HasExtension(devExts, "VK_KHR_swapchain");
     std::vector<const char*> enabledDevExts;
     bool swapchainExtEnabled = false;
-    if (wsiCfg.enablePresentation) {
+    if (desc.enablePresentation) {
         if (!hasSwapchainExt) {
             ip.vkDestroyInstance(inst, nullptr);
             return Result::Failure(ErrorCode::Unsupported,
@@ -1139,6 +1137,26 @@ Result VulkanDevice::CreateCommandList(const CommandListDesc& desc, Handle<Comma
     VulkanQueue* q = FindQueueByType(desc.queueType);
     if (!q) return Result::Failure(ErrorCode::Unsupported, "QueueType unavailable on VulkanDevice");
 
+    if (desc.level == CommandListLevel::Secondary) {
+        if (desc.queueType != QueueType::Graphics) {
+            return Result::Failure(ErrorCode::Unsupported,
+                                   "Secondary CommandList only supported on Graphics queue");
+        }
+        if (!desc.inheritance) {
+            return Result::Failure(ErrorCode::InvalidArgument,
+                                   "Secondary CommandList requires RenderPassInheritanceDesc");
+        }
+        const auto& inh = *desc.inheritance;
+        if (inh.colorFormats.empty() && inh.depthStencilFormat == Format::Undefined) {
+            return Result::Failure(ErrorCode::InvalidArgument,
+                                   "RenderPassInheritanceDesc requires at least one attachment format");
+        }
+        if (inh.sampleCount == 0 || (inh.sampleCount & (inh.sampleCount - 1)) != 0) {
+            return Result::Failure(ErrorCode::InvalidArgument,
+                                   "RenderPassInheritanceDesc sampleCount must be power of two");
+        }
+    }
+
     bool autoBar = defaultAutoBarriers_;
     if (desc.automaticBarriers == AutomaticBarrierMode::Enabled) autoBar = true;
     else if (desc.automaticBarriers == AutomaticBarrierMode::Disabled) autoBar = false;
@@ -1189,21 +1207,6 @@ Result VulkanDevice::CreateTransientPool(const TransientPoolDesc& desc,
     }
     auto obj = std::make_unique<VulkanTransientPool>(this, desc);
     out = transientPools_.Allocate(id_, std::move(obj));
-    return Result::Success();
-}
-
-Result VulkanDevice::RegisterSwapChain(SwapChain* platformOwned, Handle<SwapChain>& out) {
-    out = {};
-    Result r = CheckUsable();
-    if (!r.ok()) return r;
-    if (!platformOwned) return Result::Failure(ErrorCode::InvalidArgument, "SwapChain is null");
-    {
-        std::lock_guard<std::mutex> lock(scMutex_);
-        if (!registeredSwapChains_.insert(platformOwned).second) {
-            return Result::Failure(ErrorCode::AlreadyInUse, "SwapChain already registered");
-        }
-    }
-    out = swapChains_.Allocate(id_, std::unique_ptr<SwapChain>(platformOwned));
     return Result::Success();
 }
 
@@ -1466,11 +1469,7 @@ Result VulkanDevice::Destroy(Handle<SwapChain> h) {
     if (isShutdown_.load(std::memory_order_acquire)) return Result::Failure(ErrorCode::InvalidState);
     VkQueueWatermark wms[kMaxQueues];
     uint32_t n = CaptureQueueWatermarks(wms);
-    return swapChains_.MarkPendingDelete(h, id_, wms, n, false, [&](SwapChain& sc) {
-        std::lock_guard<std::mutex> lock(scMutex_);
-        registeredSwapChains_.erase(&sc);
-        return Result::Success();
-    });
+    return swapChains_.MarkPendingDelete(h, id_, wms, n);
 }
 Result VulkanDevice::Destroy(Handle<TransientResourcePool> h) {
     if (isShutdown_.load(std::memory_order_acquire)) return Result::Failure(ErrorCode::InvalidState);
@@ -1497,7 +1496,7 @@ void VulkanDevice::CollectGarbage() {
         if (s.sampler) dp_.vkDestroySampler(vkDev_, s.sampler, nullptr);
     });
     bindingSets_.CollectGarbage([&](VkBindingSetObj& bs) {
-        if (bs.pool) dp_.vkDestroyDescriptorPool(vkDev_, bs.pool, nullptr);
+        bs.poolChunk.reset();
     });
     pipelines_.CollectGarbage([](VkPipelineObj&) {});
     pipelineLayouts_.CollectGarbage([&](VkPipelineLayoutObj& pl) {
@@ -1539,8 +1538,12 @@ Result VulkanDevice::Shutdown() {
         if (qp.pool) dp_.vkDestroyQueryPool(vkDev_, qp.pool, nullptr);
     });
     bindingSets_.ClearAll([&](VkBindingSetObj& bs) {
-        if (bs.pool) dp_.vkDestroyDescriptorPool(vkDev_, bs.pool, nullptr);
+        bs.poolChunk.reset();
     });
+    {
+        std::lock_guard<std::mutex> lock(descPoolMutex_);
+        activeDescPool_.reset();
+    }
     pipelines_.ClearAll([&](VkPipelineObj& p) { ReleasePipelineEntryRefs(p); });
     {
         std::lock_guard<std::mutex> lock(pipelineCacheMutex_);

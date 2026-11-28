@@ -861,6 +861,25 @@ Result NullDevice::CreateCommandList(const CommandListDesc& desc, Handle<Command
     if (!FindQueueByType(desc.queueType)) {
         return Result::Failure(ErrorCode::Unsupported, "Requested queueType not available on Device");
     }
+    if (desc.level == CommandListLevel::Secondary) {
+        if (desc.queueType != QueueType::Graphics) {
+            return Result::Failure(ErrorCode::Unsupported,
+                                   "Secondary CommandList only supported on Graphics queue");
+        }
+        if (!desc.inheritance) {
+            return Result::Failure(ErrorCode::InvalidArgument,
+                                   "Secondary CommandList requires RenderPassInheritanceDesc");
+        }
+        const auto& inh = *desc.inheritance;
+        if (inh.colorFormats.empty() && inh.depthStencilFormat == Format::Undefined) {
+            return Result::Failure(ErrorCode::InvalidArgument,
+                                   "RenderPassInheritanceDesc requires at least one attachment format");
+        }
+        if (inh.sampleCount == 0 || (inh.sampleCount & (inh.sampleCount - 1)) != 0) {
+            return Result::Failure(ErrorCode::InvalidArgument,
+                                   "RenderPassInheritanceDesc sampleCount must be power of two");
+        }
+    }
     bool autoBarriers = defaultAutoBarriers_;
     if (desc.automaticBarriers == AutomaticBarrierMode::Enabled) autoBarriers = true;
     else if (desc.automaticBarriers == AutomaticBarrierMode::Disabled) autoBarriers = false;
@@ -870,24 +889,6 @@ Result NullDevice::CreateCommandList(const CommandListDesc& desc, Handle<Command
     if (statsEnabled_) {
         statCmdListsAcquired_.fetch_add(1, std::memory_order_relaxed);
     }
-    return Result::Success();
-}
-
-Result NullDevice::RegisterSwapChain(SwapChain* platformOwned, Handle<SwapChain>& out) {
-    out = {};
-    Result r = CheckUsable();
-    if (!r.ok()) return r;
-    if (!platformOwned) {
-        return Result::Failure(ErrorCode::InvalidArgument, "SwapChain pointer is null");
-    }
-    {
-        std::lock_guard<std::mutex> lock(scTokenMutex_);
-        if (registeredSwapChains_.count(platformOwned) > 0) {
-            return Result::Failure(ErrorCode::AlreadyInUse, "SwapChain already registered");
-        }
-        registeredSwapChains_.insert(platformOwned);
-    }
-    out = swapChains_.Allocate(id_, std::unique_ptr<SwapChain>(platformOwned));
     return Result::Success();
 }
 
@@ -1209,7 +1210,8 @@ Result NullDevice::Destroy(Handle<CommandList> h) {
     uint32_t wmCount = CaptureQueueWatermarks(wms);
     return commandLists_.MarkPendingDelete(
         h, id_, wms, wmCount, false, [&](NullCommandList& cl) {
-            if (cl.GetState() == CommandListState::Recording) {
+            if (cl.GetState() == CommandListState::Recording ||
+                cl.GetState() == CommandListState::InsideRenderPass) {
                 debugLayer_.ReportMessage(Severity::Warning, "validation",
                                           "Destroying CommandList in Recording state");
                 cl.MarkInvalid();
@@ -1222,11 +1224,7 @@ Result NullDevice::Destroy(Handle<SwapChain> h) {
     if (isShutdown_.load(std::memory_order_acquire)) return Result::Failure(ErrorCode::InvalidState);
     QueueWatermark wms[kMaxQueues];
     uint32_t wmCount = CaptureQueueWatermarks(wms);
-    return swapChains_.MarkPendingDelete(h, id_, wms, wmCount, false, [&](SwapChain& sc) {
-        std::lock_guard<std::mutex> lock(scTokenMutex_);
-        registeredSwapChains_.erase(&sc);
-        return Result::Success();
-    });
+    return swapChains_.MarkPendingDelete(h, id_, wms, wmCount);
 }
 
 Result NullDevice::Destroy(Handle<BindlessHeap> h) {
@@ -1351,7 +1349,8 @@ Result NullDevice::Shutdown() {
         return Result::Success();  // 幂等（4.0 & C-28）
     }
     commandLists_.ForEachAlive([&](uint32_t, Handle<CommandList>, NullCommandList& cl) {
-        if (cl.GetState() == CommandListState::Recording) {
+        if (cl.GetState() == CommandListState::Recording ||
+            cl.GetState() == CommandListState::InsideRenderPass) {
             debugLayer_.ReportMessage(Severity::Warning, "validation",
                                       "CommandList still Recording during Shutdown");
             cl.MarkInvalid();
@@ -1382,10 +1381,6 @@ Result NullDevice::Shutdown() {
     {
         std::lock_guard<std::mutex> lock(pipelineCacheMutex_);
         pipelineCache_.clear();
-    }
-    {
-        std::lock_guard<std::mutex> lock(scTokenMutex_);
-        registeredSwapChains_.clear();
     }
     return Result::Success();
 }

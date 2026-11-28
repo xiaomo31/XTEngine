@@ -3,8 +3,6 @@
 
 #include "renderer/minimal_renderer.h"
 #include "rhi/core/rhi.h"
-#include "rhi/platform/null_swapchain.h"
-#include "rhi/platform/vulkan_swapchain.h"
 #include "rhi/platform/vulkan_wsi.h"
 #include "rhi/platform/window_host.h"
 
@@ -31,18 +29,16 @@ int main() {
                                      : "Headless");
     std::cout << "[WindowApp] Window backend: " << winName << "\n";
 
-    // 2. 配置 Vulkan WSI 扩展并创建 RHI Device
+    // 2. 配置呈现扩展并创建 RHI Device
     rhi::DeviceDesc devDesc{};
     devDesc.framesInFlight = 2;
     devDesc.enableStats = true;
     devDesc.appName = "RHI_Window_Demo";
 
     if (hasRealWindow) {
-        rhi::platform::VulkanWsiConfig wsi{};
-        wsi.enablePresentation = true;
-        wsi.requiredInstanceExtensions = host->GetRequiredVulkanExtensions();
-        rhi::platform::SetVulkanWsiConfig(wsi);
         devDesc.backend = rhi::BackendType::Vulkan;
+        devDesc.enablePresentation = true;
+        devDesc.requiredInstanceExtensions = host->GetRequiredVulkanExtensions();
     } else {
         devDesc.backend = rhi::BackendType::Null;
     }
@@ -57,9 +53,15 @@ int main() {
               << " (apiVersion=" << device->GetCaps().apiVersion
               << ", dynamicRendering=" << (device->GetCaps().dynamicRendering ? "on" : "off") << ")\n";
 
-    // 3. 平台层创建 Surface 与 SwapChain（所有权移交 Device）
+    // 3. 平台层创建 Surface（若有真窗口）并经统一接口 Device::CreateSwapChain 创建交换链
     rhi::Handle<rhi::SwapChain> swapChain{};
     const rhi::Extent2D fbSize = host->GetFramebufferSize();
+    rhi::SwapChainDesc scDesc{};
+    scDesc.width = fbSize.width;
+    scDesc.height = fbSize.height;
+    scDesc.imageCount = 2;
+    scDesc.presentMode = rhi::PresentMode::Fifo;
+    scDesc.format = hasRealWindow ? rhi::Format::BGRA8Unorm : rhi::Format::RGBA8Unorm;
     if (hasRealWindow) {
         void* vkSurface = nullptr;
         r = host->CreateVulkanSurface(*device, &vkSurface);
@@ -77,23 +79,10 @@ int main() {
             (void)device->Shutdown();
             return 1;
         }
-        rhi::platform::VulkanSwapChainCreateDesc scDesc{};
-        scDesc.vkSurfaceKHR = vkSurface;
-        scDesc.width = fbSize.width;
-        scDesc.height = fbSize.height;
-        scDesc.imageCount = 2;
-        scDesc.format = rhi::Format::BGRA8Unorm;
-        scDesc.presentMode = rhi::PresentMode::Fifo;
+        scDesc.nativeSurface = vkSurface;
         scDesc.ownsSurface = true;  // 保证 SwapChain 先于 VkSurfaceKHR 与 VkInstance 销毁
-        r = rhi::platform::CreateVulkanSwapChain(*device, scDesc, swapChain);
-    } else {
-        rhi::platform::NullSwapChainCreateDesc scDesc{};
-        scDesc.width = fbSize.width;
-        scDesc.height = fbSize.height;
-        scDesc.imageCount = 2;
-        scDesc.format = rhi::Format::RGBA8Unorm;
-        r = rhi::platform::CreateNullSwapChain(*device, scDesc, swapChain);
     }
+    r = device->CreateSwapChain(scDesc, swapChain);
     if (!r.ok()) {
         std::cerr << "CreateSwapChain failed: " << r.message << "\n";
         (void)device->Shutdown();

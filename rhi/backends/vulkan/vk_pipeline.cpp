@@ -146,34 +146,98 @@ Result VulkanDevice::CreateBindingSet(const BindingSetDesc& desc, Handle<Binding
     auto* layout = bindingLayouts_.Get(desc.layout, id_);
     if (!layout) return Result::Failure(bindingLayouts_.Validate(desc.layout, id_));
 
-    std::vector<VkDescriptorPoolSize> poolSizes;
-    for (const auto& li : layout->items) {
-        poolSizes.push_back({ToVkDescriptorType(li.type), std::max<uint32_t>(1, li.arrayCount)});
+    // 先做全量句柄与槽位校验，避免无效参数污染描述符池
+    for (const auto& item : desc.items) {
+        const BindingLayoutItem* li = nullptr;
+        for (const auto& candidate : layout->items) {
+            if (candidate.binding == item.binding) {
+                li = &candidate;
+                break;
+            }
+        }
+        if (!li) {
+            return Result::Failure(ErrorCode::ValidationFailed, "BindingItem not in BindingLayout");
+        }
+        if (li->type == BindingType::UniformBuffer ||
+            li->type == BindingType::ReadOnlyStorageBuffer ||
+            li->type == BindingType::StorageBuffer) {
+            if (!buffers_.Get(item.buffer, id_)) {
+                return Result::Failure(ErrorCode::InvalidHandle, "Invalid buffer in BindingSet");
+            }
+        } else {
+            if (item.textureView.IsValid() && !textureViews_.Get(item.textureView, id_)) {
+                return Result::Failure(ErrorCode::InvalidHandle, "Invalid textureView");
+            }
+            if (item.sampler.IsValid() && !samplers_.Get(item.sampler, id_)) {
+                return Result::Failure(ErrorCode::InvalidHandle, "Invalid sampler");
+            }
+        }
     }
-    if (poolSizes.empty()) {
-        poolSizes.push_back({VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1});
-    }
 
-    VkDescriptorPoolCreateInfo dpci{};
-    dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpci.maxSets = 1;
-    dpci.poolSizeCount = static_cast<uint32_t>(poolSizes.size());
-    dpci.pPoolSizes = poolSizes.data();
+    auto createPoolChunk = [&](uint32_t minSets) -> std::shared_ptr<VkDescriptorPoolChunk> {
+        const uint32_t maxSets = std::max<uint32_t>(64u, minSets);
+        uint32_t maxArrayScale = 4u;
+        for (const auto& li : layout->items) {
+            maxArrayScale = std::max<uint32_t>(maxArrayScale, li.arrayCount);
+        }
+        const uint32_t perTypeCount = maxSets * maxArrayScale;
+        VkDescriptorPoolSize poolSizes[] = {
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, perTypeCount},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, perTypeCount},
+            {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, perTypeCount},
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, perTypeCount},
+            {VK_DESCRIPTOR_TYPE_SAMPLER, perTypeCount},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, perTypeCount},
+        };
+        VkDescriptorPoolCreateInfo dpci{};
+        dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        dpci.maxSets = maxSets;
+        dpci.poolSizeCount = static_cast<uint32_t>(sizeof(poolSizes) / sizeof(poolSizes[0]));
+        dpci.pPoolSizes = poolSizes;
 
-    VkDescriptorPool pool = VK_NULL_HANDLE;
-    VkResult vr = dp_.vkCreateDescriptorPool(vkDev_, &dpci, nullptr, &pool);
-    if (vr != VK_SUCCESS) return VkResultToRhi(vr, "vkCreateDescriptorPool");
+        VkDescriptorPool rawPool = VK_NULL_HANDLE;
+        if (dp_.vkCreateDescriptorPool(vkDev_, &dpci, nullptr, &rawPool) != VK_SUCCESS) {
+            return nullptr;
+        }
+        descPoolCount_.fetch_add(1, std::memory_order_relaxed);
+        auto chunk = std::make_shared<VkDescriptorPoolChunk>();
+        chunk->vkDev = vkDev_;
+        chunk->destroyFn = dp_.vkDestroyDescriptorPool;
+        chunk->pool = rawPool;
+        return chunk;
+    };
 
-    VkDescriptorSetAllocateInfo dsai{};
-    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    dsai.descriptorPool = pool;
-    dsai.descriptorSetCount = 1;
-    dsai.pSetLayouts = &layout->layout;
+    std::shared_ptr<VkDescriptorPoolChunk> chosenChunk;
     VkDescriptorSet dset = VK_NULL_HANDLE;
-    vr = dp_.vkAllocateDescriptorSets(vkDev_, &dsai, &dset);
-    if (vr != VK_SUCCESS) {
-        dp_.vkDestroyDescriptorPool(vkDev_, pool, nullptr);
-        return VkResultToRhi(vr, "vkAllocateDescriptorSets");
+    {
+        std::lock_guard<std::mutex> lock(descPoolMutex_);
+        if (!activeDescPool_) {
+            activeDescPool_ = createPoolChunk(64u);
+            if (!activeDescPool_) {
+                return Result::Failure(ErrorCode::OutOfMemory, "vkCreateDescriptorPool failed");
+            }
+        }
+
+        VkDescriptorSetAllocateInfo dsai{};
+        dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dsai.descriptorPool = activeDescPool_->pool;
+        dsai.descriptorSetCount = 1;
+        dsai.pSetLayouts = &layout->layout;
+        VkResult vr = dp_.vkAllocateDescriptorSets(vkDev_, &dsai, &dset);
+        if (vr != VK_SUCCESS) {
+            // 当前池耗尽或碎片化：轮转新建描述符池，旧池随存活 BindingSet 水位延迟释放
+            activeDescPool_ = createPoolChunk(64u);
+            if (!activeDescPool_) {
+                return Result::Failure(ErrorCode::OutOfMemory,
+                                       "vkCreateDescriptorPool(rotation) failed");
+            }
+            dsai.descriptorPool = activeDescPool_->pool;
+            vr = dp_.vkAllocateDescriptorSets(vkDev_, &dsai, &dset);
+            if (vr != VK_SUCCESS) {
+                return VkResultToRhi(vr, "vkAllocateDescriptorSets");
+            }
+        }
+        chosenChunk = activeDescPool_;
     }
 
     std::vector<VkDescriptorBufferInfo> bufInfos;
@@ -191,11 +255,6 @@ Result VulkanDevice::CreateBindingSet(const BindingSetDesc& desc, Handle<Binding
                 break;
             }
         }
-        if (!li) {
-            dp_.vkDestroyDescriptorPool(vkDev_, pool, nullptr);
-            return Result::Failure(ErrorCode::ValidationFailed, "BindingItem not in BindingLayout");
-        }
-
         VkWriteDescriptorSet w{};
         w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         w.dstSet = dset;
@@ -208,10 +267,6 @@ Result VulkanDevice::CreateBindingSet(const BindingSetDesc& desc, Handle<Binding
             li->type == BindingType::ReadOnlyStorageBuffer ||
             li->type == BindingType::StorageBuffer) {
             auto* b = buffers_.Get(item.buffer, id_);
-            if (!b) {
-                dp_.vkDestroyDescriptorPool(vkDev_, pool, nullptr);
-                return Result::Failure(ErrorCode::InvalidHandle, "Invalid buffer in BindingSet");
-            }
             uint64_t sz = (item.size == 0) ? VK_WHOLE_SIZE : item.size;
             bufInfos.push_back({b->buffer, item.offset, sz});
             w.pBufferInfo = &bufInfos.back();
@@ -219,10 +274,6 @@ Result VulkanDevice::CreateBindingSet(const BindingSetDesc& desc, Handle<Binding
             VkDescriptorImageInfo ii{};
             if (item.textureView.IsValid()) {
                 auto* tv = textureViews_.Get(item.textureView, id_);
-                if (!tv) {
-                    dp_.vkDestroyDescriptorPool(vkDev_, pool, nullptr);
-                    return Result::Failure(ErrorCode::InvalidHandle, "Invalid textureView");
-                }
                 ii.imageView = tv->view;
                 ii.imageLayout = (li->type == BindingType::StorageTexture)
                                      ? VK_IMAGE_LAYOUT_GENERAL
@@ -230,10 +281,6 @@ Result VulkanDevice::CreateBindingSet(const BindingSetDesc& desc, Handle<Binding
             }
             if (item.sampler.IsValid()) {
                 auto* s = samplers_.Get(item.sampler, id_);
-                if (!s) {
-                    dp_.vkDestroyDescriptorPool(vkDev_, pool, nullptr);
-                    return Result::Failure(ErrorCode::InvalidHandle, "Invalid sampler");
-                }
                 ii.sampler = s->sampler;
             }
             imgInfos.push_back(ii);
@@ -249,7 +296,7 @@ Result VulkanDevice::CreateBindingSet(const BindingSetDesc& desc, Handle<Binding
 
     layout->refCount.fetch_add(1);
     auto obj = std::make_unique<VkBindingSetObj>();
-    obj->pool = pool;
+    obj->poolChunk = std::move(chosenChunk);
     obj->set = dset;
     obj->layout = desc.layout;
     obj->items.assign(desc.items.begin(), desc.items.end());

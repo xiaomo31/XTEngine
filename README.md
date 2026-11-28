@@ -1,28 +1,35 @@
-# RHI v1.0 参考实现（含 Null、Vulkan 1.3 后端与 GLFW/SDL2 窗口主循环）
+# RHI v1.1 与渲染/窗口平台参考实现（Null / Vulkan 1.3 / RenderGraph / GPU-Driven / WSI 平台层）
 
-依据《RHI 设计文档 v1.0（正式冻结）》实现的 C++20 抽象层、Null 契约后端、Vulkan 1.3 后端、受控平台层 WSI/SwapChain/窗口宿主（GLFW/SDL2/Headless）、最小渲染器与自动化测试套件。
+依据《Rhi 设计文档.md》、《图形API 设计文档.md》与《窗口系统 设计文档.md》实现的现代 C++20 跨平台渲染硬件接口（RHI）、高层声明式帧图（`RenderGraph`）、GPU 驱动间接渲染（`IndirectDrawDispatcher`）与游戏引擎窗口/输入/显示/电源平台层套件。
 
 ## 目录结构
 
-- `rhi/core/`：句柄、错误码、基础枚举、`Caps` 完整性校验、`FormatInfo`、全量描述结构及全部纯虚接口定义（仅依赖标准库）
+- `rhi/core/`：句柄、错误码、基础枚举、`Caps` 完整性校验、`FormatInfo`、全量描述结构、纯虚接口定义，以及持久化命令上下文 `CommandContext`、阶段拆分描述符缓存 `DescriptorCache` 与多队列水位安全资源池 `ResourcePool`（仅依赖 C++20 标准库，零原生 API 泄漏）
 - `rhi/backends/device_factory.cpp`：后端路由分发（`Null` / `Vulkan` / `Auto`）
-- `rhi/backends/null/`：完整覆盖 M1～M9 契约的 Null 后端
-- `rhi/backends/vulkan/`：真实 Vulkan 1.3 后端（支持 `VK_KHR_surface` / `VK_KHR_swapchain`、Timeline Semaphore、`vkQueueSubmit2`、`vkCmdPipelineBarrier2`、Dynamic Rendering）
-- `rhi/platform/`：受控平台层 `NullSwapChain`、`VulkanSwapChain`、`vulkan_wsi` 表面桥接与 `window_host`（自动适配 GLFW / SDL2 / Headless）
-- `renderer/`：M2 最小绘制闭环 `MinimalRenderer`（零原生类型、帧内零 `WaitIdle`）
+- `rhi/backends/null/`：完整覆盖 M1～M9 及主/次级命令缓冲（`Primary` / `Secondary`）契约的 Null 契约验证后端（含 `NullSwapChain`）
+- `rhi/backends/vulkan/`：真实 Vulkan 1.3 后端（支持 `VK_KHR_surface` / `VK_KHR_swapchain`、`VulkanSwapChain`、Timeline Semaphore、`vkQueueSubmit2`、批合并 `vkCmdPipelineBarrier2`、Dynamic Rendering、`Secondary` 录制汇入与 `VkDescriptorPool` 多池自动轮转）
+- `rhi/platform/`：受控平台层（`window_host` 窗口模式/HiDPI/最小化/Headless 兜底、`vulkan_wsi` 表面桥接、`display_manager` 多显示器与毫赫兹刷新率/HDR 枚举、`input_system` 单调时间戳输入/Raw Mouse/Pointer Lock/失焦解锁/独立手柄、`text_clipboard` UTF-8 剪贴板/CJK IME 隔离/文件拖放、`power_present` RAII 防屏保休眠与直出检测）
+- `renderer/`：零原生类型、帧内零 `WaitIdle` 的高层渲染模块：
+  - `renderer/minimal_renderer.{h,cpp}`：最小绘制闭环
+  - `renderer/graph/render_graph.{h,cpp}`：声明式 `RenderGraph`（DAG 拓扑排序、死通道剔除、外部资源 `finalState` 闭合、`TransientResourcePool` 内存别名、连续只读屏障折叠与 WAW 强屏障保留、多线程并行录制）
+  - `renderer/passes/gpu_driven_culler.{h,cpp}`：GPU-Driven Compute 视锥剔除 + `DrawIndexedIndirect` 调度器（含 `Caps` 驱动的确定性 CPU 视锥剔除回退路径）
 - `examples/window_app/main.cpp`：完整窗口主循环示例（含最小化跳过、Resize、`SwapChainOutOfDate` 与 `DeviceLost` 处理）
-- `scripts/ci_check.py`：T-01 原生类型与 `WaitIdle` CI 扫描脚本
-- `tests/`：M1～M9 Null 契约测试 + `test_vulkan_backend` 真实 Vulkan 1.3 端到端测试
+- `scripts/ci_check.py`：`T-01` 原生类型与 `WaitIdle` CI 静态契约扫描脚本
+- `tests/`：
+  - `test_m1_core_device` / `test_m2_m3_barriers_transfer` / `test_m4_m7_pipeline_query_lost` / `test_m8_m9_bindless_transient_rt`：RHI 核心契约套件
+  - `test_vulkan_backend`：真实 Vulkan 1.3（Lavapipe / GPU）端到端测试
+  - `test_graphics_architecture`：《图形API 设计文档》M1～M5 全契约与真实 Vulkan 多线程 Secondary / RenderGraph / GPU-Driven 端到端测试
+  - `test_window_platform`：《窗口系统 设计文档》M1～M5 全契约自动化测试
 
 ## 构建与运行
 
-默认构建并运行全部测试（含 `window_app`）：
+默认构建并运行全部契约测试、真实 Vulkan 测试与 `window_app`：
 
 ```bash
 make test
 ```
 
-在已安装 GLFW 或 SDL2 开发库的桌面环境中开启窗口模式：
+在已安装 GLFW 或 SDL2 开发库的桌面环境中开启原生窗口模式：
 
 ```bash
 make USE_GLFW=1 all && ./build/window_app

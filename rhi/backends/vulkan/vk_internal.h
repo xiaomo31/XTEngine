@@ -303,8 +303,21 @@ struct VkPipelineObj {
     bool refsReleased = false;
 };
 
-struct VkBindingSetObj {
+struct VkDescriptorPoolChunk {
+    VkDevice vkDev = VK_NULL_HANDLE;
+    PFN_vkDestroyDescriptorPool destroyFn = nullptr;
     VkDescriptorPool pool = VK_NULL_HANDLE;
+
+    ~VkDescriptorPoolChunk() {
+        if (pool && vkDev && destroyFn) {
+            destroyFn(vkDev, pool, nullptr);
+            pool = VK_NULL_HANDLE;
+        }
+    }
+};
+
+struct VkBindingSetObj {
+    std::shared_ptr<VkDescriptorPoolChunk> poolChunk;
     VkDescriptorSet set = VK_NULL_HANDLE;
     Handle<BindingLayout> layout;
     std::vector<BindingItem> items;
@@ -481,6 +494,7 @@ public:
     Result End() override;
     Result Reset() override;
     CommandListState GetState() const override { return state_; }
+    CommandListLevel GetLevel() const override { return level_; }
 
     void SetPipeline(Handle<Pipeline>) override;
     void SetBindingSet(uint32_t slot, Handle<BindingSet>) override;
@@ -496,6 +510,7 @@ public:
     void SetBlendConstants(std::span<const float, 4> rgba) override;
     void BeginRenderPass(const RenderPassDesc&) override;
     void EndRenderPass() override;
+    void ExecuteSecondary(std::span<CommandList* const> secondaries) override;
     void Draw(uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex,
               uint32_t firstInstance) override;
     void DrawIndexed(uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex,
@@ -532,7 +547,7 @@ public:
     void ResourceBarrier(const BarrierDesc&) override;
     void ResourceBarriers(std::span<const BarrierDesc>) override;
     void BeginDebugLabel(const char* name) override;
-    void EndDebugLabel() override;
+    void EndDebugLabel(   ) override;
 
     QueueType GetQueueType() const { return queueType_; }
     bool IsAutomaticBarriers() const { return autoBarriers_; }
@@ -540,6 +555,9 @@ public:
     bool HasRecordingError() const { return hasError_; }
     const std::string& LastRecordingError() const { return lastError_; }
     const std::vector<VkIrCommand>& GetCommands() const { return commands_; }
+    const std::vector<VulkanCommandList*>& GetReferencedSecondaries() const {
+        return referencedSecondaries_;
+    }
     VkCommandBuffer GetVkCommandBuffer() const { return cmdBuf_; }
     void MarkSubmitted(VulkanQueue* q, FenceValue v) {
         state_ = CommandListState::Submitted;
@@ -554,6 +572,7 @@ private:
 
     VulkanDevice* device_ = nullptr;
     QueueType queueType_ = QueueType::Graphics;
+    CommandListLevel level_ = CommandListLevel::Primary;
     bool autoBarriers_ = true;
     CommandListState state_ = CommandListState::Initial;
     VulkanQueue* submittedQueue_ = nullptr;
@@ -562,10 +581,23 @@ private:
     VkCommandPool cmdPool_ = VK_NULL_HANDLE;
     VkCommandBuffer cmdBuf_ = VK_NULL_HANDLE;
 
+    std::vector<Format> inheritedColorFormats_;
+    Format inheritedDepthFormat_ = Format::Undefined;
+    uint32_t inheritedSampleCount_ = 1;
+    bool inheritedDepthReadOnly_ = false;
+    Rect inheritedRenderArea_{};
+
+    std::vector<Format> currentPassColorFormats_;
+    Format currentPassDepthFormat_ = Format::Undefined;
+    uint32_t currentPassSampleCount_ = 1;
+    bool currentPassDepthReadOnly_ = false;
+    Rect currentPassArea_{};
+
     bool inRenderPass_ = false;
     bool hasError_ = false;
     std::string lastError_;
     std::vector<VkIrCommand> commands_;
+    std::vector<VulkanCommandList*> referencedSecondaries_;
 };
 
 // ============================================================================
@@ -703,7 +735,7 @@ public:
                                     Handle<RayTracingPipeline>& out) override;
     Result CreateShaderBindingTable(const ShaderBindingTableDesc&,
                                     Handle<ShaderBindingTable>& out) override;
-    Result RegisterSwapChain(SwapChain* platformOwned, Handle<SwapChain>& out) override;
+    Result CreateSwapChain(const SwapChainDesc&, Handle<SwapChain>& out) override;
     Result GetAccelerationStructureBuildSizes(const AccelerationStructureDesc&,
                                               AccelerationStructureBuildFlags flags,
                                               AccelerationStructureBuildSizes* out) const override;
@@ -862,7 +894,6 @@ private:
     uint32_t nextScQueueId_ = 2000;
     std::map<uint32_t, FenceValue> scLastIssued_;
     std::map<std::pair<uint32_t, FenceValue>, VkSemaphore> scPendingSemaphores_;
-    std::unordered_set<const SwapChain*> registeredSwapChains_;
     std::map<uint32_t, std::vector<VkSemaphore>> scRenderFinishedSems_;
     std::map<std::pair<uint32_t, FenceValue>, VkSemaphore> tokenPresentWaitSems_;
     bool swapchainExtEnabled_ = false;
@@ -871,6 +902,10 @@ private:
     mutable std::mutex pipelineCacheMutex_;
     bool anyPipelineCreated_ = false;
     std::unordered_map<std::string, std::shared_ptr<VkPipelineCacheEntry>> pipelineCache_;
+
+    mutable std::mutex descPoolMutex_;
+    std::shared_ptr<VkDescriptorPoolChunk> activeDescPool_;
+    std::atomic<uint32_t> descPoolCount_{0};
 };
 
 }  // namespace rhi::vulkan_backend
