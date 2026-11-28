@@ -1,20 +1,17 @@
-#include "rhi/platform/vulkan_swapchain.h"
+#include "rhi/backends/vulkan/vk_internal.h"
 
 #include <algorithm>
 #include <vector>
 
-#include "rhi/backends/vulkan/vk_internal.h"
-
-namespace rhi::platform {
+namespace rhi::vulkan_backend {
 
 class VulkanSwapChainImpl : public SwapChain {
 public:
-    VulkanSwapChainImpl(vulkan_backend::VulkanDevice* device, VkSurfaceKHR surface,
-                        const VulkanSwapChainCreateDesc& desc)
+    VulkanSwapChainImpl(VulkanDevice* device, VkSurfaceKHR surface, const SwapChainDesc& desc)
         : device_(device),
           surface_(surface),
           ownsSurface_(desc.ownsSurface),
-          format_(desc.format),
+          format_(desc.format == Format::Undefined ? Format::BGRA8Unorm : desc.format),
           extent_{desc.width, desc.height},
           requestedImageCount_(desc.imageCount),
           presentMode_(desc.presentMode),
@@ -62,7 +59,7 @@ public:
                 fmtCount > 0) {
                 std::vector<VkSurfaceFormatKHR> sfmts(fmtCount);
                 ip.vkGetPhysicalDeviceSurfaceFormatsKHR(pd, surface_, &fmtCount, sfmts.data());
-                VkFormat wanted = vulkan_backend::ToVkFormat(format_);
+                VkFormat wanted = ToVkFormat(format_);
                 bool found = false;
                 for (const auto& sf : sfmts) {
                     if (sf.format == wanted) {
@@ -86,7 +83,7 @@ public:
             VkSurfaceCapabilitiesKHR caps{};
             VkResult vr = ip.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, surface_, &caps);
             if (vr != VK_SUCCESS) {
-                return vulkan_backend::VkResultToRhi(vr, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+                return VkResultToRhi(vr, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
             }
             if (caps.currentExtent.width != 0xFFFFFFFFu && caps.currentExtent.height != 0xFFFFFFFFu) {
                 extent_ = {caps.currentExtent.width, caps.currentExtent.height};
@@ -134,22 +131,21 @@ public:
         ci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
         ci.surface = surface_;
         ci.minImageCount = requestedImageCount_;
-        ci.imageFormat = vulkan_backend::ToVkFormat(format_);
+        ci.imageFormat = ToVkFormat(format_);
         ci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
         ci.imageExtent = {extent_.width, extent_.height};
         ci.imageArrayLayers = 1;
-        ci.imageUsage =
-            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vulkan_backend::ToVkImageUsage(extraUsage_);
+        ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | ToVkImageUsage(extraUsage_);
         ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
         ci.preTransform = preTransform_;
         ci.compositeAlpha = compositeAlpha_;
-        ci.presentMode = vulkan_backend::ToVkPresentMode(presentMode_);
+        ci.presentMode = ToVkPresentMode(presentMode_);
         ci.clipped = VK_TRUE;
         ci.oldSwapchain = swapchain_;
 
         VkSwapchainKHR newSc = VK_NULL_HANDLE;
         VkResult vr = dp.vkCreateSwapchainKHR(device_->GetVkDevice(), &ci, nullptr, &newSc);
-        if (vr != VK_SUCCESS) return vulkan_backend::VkResultToRhi(vr, "vkCreateSwapchainKHR");
+        if (vr != VK_SUCCESS) return VkResultToRhi(vr, "vkCreateSwapchainKHR");
 
         DestroySwapChainObjects();
         swapchain_ = newSc;
@@ -194,7 +190,8 @@ public:
         Result r = device_->CheckUsable();
         if (!r.ok()) return r;
         if ((extent_.width == 0 && extent_.height == 0) || !swapchain_) {
-            return Result::Failure(ErrorCode::SwapChainOutOfDate, "SwapChain minimized or uninitialized");
+            return Result::Failure(ErrorCode::SwapChainOutOfDate,
+                                   "SwapChain minimized or uninitialized");
         }
         VkSemaphore sem = acquireSems_[semCursor_ % acquireSems_.size()];
         uint32_t idx = 0;
@@ -204,7 +201,7 @@ public:
             return Result::Failure(ErrorCode::Timeout,
                                    "vkAcquireNextImageKHR timed out / not ready");
         }
-        if (vr != VK_SUCCESS) return vulkan_backend::VkResultToRhi(vr, "vkAcquireNextImageKHR");
+        if (vr != VK_SUCCESS) return VkResultToRhi(vr, "vkAcquireNextImageKHR");
         ++semCursor_;
         out.imageIndex = idx;
         out.imageReady = device_->IssueSwapChainToken(scQueueId_, sem);
@@ -221,7 +218,7 @@ public:
         if (!device_->IsIssuedQueueSubmitToken(renderComplete)) {
             return Result::Failure(ErrorCode::InvalidArgument, "Invalid renderComplete token");
         }
-        auto* vkq = dynamic_cast<vulkan_backend::VulkanQueue*>(&queue);
+        auto* vkq = dynamic_cast<VulkanQueue*>(&queue);
         if (!vkq) return Result::Failure(ErrorCode::InvalidArgument, "Foreign Queue");
 
         // 优先使用 vkQueueSubmit2 信号的 GPU 二元 renderFinished 信号量，避免帧内 CPU 等待
@@ -241,7 +238,7 @@ public:
         pi.pSwapchains = &swapchain_;
         pi.pImageIndices = &imageIndex;
         VkResult vr = device_->Dp().vkQueuePresentKHR(vkq->GetVkQueue(), &pi);
-        return vulkan_backend::VkResultToRhi(vr, "vkQueuePresentKHR");
+        return VkResultToRhi(vr, "vkQueuePresentKHR");
     }
 
     Result Resize(uint32_t width, uint32_t height) override {
@@ -280,7 +277,7 @@ public:
 private:
     bool IsPresentModeSupported(PresentMode mode) const {
         if (mode == PresentMode::Fifo) return true;
-        VkPresentModeKHR target = vulkan_backend::ToVkPresentMode(mode);
+        VkPresentModeKHR target = ToVkPresentMode(mode);
         return std::find(supportedPresentModes_.begin(), supportedPresentModes_.end(), target) !=
                supportedPresentModes_.end();
     }
@@ -312,7 +309,7 @@ private:
         }
     }
 
-    vulkan_backend::VulkanDevice* device_ = nullptr;
+    VulkanDevice* device_ = nullptr;
     VkSurfaceKHR surface_ = VK_NULL_HANDLE;
     bool ownsSurface_ = false;
     VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
@@ -333,28 +330,24 @@ private:
     uint32_t semCursor_ = 0;
 };
 
-Result CreateVulkanSwapChain(Device& device, const VulkanSwapChainCreateDesc& desc,
-                             Handle<SwapChain>& out) {
+Result VulkanDevice::CreateSwapChain(const SwapChainDesc& desc, Handle<SwapChain>& out) {
     out = {};
-    auto* vkd = dynamic_cast<vulkan_backend::VulkanDevice*>(&device);
-    if (!vkd) return Result::Failure(ErrorCode::Unsupported, "Device is not VulkanDevice");
-    if (!desc.vkSurfaceKHR || desc.width == 0 || desc.height == 0 || desc.imageCount == 0) {
-        return Result::Failure(ErrorCode::InvalidArgument, "Invalid VulkanSwapChainCreateDesc");
+    Result r = CheckUsable();
+    if (!r.ok()) return r;
+    if (!desc.nativeSurface || desc.width == 0 || desc.height == 0 || desc.imageCount == 0) {
+        return Result::Failure(ErrorCode::InvalidArgument, "Invalid SwapChainDesc");
     }
-    auto* sc = new VulkanSwapChainImpl(vkd, reinterpret_cast<VkSurfaceKHR>(desc.vkSurfaceKHR), desc);
-    Result r = sc->CreateOrRecreate();
+    auto sc = std::make_unique<VulkanSwapChainImpl>(
+        this, reinterpret_cast<VkSurfaceKHR>(desc.nativeSurface), desc);
+    r = sc->CreateOrRecreate();
     if (!r.ok()) {
-        delete sc;
         return r;
     }
-    r = vkd->RegisterSwapChain(sc, out);
-    if (!r.ok()) {
-        delete sc;
-        return r;
-    }
-    sc->SetHandle(out);
-    sc->RegisterRenderFinishedWithDevice();
+    auto* raw = sc.get();
+    out = swapChains_.Allocate(id_, std::move(sc));
+    raw->SetHandle(out);
+    raw->RegisterRenderFinishedWithDevice();
     return Result::Success();
 }
 
-}  // namespace rhi::platform
+}  // namespace rhi::vulkan_backend

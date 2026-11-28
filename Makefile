@@ -24,18 +24,18 @@ NULL_SRCS := \
 	rhi/backends/null/null_transfer.cpp \
 	rhi/backends/null/null_pipeline.cpp \
 	rhi/backends/null/null_bindless_transient.cpp \
-	rhi/backends/null/null_raytracing.cpp
+	rhi/backends/null/null_raytracing.cpp \
+	rhi/backends/null/null_swapchain.cpp
 
 VULKAN_SRCS := \
 	rhi/backends/vulkan/vk_loader.cpp \
 	rhi/backends/vulkan/vk_convert.cpp \
 	rhi/backends/vulkan/vk_device.cpp \
 	rhi/backends/vulkan/vk_pipeline.cpp \
-	rhi/backends/vulkan/vk_queue_cmd.cpp
+	rhi/backends/vulkan/vk_queue_cmd.cpp \
+	rhi/backends/vulkan/vk_swapchain.cpp
 
 PLATFORM_SRCS := \
-	rhi/platform/null_swapchain.cpp \
-	rhi/platform/vulkan_swapchain.cpp \
 	rhi/platform/vulkan_wsi.cpp \
 	rhi/platform/window_host.cpp
 

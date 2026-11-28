@@ -873,24 +873,6 @@ Result NullDevice::CreateCommandList(const CommandListDesc& desc, Handle<Command
     return Result::Success();
 }
 
-Result NullDevice::RegisterSwapChain(SwapChain* platformOwned, Handle<SwapChain>& out) {
-    out = {};
-    Result r = CheckUsable();
-    if (!r.ok()) return r;
-    if (!platformOwned) {
-        return Result::Failure(ErrorCode::InvalidArgument, "SwapChain pointer is null");
-    }
-    {
-        std::lock_guard<std::mutex> lock(scTokenMutex_);
-        if (registeredSwapChains_.count(platformOwned) > 0) {
-            return Result::Failure(ErrorCode::AlreadyInUse, "SwapChain already registered");
-        }
-        registeredSwapChains_.insert(platformOwned);
-    }
-    out = swapChains_.Allocate(id_, std::unique_ptr<SwapChain>(platformOwned));
-    return Result::Success();
-}
-
 Result NullDevice::CreateManagedSwapChainImage(const TextureDesc& desc, Handle<Texture>& outTex,
                                                Handle<TextureView>& outView) {
     outTex = {};
@@ -1222,11 +1204,7 @@ Result NullDevice::Destroy(Handle<SwapChain> h) {
     if (isShutdown_.load(std::memory_order_acquire)) return Result::Failure(ErrorCode::InvalidState);
     QueueWatermark wms[kMaxQueues];
     uint32_t wmCount = CaptureQueueWatermarks(wms);
-    return swapChains_.MarkPendingDelete(h, id_, wms, wmCount, false, [&](SwapChain& sc) {
-        std::lock_guard<std::mutex> lock(scTokenMutex_);
-        registeredSwapChains_.erase(&sc);
-        return Result::Success();
-    });
+    return swapChains_.MarkPendingDelete(h, id_, wms, wmCount);
 }
 
 Result NullDevice::Destroy(Handle<BindlessHeap> h) {
@@ -1382,10 +1360,6 @@ Result NullDevice::Shutdown() {
     {
         std::lock_guard<std::mutex> lock(pipelineCacheMutex_);
         pipelineCache_.clear();
-    }
-    {
-        std::lock_guard<std::mutex> lock(scTokenMutex_);
-        registeredSwapChains_.clear();
     }
     return Result::Success();
 }

@@ -115,7 +115,9 @@ struct DeviceDesc {
     bool enableAutomaticBarriersDefault = true;
     bool enableDebugLayer = false;
     bool enableStats = false;
+    bool enablePresentation = false;
     std::span<const QueueType> requestedQueues;
+    std::span<const char* const> requiredInstanceExtensions;  // 呈现场合由平台窗口宿主提供给后端
     const char* appName = "";
 };
 

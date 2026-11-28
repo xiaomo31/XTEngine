@@ -242,7 +242,7 @@ struct Handle {
 
 ### 3.3 所有权与生命周期约定
 
-- Device 是所有 RHI 对象（含 SwapChain）的所有者，单个对象的 `Destroy` 是唯一释放入口（Device 级 `Shutdown` 统一释放全部对象）；SwapChain 的创建由平台适配层完成，经 `Device::RegisterSwapChain` 注册槽位后，句柄由 `SwapChain::GetHandle()` 取得，销毁统一经 `Device::Destroy`（见 4.2、4.9）。
+- Device 是所有 RHI 对象（含 SwapChain）的所有者，单个对象的 `Destroy` 是唯一释放入口（Device 级 `Shutdown` 统一释放全部对象）；SwapChain 由各后端通过 `Device::CreateSwapChain` 创建（平台层仅提供原生表面句柄 `nativeSurface`），句柄由 `SwapChain::GetHandle()` 取得，销毁统一经 `Device::Destroy`（见 4.2、4.9）。
 - Device 自身由 `CreateDevice` 创建；`Device::Shutdown()` 只释放内部资源并把对象置为不可用状态，不析构自身。**C++ 对象的生命周期由持有 `std::unique_ptr<Device>` 的一方管理**，`Shutdown()` 成功后再 reset 指针，二者不可混淆。析构函数不得隐式等待 GPU，退出前必须显式 `WaitIdle()` 再 `Shutdown()`（见 4.2、5.9、5.15）。
 - Adapter 为只读快照值对象，不参与销毁协议；`CreateDevice` 之后 `AdapterInfo` 的 `capsPreview` 不保证与 `Device::GetCaps()` 完全一致，运行时以 `GetCaps()` 为准。
 - 视图对象（BufferView/TextureView）由 Device 创建，但生命周期不得超过其源资源；源资源销毁时其全部视图自动失效。

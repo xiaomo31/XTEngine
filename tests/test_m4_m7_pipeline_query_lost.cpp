@@ -1,6 +1,5 @@
 #include "rhi/core/rhi.h"
 #include "rhi/backends/null/null_backend.h"
-#include "rhi/platform/null_swapchain.h"
 #include "test_framework.h"
 
 #include <array>
@@ -181,13 +180,14 @@ static void TestAsyncPipelineCacheQueryAndDeviceLost_T12_T17_T31_T37() {
     // T-37: SwapChain OutOfDate 恢复、不支持 PresentMode 与 imageReady 禁止重复消费（C-32）
     null_backend::SetAutoCompleteSubmissions(*dev, true);
     Handle<SwapChain> sch;
-    platform::NullSwapChainCreateDesc scd{};
-    scd.allowMailbox = false;
-    RHI_EXPECT_OK(platform::CreateNullSwapChain(*dev, scd, sch));
+    SwapChainDesc scd{};
+    scd.format = Format::RGBA8Unorm;
+    RHI_EXPECT_OK(dev->CreateSwapChain(scd, sch));
     SwapChain* sc = dev->GetSwapChain(sch);
+    null_backend::SetNullSwapChainPresentModeSupport(*sc, false, true);
     RHI_EXPECT_ERR(sc->SetPresentMode(PresentMode::Mailbox), ErrorCode::Unsupported);
 
-    platform::InjectSwapChainOutOfDate(*sc, true);
+    null_backend::InjectSwapChainOutOfDate(*sc, true);
     AcquireResult acq{};
     RHI_EXPECT_ERR(sc->AcquireNextImage(acq), ErrorCode::SwapChainOutOfDate);
     RHI_EXPECT_OK(sc->Resize(800, 600));
