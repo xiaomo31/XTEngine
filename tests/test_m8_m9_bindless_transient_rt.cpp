@@ -120,6 +120,68 @@ static void TestTransientResourcePool_T24_T25() {
     // EndFrame 后句柄立即失效（StaleHandle）
     RHI_EXPECT_ERR(dev->Destroy(b1), ErrorCode::StaleHandle);
 
+    // C-37: 瞬态纹理首次使用禁止 LoadOp::Load；经前序 Pass Clear 初始化后后续 Pass 允许 LoadOp::Load
+    pool->BeginFrame(2);
+    RHI_EXPECT_OK(pool->DeclarePasses(2));
+    Handle<Texture> tDepth{};
+    TransientTextureDesc td{};
+    td.desc = {TextureType::Texture2D, Format::D32Float, {16, 16, 1}, 1, 1, 1,
+               MemoryType::GpuOnly, TextureUsage::DepthStencil};
+    td.firstUse = 1;
+    td.lastUse = 2;
+    RHI_EXPECT_OK(pool->AcquireTexture(td, tDepth));
+    Handle<TextureView> tDepthView{};
+    RHI_EXPECT_OK(dev->CreateTextureView({tDepth}, tDepthView));
+
+    Handle<CommandList> clBadH{}, clInitH{}, clLoadH{};
+    RHI_EXPECT_OK(dev->CreateCommandList({}, clBadH));
+    RHI_EXPECT_OK(dev->CreateCommandList({}, clInitH));
+    RHI_EXPECT_OK(dev->CreateCommandList({}, clLoadH));
+
+    // 负例：首次使用即 LoadOp::Load -> Submit 返回 ValidationFailed (C-37)
+    CommandList* clBad = dev->GetCommandList(clBadH);
+    RHI_EXPECT_OK(clBad->Begin());
+    RenderPassAttachment badAtt{};
+    badAtt.view = tDepthView;
+    badAtt.loadOp = LoadOp::Load;
+    badAtt.storeOp = StoreOp::Store;
+    badAtt.readOnly = true;
+    RenderPassDesc badRp{};
+    badRp.depthStencil = badAtt;
+    badRp.hasDepthStencil = true;
+    clBad->BeginRenderPass(badRp);
+    clBad->EndRenderPass();
+    RHI_EXPECT_OK(clBad->End());
+    std::array<CommandList*, 1> badSub{clBad};
+    RHI_EXPECT_ERR(dev->GetQueue(QueueType::Graphics)->Submit({badSub}), ErrorCode::ValidationFailed);
+
+    // 正例：Pass 1 LoadOp::Clear 初始化后，Pass 2（即使在不同 CommandList 中）允许 LoadOp::Load
+    CommandList* clInit = dev->GetCommandList(clInitH);
+    RHI_EXPECT_OK(clInit->Begin());
+    RenderPassAttachment initAtt{};
+    initAtt.view = tDepthView;
+    initAtt.loadOp = LoadOp::Clear;
+    initAtt.storeOp = StoreOp::Store;
+    initAtt.clear.kind = ClearValue::Kind::DepthStencil;
+    initAtt.clear.depth = 1.0f;
+    initAtt.clear.stencil = 0;
+    RenderPassDesc initRp{};
+    initRp.depthStencil = initAtt;
+    initRp.hasDepthStencil = true;
+    clInit->BeginRenderPass(initRp);
+    clInit->EndRenderPass();
+    RHI_EXPECT_OK(clInit->End());
+
+    CommandList* clLoad = dev->GetCommandList(clLoadH);
+    RHI_EXPECT_OK(clLoad->Begin());
+    clLoad->BeginRenderPass(badRp);
+    clLoad->EndRenderPass();
+    RHI_EXPECT_OK(clLoad->End());
+
+    std::array<CommandList*, 2> okSub{clInit, clLoad};
+    RHI_EXPECT_OK(dev->GetQueue(QueueType::Graphics)->Submit({okSub}));
+    RHI_EXPECT_OK(pool->EndFrame());
+
     RHI_EXPECT_OK(dev->Shutdown());
 }
 

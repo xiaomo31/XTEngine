@@ -510,6 +510,16 @@ rhi::Result IndirectDrawDispatcher::RecordCullPass(rhi::CommandList& cmd,
         desc.drawCountBuffer.IsValid() ? desc.drawCountBuffer : internalCountBuffer_;
     cmd.ClearBuffer(countBuf, 0, 4, 0);
 
+    // 显式插入上传/清零后的通道内转换屏障，兼容 AutomaticBarrierMode::Disabled（如 RenderGraph 调度）
+    std::array<rhi::BarrierDesc, 2> preDispatchBarriers{};
+    preDispatchBarriers[0].buffer = cullUniformBuffer_;
+    preDispatchBarriers[0].before = rhi::ResourceState::CopyDst;
+    preDispatchBarriers[0].after = rhi::ResourceState::ConstantBuffer;
+    preDispatchBarriers[1].buffer = countBuf;
+    preDispatchBarriers[1].before = rhi::ResourceState::CopyDst;
+    preDispatchBarriers[1].after = rhi::ResourceState::StorageReadWrite;
+    cmd.ResourceBarriers(preDispatchBarriers);
+
     std::array<rhi::BindingItem, 4> items{};
     items[0].binding = 0;
     items[0].buffer = cullUniformBuffer_;

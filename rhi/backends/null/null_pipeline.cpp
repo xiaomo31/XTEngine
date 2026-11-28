@@ -399,11 +399,20 @@ static std::string BuildPipelineCacheKey(const PipelineDesc& d) {
         << static_cast<uint32_t>(d.topology) << "|"
         << static_cast<uint32_t>(d.rasterizer.cullMode) << ":"
         << static_cast<uint32_t>(d.rasterizer.polygonMode) << ":"
+        << static_cast<uint32_t>(d.rasterizer.frontFace) << ":"
         << d.rasterizer.depthClampEnable << ":" << d.rasterizer.lineWidth << "|"
         << d.depthStencil.depthTest << ":" << d.depthStencil.depthWrite << ":"
+        << static_cast<uint32_t>(d.depthStencil.depthCompare) << ":"
         << d.depthStencil.stencilEnable << "|"
+        << d.blend.alphaToCoverage << "|"
         << static_cast<uint32_t>(d.depthFormat) << ":" << d.sampleCount << "|";
     for (Format f : d.renderTargetFormats) oss << static_cast<uint32_t>(f) << ",";
+    for (const auto& bt : d.blend.targets) {
+        oss << "B:" << bt.blendEnable << ":" << static_cast<uint32_t>(bt.srcColor) << ":"
+            << static_cast<uint32_t>(bt.dstColor) << ":" << static_cast<uint32_t>(bt.colorOp) << ":"
+            << static_cast<uint32_t>(bt.srcAlpha) << ":" << static_cast<uint32_t>(bt.dstAlpha) << ":"
+            << static_cast<uint32_t>(bt.alphaOp) << ":" << static_cast<uint32_t>(bt.writeMask) << ";";
+    }
     for (const auto& vb : d.vertexInput.bindings) {
         oss << "VB:" << vb.binding << ":" << vb.stride << ":" << vb.perInstance << ":"
             << vb.instanceStepRate << ";";

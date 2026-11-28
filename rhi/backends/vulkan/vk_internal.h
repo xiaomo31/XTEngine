@@ -565,6 +565,8 @@ public:
         submittedValue_ = v;
     }
     void MarkInvalid() { state_ = CommandListState::Invalid; }
+    void AddFlushedStagingBuffer(Handle<Buffer> h) { flushedStagingBuffers_.push_back(h); }
+    void RetireFlushedStagingBuffers();
 
 private:
     bool EnsureRecording(const char* op);
@@ -598,6 +600,7 @@ private:
     std::string lastError_;
     std::vector<VkIrCommand> commands_;
     std::vector<VulkanCommandList*> referencedSecondaries_;
+    std::vector<Handle<Buffer>> flushedStagingBuffers_;
 };
 
 // ============================================================================
@@ -613,7 +616,6 @@ public:
     Result Flush(CommandList& list) override;
     uint64_t GetPendingBytes() const override { return pendingBytes_.load(std::memory_order_acquire); }
     void DestroyPendingStaging();
-    void RetireFlushedStaging();
 
 private:
     struct PendingOp {
@@ -629,7 +631,6 @@ private:
     VulkanDevice* device_ = nullptr;
     mutable std::mutex mutex_;
     std::vector<PendingOp> pending_;
-    std::vector<Handle<Buffer>> flushedStaging_;
     std::atomic<uint64_t> pendingBytes_{0};
 };
 

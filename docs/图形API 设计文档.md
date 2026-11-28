@@ -658,7 +658,7 @@ struct GpuCullDispatchDesc {
 
 | 编号 | 问题 | 待定内容 | 前置条件 |
 | --- | --- | --- | --- |
-| R-01 | Render Graph 跨帧异步计算（Async Compute）细粒度重叠策略 | Compute 与 Graphics 队列自动 Overlap 启发式与栅栏插入时机调优 | 多队列性能基准上线后启动 |
+| R-01 | Render Graph 异步计算（Async Compute）细粒度重叠策略 | **已落地**：`RenderGraph::Compile` 引入跨队列同步深度分层与同队列内聚拓扑排序，并按真实 DAG 数据依赖精确注入 `waitBatchIndices` 与跨队列 `postBarriers`，使无依赖的 Graphics（如 `DepthPrepass`）与 Async Compute（如 `GpuFrustumCull`）零等待并行重叠 | 已在 `render_graph.cpp` 与 `test_scene_renderer.cpp` 验证 |
 | R-02 | ExecuteIndirect / MultiDrawIndirectCount 的多后端统一增强 | 针对旧版驱动对 `CountBuffer` 的支持差异补齐兼容层 | D3D12 与 Vulkan 真机压测阶段评估 |
 | R-03 | Mesh Shader 与 GPU-Driven 剔除一体化管线 | Task + Mesh 阶段替代传统 `DrawIndexedIndirect` 的统一渲染通道抽象 | `Caps.meshShader` 在目标平台普及后启动 |
 
@@ -695,6 +695,7 @@ struct GpuCullDispatchDesc {
 | v0.1 | 原始笔记：梳理 RHI 分层、每上下文命令管理、资源屏障/池化/描述符缓存与 Render Graph / GPU-Driven 方向 |
 | v1.0 | 按 `Rhi 设计文档.md` 规范化重构为完整 10 章架构设计文档，对齐 `RHI v1.1` 契约、两阶段命令模型、契约矩阵、验收标准、里程碑与跨后端映射表 |
 | v1.1 | 完成 M1～M5 全量代码实现与验证：落地 `CommandList` 主/次级状态机、`CommandContext`、`DescriptorCache`（含 Vulkan 多池自动轮转）、`ResourcePool`、`renderer::graph::RenderGraph` 及 `renderer::gpu_driven::IndirectDrawDispatcher`，并通过 `test_graphics_architecture`（Null + Vulkan `llvmpipe`）验证 |
+| v1.2 | 落地端到端多通道 `SceneRenderer`、`DebugHudPass`、`FpsCamera`、`RenderGraph::ImportSwapChainImage` 与 `R-01` Async Compute 细粒度重叠调度，升级 `window_app` 完整接入平台输入/IME/电源与场景渲染管线，并通过 `test_scene_renderer`（Null + Vulkan 1.3 逐字节像素一致性与稳态 100% 池复用）验证 |
 
 ---
 

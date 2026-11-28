@@ -480,7 +480,26 @@ Handle<Texture> NullDevice::AllocateTransientTexture(const TextureDesc& desc, bo
     obj->isTransient = true;
     obj->isAliasedReuse = aliasedReuse;
     if (desc.debugName) obj->debugName = desc.debugName;
-    return textures_.Allocate(id_, std::move(obj), true, false, false);
+    Handle<Texture> h = textures_.Allocate(id_, std::move(obj), true, false, false);
+    {
+        std::lock_guard<std::mutex> stateLock(stateMutex_);
+        for (auto it = transientInitializedSubresources_.begin();
+             it != transientInitializedSubresources_.end();) {
+            if (it->resourceSlot == h.index) {
+                it = transientInitializedSubresources_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = globalStates_.begin(); it != globalStates_.end();) {
+            if (it->first.kind == UsageEvent::Kind::Texture && it->first.slot == h.index) {
+                it = globalStates_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    return h;
 }
 
 Handle<Buffer> NullDevice::AllocateTransientBuffer(const BufferDesc& desc, bool aliasedReuse) {
@@ -496,11 +515,35 @@ Handle<Buffer> NullDevice::AllocateTransientBuffer(const BufferDesc& desc, bool 
     if (desc.size <= 16ull * 1024ull * 1024ull) {
         obj->data.resize(static_cast<size_t>(desc.size), std::byte{0});
     }
-    return buffers_.Allocate(id_, std::move(obj), true, false, false);
+    Handle<Buffer> h = buffers_.Allocate(id_, std::move(obj), true, false, false);
+    {
+        std::lock_guard<std::mutex> stateLock(stateMutex_);
+        for (auto it = globalStates_.begin(); it != globalStates_.end();) {
+            if (it->first.kind == UsageEvent::Kind::Buffer && it->first.slot == h.index) {
+                it = globalStates_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    return h;
 }
 
 void NullDevice::InvalidateTransientHandles(const std::vector<Handle<Texture>>& textures,
                                             const std::vector<Handle<Buffer>>& buffers) {
+    {
+        std::lock_guard<std::mutex> stateLock(stateMutex_);
+        for (auto th : textures) {
+            for (auto it = transientInitializedSubresources_.begin();
+                 it != transientInitializedSubresources_.end();) {
+                if (it->resourceSlot == th.index) {
+                    it = transientInitializedSubresources_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+    }
     QueueWatermark wms[kMaxQueues];
     uint32_t wmCount = CaptureQueueWatermarks(wms);
     for (auto th : textures) {

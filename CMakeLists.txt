@@ -62,8 +62,11 @@ endif()
 
 add_library(minimal_renderer STATIC
     renderer/minimal_renderer.cpp
+    renderer/scene_renderer.cpp
     renderer/graph/render_graph.cpp
     renderer/passes/gpu_driven_culler.cpp
+    renderer/passes/debug_hud_pass.cpp
+    renderer/scene/fps_camera.cpp
 )
 target_link_libraries(minimal_renderer PUBLIC rhi_core Threads::Threads)
 
@@ -76,7 +79,8 @@ foreach(test_name
     test_m2_m3_barriers_transfer
     test_m4_m7_pipeline_query_lost
     test_m8_m9_bindless_transient_rt
-    test_graphics_architecture)
+    test_graphics_architecture
+    test_scene_renderer)
     add_executable(${test_name} tests/${test_name}.cpp)
     target_link_libraries(${test_name} PRIVATE rhi_backends minimal_renderer)
     add_test(NAME ${test_name} COMMAND ${test_name})

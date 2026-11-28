@@ -1,6 +1,7 @@
 #include "renderer/graph/render_graph.h"
 
 #include <algorithm>
+#include <map>
 #include <queue>
 #include <thread>
 
@@ -30,6 +31,22 @@ bool IsWriteAccess(ResourceAccess a) noexcept {
 bool IsUnorderedOrCopyWriteState(rhi::ResourceState st) noexcept {
     return st == rhi::ResourceState::StorageWrite ||
            st == rhi::ResourceState::StorageReadWrite || st == rhi::ResourceState::CopyDst;
+}
+
+bool IsStateValidOnQueue(rhi::ResourceState st, rhi::QueueType queue) noexcept {
+    if (queue == rhi::QueueType::Copy) {
+        return st == rhi::ResourceState::Undefined || st == rhi::ResourceState::Common ||
+               st == rhi::ResourceState::CopySrc || st == rhi::ResourceState::CopyDst;
+    }
+    if (queue == rhi::QueueType::Compute) {
+        return st != rhi::ResourceState::RenderTarget && st != rhi::ResourceState::DepthRead &&
+               st != rhi::ResourceState::DepthWrite &&
+               st != rhi::ResourceState::DepthReadWrite &&
+               st != rhi::ResourceState::ResolveSrc && st != rhi::ResourceState::ResolveDst &&
+               st != rhi::ResourceState::Present && st != rhi::ResourceState::VertexBuffer &&
+               st != rhi::ResourceState::IndexBuffer;
+    }
+    return true;
 }
 
 rhi::TextureViewType DefaultViewTypeForTexture(rhi::TextureType t, uint32_t layers) noexcept {
@@ -80,6 +97,7 @@ void RenderGraph::Shutdown(rhi::Device& device) {
     Reset();
     hasCachedPlan_ = false;
     cachedPlan_ = CompiledPlan{};
+    lastSubmittedTokens_.clear();
     if (ownedTransientPool_.IsValid()) {
         (void)device.Destroy(ownedTransientPool_);
         ownedTransientPool_ = {};
@@ -143,6 +161,24 @@ uint32_t RenderGraph::ImportExternalBuffer(rhi::Handle<rhi::Buffer> buf,
     node.externalBuf = buf;
     node.initialState = initialState;
     node.finalState = finalState;
+    uint32_t id = static_cast<uint32_t>(resources_.size());
+    resources_.push_back(std::move(node));
+    isCompiled_ = false;
+    return id;
+}
+
+uint32_t RenderGraph::ImportSwapChainImage(rhi::Handle<rhi::SwapChain> swapChain,
+                                           rhi::Handle<rhi::Texture> backbufferTex,
+                                           uint32_t imageIndex,
+                                           const rhi::SubmissionToken& imageReadyToken) {
+    VirtualResourceNode node{};
+    node.kind = ResourceKind::ExternalTexture;
+    node.externalTex = backbufferTex;
+    node.initialState = rhi::ResourceState::Undefined;
+    node.finalState = rhi::ResourceState::Present;
+    node.swapChain = swapChain;
+    node.swapChainImageIndex = imageIndex;
+    node.acquireWaitToken = imageReadyToken;
     uint32_t id = static_cast<uint32_t>(resources_.size());
     resources_.push_back(std::move(node));
     isCompiled_ = false;
@@ -213,6 +249,8 @@ uint64_t RenderGraph::ComputeTopologySignature() const {
         HashCombine(sig, static_cast<uint64_t>(r.kind));
         HashCombine(sig, static_cast<uint64_t>(r.initialState));
         HashCombine(sig, static_cast<uint64_t>(r.finalState));
+        HashCombine(sig, r.swapChain.IsValid() ? 1ULL : 0ULL);
+        HashCombine(sig, r.acquireWaitToken.IsValid() ? 1ULL : 0ULL);
         if (r.kind == ResourceKind::TransientTexture) {
             HashCombine(sig, static_cast<uint64_t>(r.texDesc.format));
             HashCombine(sig, r.texDesc.extent.width);
@@ -297,6 +335,8 @@ rhi::Result RenderGraph::Compile(rhi::Device& device) {
         stats_.livePasses = static_cast<uint32_t>(plan_.passes.size());
         stats_.culledPasses = stats_.totalPasses - stats_.livePasses;
         stats_.submissionBatches = static_cast<uint32_t>(plan_.batches.size());
+        stats_.crossQueueSyncCount = plan_.crossQueueSyncCount;
+        stats_.asyncOverlapPasses = plan_.asyncOverlapPasses;
         stats_.emittedBarriers = plan_.emittedBarriers;
         stats_.redundantBarriersEliminated = plan_.redundantEliminated;
         stats_.compiledCacheHit = true;
@@ -384,43 +424,6 @@ rhi::Result RenderGraph::Compile(rhi::Device& device) {
         }
     }
 
-    // 4. 在存活子图上执行确定性 Kahn 拓扑排序
-    std::vector<uint32_t> indegree(numPasses, 0);
-    uint32_t liveCount = 0;
-    for (uint32_t u = 0; u < numPasses; ++u) {
-        if (!live[u]) continue;
-        ++liveCount;
-        for (uint32_t v : adj[u]) {
-            if (live[v]) ++indegree[v];
-        }
-    }
-
-    std::priority_queue<uint32_t, std::vector<uint32_t>, std::greater<uint32_t>> ready;
-    for (uint32_t u = 0; u < numPasses; ++u) {
-        if (live[u] && indegree[u] == 0) ready.push(u);
-    }
-
-    std::vector<uint32_t> sortedLive;
-    sortedLive.reserve(liveCount);
-    while (!ready.empty()) {
-        uint32_t u = ready.top();
-        ready.pop();
-        sortedLive.push_back(u);
-        for (uint32_t v : adj[u]) {
-            if (!live[v]) continue;
-            if (--indegree[v] == 0) ready.push(v);
-        }
-    }
-    if (sortedLive.size() != liveCount) {
-        return rhi::Result::Failure(rhi::ErrorCode::ValidationFailed,
-                                    "Cycle detected in RenderGraph pass dependencies");
-    }
-
-    // 5. 计算瞬态资源的 1-indexed [firstUse, lastUse] 生存区间（C-10）
-    CompiledPlan built{};
-    built.signature = sig;
-    built.lifetimes.resize(numRes);
-
     auto resolveQueue = [&](rhi::QueueType req) -> rhi::QueueType {
         if (req == rhi::QueueType::Compute) {
             if (!device.GetCaps().computeQueue || !device.GetQueue(rhi::QueueType::Compute)) {
@@ -434,12 +437,114 @@ rhi::Result RenderGraph::Compile(rhi::Device& device) {
         return req;
     };
 
+    std::vector<rhi::QueueType> resolvedQueues(numPasses, rhi::QueueType::Graphics);
+    for (uint32_t u = 0; u < numPasses; ++u) {
+        if (live[u]) {
+            resolvedQueues[u] = resolveQueue(passes_[u].requestedQueue);
+        }
+    }
+
+    // 4. R-01 队列感知重叠拓扑调度（Kahn + 跨队列祖先分层 + 同队列内聚）
+    // 思想：先将无跨队列前驱的独立 Graphics 与 Async Compute/Copy 通道按各自队列连续编组，
+    // 使两者能在各自硬件队列上零等待并行重叠，再汇入依赖跨队列产物的下游通道。
+    std::vector<uint32_t> indegree(numPasses, 0);
+    uint32_t liveCount = 0;
+    for (uint32_t u = 0; u < numPasses; ++u) {
+        if (!live[u]) continue;
+        ++liveCount;
+        for (uint32_t v : adj[u]) {
+            if (live[v]) ++indegree[v];
+        }
+    }
+
+    // 预扫描计算每个通道的跨队列同步深度（crossQueueDepth == 0 代表无跨队列前驱）
+    std::vector<uint32_t> crossQueueDepth(numPasses, 0);
+    {
+        std::vector<uint32_t> tmpIndeg = indegree;
+        std::queue<uint32_t> q;
+        for (uint32_t u = 0; u < numPasses; ++u) {
+            if (live[u] && tmpIndeg[u] == 0) q.push(u);
+        }
+        uint32_t visited = 0;
+        while (!q.empty()) {
+            uint32_t u = q.front();
+            q.pop();
+            ++visited;
+            for (uint32_t v : adj[u]) {
+                if (!live[v]) continue;
+                uint32_t step = (resolvedQueues[u] != resolvedQueues[v]) ? 1u : 0u;
+                crossQueueDepth[v] = std::max(crossQueueDepth[v], crossQueueDepth[u] + step);
+                if (--tmpIndeg[v] == 0) q.push(v);
+            }
+        }
+        if (visited != liveCount) {
+            return rhi::Result::Failure(rhi::ErrorCode::ValidationFailed,
+                                        "Cycle detected in RenderGraph pass dependencies");
+        }
+    }
+
+    std::vector<uint32_t> ready;
+    ready.reserve(liveCount);
+    for (uint32_t u = 0; u < numPasses; ++u) {
+        if (live[u] && indegree[u] == 0) ready.push_back(u);
+    }
+
+    std::vector<uint32_t> sortedLive;
+    sortedLive.reserve(liveCount);
+    bool hasCurrentQueue = false;
+    rhi::QueueType currentQueue = rhi::QueueType::Graphics;
+
+    while (!ready.empty()) {
+        // 选择最优就绪 Pass：
+        // 1) crossQueueDepth 最小优先（所有无跨队列等待的前置工作先于汇合点发射）；
+        // 2) 同层内优先延续当前活跃队列以消除无谓的队列乒乓切换；
+        // 3) 原始注册索引最小保底确定性。
+        auto bestIt = ready.begin();
+        for (auto it = ready.begin() + 1; it != ready.end(); ++it) {
+            const uint32_t cand = *it;
+            const uint32_t best = *bestIt;
+            if (crossQueueDepth[cand] != crossQueueDepth[best]) {
+                if (crossQueueDepth[cand] < crossQueueDepth[best]) bestIt = it;
+                continue;
+            }
+            if (hasCurrentQueue) {
+                bool candSameQ = (resolvedQueues[cand] == currentQueue);
+                bool bestSameQ = (resolvedQueues[best] == currentQueue);
+                if (candSameQ != bestSameQ) {
+                    if (candSameQ) bestIt = it;
+                    continue;
+                }
+            }
+            if (cand < best) {
+                bestIt = it;
+            }
+        }
+
+        const uint32_t u = *bestIt;
+        ready.erase(bestIt);
+        sortedLive.push_back(u);
+        currentQueue = resolvedQueues[u];
+        hasCurrentQueue = true;
+
+        for (uint32_t v : adj[u]) {
+            if (!live[v]) continue;
+            if (--indegree[v] == 0) {
+                ready.push_back(v);
+            }
+        }
+    }
+
+    // 5. 计算瞬态资源的 1-indexed [firstUse, lastUse] 生存区间（C-10）
+    CompiledPlan built{};
+    built.signature = sig;
+    built.lifetimes.resize(numRes);
+
     built.passes.resize(sortedLive.size());
     for (size_t idx = 0; idx < sortedLive.size(); ++idx) {
         const uint32_t origIdx = sortedLive[idx];
         const uint32_t passNumber1Based = static_cast<uint32_t>(idx + 1);
         built.passes[idx].originalPassIndex = origIdx;
-        built.passes[idx].resolvedQueue = resolveQueue(passes_[origIdx].requestedQueue);
+        built.passes[idx].resolvedQueue = resolvedQueues[origIdx];
 
         for (const auto& u : passes_[origIdx].usages) {
             auto& lt = built.lifetimes[u.virtualResourceId];
@@ -454,15 +559,17 @@ rhi::Result RenderGraph::Compile(rhi::Device& device) {
         }
     }
 
-    // 6. 推导两阶段状态转换与批处理屏障（折叠连续相同只读状态，保留 WAW 强同步 C-08，闭合外部状态 C-09）
+    // 6. 推导两阶段状态转换与批处理屏障（折叠连续相同只读状态，保留 WAW 强同步 C-08，兼容跨队列状态 Q-104）
     struct TrackState {
         rhi::ResourceState state = rhi::ResourceState::Undefined;
         bool lastWasWrite = false;
+        int32_t lastLivePass = -1;
     };
     std::vector<TrackState> curStates(numRes);
     for (uint32_t rid = 0; rid < numRes; ++rid) {
         curStates[rid].state = resources_[rid].initialState;
         curStates[rid].lastWasWrite = false;
+        curStates[rid].lastLivePass = -1;
     }
 
     for (size_t idx = 0; idx < built.passes.size(); ++idx) {
@@ -475,22 +582,53 @@ rhi::Result RenderGraph::Compile(rhi::Device& device) {
             if (st.state == targetState && !st.lastWasWrite && !isWrite) {
                 // 连续只读相同状态：安全折叠冗余屏障（7.3）
                 ++built.redundantEliminated;
+                st.lastLivePass = static_cast<int32_t>(idx);
                 continue;
             }
 
             bool needWawBarrier =
                 isWrite && (st.state == targetState) && IsUnorderedOrCopyWriteState(targetState);
             if (st.state != targetState || st.lastWasWrite || isWrite || needWawBarrier) {
-                PlannedBarrier pb{};
-                pb.virtualResourceId = u.virtualResourceId;
-                pb.range = u.range;
-                pb.before = st.state;
-                pb.after = targetState;
-                cp.preBarriers.push_back(pb);
-                ++built.emittedBarriers;
+                if (!IsStateValidOnQueue(st.state, cp.resolvedQueue) && st.lastLivePass >= 0) {
+                    auto& prevCp = built.passes[static_cast<size_t>(st.lastLivePass)];
+                    if (IsStateValidOnQueue(targetState, prevCp.resolvedQueue)) {
+                        PlannedBarrier releasePb{};
+                        releasePb.virtualResourceId = u.virtualResourceId;
+                        releasePb.range = u.range;
+                        releasePb.before = st.state;
+                        releasePb.after = targetState;
+                        prevCp.postBarriers.push_back(releasePb);
+                        ++built.emittedBarriers;
+                    } else {
+                        PlannedBarrier toCommon{};
+                        toCommon.virtualResourceId = u.virtualResourceId;
+                        toCommon.range = u.range;
+                        toCommon.before = st.state;
+                        toCommon.after = rhi::ResourceState::Common;
+                        prevCp.postBarriers.push_back(toCommon);
+                        ++built.emittedBarriers;
+
+                        PlannedBarrier fromCommon{};
+                        fromCommon.virtualResourceId = u.virtualResourceId;
+                        fromCommon.range = u.range;
+                        fromCommon.before = rhi::ResourceState::Common;
+                        fromCommon.after = targetState;
+                        cp.preBarriers.push_back(fromCommon);
+                        ++built.emittedBarriers;
+                    }
+                } else {
+                    PlannedBarrier pb{};
+                    pb.virtualResourceId = u.virtualResourceId;
+                    pb.range = u.range;
+                    pb.before = st.state;
+                    pb.after = targetState;
+                    cp.preBarriers.push_back(pb);
+                    ++built.emittedBarriers;
+                }
             }
             st.state = targetState;
             st.lastWasWrite = isWrite;
+            st.lastLivePass = static_cast<int32_t>(idx);
         }
     }
 
@@ -512,7 +650,8 @@ rhi::Result RenderGraph::Compile(rhi::Device& device) {
         }
     }
 
-    // 7. 按队列类型划分连续提交批次（自动插入跨队列 waitPreviousBatch）
+    // 7. 按队列类型划分连续提交批次，并基于真实跨队列数据边插入最小栅栏（R-01 Async Overlap）
+    std::vector<uint32_t> passToBatch(built.passes.size(), 0);
     for (size_t idx = 0; idx < built.passes.size(); ++idx) {
         rhi::QueueType q = built.passes[idx].resolvedQueue;
         if (built.batches.empty() || built.batches.back().queue != q) {
@@ -520,10 +659,76 @@ rhi::Result RenderGraph::Compile(rhi::Device& device) {
             batch.queue = q;
             batch.firstCompiledPass = static_cast<uint32_t>(idx);
             batch.passCount = 1;
-            batch.waitPreviousBatch = !built.batches.empty();
-            built.batches.push_back(batch);
+            built.batches.push_back(std::move(batch));
         } else {
             ++built.batches.back().passCount;
+        }
+        passToBatch[idx] = static_cast<uint32_t>(built.batches.size() - 1);
+    }
+
+    // 为导入的 SwapChain 图像定位首个访问它的批次以精确挂载 imageReady 信号量
+    for (uint32_t rid = 0; rid < numRes; ++rid) {
+        if (!resources_[rid].acquireWaitToken.IsValid()) continue;
+        const auto& lt = built.lifetimes[rid];
+        if (lt.isLive && lt.firstUse >= 1 && lt.firstUse <= built.passes.size()) {
+            uint32_t bIdx = passToBatch[lt.firstUse - 1];
+            built.batches[bIdx].acquireWaitResourceIds.push_back(rid);
+        }
+    }
+
+    // 基于真实 DAG 数据边计算每个批次需要等待的上游异构队列批次（无数据依赖的异构队列批次零等待并行重叠）
+    for (uint32_t bIdx = 0; bIdx < static_cast<uint32_t>(built.batches.size()); ++bIdx) {
+        auto& batch = built.batches[bIdx];
+        std::map<rhi::QueueType, uint32_t> latestProducerBatchByQueue;
+
+        for (uint32_t k = 0; k < batch.passCount; ++k) {
+            const uint32_t dstLiveIdx = batch.firstCompiledPass + k;
+            const uint32_t dstOrig = built.passes[dstLiveIdx].originalPassIndex;
+
+            for (uint32_t srcLiveIdx = 0; srcLiveIdx < dstLiveIdx; ++srcLiveIdx) {
+                const uint32_t srcBatchIdx = passToBatch[srcLiveIdx];
+                if (srcBatchIdx == bIdx) continue;
+                const rhi::QueueType srcQueue = built.batches[srcBatchIdx].queue;
+                if (srcQueue == batch.queue) continue;
+
+                const uint32_t srcOrig = built.passes[srcLiveIdx].originalPassIndex;
+                const auto& outEdges = adj[srcOrig];
+                if (std::find(outEdges.begin(), outEdges.end(), dstOrig) != outEdges.end()) {
+                    auto it = latestProducerBatchByQueue.find(srcQueue);
+                    if (it == latestProducerBatchByQueue.end() || srcBatchIdx > it->second) {
+                        latestProducerBatchByQueue[srcQueue] = srcBatchIdx;
+                    }
+                }
+            }
+        }
+
+        for (const auto& [_, prodBatchIdx] : latestProducerBatchByQueue) {
+            batch.waitBatchIndices.push_back(prodBatchIdx);
+        }
+        std::sort(batch.waitBatchIndices.begin(), batch.waitBatchIndices.end());
+        built.crossQueueSyncCount += static_cast<uint32_t>(batch.waitBatchIndices.size());
+
+        // 统计与其它队列并行重叠执行的 Async Compute / Copy 通道数：
+        // 若当前异构队列批次不等待紧邻前驱异构批次，或紧邻后继异构批次不等待当前批次，则两者在 GPU 上并行重叠
+        if (batch.queue != rhi::QueueType::Graphics && built.batches.size() > 1) {
+            bool waitsPrevOtherQueue =
+                (bIdx > 0 && built.batches[bIdx - 1].queue != batch.queue &&
+                 std::find(batch.waitBatchIndices.begin(), batch.waitBatchIndices.end(),
+                           bIdx - 1) != batch.waitBatchIndices.end());
+            if (!waitsPrevOtherQueue && bIdx > 0) {
+                built.asyncOverlapPasses += batch.passCount;
+            }
+        }
+    }
+    // 补充检查：若首个批次为 Compute/Copy 且后续存在不等待它的 Graphics 批次，也计入并行重叠通道
+    for (uint32_t bIdx = 0; bIdx + 1 < static_cast<uint32_t>(built.batches.size()); ++bIdx) {
+        const auto& batch = built.batches[bIdx];
+        if (batch.queue == rhi::QueueType::Graphics || bIdx > 0) continue;
+        const auto& nextBatch = built.batches[bIdx + 1];
+        if (nextBatch.queue != batch.queue &&
+            std::find(nextBatch.waitBatchIndices.begin(), nextBatch.waitBatchIndices.end(),
+                      bIdx) == nextBatch.waitBatchIndices.end()) {
+            built.asyncOverlapPasses += batch.passCount;
         }
     }
 
@@ -536,6 +741,8 @@ rhi::Result RenderGraph::Compile(rhi::Device& device) {
     stats_.livePasses = static_cast<uint32_t>(plan_.passes.size());
     stats_.culledPasses = stats_.totalPasses - stats_.livePasses;
     stats_.submissionBatches = static_cast<uint32_t>(plan_.batches.size());
+    stats_.crossQueueSyncCount = plan_.crossQueueSyncCount;
+    stats_.asyncOverlapPasses = plan_.asyncOverlapPasses;
     stats_.emittedBarriers = plan_.emittedBarriers;
     stats_.redundantBarriersEliminated = plan_.redundantEliminated;
     stats_.compiledCacheHit = false;
@@ -564,6 +771,7 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
                                          std::span<rhi::CommandContext* const> contexts,
                                          rhi::SubmissionToken* outLastToken) {
     if (outLastToken) *outLastToken = {};
+    lastSubmittedTokens_.clear();
     if (contexts.empty() || !contexts[0]) {
         return rhi::Result::Failure(rhi::ErrorCode::InvalidArgument,
                                     "ExecuteParallel requires at least one valid CommandContext");
@@ -576,8 +784,16 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
     const uint32_t numRes = static_cast<uint32_t>(resources_.size());
     const uint32_t numLivePasses = static_cast<uint32_t>(plan_.passes.size());
 
-    // 若没有任何存活 Pass 且也无外部闭合屏障，则无需提交
-    if (numLivePasses == 0 && plan_.epilogueBarriers.empty()) {
+    bool hasSwapChainPrepare = false;
+    for (const auto& rn : resources_) {
+        if (rn.swapChain.IsValid()) {
+            hasSwapChainPrepare = true;
+            break;
+        }
+    }
+
+    // 若没有任何存活 Pass 且也无外部闭合屏障与呈现准备，则无需提交
+    if (numLivePasses == 0 && plan_.epilogueBarriers.empty() && !hasSwapChainPrepare) {
         return rhi::Result::Success();
     }
 
@@ -623,6 +839,14 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
         if (transientPool) {
             stats_.transientPeakBytes = transientPool->GetPeakBytes();
             (void)transientPool->EndFrame();
+        }
+    };
+
+    auto recordSwapChainPrepares = [&](rhi::CommandList& cl) {
+        for (const auto& rn : resources_) {
+            if (rn.swapChain.IsValid()) {
+                cl.PrepareForPresent(rn.swapChain, rn.swapChainImageIndex);
+            }
         }
     };
 
@@ -711,24 +935,36 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
             cleanupTempResources();
             return r;
         }
-        std::vector<rhi::BarrierDesc> bds;
-        bds.reserve(plan_.epilogueBarriers.size());
-        for (const auto& pb : plan_.epilogueBarriers) {
-            bds.push_back(MaterializeBarrier(pb, passRes));
+        if (!plan_.epilogueBarriers.empty()) {
+            std::vector<rhi::BarrierDesc> bds;
+            bds.reserve(plan_.epilogueBarriers.size());
+            for (const auto& pb : plan_.epilogueBarriers) {
+                bds.push_back(MaterializeBarrier(pb, passRes));
+            }
+            cl->ResourceBarriers(bds);
         }
-        cl->ResourceBarriers(bds);
+        recordSwapChainPrepares(*cl);
         r = cl->End();
         if (!r.ok()) {
             cleanupTempResources();
             return r;
         }
+        std::vector<rhi::SubmissionToken> waits;
+        for (const auto& rn : resources_) {
+            if (rn.acquireWaitToken.IsValid()) {
+                waits.push_back(rn.acquireWaitToken);
+            }
+        }
         rhi::Queue* q = device.GetQueue(rhi::QueueType::Graphics);
         std::span<rhi::CommandList* const> lists(&cl, 1);
         rhi::SubmissionToken tok{};
-        r = q->Submit({lists, {}, "RenderGraphEpilogue"}, &tok);
+        r = q->Submit({lists, waits, "RenderGraphEpilogue"}, &tok);
         (void)contexts[0]->FinalizeAndTrack(clH, tok);
         cleanupTempResources();
-        if (r.ok() && outLastToken) *outLastToken = tok;
+        if (r.ok()) {
+            lastSubmittedTokens_.push_back(tok);
+            if (outLastToken) *outLastToken = tok;
+        }
         return r;
     }
 
@@ -787,15 +1023,26 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
             pn.recordFn(*cl, passRes);
         }
 
-        // 若是最后一个 Graphics Pass，顺带合入外部导入资源收尾屏障
-        if (liveIdx + 1 == numLivePasses && cp.resolvedQueue == rhi::QueueType::Graphics &&
-            !plan_.epilogueBarriers.empty()) {
-            std::vector<rhi::BarrierDesc> ebds;
-            ebds.reserve(plan_.epilogueBarriers.size());
-            for (const auto& pb : plan_.epilogueBarriers) {
-                ebds.push_back(MaterializeBarrier(pb, passRes));
+        if (!cp.postBarriers.empty()) {
+            std::vector<rhi::BarrierDesc> pbds;
+            pbds.reserve(cp.postBarriers.size());
+            for (const auto& pb : cp.postBarriers) {
+                pbds.push_back(MaterializeBarrier(pb, passRes));
             }
-            cl->ResourceBarriers(ebds);
+            cl->ResourceBarriers(pbds);
+        }
+
+        // 若是最后一个 Graphics Pass，顺带合入外部导入资源收尾屏障与 SwapChain 呈现准备
+        if (liveIdx + 1 == numLivePasses && cp.resolvedQueue == rhi::QueueType::Graphics) {
+            if (!plan_.epilogueBarriers.empty()) {
+                std::vector<rhi::BarrierDesc> ebds;
+                ebds.reserve(plan_.epilogueBarriers.size());
+                for (const auto& pb : plan_.epilogueBarriers) {
+                    ebds.push_back(MaterializeBarrier(pb, passRes));
+                }
+                cl->ResourceBarriers(ebds);
+            }
+            recordSwapChainPrepares(*cl);
         }
 
         cl->EndDebugLabel();
@@ -833,9 +1080,12 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
         }
     }
 
-    // 3. 主线程按拓扑批次有序提交，跨队列自动注入 waitTokens
-    rhi::SubmissionToken prevBatchToken{};
-    for (const auto& batch : plan_.batches) {
+    // 3. 主线程按拓扑批次提交，仅注入真实跨队列依赖 waitBatchIndices 与 SwapChain imageReady（R-01）
+    std::vector<rhi::SubmissionToken> batchTokens(plan_.batches.size());
+    rhi::SubmissionToken finalToken{};
+
+    for (size_t bIdx = 0; bIdx < plan_.batches.size(); ++bIdx) {
+        const auto& batch = plan_.batches[bIdx];
         rhi::Queue* q = device.GetQueue(batch.queue);
         if (!q) {
             cleanupTempResources();
@@ -849,8 +1099,15 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
         }
 
         std::vector<rhi::SubmissionToken> waits;
-        if (batch.waitPreviousBatch && prevBatchToken.IsValid()) {
-            waits.push_back(prevBatchToken);
+        for (uint32_t depBatchIdx : batch.waitBatchIndices) {
+            if (depBatchIdx < bIdx && batchTokens[depBatchIdx].IsValid()) {
+                waits.push_back(batchTokens[depBatchIdx]);
+            }
+        }
+        for (uint32_t rid : batch.acquireWaitResourceIds) {
+            if (rid < resources_.size() && resources_[rid].acquireWaitToken.IsValid()) {
+                waits.push_back(resources_[rid].acquireWaitToken);
+            }
         }
 
         rhi::SubmissionToken batchTok{};
@@ -863,11 +1120,13 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
             cleanupTempResources();
             return sr;
         }
-        prevBatchToken = batchTok;
+        batchTokens[bIdx] = batchTok;
+        lastSubmittedTokens_.push_back(batchTok);
+        finalToken = batchTok;
     }
 
     // 若最后一个 Pass 不在 Graphics 队列且仍有外部纹理需在 Graphics 闭合（如 Present），补发收尾批次
-    if (!plan_.epilogueBarriers.empty() &&
+    if ((!plan_.epilogueBarriers.empty() || hasSwapChainPrepare) &&
         plan_.passes.back().resolvedQueue != rhi::QueueType::Graphics) {
         rhi::CommandListDesc clDesc{};
         clDesc.queueType = rhi::QueueType::Graphics;
@@ -878,26 +1137,37 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
         if (r.ok()) {
             rhi::CommandList* cl = device.GetCommandList(clH);
             if (cl->Begin().ok()) {
-                std::vector<rhi::BarrierDesc> ebds;
-                for (const auto& pb : plan_.epilogueBarriers) {
-                    ebds.push_back(MaterializeBarrier(pb, passRes));
+                if (!plan_.epilogueBarriers.empty()) {
+                    std::vector<rhi::BarrierDesc> ebds;
+                    for (const auto& pb : plan_.epilogueBarriers) {
+                        ebds.push_back(MaterializeBarrier(pb, passRes));
+                    }
+                    cl->ResourceBarriers(ebds);
                 }
-                cl->ResourceBarriers(ebds);
+                recordSwapChainPrepares(*cl);
                 (void)cl->End();
                 std::span<rhi::CommandList* const> lists(&cl, 1);
                 std::vector<rhi::SubmissionToken> waits;
-                if (prevBatchToken.IsValid()) waits.push_back(prevBatchToken);
+                if (finalToken.IsValid()) waits.push_back(finalToken);
+                for (uint32_t rid = 0; rid < numRes; ++rid) {
+                    if (resources_[rid].acquireWaitToken.IsValid() && !plan_.lifetimes[rid].isLive) {
+                        waits.push_back(resources_[rid].acquireWaitToken);
+                    }
+                }
                 rhi::SubmissionToken epTok{};
                 r = device.GetQueue(rhi::QueueType::Graphics)
                         ->Submit({lists, waits, "RenderGraphPresentEpilogue"}, &epTok);
                 (void)contexts[0]->FinalizeAndTrack(clH, epTok);
-                if (r.ok()) prevBatchToken = epTok;
+                if (r.ok()) {
+                    lastSubmittedTokens_.push_back(epTok);
+                    finalToken = epTok;
+                }
             }
         }
     }
 
     cleanupTempResources();
-    if (outLastToken) *outLastToken = prevBatchToken;
+    if (outLastToken) *outLastToken = finalToken;
     return rhi::Result::Success();
 }
 
