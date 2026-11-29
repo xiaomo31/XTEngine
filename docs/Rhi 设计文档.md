@@ -1,12 +1,13 @@
 # RHI 设计文档
 
-版本：v1.2（Vulkan M1～M9 高阶特性全量对齐版）
+版本：v1.3（Vulkan M1～M9 高阶特性全量对齐 + `rhi/core` 工具层规范收口版）
 状态：接口冻结，已通过 Null 与真实 Vulkan 后端（Mesa Lavapipe + `VK_LAYER_KHRONOS_validation` + Adreno 840）M1～M9 全量验证
 适用范围：渲染器与图形后端（Vulkan / D3D12 / Metal / 其他）之间的抽象层
 核心约束：渲染器仅依赖 RHI 契约；RHI 集中管控后端差异；允许受控泄漏，不允许原生类型随意渗透。
 
-> 版本说明：v1.2 在保持 v1.0/v1.1 全部公共接口与核心契约（C-01～C-55、T-01～T-40）完全兼容的基础上，补齐了 `rhi/backends/vulkan/` 的全部 M8/M9 与高阶扩展落地（`VulkanBindlessHeap` + `VK_EXT_robustness2` `nullDescriptor`、`VK_KHR_acceleration_structure` 构建/更新/压缩、`VK_KHR_ray_tracing_pipeline` + SBT + `VK_KHR_ray_query`、`VK_EXT_mesh_shader`、SPIR-V 二进制反射、真异步 PSO 编译、自定义边界色、顶点属性除数、MSAA 深度解析、多计数器管线统计与 Khronos 验证层集成）。历史演进与逐项决策见第 10 章与附录 C。
+> 版本说明：v1.2 在保持 v1.0/v1.1 全部公共接口与核心契约（C-01～C-55、T-01～T-40）完全兼容的基础上，补齐了 `rhi/backends/vulkan/` 的全部 M8/M9 与高阶扩展落地（`VulkanBindlessHeap` + `VK_EXT_robustness2` `nullDescriptor`、`VK_KHR_acceleration_structure` 构建/更新/压缩、`VK_KHR_ray_tracing_pipeline` + SBT + `VK_KHR_ray_query`、`VK_EXT_mesh_shader`、SPIR-V 二进制反射、真异步 PSO 编译、自定义边界色、顶点属性除数、MSAA 深度解析、多计数器管线统计与 Khronos 验证层集成）。v1.3 将 `rhi/core` 的主/次级命令列表、`CommandContext`、`DescriptorCache`、`ResourcePool` 与跨 API 屏障映射的规范正文统一收口到本文（4.3、4.19、5.2）。历史演进与逐项决策见第 10 章与附录 C。
 > 阅读方式：第 2、3 章定义边界与不变量；第 4 章为接口契约与数据结构；第 5 章为关键机制实现约束；第 6、7 章是评审与验收依据。伪代码不约束具体编码风格，但其中的语义、校验顺序与错误码具备约束力。
+> 文档体系：本文（编号前缀 `RHI-`）是 `rhi/core` + `rhi/backends` 的唯一权威规范；其上层的 Render Graph、GPU-Driven 与 `SceneRenderer` 见 [渲染架构设计文档.md](./渲染架构设计文档.md)（`RA-`），平台窗口/输入/显示见 [窗口系统 设计文档.md](./窗口系统%20设计文档.md)（`WIN-`）。跨文档编号引用规则见文末“文档维护约定”。
 
 ## 目录
 
@@ -134,14 +135,14 @@ RHI 是渲染器与具体图形 API 之间的唯一屏障。渲染器通过 RHI 
 
 | 模块 | 内容 | 允许依赖 |
 | --- | --- | --- |
-| `rhi/core` | 句柄、`Result`、描述结构、状态枚举、契约校验以及 Device/资源抽象接口声明 | 标准库 |
+| `rhi/core` | 句柄、`Result`、描述结构、状态枚举、契约校验以及 Device/资源抽象接口声明；后端无关工具层 `CommandContext` / `DescriptorCache` / `ResourcePool`（4.19） | 标准库 |
 | `rhi/backends/vulkan` | Vulkan 实现（含 `VulkanSwapChain`） | `rhi/core`、Vulkan SDK |
 | `rhi/backends/d3d12` | D3D12 实现（含 DXGI SwapChain） | `rhi/core`、D3D12 SDK |
 | `rhi/backends/metal` | Metal 实现（含 `CAMetalLayer` SwapChain） | `rhi/core`、Metal SDK |
 | `rhi/backends/null` | 契约验证用空后端（含 `NullSwapChain`） | `rhi/core` |
 | `rhi/platform` | WSI 表面桥接与原生窗口宿主（GLFW/SDL2/Headless）（除工具层外唯一允许原生类型的目录） | `rhi/core` + 平台 SDK |
 | `rhi/tools` | 调试/分析工具（受控泄漏白名单） | `rhi/core`、`rhi/platform` |
-| `renderer` | 通用渲染逻辑 | `rhi/core` |
+| `renderer` | 通用渲染逻辑（Render Graph / GPU-Driven / `SceneRenderer`，详见 [渲染架构设计文档.md](./渲染架构设计文档.md)） | `rhi/core` |
 
 > 目录组织约定（v1.1，Q-156）：推荐采用按模块就近放置（头文件 `.h` 与源文件 `.cpp` 同目录共存，如 `rhi/core/`、`rhi/platform/`、`rhi/backends/vulkan/`），以仓库根为统一包含路径（`-I.`），避免 `include/` 与 `src/` 物理割裂，同时由 CI 静态扫描继续严格守卫模块边界。
 
@@ -828,8 +829,28 @@ public:
 ### 4.3 CommandList
 
 ```cpp
-enum class CommandListState {
-    Initial, Recording, Executable, Submitted, Invalid
+enum class CommandListState : uint32_t {
+    Initial = 0,
+    ReadyForBegin = Initial,  // 别名：初始态或 Reset 后的就绪态
+    Recording = 1,            // 已 Begin，位于 RenderPass 之外
+    InsideRenderPass = 2,     // 已 BeginRenderPass（Secondary 自 Begin 起即处于此态）
+    Executable = 3,           // 已 End，产出不可变 IR，等待提交
+    Submitted = 4,            // 已提交；对应 SubmissionToken 完成前禁止 Reset/销毁复用
+    Invalid = 5,              // Shutdown 期间由 Recording 转换产生
+};
+
+// CommandListDesc 中的 level / inheritance 字段（定义于 descs.h）
+enum class CommandListLevel : uint32_t {
+    Primary = 0,    // 可直接提交至 Queue::Submit，可开启/结束 RenderPass 并执行 Secondary
+    Secondary = 1,  // 用于 RenderPass 内多线程并行录制，由 Primary::ExecuteSecondary 按序汇入
+};
+
+struct RenderPassInheritanceDesc {
+    std::span<const Format> colorFormats;
+    Format depthStencilFormat = Format::Undefined;
+    uint32_t sampleCount = 1;
+    bool depthReadOnly = false;
+    Rect renderArea{};
 };
 
 // 时间戳点位；后端映射到最接近的管线阶段（Vulkan 需要阶段信息，D3D12 忽略）
@@ -843,6 +864,7 @@ public:
     [[nodiscard]] virtual Result End() = 0;
     [[nodiscard]] virtual Result Reset() = 0;
     virtual CommandListState GetState() const = 0;
+    virtual CommandListLevel GetLevel() const = 0;
 
     virtual void SetPipeline(Handle<Pipeline>) = 0;
     virtual void SetBindingSet(uint32_t slot, Handle<BindingSet>) = 0;
@@ -927,19 +949,31 @@ public:
 
 | 当前状态 | 允许操作 | 结果状态 |
 |---|---|---|
-| Initial | Begin | Recording |
-| Recording | 录制命令、End | Executable |
-| Recording | Reset（丢弃内容，Debug 告警） | Initial |
-| Executable | Submit | Submitted |
+| Initial（`ReadyForBegin`） | Begin（Primary） | Recording |
+| Initial（`ReadyForBegin`） | Begin（Secondary，按 `inheritance` 初始化附件格式与 `renderArea`） | InsideRenderPass |
+| Recording | 录制 RenderPass 外命令、End | Recording / Executable |
+| Recording | BeginRenderPass（Primary） | InsideRenderPass |
+| InsideRenderPass | 录制 RenderPass 内命令；Primary 可 `ExecuteSecondary` | InsideRenderPass |
+| InsideRenderPass | EndRenderPass（Primary） | Recording |
+| InsideRenderPass | End（仅 Secondary；Primary 未 `EndRenderPass` 即 End 返回 `InvalidState`） | Executable |
+| Recording / InsideRenderPass | Reset（丢弃内容，Debug 告警） | Initial |
+| Executable | Submit（仅 Primary；Secondary 直接提交返回 `ValidationFailed`） | Submitted |
 | Executable | Reset（丢弃已录制内容） | Initial |
 | Submitted | 对应 `SubmissionToken` 完成后 Reset | Initial |
 | Submitted | 未完成时 Reset / Begin / End / 再次 Submit | 拒绝，`AlreadyInUse` |
 | Initial / Executable | Destroy（Device 级） | 直接回收（句柄立即失效） |
-| Recording | Destroy（Device 级；Debug 告警并丢弃录制内容） | 丢弃录制内容并回收（句柄立即失效） |
+| Recording / InsideRenderPass | Destroy（Device 级；Debug 告警并丢弃录制内容） | 丢弃录制内容并回收（句柄立即失效） |
 | Submitted | Destroy（Device 级） | 按提交水位延迟回收（句柄立即失效） |
 | Invalid（`Shutdown` 期间 Recording 转换产生） | 任意操作（含 Destroy） | 拒绝，`InvalidState` |
 
-禁止在 `Recording` 外录制命令；禁止重复 `End`；禁止未 `End` 提交。所有违反状态机的调用通过 Debug 层输出 `ValidationFailed`/`InvalidState` 诊断（录制类命令返回 `void`，见 5.7），Release 下行为未定义。
+禁止在 `Recording`/`InsideRenderPass` 外录制命令；禁止重复 `End`；禁止未 `End` 提交。所有违反状态机的调用通过 Debug 层输出 `ValidationFailed`/`InvalidState` 诊断（录制类命令返回 `void`，见 5.7），Release 下行为未定义。
+
+**主/次级命令列表（Primary / Secondary）：**
+
+- `CommandListDesc.level` 默认为 `Primary`；`Secondary` 必须提供 `inheritance`（`RenderPassInheritanceDesc`），且只能录制 RenderPass 内允许的命令（绑定、动态状态、`Draw*`/`DispatchMesh*`），禁止嵌套 `ExecuteSecondary`、`BeginRenderPass`/`EndRenderPass` 及任何 RenderPass 外命令。
+- Secondary 在 `Begin` 时按 `inheritance.renderArea` 初始化视口/裁剪，绑定点状态独立于 Primary；录制期间不得隐式修改 Primary 的绑定状态。
+- `ExecuteSecondary` 仅允许 Primary 在 `InsideRenderPass` 状态调用；传入的每个 Secondary 必须属于同一 Device、处于 `Executable`、无录制期错误，且 `colorFormats`/`depthStencilFormat`/`sampleCount`/`depthReadOnly` 与当前 Pass 完全一致，否则 Debug 层报 `ValidationFailed` 并拒绝汇入。
+- Secondary 不能直接提交给 `Queue::Submit`；其提交水位随所属 Primary，Primary 的 `SubmissionToken` 完成前被引用的 Secondary 同样不得 `Reset`。多线程分配与回收见 4.19 `CommandContext`，并行录制模型与跨后端回退见 5.3。
 
 **自动屏障策略：**
 
@@ -2127,6 +2161,135 @@ struct DispatchRaysIndirectDesc {
 8. `DispatchMesh` 的单组 workgroup 逐分量受 `Caps.maxMeshWorkgroupSize[0..2]` 约束，组数不受该字段约束；着色器声明的输出顶点/图元数超过 `maxMeshOutputVertices`/`maxMeshOutputPrimitives` 时，可创建期校验拒绝的统一返回 `Unsupported`（对齐 Q-59），否则运行时由 Debug 层告警。
 9. `DispatchRaysIndirect` 要求 `Caps.rayTracingIndirect=true`；`args` 须声明 `BufferUsage::Indirect | BufferUsage::Storage`（兼容 D3D12 着色器拼装 `D3D12_DISPATCH_RAYS_DESC`），布局为 3×uint32（width/height/depth），其 SBT 与区域索引校验与直接 dispatch 相同。`DispatchMeshIndirect` 要求 `Caps.meshShaderIndirect=true`，否则 `Unsupported`；v1.0 仅支持单条 3×uint32 组数参数。
 
+### 4.19 命令上下文与池化工具（CommandContext / DescriptorCache / ResourcePool）
+
+本节三类对象位于 `rhi/core/`（[command_context.h](../rhi/core/command_context.h)、[descriptor_cache.h](../rhi/core/descriptor_cache.h)、[resource_pool.h](../rhi/core/resource_pool.h)），是构建在 `Device` / `CommandList` 公共接口之上的**后端无关工具层**：只调用本章已定义的 RHI 接口，不新增后端虚函数，不感知场景、材质或帧图。上层（如 `renderer/graph::RenderGraph`）按需组合使用；不使用时 RHI 核心契约不受影响。
+
+**命令上下文（每线程 / 每帧槽独占）：**
+
+```cpp
+struct CommandPoolDesc {
+    QueueType queueType = QueueType::Graphics;
+    CommandListLevel level = CommandListLevel::Primary;
+    AutomaticBarrierMode automaticBarriers = AutomaticBarrierMode::Inherit;
+    uint32_t initialCapacity = 4;
+    const char* debugName = nullptr;
+};
+
+struct CommandContextStats {
+    uint64_t poolHits = 0;
+    uint64_t poolMisses = 0;
+    uint64_t commandListPoolMisses = 0;
+    uint64_t allocatedPrimary = 0;
+    uint64_t allocatedSecondary = 0;
+    uint64_t inFlightCount = 0;
+};
+
+class CommandContext {
+public:
+    virtual ~CommandContext() = default;
+    // 帧开始：批量 Reset 已完成 SubmissionToken 的命令列表，准备本帧可用槽位
+    [[nodiscard]] virtual Result BeginFrame(uint64_t frameIndex) = 0;
+    // 从持久化池分配或复用一个处于 ReadyForBegin 状态的 Primary CommandList
+    [[nodiscard]] virtual Result AcquireCommandList(const CommandListDesc& desc,
+                                                    Handle<CommandList>& out) = 0;
+    // 分配用于 RenderPass 内多线程并行录制的 Secondary CommandList
+    [[nodiscard]] virtual Result AcquireSecondaryCommandList(
+        const RenderPassInheritanceDesc& inheritance, Handle<CommandList>& out) = 0;
+    // 归还录制并提交完成的命令列表，绑定其完成水位
+    [[nodiscard]] virtual Result FinalizeAndTrack(Handle<CommandList> cmd,
+                                                  const SubmissionToken& token) = 0;
+    virtual CommandContextStats GetStats() const = 0;
+    virtual void Shutdown() = 0;
+};
+
+[[nodiscard]] Result CreateCommandContext(Device& device, const CommandPoolDesc& desc,
+                                          std::unique_ptr<CommandContext>& out);
+```
+
+契约：
+
+1. `CommandContext` 由调用方按线程或任务槽位独占使用，内部不加跨线程锁（5.10）。
+2. 归还的命令列表不立即销毁原生命令缓冲，而是等 `FinalizeAndTrack` 绑定的 `token` 完成后，在后续 `BeginFrame` 批量 `Reset` 复用；处于 `Submitted` 未完成状态的命令列表禁止 `Reset` 或再次出池（与 4.3 状态表一致）。
+3. 池中全部命令列表均在飞时允许按受控步长扩容，并累加 `commandListPoolMisses` 供性能观测；稳态帧应达到 100% 池复用。
+
+**描述符缓存（按内容哈希复用 BindingSet）：**
+
+```cpp
+struct DescriptorCacheStats { uint64_t cacheHits, cacheMisses, activePools, allocatedSets; };
+
+// 按着色器阶段与更新频率拆分的绑定布局约定
+struct StageSplitBindingHint {
+    ShaderStageFlags stageMask = ShaderStageFlags::AllGraphics;
+    uint32_t setSlot = 0;          // 0: 帧全局, 1: Pass级, 2: Vertex阶段, 3: Fragment阶段
+    bool allowCachedReuse = true;  // 命中相同资源版本摘要时跳过后端描述符重写
+};
+
+struct DescriptorCacheDesc {
+    uint32_t maxIdleFrames = 64;
+    uint32_t setsPerPoolHint = 128;
+};
+
+uint64_t ComputeBindingSetHash(const BindingSetDesc& desc);
+
+class DescriptorCache {
+public:
+    virtual ~DescriptorCache() = default;
+    virtual void BeginFrame(uint64_t frameIndex) = 0;
+    [[nodiscard]] virtual Result AcquireOrUpdateSet(const BindingSetDesc& desc, uint64_t contentHash,
+                                                    Handle<BindingSet>& out) = 0;
+    // allowCachedReuse == false 时直接创建受帧生命周期托管的临时集
+    [[nodiscard]] virtual Result AcquireStageSplitSet(const BindingSetDesc& desc,
+                                                      const StageSplitBindingHint& hint,
+                                                      Handle<BindingSet>& out) = 0;
+    virtual void TrackSetSubmission(Handle<BindingSet> set, const SubmissionToken& token) = 0;
+    virtual void CollectExpiredSets(uint64_t completedFrameIndex) = 0;
+    virtual DescriptorCacheStats GetCacheStats() const = 0;
+    virtual void Shutdown() = 0;
+};
+
+[[nodiscard]] Result CreateDescriptorCache(Device& device, std::unique_ptr<DescriptorCache>& out,
+                                           const DescriptorCacheDesc& desc = {});
+```
+
+契约：
+
+1. 缓存只复用不可变的 `BindingSet`（4.7）；命中条件为布局、资源句柄**含代际**、偏移与范围完全一致——底层资源销毁重建后即使哈希相同也不得命中旧集。
+2. 推荐按**更新频率 + 着色器阶段**拆分 Set 槽位（如 Vertex 变换/实例数据与 Fragment 材质贴图分离），避免局部更新触发全量描述符重写。
+3. 被提交引用的集须经 `TrackSetSubmission` 绑定 token，token 未完成前不得被 `CollectExpiredSets` 回收。
+4. Vulkan 后端单个 `VkDescriptorPool` 返回 `VK_ERROR_OUT_OF_POOL_MEMORY` 时，缓存必须自动分配新池并把旧池挂入水位安全链表，不得向调用者报错。
+
+**资源池（按描述签名复用 Buffer / Texture）：**
+
+```cpp
+struct ResourcePoolStats {
+    uint64_t bufferHits, bufferMisses, textureHits, textureMisses;
+    uint64_t idleBuffers, idleTextures, totalAllocatedBuffers, totalAllocatedTextures;
+};
+
+class ResourcePool {
+public:
+    virtual ~ResourcePool() = default;
+    [[nodiscard]] virtual Result AcquireBuffer(const BufferDesc& desc, Handle<Buffer>& out) = 0;
+    [[nodiscard]] virtual Result AcquireTexture(const TextureDesc& desc, Handle<Texture>& out) = 0;
+    // 携带全部使用队列的 token 归还；所有 token 完成前不得被后续请求分配
+    virtual void ReleaseBuffer(Handle<Buffer> buf, std::span<const SubmissionToken> uses) = 0;
+    virtual void ReleaseTexture(Handle<Texture> tex, std::span<const SubmissionToken> uses) = 0;
+    virtual void AdvanceFrame() = 0;                      // 推进帧计数，供冷资源判定
+    virtual void TrimUnused(uint32_t maxIdleFrames) = 0;  // 帧边界回收冷资源以降低显存峰值
+    virtual ResourcePoolStats GetStats() const = 0;
+    virtual void Shutdown() = 0;
+};
+
+[[nodiscard]] Result CreateResourcePool(Device& device, std::unique_ptr<ResourcePool>& out);
+```
+
+契约：
+
+1. 出池资源逻辑上视为全新占用：内容未定义（同 C-37），初始状态由调用者或自动屏障重置，禁止依赖上一使用者残留数据。
+2. 复用判定必须逐队列检查 `Release*` 传入的全部 `SubmissionToken`，禁止按帧号相减推测完成。
+3. 与 4.15 `TransientResourcePool` 的区别：`ResourcePool` 管理跨帧可复用的**独立**资源（不做内存别名，不需要 `Caps.memoryAliasing`）；帧内别名请使用 `TransientResourcePool`。
+
 ---
 
 ## 5. 关键机制设计
@@ -2277,6 +2440,23 @@ struct UsageEvent {
 
 新建资源的初始状态仅允许 `Undefined` 或 `Common`（见 4.10，外部导入纹理 `NativeTextureImportDesc` 除外）；自动模式在首次使用时插入从初始状态到目标状态的屏障。跨队列共享必须显式声明。AS 的详细状态转换与 before/after 见 5.20，本节只给出通用条目。
 
+**`ResourceState` 跨 API 映射（后端翻译参考）：**
+
+| RHI 抽象状态 | D3D12 映射 | Vulkan 映射（Sync2） | Metal 映射 |
+| --- | --- | --- | --- |
+| `CopySrc` | `D3D12_RESOURCE_STATE_COPY_SOURCE` | `TRANSFER_READ` + `TRANSFER_SRC_OPTIMAL` | 自动 Hazard Tracking |
+| `CopyDst` | `D3D12_RESOURCE_STATE_COPY_DEST` | `TRANSFER_WRITE` + `TRANSFER_DST_OPTIMAL` | 自动 Hazard Tracking |
+| `ShaderRead` | `PIXEL_SHADER_RESOURCE \| NON_PIXEL_SHADER_RESOURCE` | `SHADER_READ` + `SHADER_READ_ONLY_OPTIMAL` | `useResource(..., Read)` |
+| `StorageWrite` / `StorageReadWrite` | `D3D12_RESOURCE_STATE_UNORDERED_ACCESS` | `SHADER_WRITE`（读写另加 `SHADER_READ`）+ `GENERAL` | `useResource(..., Write)` + `MTLBarrier` |
+| `RenderTarget` | `D3D12_RESOURCE_STATE_RENDER_TARGET` | `COLOR_ATTACHMENT_WRITE` + `COLOR_ATTACHMENT_OPTIMAL` | RenderPassDescriptor |
+| `DepthWrite` / `DepthReadWrite` | `D3D12_RESOURCE_STATE_DEPTH_WRITE` | `DEPTH_STENCIL_ATTACHMENT_WRITE` + `DEPTH_STENCIL_ATTACHMENT_OPTIMAL` | RenderPassDescriptor |
+| `IndirectArgument` | `D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT` | `INDIRECT_COMMAND_READ` | 自动 Hazard Tracking |
+| `AccelerationStructureWrite` | `D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE` | `ACCELERATION_STRUCTURE_BUILD` + `AS_WRITE` | `MTLAccelerationStructure` Build（本版本不接入） |
+| `AccelerationStructureRead` | `D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE` | `RAY_TRACING_SHADER \| COMPUTE_SHADER` + `AS_READ` | `useResource(..., Read)`（本版本不接入） |
+
+- **批合并**：提交期（自动模式）或上层帧图编译期对同一批次内相邻屏障合并为单次 `vkCmdPipelineBarrier2` / `ResourceBarrier` 调用。
+- **写后写强同步**：上表中写状态（`StorageWrite`、`StorageReadWrite`、`AccelerationStructureWrite`、`CopyDst`）即使前后枚举相同也必须发射 Execution + Memory / UAV 屏障（C-48）。
+
 ### 5.3 多线程命令录制
 
 - 每个线程持有独立 CommandList，录制期间不共享。
@@ -2286,6 +2466,9 @@ struct UsageEvent {
 - 资源状态表在提交期访问，需内部加锁或分片；录制期不触碰全局表。
 - 命令列表池按线程或按帧持有，避免跨线程归还时的锁竞争；归还前必须已 `Reset` 或处于可复用状态。
 - 调试标签、push constant 等录制期数据必须由 CommandList（IR）自己拷贝，禁止引用调用者栈上临时数据。由于 `End()` 只产出 IR、由 `Submit` finalize，**`SetPushConstants` 不得享有"调用返回后即可失效"的例外**，必须拷贝至 IR。
+- **按线程独占的命令上下文**：推荐每个工作线程/帧槽持有一个 `CommandContext`（4.19），由其持久化命令池分配 Primary/Secondary CommandList，并在 `BeginFrame` 按 token 水位批量回收，录制路径不访问任何全局可变状态。
+- **RenderPass 内并行录制**：同一 RenderPass 的绘制可拆分给多个线程分别录制 `CommandListLevel::Secondary` 命令列表（继承 Primary 的附件格式/`sampleCount`/`renderArea`），最终由 Primary 在 `InsideRenderPass` 状态下调用 `ExecuteSecondary` 按确定顺序汇入（见 4.3）。
+- **跨后端回退**：后端原生支持次级命令缓冲时直接映射（Vulkan `VK_COMMAND_BUFFER_LEVEL_SECONDARY`、D3D12 Bundle/多 CommandList 拼接）；不支持时（如 Metal 或受限驱动）由 RHI 在 Secondary 中录制 IR，并在 `ExecuteSecondary` 时于 Primary 内按序展开，对调用者透明。
 
 ### 5.4 帧模型与帧内资源
 
@@ -2411,6 +2594,10 @@ public:
 | Pipeline / BindingSet | Device | Device::Destroy | 引用计数 + 队列 token 水位；Compiling 可取消 | 所有相关 token 完成且无引用 |
 | QueryPool | Device | Device::Destroy | 使用该池的提交 token | 所有使用该池的 token 完成 |
 | CommandList | Device | Device::Destroy | 引用它的全部提交 token 中最大者 | 所有 token 完成 |
+| CommandContext | `CreateCommandContext` | `CommandContext::Shutdown`（或析构） | 所属全部池化 CommandList 的 `SubmissionToken` | — |
+| CommandList（池化，经 CommandContext） | CommandContext | 归还命令池；`Shutdown` 时统一 `Device::Destroy` | `FinalizeAndTrack` 绑定的 `SubmissionToken` | token 完成后在 `BeginFrame` 批量 `Reset` 复用 |
+| BindingSet（DescriptorCache 托管） | DescriptorCache | 帧槽淘汰 / 池轮转（`CollectExpiredSets`） | `TrackSetSubmission` 绑定的 token + `maxIdleFrames` | 内容哈希与句柄代际完全一致时命中复用 |
+| Buffer/Texture（ResourcePool 托管） | ResourcePool | 归还空闲池；`TrimUnused` 冷裁剪；`Shutdown` 销毁 | `Release*` 传入的全部队列 `SubmissionToken` | 所有使用队列 token 完成 |
 | Fence | Queue（内部时间线） | 无（随 Device::Shutdown） | — | — |
 | SwapChain | Device（经 `CreateSwapChain`） | Device::Destroy | Present 完成 | Resize/重建 |
 | BindlessHeap | Device | Device::Destroy | 引用该堆的提交 token + 槽位 Free 水位 | 所有 token 完成 |
@@ -2442,6 +2629,10 @@ public:
 | Device::QueryExtension / WrapNativeTexture | 否 | 平台适配层在帧外调用；不得与相关资源销毁并发 |
 | DebugLayer 全部接口 | 是 | 内部加锁保护诊断环形缓冲 |
 | CommandList 录制 | 否 | 单线程独占；不得跨线程并发 |
+| CommandList（Secondary）录制 / `ExecuteSecondary` | 否 | 每个 Secondary 由单一工作线程独占录制；`ExecuteSecondary` 由持有 Primary 的线程按确定顺序调用 |
+| CommandContext 实例操作 | 否 | 严格归属单一线程或任务切片，内部不加锁（见 4.19） |
+| DescriptorCache::AcquireOrUpdateSet / AcquireStageSplitSet / TrackSetSubmission | 是 | 内部加锁或分片；`BeginFrame` / `CollectExpiredSets` / `Shutdown` 由帧调度线程串行调用 |
+| ResourcePool::Acquire* / Release* | 是 | 内部池化表加锁；`AdvanceFrame` / `TrimUnused` / `Shutdown` 由帧调度线程串行调用 |
 | Queue::Submit | 是 | 内部串行化；确定性顺序需外部提交线程 |
 | Queue::GetQueueType / GetTimelineFence / GetLastSubmittedValue / GetCompletedValue | 是 | 只读查询/原子时间线水位读取，`CollectGarbage` 可并发访问 |
 | Queue::WaitIdle | 否 | 仅初始化/关闭/重建路径串行调用 |
@@ -3368,6 +3559,7 @@ SbtLayout ComputeSbtLayout(const ShaderBindingTableDesc& d, uint32_t handleSize)
 | v1.0 | 正式冻结发布：基于 v0.9-r43 实施基线完成文档整理与规范化，移除开发期增量勘误堆叠与内联版本号噪声，保持全部接口签名、契约（C-01～C-55）、验收项（T-01～T-40）与决策记录（Q-01～Q-155）完整不变 |
 | v1.1 | Vulkan 实机验证修订（Q-156～Q-162、新增 R-09）：基于 Null 契约测试与 Vulkan（Mesa Lavapipe + Adreno 840 Vulkan 1.4.363 + GLFW/X11）彩色三角形端到端跑通经验，补充扁平目录布局约定（2.1）、WSI 扩展/表面所有权与移动端 `SurfaceFormats`/`preTransform`/`compositeAlpha` 协商（4.9）、FIFO 有限阻塞超时与 `VK_NOT_READY`→`Timeout` 映射（4.9/5.4）、两阶段 IR 上传暂存回收时机（5.4）、Vulkan 1.3/1.4 Core 与 1.1/1.2 `*KHR` 扩展回退及管线失败诊断（5.7/附录 A）、异步管线 `weak_ptr` 防泄漏（5.13），并在 10.2 登记纯 Vulkan 1.1 老机型降级项 R-09 |
 | v1.2 | Vulkan M1～M9 高阶特性全量落地：在 `rhi/backends/vulkan/`（新增 `vk_bindless_rt.cpp`）补齐 `VulkanBindlessHeap`（`VK_EXT_descriptor_indexing` 四子表动态索引 + `VK_EXT_robustness2` `nullDescriptor`）、`VK_KHR_acceleration_structure`（BLAS/TLAS 构建/在线更新/压缩查询与 `Compact` 拷贝 + `C-47` 提交期原子回滚）、`VK_KHR_ray_tracing_pipeline` + `ShaderBindingTable`（含 `shaderRecordEXT` 局部数据写入与 `UpdateLocalData`）+ `VK_KHR_ray_query`、`VK_EXT_mesh_shader`（Task/Mesh 管线与直接/间接分发）、轻量 SPIR-V 二进制反射、后台线程真异步管线编译 `CreatePipelineAsync`、`VK_EXT_custom_border_color`、`VK_EXT_vertex_attribute_divisor`、`VK_KHR_depth_stencil_resolve`、多计数器 `PipelineStatistics` 解包，以及 `VK_LAYER_KHRONOS_validation` + `VK_EXT_debug_utils` 调试层桥接，在 `test_vulkan_backend` 开启官方验证层实现 393 项断言零报错通过 |
+| v1.3 | 文档体系重整（方案 A）：将原《图形API 设计文档》中属于 `rhi/core` 的规范正文收口至本文——4.3 `CommandListState` 对齐代码基线（`ReadyForBegin` 别名、`InsideRenderPass`）并补齐 `CommandListLevel` / `ExecuteSecondary` 主次级命令列表规则；新增 4.19 `CommandContext` / `DescriptorCache` / `ResourcePool`；5.2 新增 `ResourceState` 跨 API（D3D12 / Vulkan Sync2 / Metal）映射表；5.3/5.9/5.10 补齐相应多线程、生命周期与线程安全条目。原文档更名为《渲染架构设计文档》并只保留 `renderer/` 层内容；新增跨文档编号命名空间约定（`RHI-` / `RA-` / `WIN-`）。接口签名与既有契约编号不变 |
 
 ## 附录 D 压缩与深度格式
 
@@ -3396,4 +3588,6 @@ SbtLayout ComputeSbtLayout(const ShaderBindingTableDesc& d, uint32_t handleSize)
 - 接口语义变更必须同步更新第 4 章与第 6 章契约矩阵；只改伪代码不改契约视为未完成。
 - 新增机制必须给出：不变量、失败模式、可验证方式（单测/CI/验证层）。
 - 每次版本升级在附录 C 记录变更；已评审的强制契约不得在未评审的情况下放宽。
+- **文档体系与职责边界**：本文是 `rhi/`（`rhi/core` + `rhi/backends`）接口与契约的**唯一权威来源**（含 4.19 `CommandContext` / `DescriptorCache` / `ResourcePool` 与 5.2 跨 API 屏障映射）；`renderer/` 帧图与渲染器架构见 [渲染架构设计文档.md](./渲染架构设计文档.md)，`rhi/platform/` 窗口/输入/显示见 [窗口系统 设计文档.md](./窗口系统%20设计文档.md)。其他文档不得复制本文的接口签名、状态机或映射表，只允许以相对链接引用对应章节。
+- **编号命名空间**：三篇文档的 `C-*`/`T-*`/`Q-*`/`R-*`/`M*` 各自独立编号、互不冲突。文档内部引用本文编号时使用裸编号；跨文档引用必须加前缀——`RHI-`（本文）、`RA-`（渲染架构设计文档）、`WIN-`（窗口系统设计文档），如 `RHI-C-48`、`RA-R-03`、`WIN-C-05`。代码注释中的裸编号默认指向所在模块对应文档（`rhi/core`、`rhi/backends` 与 `tests/test_m*` → RHI；`renderer/`、`tests/test_graphics_architecture.cpp`、`tests/test_scene_renderer.cpp` → RA；`rhi/platform/`、`tests/test_window_platform.cpp` → WIN），跨模块引用时同样须加前缀。
 

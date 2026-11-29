@@ -1,6 +1,6 @@
 # RHI v1.2 与渲染/窗口平台参考实现（Null / Vulkan 1.4 / RenderGraph / Bindless PBR / RayQuery / Meshlet / WSI 平台层）
 
-依据《Rhi 设计文档.md》、《图形API 设计文档.md》与《窗口系统 设计文档.md》实现的现代 C++20 跨平台渲染硬件接口（RHI）、高层声明式帧图（`RenderGraph`）、GPU 驱动间接/Meshlet 渲染与游戏引擎窗口/输入/显示/电源平台层套件。
+依据 [Rhi 设计文档.md](docs/Rhi%20设计文档.md)、[渲染架构设计文档.md](docs/渲染架构设计文档.md) 与 [窗口系统 设计文档.md](docs/窗口系统%20设计文档.md) 实现的现代 C++20 跨平台渲染硬件接口（RHI）、高层声明式帧图（`RenderGraph`）、GPU 驱动间接/Meshlet 渲染与游戏引擎窗口/输入/显示/电源平台层套件。
 
 ## 目录结构
 
@@ -22,7 +22,7 @@
 - `tests/`：
   - `test_m1_core_device` / `test_m2_m3_barriers_transfer` / `test_m4_m7_pipeline_query_lost` / `test_m8_m9_bindless_transient_rt`：RHI 核心契约套件
   - `test_vulkan_backend`：真实 Vulkan 后端 M1～M9 全量端到端测试（开启 `VK_LAYER_KHRONOS_validation` 零报错验证 SPIR-V 反射、异步 PSO、属性除数、MSAA 深度解析、管线统计、自定义边界色、Bindless 四表动态索引与 `nullDescriptor`、Task+Mesh 着色器、BLAS 压缩 + TLAS 更新 + `RayTracingPipeline`/SBT + `RayQuery`）
-  - `test_graphics_architecture`：《图形API 设计文档》M1～M5 全契约与真实 Vulkan 多线程 Secondary / RenderGraph / GPU-Driven 端到端测试
+  - `test_graphics_architecture`：《渲染架构设计文档》M1～M5 全契约与真实 Vulkan 多线程 Secondary / RenderGraph / GPU-Driven 端到端测试
   - `test_window_platform`：《窗口系统 设计文档》M1～M5 全契约自动化测试
   - `test_scene_renderer`：`SceneRenderer` 与 `RenderGraph` 端到端集成测试（覆盖 `R-01` Async Compute 重叠、`RenderGraph` `AccelerationStructure` 依赖屏障与跨队列同步、真实 Vulkan `VK_LAYER_KHRONOS_validation` 零报错下的 Bindless 多材质 GGX PBR + 动态 TLAS `RayQuery` 阴影/AO + `R-03` Task/Meshlet 与 Vertex 管线像素级一致性、稳态 100% 池/缓存命中率及受限 `Caps` 自动降级）
 
