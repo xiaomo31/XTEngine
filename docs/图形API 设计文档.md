@@ -114,8 +114,8 @@
 | `rhi/backends/metal` | Metal 实现（Argument Buffer、Hazard Tracking、CommandBuffer） | `rhi/core`、Metal SDK |
 | `rhi/backends/null` | 空后端与契约/IR 校验验证引擎 | `rhi/core` |
 | `rhi/platform` | WSI 表面与窗口宿主桥接（受控泄漏唯一出口，不耦合后端私有实现） | `rhi/core` + 平台 SDK |
-| `renderer/graph` | Render Graph（Pass DAG 构建、依赖裁剪、自动屏障与瞬态别名） | `rhi/core` |
-| `renderer/passes` | 场景渲染、材质、光照、后处理与 GPU-Driven 剔除/绘制通道 | `renderer/graph`、`rhi/core` |
+| `renderer/graph` | Render Graph（Pass DAG 构建、队列感知重叠调度、死通道裁剪、纹理/缓冲/加速结构自动屏障与瞬态别名） | `rhi/core` |
+| `renderer/passes` | 场景渲染、Bindless PBR、光追阴影/AO、GPU-Driven `IndirectDrawDispatcher`、`R-03` `MeshletPass` 与自绘 HUD 通道 | `renderer/graph`、`rhi/core` |
 
 > 目录组织约定：遵循 `RHI v1.1`（`Q-156`）模块化就近布局，RHI 核心与后端采用 `.h`/`.cpp` 同目录存放，渲染器通过统一包含路径接入 `rhi/core`，由 CI 静态扫描保证物理边界。
 
@@ -131,10 +131,10 @@
 
 | 机制 | 跨后端差异处理方式 | 边界约束 |
 | --- | --- | --- |
-| 能力查询（`Caps`） | 后端填充硬件能力位（Compute、Bindless、IndirectDraw、MeshShader 等） | 渲染器按 `Caps` 分支选择路径或回退路径 |
+| 能力查询（`Caps`） | 后端填充硬件能力位（Compute、Bindless、IndirectDraw、RayTracing/RayQuery、MeshShader/TaskShader 等） | 渲染器按 `Caps` 分支选择高阶路径或优雅回退路径 |
 | 着色器字节码格式 | 通过 `Caps.shaderLanguage` 声明 SPIR-V / DXIL / MSL | 上层着色器系统按格式分发已编译字节码 |
 | 描述符与绑定模型 | 后端封装 DescriptorHeap / DescriptorSet / ArgumentBuffer 差异 | 上层统一操作 `BindingLayout`、`BindingSet` 与 `BindlessHeap` |
-| 状态转换与屏障 | 统一 `ResourceState` 与 `BarrierDesc` | 由后端翻译为原生屏障或在 Metal 自动追踪下折叠 |
+| 状态转换与屏障 | 统一 `ResourceState` 与 `BarrierDesc`（覆盖 Buffer/Texture/AccelerationStructure） | 由后端翻译为原生屏障或在 Metal 自动追踪下折叠 |
 | 平台扩展与工具集成 | 仅在 `rhi/platform` 与 `rhi/tools` 允许受控泄漏接口 | CI 脚本（`scripts/ci_check.py`）对通用层强制拦截 |
 
 ---
@@ -147,13 +147,15 @@
 | --- | --- | --- | --- |
 | `Device` | RHI | 资源创建工厂、能力查询、队列管理与统一回收中心 | 线程安全创建资源；显式 `WaitIdle` + `Shutdown` |
 | `CommandContext` / 管理器 | RHI / Renderer | 每线程/每帧槽独占的命令缓冲分配与录制上下文 | 内部维护持久化命令池；线程独占不加锁 |
-| `CommandList`（Primary / Secondary） | RHI | 录制绘制、计算、传输与屏障命令的容器 | 严格状态机（`ReadyForBegin` / `InsideRenderPass` / `Submitted`） |
+| `CommandList`（Primary / Secondary） | RHI | 录制绘制、计算、光追、网格着色、传输与屏障命令的容器 | 严格状态机（`ReadyForBegin` / `InsideRenderPass` / `Submitted`） |
 | `Queue` | RHI | 接收已完成录制的命令列表并提交 GPU 执行 | 提交串行化；产出单调 `SubmissionToken` |
 | `ResourcePool`（Buffer / Texture / Fence） | RHI | GPU 资源与同步原语的池化复用与按水位延迟回收 | 优先从池复用；帧末按队列完成水位释放 |
 | `DescriptorCache` | RHI | 缓存并复用描述符集/堆槽位，支持按阶段（Vertex/Pixel）拆分 | 绑定摘要命中直接复用；避免逐帧全量重写 |
-| `BarrierBatcher` | RHI | 在提交期或 Render Graph 编译期合并相邻状态转换并消除冗余屏障 | 合并同阶段写屏障；写后写（UAV）不得省略 |
-| `RenderGraph`（帧图） | Renderer | 声明 Pass 对资源的读写依赖，推导拓扑顺序、资源寿命与屏障 | 编译后产出执行计划，调用 `TransientResourcePool` 与 `CommandList` |
-| `IndirectDrawDispatcher` | Renderer | 组织 GPU-Driven 剔除 Compute Pass 与 `DrawIndirect` 参数缓冲 | 依赖 `Caps.indirectDraw` 与 `Caps.computeShader` |
+| `BarrierBatcher` | RHI | 在提交期或 Render Graph 编译期合并相邻状态转换并消除冗余屏障 | 合并同阶段写屏障；写后写（UAV/AS）不得省略 |
+| `RenderGraph`（帧图） | Renderer | 声明 Pass 对纹理/缓冲/加速结构的读写依赖，推导拓扑顺序、资源寿命与屏障 | 编译后产出执行计划，支持 `BindlessHeap` 注入与多线程并行录制 |
+| `IndirectDrawDispatcher` | Renderer | 组织 GPU-Driven 剔除 Compute Pass 与 `DrawIndexedIndirect` 参数缓冲 | 依赖 `Caps.indirectDraw` 与 `Caps.computeShader` |
+| `MeshletPass`（`R-03`） | Renderer | 组织 Async Compute 粗粒度分片 + Task 32 线程细粒度视锥剔除 + Mesh 几何生成 | 依赖 `Caps.meshShader && Caps.taskShader`；不支持时自动回退 |
+| `SceneRenderer` | Renderer | 端到端多通道场景渲染器（Bindless PBR、动态 TLAS `RayQuery` 阴影/AO、`MeshletPass`、HUD） | 仅依赖 `rhi/core`；帧内零 `WaitIdle`；按 `Caps` 自动降级 |
 
 ### 3.2 命令缓冲状态机模型
 
@@ -193,8 +195,8 @@ enum class CommandListState : uint32_t {
 
 ### 3.4 Render Graph 与 GPU 驱动渲染边界
 
-- **Render Graph 位于 Renderer 层**：Render Graph 接收高层渲染通道描述，解析出资源读写依赖图（DAG），裁剪死通道（Dead Pass），计算每个瞬态资源的精确生存区间，并在执行阶段将推导出的资源状态转换批处理为 RHI 屏障调用。
-- **GPU-Driven Rendering 路径**：上层将合批场景图元与实例数据上传至 `GpuOnly` 结构化缓冲后，录制 Compute 剔除通道生成 `DrawIndexedIndirect` 参数及绘制计数，主渲染通道只需单次或少数几次 `DrawIndexedIndirect` / `ExecuteIndirect` 即可完成大规模场景绘制。
+- **Render Graph 位于 Renderer 层**：Render Graph 接收高层渲染通道描述（支持瞬态/外部纹理、缓冲及外部 `AccelerationStructure` 导入与帧级 `BindlessHeap` 注入），解析出资源读写依赖图（DAG），裁剪死通道（Dead Pass），计算每个瞬态资源的精确生存区间，并在执行阶段将推导出的资源状态转换批处理为 RHI 屏障调用。
+- **GPU-Driven Rendering 路径**：提供传统与现代两条统一抽象路径——传统路径通过 Compute 剔除通道生成 `DrawIndexedIndirect` 参数及绘制计数；`R-03` Meshlet 路径通过 Async Compute 粗粒度分片产出 `DispatchMeshIndirect` 参数，并由 Task Shader 32 线程细粒度视锥剔除驱动 Mesh Shader 簇化生成几何；两者均由 `Caps` 驱动并在受限设备上无错回退至 CPU 视锥剔除。
 
 ---
 
@@ -267,12 +269,14 @@ public:
     // 仅 Primary：在 RenderPass 内按序调度多个工作线程录制完成的 Secondary CommandList
     virtual void ExecuteSecondary(std::span<CommandList* const> secondaries) = 0;
 
-    // GPU-Driven 间接绘制与间接计算派发（详见 RHI v1.1 4.3）
+    // GPU-Driven 间接绘制、间接计算与 Mesh Shader 派发（详见 RHI v1.2 4.3）
     virtual void DrawIndirect(Handle<Buffer> args, uint64_t offset,
                               uint32_t drawCount, uint32_t stride) = 0;
     virtual void DrawIndexedIndirect(Handle<Buffer> args, uint64_t offset,
                                      uint32_t drawCount, uint32_t stride) = 0;
     virtual void DispatchIndirect(Handle<Buffer> args, uint64_t offset) = 0;
+    virtual void DispatchMesh(uint32_t x, uint32_t y, uint32_t z) = 0;
+    virtual void DispatchMeshIndirect(Handle<Buffer> args, uint64_t offset) = 0;
 };
 
 }
@@ -363,7 +367,7 @@ public:
 
 ### 4.4 Render Graph（帧图）高层接口（Renderer 层）
 
-Render Graph 位于 `renderer/graph/`，作为高层调度器连接材质/场景Pass与底层 RHI：
+Render Graph 位于 `renderer/graph/`，作为高层调度器连接材质/场景/光追 Pass 与底层 RHI：
 
 ```cpp
 namespace renderer::graph {
@@ -372,10 +376,16 @@ enum class ResourceAccess : uint32_t {
     ReadSampled,
     ReadUniform,
     ReadStorage,
+    ReadVertex,
+    ReadIndex,
+    ReadIndirectArgs,
+    ReadAccelerationStructure,
     WriteRenderTarget,
     WriteDepthStencil,
     ReadDepthStencil,
     WriteStorage,
+    ReadWriteStorage,
+    WriteAccelerationStructure,
     CopySrc,
     CopyDst,
 };
@@ -386,24 +396,53 @@ struct PassResourceUsage {
     rhi::TextureSubresourceRange range{};
 };
 
+class RenderGraphPassResources {
+public:
+    rhi::Handle<rhi::Texture> GetTexture(uint32_t virtualResourceId) const;
+    rhi::Handle<rhi::TextureView> GetTextureView(uint32_t virtualResourceId) const;
+    rhi::Handle<rhi::Buffer> GetBuffer(uint32_t virtualResourceId) const;
+    rhi::Handle<rhi::AccelerationStructure> GetAccelerationStructure(
+        uint32_t virtualResourceId) const;
+    rhi::Handle<rhi::BindlessHeap> GetBindlessHeap() const noexcept;
+};
+
 class RenderGraphBuilder {
 public:
     virtual uint32_t CreateTransientTexture(const rhi::TextureDesc& desc) = 0;
+    virtual uint32_t CreateTransientBuffer(const rhi::BufferDesc& desc) = 0;
     virtual uint32_t ImportExternalTexture(rhi::Handle<rhi::Texture> tex,
-                                             rhi::ResourceState initialState,
-                                             rhi::ResourceState finalState) = 0;
-    virtual void AddPass(const char* name, rhi::QueueType queue,
-                         std::span<const PassResourceUsage> usages,
-                         std::function<void(rhi::CommandList&)> recordFn) = 0;
+                                           rhi::ResourceState initialState,
+                                           rhi::ResourceState finalState) = 0;
+    virtual uint32_t ImportExternalBuffer(rhi::Handle<rhi::Buffer> buf,
+                                          rhi::ResourceState initialState,
+                                          rhi::ResourceState finalState) = 0;
+    virtual uint32_t ImportExternalAccelerationStructure(
+        rhi::Handle<rhi::AccelerationStructure> as, rhi::ResourceState initialState,
+        rhi::ResourceState finalState) = 0;
+    virtual uint32_t ImportSwapChainImage(rhi::Handle<rhi::SwapChain> swapChain,
+                                          rhi::Handle<rhi::Texture> backbufferTex,
+                                          uint32_t imageIndex,
+                                          const rhi::SubmissionToken& imageReadyToken = {}) = 0;
+    virtual void AddPass(
+        const char* name, rhi::QueueType queue, std::span<const PassResourceUsage> usages,
+        std::function<void(rhi::CommandList&, const RenderGraphPassResources&)> recordFn,
+        bool hasSideEffects = false) = 0;
 };
 
-class RenderGraph {
+class RenderGraph final : public RenderGraphBuilder {
 public:
-    // 1. 裁剪无输出贡献的死 Pass；2. 拓扑排序；3. 计算瞬态资源 [firstUse, lastUse]；4. 生成屏障计划
+    // 注册本帧供各 Pass 共用的全局 BindlessHeap 句柄
+    void SetBindlessHeap(rhi::Handle<rhi::BindlessHeap> heap) noexcept;
+
+    // 1. 裁剪无输出贡献的死 Pass；2. R-01 队列感知拓扑排序；3. 计算瞬态寿命；4. 生成屏障与精确跨队列等待计划
     [[nodiscard]] rhi::Result Compile(rhi::Device& device);
 
-    // 驱动 RHI TransientResourcePool 分配别名资源、录制屏障并提交执行（支持多线程并行录制各 Pass）
-    [[nodiscard]] rhi::Result Execute(rhi::Device& device, rhi::CommandContext& ctx);
+    // 单上下文或多工作线程并行录制各 Pass，主线程按编译拓扑序统一提交
+    [[nodiscard]] rhi::Result Execute(rhi::Device& device, rhi::CommandContext& ctx,
+                                      rhi::SubmissionToken* outLastToken = nullptr);
+    [[nodiscard]] rhi::Result ExecuteParallel(
+        rhi::Device& device, std::span<rhi::CommandContext* const> contexts,
+        rhi::SubmissionToken* outLastToken = nullptr);
 };
 
 }
@@ -412,10 +451,11 @@ public:
 规则：
 
 - `RenderGraph::Compile` 阶段完成所有图依赖分析、死通道剔除与瞬态资源生命周期区间 `[firstUse, lastUse]` 计算，并在 `Execute` 前通过 `rhi::TransientResourcePool::DeclarePasses` 声明总通道数。
-- 对跨队列依赖（如 Async Compute 剔除/光照写缓冲后交给 Graphics 通道读取），Render Graph 自动拆分提交批次并通过 `Queue::Submit` 的 `waitTokens` 注入跨队列同步信号。
-- 帧图生成的所有状态转换均可通过 RHI 自动屏障模式或由帧图生成的显式 `ResourceBarrier` 下发；若两者同时关闭（即使用帧图手动推导），`CommandList` 必须显式配置为 `AutomaticBarrierMode::Disabled`。
+- 对跨队列依赖（如 Async Compute 剔除写缓冲后交给 Graphics 读取，或 Graphics 构建/更新 TLAS 后交给 Compute `RayQuery` 读取），Render Graph 自动拆分提交批次，通过 `Queue::Submit` 的 `waitTokens` 注入跨队列同步信号，并在上游队列插入跨队列兼容的 `postBarriers`。
+- `WriteAccelerationStructure` 必须声明在 `QueueType::Graphics` 队列上；连续两次 `WriteAccelerationStructure`（如 Build 后接 Update）强制生成 `WAW` 同步屏障，且外部导入的 `AccelerationStructure` 与外部纹理/缓冲同样遵守帧末 `finalState` 闭合契约（`C-09`）。
+- 帧图生成的所有状态转换由显式 `ResourceBarriers` 批处理下发，录制 `CommandList` 显式配置为 `AutomaticBarrierMode::Disabled`。
 
-### 4.5 GPU 驱动渲染（GPU-Driven）抽象（Renderer 层）
+### 4.5 GPU 驱动渲染（GPU-Driven）与 `R-03` Meshlet 通道抽象（Renderer 层）
 
 ```cpp
 namespace renderer::gpu_driven {
@@ -437,12 +477,45 @@ struct GpuCullDispatchDesc {
 };
 
 }
+
+namespace renderer::passes {
+
+// R-03: 两级 GPU-Driven Task + Mesh 渲染通道（Async Compute 粗剔除 + Task 32 线程细剔除 + Mesh 簇化输出）
+class MeshletPass {
+public:
+    [[nodiscard]] rhi::Result Initialize(
+        rhi::Device& device, rhi::Format hdrFormat, rhi::Format depthFormat,
+        rhi::Handle<rhi::BindingLayout> set0FrameBL,
+        rhi::Handle<rhi::BindingLayout> set1ShadingBL,
+        rhi::Handle<rhi::BindingLayout> set2BindlessBL,
+        rhi::Handle<rhi::Shader> litFragmentShader, bool forceFallback = false);
+
+    [[nodiscard]] rhi::Result RecordPrepareIndirectPass(
+        rhi::CommandList& cmd, rhi::DescriptorCache& descriptorCache,
+        rhi::Handle<rhi::Buffer> frustumUbo, rhi::Handle<rhi::Buffer> instanceBuffer,
+        rhi::Handle<rhi::Buffer> outDispatchArgsBuffer, uint32_t slice0Start,
+        uint32_t slice0Count, uint32_t slice1Start, uint32_t slice1Count,
+        uint32_t fullCount) const;
+
+    void RecordDepthSlice(rhi::CommandList& cmd, rhi::Handle<rhi::BindingSet> set0,
+                          uint32_t firstInstance, uint32_t instanceCount,
+                          bool disableTaskFrustumCull = false) const;
+
+    void RecordOpaqueSlice(rhi::CommandList& cmd, rhi::Handle<rhi::BindingSet> set0,
+                           rhi::Handle<rhi::BindingSet> set1,
+                           rhi::Handle<rhi::BindlessHeap> bindlessHeap,
+                           uint32_t firstInstance, uint32_t instanceCount,
+                           rhi::Handle<rhi::Buffer> indirectArgsBuffer = {},
+                           uint64_t indirectByteOffset = 0) const;
+};
+
+}
 ```
 
 规则：
 
-- GPU 驱动管线前置要求检查 `Caps.computeShader` 与 `Caps.indirectDraw`；不支持的硬件上层必须回退至 CPU 视锥剔除 + 常规合批 `DrawIndexed` 路径。
-- `drawArgsOutputBuffer` 必须同时声明 `BufferUsage::Storage | BufferUsage::Indirect`，并在 Compute 剔除通道写入后经过显式或自动 `StorageWrite → IndirectArgument` 屏障转换方可绑定到绘制命令。
+- 传统 GPU 驱动管线前置要求检查 `Caps.computeShader && Caps.indirectDraw`；`R-03` `MeshletPass` 前置要求检查 `Caps.meshShader && Caps.taskShader`（间接网格派发额外检查 `Caps.meshShaderIndirect`）。不支持的硬件上层必须自动回退至传统 `DrawIndexedIndirect` 或 CPU 视锥剔除 + 常规合批 `DrawIndexed` 路径。
+- `drawArgsOutputBuffer` / `outDispatchArgsBuffer` 必须同时声明 `BufferUsage::Storage | BufferUsage::Indirect`，并在 Compute 剔除通道写入后经过显式或自动 `StorageWrite → IndirectArgument` 屏障转换方可绑定到绘制或 `DispatchMeshIndirect` 命令。
 
 ---
 
@@ -473,53 +546,56 @@ struct GpuCullDispatchDesc {
 | `RenderTarget` | `D3D12_RESOURCE_STATE_RENDER_TARGET` | `COLOR_ATTACHMENT_WRITE` + `COLOR_ATTACHMENT_OPTIMAL` | RenderPassDescriptor |
 | `DepthWrite` | `D3D12_RESOURCE_STATE_DEPTH_WRITE` | `DEPTH_STENCIL_ATTACHMENT_WRITE` + `OPTIMAL` | RenderPassDescriptor |
 | `IndirectArgument` | `D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT` | `INDIRECT_COMMAND_READ` | 自动 Hazard Tracking |
+| `AccelerationStructureWrite` | `D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE` | `ACCELERATION_STRUCTURE_BUILD` + `AS_WRITE` | `MTLAccelerationStructure` Build |
+| `AccelerationStructureRead` | `D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE` | `RAY_TRACING_SHADER \| COMPUTE_SHADER` + `AS_READ` | `useResource(..., Read)` |
 
 关键机制：
 
 - **自动批合并**：在 `Queue::Submit`（自动模式）或 `RenderGraph::Compile`（帧图模式）期间，对同一命令批次内多个相邻资源的屏障请求合并为单次 `vkCmdPipelineBarrier2` / `ResourceBarrier` 批调用，减少驱动校验开销。
-- **写后写（UAV）强同步**：对于连续的 `StorageWrite`、`StorageReadWrite`、`CopyDst`，即使前后 `ResourceState` 枚举相同，也必须发射 Execution + Memory / UAV 屏障（`C-48`），防止计算管线数据冒险。
+- **写后写（UAV / AS）强同步**：对于连续的 `StorageWrite`、`StorageReadWrite`、`AccelerationStructureWrite`、`CopyDst`，即使前后 `ResourceState` 枚举相同，也必须发射 Execution + Memory / UAV 屏障（`C-48`），防止计算或加速结构更新管线数据冒险。
 
 ### 5.3 描述符缓存与更新瓶颈消除
 
 历史上（如早期 Unreal RHI 在 Vulkan 下的经验），如果每次绘制前都动态分配并重写整个 `VkDescriptorSet`，会导致极高的 CPU 驱动开销与池碎片化。本架构采用三级优化策略：
 
 1. **按更新频率与着色器阶段拆分 Set**：
-   - `Set 0`：帧级全局视图/光照参数（每帧更新 1 次）。
-   - `Set 1`：Pass 级输入纹理与 RT 绑定（每通道更新 1 次）。
-   - `Set 2`：顶点阶段实例/骨骼缓冲（仅 Vertex/Compute 阶段可见）。
-   - `Set 3`：片元阶段材质参数与采样贴图（仅 Fragment 阶段可见，支持与 `DescriptorCache` 绑定复用）。
-2. **内容摘要缓存（Content-Hash Caching）**：`DescriptorCache` 对 `BindingSetDesc` 中的资源句柄（含代际）、范围与采样器计算 64 位哈希，命中缓存直接绑定既有后端描述符集/表，跳过 `vkUpdateDescriptorSets` 或 `CopyDescriptors`。
-3. **Bindless 演进路径**：当 `Caps.bindless == true` 时，高频材质贴图与实例缓冲统一迁入 `BindlessHeap`，绘制循环仅通过 Push Constant 或实例索引寻址，彻底消除 Draw 粒度的描述符绑定切换。
+   - **经典模式**：`Set 0`（仅 Vertex 阶段可见的帧级相机 UBO + 常驻实例 SSBO）与 `Set 1`（仅 Fragment 阶段可见的材质贴图 + 采样器）独立缓存复用。
+   - **高阶 PBR / Meshlet 模式**：`Set 0`（Frame UBO 含 `viewProj`/`invViewProj`/Bindless 槽位元数据 + Instance SSBO，对 Vertex/Fragment/Task/Mesh 可见）、`Set 1`（Pass 级 `ShadowAoMask` + 回退 Albedo + Sampler）与 `Set 2`（专用 `BindlessTable`，由 `SetBindlessHeap(2, 0, heap)` 绑定）。
+2. **内容摘要缓存（Content-Hash Caching）**：`DescriptorCache` 对 `BindingSetDesc` 中的资源句柄（含代际、Buffer/TextureView/Sampler/AccelerationStructure）、范围与布局计算 64 位哈希，命中缓存直接绑定既有后端描述符集/表，跳过 `vkUpdateDescriptorSets` 或 `CopyDescriptors`。
+3. **Bindless 多材质 PBR 路径**：当 `Caps.bindless == true` 时，多套程序化/美术 PBR 贴图（Albedo + Metallic-Roughness-Emissive）与材质参数表 SSBO 统一迁入 `BindlessHeap`，片元着色器按 `materialId` 经 `nonuniformEXT` 动态索引执行 Cook-Torrance GGX 微表面光照，彻底消除 Draw 粒度的材质描述符切换。
 
 ### 5.4 Render Graph（帧图）编译与资源别名流程
 
 ```
-[注册 Pass & 读写依赖]
+[注册 Pass & 读写依赖（Texture / Buffer / AccelerationStructure + BindlessHeap）]
         │
         ▼
 [反向可达性裁剪死 Pass]
         │
         ▼
-[拓扑排序 & 合并同队列连续 Pass]
+[R-01 跨队列深度分层拓扑排序 & 合并同队列连续 Pass]
         │
         ▼
-[推导每个虚拟资源的 [firstUse, lastUse] 与状态转换序列]
+[推导每个虚拟资源的 [firstUse, lastUse]、WAW 强同步与跨队列 postBarriers]
         │
         ▼
-[映射到 RHI TransientResourcePool 内存别名 + 插入最小屏障]
+[映射到 RHI TransientResourcePool 内存别名 + 插入最小批合并屏障]
         │
         ▼
-[分发各 Pass 至工作线程 CommandContext 并行录制 → Submit]
+[分发各 Pass 至工作线程 CommandContext 并行录制 → 按拓扑批次 Submit]
 ```
 
 - **生命周期与别名安全**：Render Graph 确保只有寿命区间 `[firstUse, lastUse]` 严格不相交的瞬态资源才会通过 `TransientResourcePool` 共享物理内存，且首次使用强制 `LoadOp::Clear` 或 `DontCare`（禁止 `LoadOp::Load`）。
-- **外部导入资源闭合**：通过 `ImportExternalTexture` 导入的外部资源（如 SwapChain Backbuffer 或历史帧时域缓冲），帧图在首尾分别验证 `initialState` 与自动过渡至 `finalState`（如 `Present`）。
+- **外部导入资源闭合**：通过 `ImportExternalTexture` / `ImportExternalBuffer` / `ImportExternalAccelerationStructure` / `ImportSwapChainImage` 导入的外部资源（如 SwapChain Backbuffer、动态 TLAS 或历史帧缓冲），帧图在首尾分别验证 `initialState` 与自动过渡至 `finalState`（如 `Present` 或 `AccelerationStructureRead`）。
 
-### 5.5 GPU 驱动渲染（GPU-Driven Rendering）数据流
+### 5.5 GPU 驱动渲染（GPU-Driven / `R-03` Meshlet）与混合光追阴影数据流
 
-1. **场景数据常驻 GPU**：网格几何（Vertex/Index）与实例属性（Transform/AABB/MaterialId）在资源加载期常驻 `GpuOnly` 缓冲（支持全局合并大缓冲 + `vertexOffset`/`firstIndex`）。
-2. **Compute 剔除通道**：每帧仅上传相机裁剪平面与少量全局参数，Compute 着色器并行执行视锥剔除、遮挡剔除（Hi-Z）与 LOD 选择，写入紧凑的 `DrawIndexedIndirectCmd` 数组及有效绘制计数值。
-3. **屏障与间接绘制**：插入 `StorageWrite → IndirectArgument` 屏障后，图形通道通过单次 `DrawIndexedIndirect` 完成数千至数万个图元批次绘制，CPU 录制耗时与场景物体数脱钩。
+1. **场景数据常驻 GPU**：网格几何（Vertex/Index）与实例属性（Transform/包围球/MaterialId）在资源加载期常驻 `GpuOnly` 缓冲。
+2. **传统 Compute + Indirect 路径**：Async Compute 剔除通道与 `DepthPrepass` 零依赖并行重叠，写入 `DrawIndexedIndirectCmd` 后经 `StorageWrite → IndirectArgument` 屏障驱动主着色通道 `DrawIndexedIndirect`。
+3. **`R-03` 两级 GPU-Driven Meshlet 路径**：
+   - 第 1 级（Async Compute）：`MeshletPrepareIndirect` 与前置图形通道并行重叠，计算分片可见性并填充 `DispatchMeshIndirect` 参数。
+   - 第 2 级（Task + Mesh）：32 线程 `Task` 着色器逐实例执行包围球视锥剔除并通过 `EmitMeshTasksEXT` 紧凑发射可见簇，`Mesh` 着色器簇化输出顶点与三角形，无缝接入 `DepthPrepass` 与多线程 `Secondary` 主着色通道。
+4. **动态 BLAS/TLAS + `RayQuery` 混合阴影/AO 通道**：初始化期构建静态单元网格 BLAS 并转换为 `AccelerationStructureRead`；每帧在 `RenderGraph` 内执行 `TlasBuildUpdatePass`（首帧 `Build`，后续帧动态 `Update` 64B 实例 TLAS），随后 `RayQueryShadowPass` 读取 `DepthPrepass` 深度与动态 TLAS，经 `invViewProj` 重建世界坐标并发射太阳阴影射线与半球 AO 射线，将结果写入屏幕空间阴影/AO 掩码供主着色 PBR 采样。
 
 ### 5.6 生命周期矩阵
 
@@ -556,11 +632,11 @@ struct GpuCullDispatchDesc {
 | C-05 | 池化命令列表回收：处于 `Submitted` 未完成的 `CommandList` 禁止 `Reset` 或复用 | 强制 | 水位滞后注入单测 |
 | C-06 | 描述符阶段拆分与缓存：相同资源/布局绑定命中缓存时不重复写入后端描述符 | 推荐 | `DescriptorCacheStats` 命中率回归测试 |
 | C-07 | 两阶段屏障正确性：自动屏障与 Render Graph 推导屏障在验证层下零错误 | 强制 | Vulkan Validation Layer / D3D12 Debug Layer 校验 |
-| C-08 | 写后写（UAV/CopyDst）同步不得被状态相等折叠省略 | 强制 | 屏障序列断言测试 |
-| C-09 | Render Graph 死通道剔除不破坏导入外部资源的 `finalState` 闭合 | 强制 | 帧图编译单测 |
+| C-08 | 写后写（UAV / CopyDst / `AccelerationStructureWrite`）同步不得被状态相等折叠省略 | 强制 | 屏障序列与 AS WAW 断言测试 |
+| C-09 | Render Graph 死通道剔除不破坏外部纹理/缓冲/加速结构的 `finalState` 闭合 | 强制 | 帧图编译单测 |
 | C-10 | 瞬态资源生命周期区间不重叠才允许别名复用，且禁止依赖旧内容 | 强制 | 瞬态别名冲突检测测试 |
-| C-11 | GPU-Driven 剔除与间接绘制前必须存在有效 `StorageWrite → IndirectArgument` 屏障 | 强制 | GPU 同步测试与 Compute/Indirect 端到端测试 |
-| C-12 | 能力驱动回退：`Caps.computeShader`/`indirectDraw`/`bindless` 为 `false` 时上层可无缝切换回退路径 | 强制 | 能力覆写（Caps Override）回退测试 |
+| C-11 | GPU-Driven 剔除与间接绘制/`DispatchMeshIndirect` 前必须存在有效 `StorageWrite → IndirectArgument` 屏障 | 强制 | GPU 同步测试与 Compute/Indirect/Meshlet 端到端测试 |
+| C-12 | 能力驱动回退：`Caps.computeShader`/`indirectDraw`/`bindless`/`rayTracing`/`rayQuery`/`meshShader`/`taskShader` 为 `false` 时上层可无缝切换回退路径 | 强制 | 能力覆写（Caps Override）回退测试 |
 
 ---
 
@@ -568,11 +644,11 @@ struct GpuCullDispatchDesc {
 
 ### 7.1 功能验收
 
-- 上层渲染器（如 `MinimalRenderer` 及后续场景渲染器）在 Null 与 Vulkan 后端之间切换时零业务代码修改。
+- 上层渲染器（`MinimalRenderer` 与 `SceneRenderer`）在 Null 与 Vulkan 后端之间切换时零业务代码修改。
 - 多个工作线程通过独立 `CommandContext` 并行录制主/次级命令列表，提交后的渲染输出逐像素确定。
-- 启停自动屏障或切换至 Render Graph 推导屏障时，Vulkan/D3D12 验证层均无同步错误或布局竞争警告。
+- 启停自动屏障或切换至 Render Graph 推导屏障（含 `AccelerationStructure` 构建/更新与跨队列转换）时，Vulkan/D3D12 验证层均无同步错误或布局竞争警告。
 - 描述符缓存与资源池在稳态帧运行期间无每帧新增堆分配，资源复用率符合预期。
-- GPU-Driven 剔除 + `DrawIndexedIndirect` 与等价 CPU 剔除逐 Draw 路径渲染结果一致。
+- GPU-Driven 剔除 + `DrawIndexedIndirect`、`R-03` Task+Meshlet 管线与等价 CPU 剔除逐 Draw 路径渲染结果一致；Bindless 多材质 PBR 与动态 TLAS `RayQuery` 阴影/AO 产出准确像素响应。
 
 ### 7.2 契约与 CI 验收
 
@@ -583,9 +659,9 @@ struct GpuCullDispatchDesc {
 | T-03 | 多线程录制并发测试 | N 线程并行录制 + 主线程串行提交，TSan/ASan 零报警且输出确定 |
 | T-04 | 池化复用与水位保护测试 | 未完成 `SubmissionToken` 前禁止复用命令列表与池化资源 |
 | T-05 | 描述符缓存命中与多池轮转测试 | 稳态帧缓存命中率达标；故意触发单池耗尽后自动扩容且无泄漏 |
-| T-06 | Render Graph 依赖推导与死通道测试 | DAG 拓扑序、死通道剔除、瞬态别名区间与外部资源收尾状态全部校验通过 |
-| T-07 | GPU-Driven Compute + Indirect 测试 | Compute 写出间接参数缓冲后经屏障供 `DrawIndexedIndirect` 读取，渲染结果准确 |
-| T-08 | 能力回退测试 | 关闭 `computeShader` / `indirectDraw` / `bindless` 后自动走回退路径正常出图 |
+| T-06 | Render Graph 依赖推导与死通道测试 | DAG 拓扑序、死通道剔除、瞬态别名区间、AS WAW/跨队列同步与外部资源收尾状态全部校验通过 |
+| T-07 | GPU-Driven Compute + Indirect / `R-03` Meshlet 测试 | Compute 写出间接参数缓冲后经屏障供 `DrawIndexedIndirect` / `DispatchMeshIndirect` 读取，渲染结果准确一致 |
+| T-08 | 能力回退测试 | 关闭 `computeShader` / `indirectDraw` / `bindless` / `rayTracing` / `meshShader` 后自动走回退路径正常出图 |
 
 ### 7.3 性能验收
 
@@ -605,8 +681,9 @@ struct GpuCullDispatchDesc {
 | 命令缓冲状态机 | 必测 | 抽测 | 抽测 | 抽测 | Null 覆盖全负例 |
 | 多线程并行录制 | 必测 | 必测 | 必测 | 抽测 | 验证线程安全与确定性 |
 | 描述符缓存与拆分 | 必测 | 必测 | 必测 | 抽测 | 按阶段拆分与池轮转 |
-| Render Graph 推导 | 必测 | 必测 | 必测 | 必测 | 依赖与别名复用 |
-| GPU-Driven Indirect | 必测（契约） | 必测 | 必测 | 抽测 | `Caps.indirectDraw` 驱动 |
+| Render Graph 推导（含 AS 调度） | 必测 | 必测 | 必测 | 必测 | 依赖、别名、AS WAW 与跨队列同步 |
+| GPU-Driven Indirect / `R-03` Meshlet | 必测（契约） | 必测 | 必测 | 抽测 | `Caps.indirectDraw` / `meshShader` 驱动与像素一致性 |
+| Bindless PBR + 动态 TLAS `RayQuery` | 必测（契约） | 必测 | 必测 | 抽测 | 多材质动态索引、光追阴影衰减与验证层零报错 |
 
 ---
 
@@ -619,8 +696,9 @@ struct GpuCullDispatchDesc {
 | M3 | 落地 `ResourcePool` 帧内回收、两阶段屏障批处理与 `DescriptorCache`（支持 Vertex/Fragment 阶段拆分） | `T-05` 通过；验证层零同步警告；描述符缓存命中率 ≥ 95%（**已达成**） |
 | M4 | 在 `renderer/` 上层落地声明式 `RenderGraph`（DAG 编译、死通道裁剪、瞬态别名接入 `TransientResourcePool`） | `T-06` 通过；复杂多 Pass 管线零手写屏障正确运行（**已达成**） |
 | M5 | 接入 GPU-Driven 剔除与 `DrawIndexedIndirect` 管线，并验证多后端能力回退路径 | `T-07`/`T-08` 通过；千级图元绘制 CPU 开销达标（**已达成**） |
+| M6 | 高阶特性注入 `RenderGraph` 与 `SceneRenderer`（`AccelerationStructure` 调度、Bindless 多材质 GGX PBR、动态 TLAS `RayQuery` 阴影/AO、`R-03` `MeshletPass`） | `test_scene_renderer` 真实 Vulkan 验证层零报错通过阴影、多材质、Meshlet 像素一致性、稳态复用及受限 `Caps` 降级验证（**已达成**） |
 
-里程碑依赖：M2 依赖 M1 的接口与状态机契约冻结；M3 的描述符缓存依赖 `BindingLayout` 与 `ShaderStageFlags` 拆分设计；M4 的 Render Graph 必须建立在 M3 屏障与 `RHI TransientResourcePool` 之上；M5 依赖 M4 的自动异步 Compute/Graphics 同步调度。
+里程碑依赖：M2 依赖 M1 的接口与状态机契约冻结；M3 的描述符缓存依赖 `BindingLayout` 与 `ShaderStageFlags` 拆分设计；M4 的 Render Graph 必须建立在 M3 屏障与 `RHI TransientResourcePool` 之上；M5 依赖 M4 的自动异步 Compute/Graphics 同步调度；M6 依赖 M4/M5 帧图与底层 Vulkan M8/M9 高阶能力对齐。
 
 ---
 
