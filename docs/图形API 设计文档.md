@@ -1,7 +1,7 @@
 # 图形 API 与渲染后端架构设计文档
 
-版本：v1.0（基于 `RHI v1.1` 与现有渲染器闭环整理）
-状态：架构基线冻结，RHI 核心层与 Null/Vulkan 后端最小闭环已验证
+版本：v1.3（基于 `RHI v1.2`、多通道 `SceneRenderer` 与 Vulkan 高阶特性全量对齐）
+状态：架构基线冻结，RHI 核心层、Null 后端与真实 Vulkan 后端 M1～M9 全量能力已端到端验证
 适用范围：上层渲染器（Renderer）、Render Graph、图形命令调度与底层 RHI/图形后端（Vulkan / D3D12 / Metal / Null）之间的架构与工程边界
 核心约束：上层渲染器仅依赖 RHI 契约；RHI 保持“薄”封装；并行录制隔离线程状态；同步与资源生命周期显式化，禁止原生 API 类型向上渗透。
 
@@ -696,6 +696,7 @@ struct GpuCullDispatchDesc {
 | v1.0 | 按 `Rhi 设计文档.md` 规范化重构为完整 10 章架构设计文档，对齐 `RHI v1.1` 契约、两阶段命令模型、契约矩阵、验收标准、里程碑与跨后端映射表 |
 | v1.1 | 完成 M1～M5 全量代码实现与验证：落地 `CommandList` 主/次级状态机、`CommandContext`、`DescriptorCache`（含 Vulkan 多池自动轮转）、`ResourcePool`、`renderer::graph::RenderGraph` 及 `renderer::gpu_driven::IndirectDrawDispatcher`，并通过 `test_graphics_architecture`（Null + Vulkan `llvmpipe`）验证 |
 | v1.2 | 落地端到端多通道 `SceneRenderer`、`DebugHudPass`、`FpsCamera`、`RenderGraph::ImportSwapChainImage` 与 `R-01` Async Compute 细粒度重叠调度，升级 `window_app` 完整接入平台输入/IME/电源与场景渲染管线，并通过 `test_scene_renderer`（Null + Vulkan 1.3 逐字节像素一致性与稳态 100% 池复用）验证 |
+| v1.3 | 补齐 `rhi/backends/vulkan/` M1～M9 全量高阶能力（`VulkanBindlessHeap` + `nullDescriptor`、BLAS/TLAS 构建/更新/压缩、`RayTracingPipeline` + SBT + `RayQuery`、Task/Mesh 着色器、SPIR-V 反射、后台异步 PSO 编译、自定义边界色、属性除数、MSAA 深度解析、管线统计与 `VK_LAYER_KHRONOS_validation` 桥接），通过 `test_vulkan_backend` 真实验证层零报错回归 |
 
 ---
 

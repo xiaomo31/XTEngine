@@ -28,6 +28,7 @@ add_library(rhi_backends STATIC
     rhi/backends/vulkan/vk_convert.cpp
     rhi/backends/vulkan/vk_device.cpp
     rhi/backends/vulkan/vk_pipeline.cpp
+    rhi/backends/vulkan/vk_bindless_rt.cpp
     rhi/backends/vulkan/vk_queue_cmd.cpp
     rhi/backends/vulkan/vk_swapchain.cpp
 )

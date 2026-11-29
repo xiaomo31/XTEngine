@@ -7,7 +7,7 @@
 - `rhi/core/`：句柄、错误码、基础枚举、`Caps` 完整性校验、`FormatInfo`、全量描述结构、纯虚接口定义，以及持久化命令上下文 `CommandContext`、阶段拆分描述符缓存 `DescriptorCache` 与多队列水位安全资源池 `ResourcePool`（仅依赖 C++20 标准库，零原生 API 泄漏）
 - `rhi/backends/device_factory.cpp`：后端路由分发（`Null` / `Vulkan` / `Auto`）
 - `rhi/backends/null/`：完整覆盖 M1～M9 及主/次级命令缓冲（`Primary` / `Secondary`）契约的 Null 契约验证后端（含 `NullSwapChain`）
-- `rhi/backends/vulkan/`：真实 Vulkan 1.3 后端（支持 `VK_KHR_surface` / `VK_KHR_swapchain`、`VulkanSwapChain`、Timeline Semaphore、`vkQueueSubmit2`、批合并 `vkCmdPipelineBarrier2`、Dynamic Rendering、`Secondary` 录制汇入与 `VkDescriptorPool` 多池自动轮转）
+- `rhi/backends/vulkan/`：完整覆盖 M1～M9 全量高阶特性的真实 Vulkan 1.2/1.3/1.4 后端（支持 `VK_KHR_surface` / `VK_KHR_swapchain`、`VulkanSwapChain`、Timeline Semaphore、`vkQueueSubmit2`、批合并 `vkCmdPipelineBarrier2`、Dynamic Rendering、`Secondary` 录制汇入、`VkDescriptorPool` 多池轮转、M8 `VulkanBindlessHeap`（`VK_EXT_descriptor_indexing` + `VK_EXT_robustness2` `nullDescriptor`）、M9 光线追踪（`VK_KHR_acceleration_structure` 构建/在线更新/压缩、`VK_KHR_ray_tracing_pipeline` + `ShaderBindingTable` 局部记录更新、`VK_KHR_ray_query`）、M9 `VK_EXT_mesh_shader`（Task/Mesh 阶段与间接分发）、轻量 SPIR-V 二进制反射、后台线程异步管线编译 `CreatePipelineAsync`、`VK_EXT_custom_border_color`、`VK_EXT_vertex_attribute_divisor`、`VK_KHR_depth_stencil_resolve`、多计数器 `PipelineStatistics` 查询，以及 `VK_LAYER_KHRONOS_validation` + `VK_EXT_debug_utils` 调试诊断桥接）
 - `rhi/platform/`：受控平台层（`window_host` 窗口模式/HiDPI/最小化/Headless 兜底、`vulkan_wsi` 表面桥接、`display_manager` 多显示器与毫赫兹刷新率/HDR 枚举、`input_system` 单调时间戳输入/Raw Mouse/Pointer Lock/失焦解锁/独立手柄、`text_clipboard` UTF-8 剪贴板/CJK IME 隔离/文件拖放、`power_present` RAII 防屏保休眠与直出检测）
 - `renderer/`：零原生类型、帧内零 `WaitIdle` 的高层渲染模块：
   - `renderer/minimal_renderer.{h,cpp}`：最小绘制闭环
@@ -20,7 +20,7 @@
 - `scripts/ci_check.py`：`T-01` 原生类型与 `WaitIdle` CI 静态契约扫描脚本
 - `tests/`：
   - `test_m1_core_device` / `test_m2_m3_barriers_transfer` / `test_m4_m7_pipeline_query_lost` / `test_m8_m9_bindless_transient_rt`：RHI 核心契约套件
-  - `test_vulkan_backend`：真实 Vulkan 1.3（Lavapipe / GPU）端到端测试
+  - `test_vulkan_backend`：真实 Vulkan 后端 M1～M9 全量端到端测试（开启 `VK_LAYER_KHRONOS_validation` 零报错验证 SPIR-V 反射、异步 PSO、属性除数、MSAA 深度解析、管线统计、自定义边界色、Bindless 四表动态索引与 `nullDescriptor`、Task+Mesh 着色器、BLAS 压缩 + TLAS 更新 + `RayTracingPipeline`/SBT + `RayQuery`）
   - `test_graphics_architecture`：《图形API 设计文档》M1～M5 全契约与真实 Vulkan 多线程 Secondary / RenderGraph / GPU-Driven 端到端测试
   - `test_window_platform`：《窗口系统 设计文档》M1～M5 全契约自动化测试
   - `test_scene_renderer`：`SceneRenderer` 端到端集成测试（验证 `R-01` Async Compute 重叠、`FpsCamera` 视锥裁剪、真实 Vulkan GPU-Driven + 多线程 Secondary 与 CPU 回退逐字节像素一致、自绘 HUD/IME 叠加、稳态 100% 池/缓存命中率及 `Caps` 回退）

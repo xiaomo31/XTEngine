@@ -44,12 +44,45 @@ Result VulkanFence::Wait(FenceValue value, uint64_t timeoutNs) {
 // ============================================================================
 // VulkanQueue
 // ============================================================================
+namespace {
+
+bool HasSatisfyingWaitToken(std::span<const SubmissionToken> waitTokens,
+                            const VulkanQueue* targetQueue, FenceValue needValue) {
+    if (!targetQueue) return false;
+    for (const auto& t : waitTokens) {
+        if (t.queueId == targetQueue->GetQueueId() && t.value >= needValue) {
+            return true;
+        }
+    }
+    return false;
+}
+
+VkFlags BuildVkAsBuildFlagsCmd(bool allowUpdate, bool allowCompaction,
+                               AccelerationStructureBuildFlags flags) {
+    VkFlags out = 0;
+    if (allowUpdate) out |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+    if (allowCompaction) out |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
+    if (Has(flags, AccelerationStructureBuildFlags::PreferFastTrace)) {
+        out |= VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+    } else if (Has(flags, AccelerationStructureBuildFlags::PreferFastBuild)) {
+        out |= VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+    }
+    if (Has(flags, AccelerationStructureBuildFlags::MinimizeMemory)) {
+        out |= VK_BUILD_ACCELERATION_STRUCTURE_LOW_MEMORY_BIT_KHR;
+    }
+    return out;
+}
+
+}  // namespace
+
 VulkanQueue::VulkanQueue(VulkanDevice* device, QueueType type, uint32_t queueId,
-                         uint32_t familyIndex, VkQueue queue, VkSemaphore timelineSem)
+                         uint32_t familyIndex, VkFlags queueFlags, VkQueue queue,
+                         VkSemaphore timelineSem)
     : device_(device),
       type_(type),
       queueId_(queueId),
       familyIndex_(familyIndex),
+      queueFlags_(queueFlags),
       queue_(queue),
       fence_(device, timelineSem) {}
 
@@ -68,12 +101,81 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
 
     std::lock_guard<std::mutex> submitLock(submitMutex_);
     const auto& dp = device_->Dp();
+    const auto& caps = device_->GetCaps();
+
+    auto filterStages = [&](VkFlags64 s) -> VkFlags64 {
+        if (s == 0) return 0;
+        VkFlags64 m = s;
+        if (!caps.meshShader) {
+            m &= ~(VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |
+                   VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT);
+        } else if (!caps.taskShader) {
+            m &= ~VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT;
+        }
+        if (!caps.rayTracing) {
+            m &= ~(VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
+                   VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR);
+        }
+        if ((queueFlags_ & VK_QUEUE_GRAPHICS_BIT) == 0) {
+            m &= ~(VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+                   VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                   VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                   VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                   VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                   VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |
+                   VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |
+                   VK_PIPELINE_STAGE_2_RESOLVE_BIT);
+        }
+        if ((queueFlags_ & VK_QUEUE_COMPUTE_BIT) == 0) {
+            m &= ~(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                   VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
+                   VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR);
+        }
+        if ((queueFlags_ & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) == 0) {
+            m &= ~VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+        }
+        if (m == 0) {
+            return (queueFlags_ & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) != 0
+                       ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT
+                       : VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+        }
+        return m;
+    };
+
+    auto filterAccess = [&](VkFlags64 a) -> VkFlags64 {
+        if (a == 0) return 0;
+        VkFlags64 m = a;
+        if (!caps.rayTracing) {
+            m &= ~(VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                   VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
+                   VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR);
+        }
+        if ((queueFlags_ & VK_QUEUE_GRAPHICS_BIT) == 0) {
+            m &= ~(VK_ACCESS_2_INDEX_READ_BIT | VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+                   VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                   VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                   VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                   VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+        }
+        if ((queueFlags_ & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) == 0) {
+            m &= ~(VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_UNIFORM_READ_BIT |
+                   VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+                   VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                   VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
+        }
+        return m;
+    };
 
     // 1. 收集 waitTokens（队列时间线 semaphore + SwapChain 二元 semaphore）
     std::vector<VkSemaphoreSubmitInfo> waitSems;
     for (const auto& tok : desc.waitTokens) {
         if (device_->IsIssuedQueueSubmitToken(tok)) {
             VulkanQueue* wq = device_->FindQueueById(tok.queueId);
+            if (wq == this && tok.value > fence_.GetLastSignaledValue()) {
+                return Result::Failure(ErrorCode::ValidationFailed,
+                                       "Self-dependency waitToken on future value");
+            }
             VkSemaphoreSubmitInfo ssi{};
             ssi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
             ssi.semaphore = wq->GetVulkanFence().GetVkSemaphore();
@@ -90,7 +192,7 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
             ssi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
             ssi.semaphore = binSem;
             ssi.value = 0;
-            ssi.stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+            ssi.stageMask = filterStages(VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT);
             waitSems.push_back(ssi);
         }
     }
@@ -125,45 +227,309 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
         lists.push_back(cl);
     }
 
-    // 3. 两阶段 IR Finalize 到真实 VkCommandBuffer + 批合并 vkCmdPipelineBarrier2
+    // 3. 预验证 C-37 瞬态纹理首次 LoadOp::Load 与 AS 构建水位依赖（支持 C-47 失败原子回滚）
     std::lock_guard<std::mutex> stateLock(device_->stateMutex_);
     auto stagedStates = device_->globalStates_;
+    auto stagedTransientInit = device_->transientInitializedSubresources_;
+    auto stagedPendingBlas = device_->pendingBlasWritesPerQueue_[queueId_ % kMaxQueues];
+    FenceValue nextVal = fence_.GetLastSignaledValue() + 1;
+
+    struct AsRollbackEntry {
+        Handle<AccelerationStructure> h;
+        VulkanQueue* prevInitQ = nullptr;
+        FenceValue prevInitV = 0;
+        VulkanQueue* prevLastQ = nullptr;
+        FenceValue prevLastV = 0;
+        uint32_t prevBuiltInstances = 0;
+        bool prevClonedNoInput = false;
+        std::vector<VkAccelerationStructureObj::GeomSignature> prevGeomSigs;
+        std::vector<GeometryDesc> prevLastGeoms;
+        Handle<Buffer> prevLastInstBuf;
+        uint64_t prevLastInstOff = 0;
+    };
+    std::vector<AsRollbackEntry> asRollbacks;
+    auto saveAsForRollback = [&](Handle<AccelerationStructure> h,
+                                 const VkAccelerationStructureObj& a) {
+        for (const auto& e : asRollbacks) {
+            if (e.h == h) return;
+        }
+        asRollbacks.push_back(AsRollbackEntry{
+            h, a.initialBuildQueue, a.initialBuildValue, a.lastWriteQueue, a.lastWriteValue,
+            a.builtInstanceCount, a.clonedWithoutInputBuffers, a.geomSigs, a.lastGeometries,
+            a.lastInstanceBuffer, a.lastInstanceOffset});
+    };
+    auto rollbackAs = [&]() {
+        for (const auto& e : asRollbacks) {
+            if (auto* a = device_->accelStructs_.Get(e.h, device_->GetId())) {
+                a->initialBuildQueue = e.prevInitQ;
+                a->initialBuildValue = e.prevInitV;
+                a->lastWriteQueue = e.prevLastQ;
+                a->lastWriteValue = e.prevLastV;
+                a->builtInstanceCount = e.prevBuiltInstances;
+                a->clonedWithoutInputBuffers = e.prevClonedNoInput;
+                a->geomSigs = e.prevGeomSigs;
+                a->lastGeometries = e.prevLastGeoms;
+                a->lastInstanceBuffer = e.prevLastInstBuf;
+                a->lastInstanceOffset = e.prevLastInstOff;
+            }
+        }
+    };
+
+    auto markTransientTexInit = [&](Handle<Texture> th, uint32_t baseMip, uint32_t mipCnt,
+                                    uint32_t baseLayer, uint32_t layerCnt) {
+        auto* t = device_->textures_.Get(th, device_->GetId());
+        if (!t || !t->isTransient) return;
+        uint32_t mc = std::max<uint32_t>(1u, mipCnt);
+        uint32_t lc = std::max<uint32_t>(1u, layerCnt);
+        for (uint32_t m = 0; m < mc; ++m) {
+            for (uint32_t l = 0; l < lc; ++l) {
+                stagedTransientInit.insert(
+                    VulkanDevice::TransientSubresourceKey{th.index, baseMip + m, baseLayer + l});
+            }
+        }
+    };
+    auto checkTransientLoadAllowed = [&](Handle<TextureView> tvh, LoadOp op) -> bool {
+        auto* tv = device_->textureViews_.Get(tvh, device_->GetId());
+        if (!tv) return true;
+        auto* t = device_->textures_.Get(tv->texture, device_->GetId());
+        if (!t || !t->isTransient) return true;
+        if (op == LoadOp::Load) {
+            VulkanDevice::TransientSubresourceKey tk{tv->texture.index, tv->baseMip,
+                                                     tv->baseArrayLayer};
+            if (stagedTransientInit.count(tk) == 0) return false;
+        } else {
+            markTransientTexInit(tv->texture, tv->baseMip, tv->mipCount, tv->baseArrayLayer,
+                                 tv->arrayLayerCount);
+        }
+        return true;
+    };
+
+    for (VulkanCommandList* cl : lists) {
+        for (const auto& cmd : cl->GetCommands()) {
+            if (cmd.type == VkIrCommand::Type::BeginRenderPass) {
+                for (const auto& ca : cmd.passColors) {
+                    if (!checkTransientLoadAllowed(ca.view, ca.loadOp)) {
+                        rollbackAs();
+                        const char* msg =
+                            "Transient aliased resource forbids LoadOp::Load on initial use (C-37)";
+                        device_->GetDebugLayer()->ReportMessage(Severity::Error, "validation", msg);
+                        return Result::Failure(ErrorCode::ValidationFailed, msg);
+                    }
+                    if (ca.resolveView.IsValid()) {
+                        (void)checkTransientLoadAllowed(ca.resolveView, LoadOp::DontCare);
+                    }
+                }
+                if (cmd.hasPassDepth) {
+                    if (!checkTransientLoadAllowed(cmd.passDepth.view, cmd.passDepth.loadOp)) {
+                        rollbackAs();
+                        const char* msg =
+                            "Transient aliased resource forbids LoadOp::Load on initial use (C-37)";
+                        device_->GetDebugLayer()->ReportMessage(Severity::Error, "validation", msg);
+                        return Result::Failure(ErrorCode::ValidationFailed, msg);
+                    }
+                    if (cmd.passDepth.resolveView.IsValid()) {
+                        (void)checkTransientLoadAllowed(cmd.passDepth.resolveView,
+                                                        LoadOp::DontCare);
+                    }
+                }
+            } else if (cmd.type == VkIrCommand::Type::ClearRenderTarget ||
+                       cmd.type == VkIrCommand::Type::ClearDepthStencil) {
+                (void)checkTransientLoadAllowed(cmd.viewA, LoadOp::Clear);
+            } else if (cmd.type == VkIrCommand::Type::CopyTexture) {
+                markTransientTexInit(cmd.copyTex.dst, cmd.copyTex.dstRange.baseMip, 1,
+                                     cmd.copyTex.dstRange.baseArrayLayer, 1);
+            } else if (cmd.type == VkIrCommand::Type::CopyBufferToTexture) {
+                markTransientTexInit(cmd.copyBufTex.texture, cmd.copyBufTex.range.baseMip, 1,
+                                     cmd.copyBufTex.range.baseArrayLayer, 1);
+            } else if (cmd.type == VkIrCommand::Type::ResolveTexture) {
+                markTransientTexInit(cmd.resolveTex.dst, cmd.resolveTex.dstRange.baseMip, 1,
+                                     cmd.resolveTex.dstRange.baseArrayLayer, 1);
+            } else if (cmd.type == VkIrCommand::Type::BuildAccelerationStructure) {
+                auto* dst = device_->accelStructs_.Get(cmd.asDst, device_->GetId());
+                if (!dst) {
+                    rollbackAs();
+                    return Result::Failure(ErrorCode::StaleHandle, "AS handle stale at Submit");
+                }
+                if (cmd.asBuildMode == AccelerationStructureBuildMode::Update) {
+                    if (dst->lastWriteQueue == nullptr || dst->lastWriteValue == 0) {
+                        rollbackAs();
+                        return Result::Failure(ErrorCode::InvalidState,
+                                               "Cannot Update AS that has never been Built/Cloned");
+                    }
+                    if (dst->clonedWithoutInputBuffers &&
+                        ((dst->type == AccelerationStructureType::BottomLevel &&
+                          cmd.asGeometries.empty()) ||
+                         (dst->type == AccelerationStructureType::TopLevel &&
+                          !cmd.bufA.IsValid()))) {
+                        rollbackAs();
+                        return Result::Failure(ErrorCode::InvalidArgument,
+                                               "First Update on Cloned AS requires explicit inputs");
+                    }
+                }
+                saveAsForRollback(cmd.asDst, *dst);
+                if (dst->initialBuildQueue == nullptr) {
+                    dst->initialBuildQueue = this;
+                    dst->initialBuildValue = nextVal;
+                }
+                dst->lastWriteQueue = this;
+                dst->lastWriteValue = nextVal;
+                dst->clonedWithoutInputBuffers = false;
+                if (dst->type == AccelerationStructureType::TopLevel && cmd.u32A > 0) {
+                    dst->builtInstanceCount = cmd.u32A;
+                    dst->lastInstanceBuffer = cmd.bufA;
+                    dst->lastInstanceOffset = cmd.offsetA;
+                }
+                if (dst->type == AccelerationStructureType::BottomLevel &&
+                    !cmd.asGeometries.empty()) {
+                    dst->lastGeometries = cmd.asGeometries;
+                    for (size_t gi = 0; gi < cmd.asGeometries.size() && gi < dst->geomSigs.size();
+                         ++gi) {
+                        if (cmd.asGeometries[gi].kind == GeometryDesc::Kind::Triangles) {
+                            dst->geomSigs[gi].builtVertexCount =
+                                cmd.asGeometries[gi].triangles.vertexCount;
+                            dst->geomSigs[gi].builtIndexCount =
+                                cmd.asGeometries[gi].triangles.indexCount;
+                        } else {
+                            dst->geomSigs[gi].builtAabbCount = cmd.asGeometries[gi].aabbs.count;
+                        }
+                    }
+                }
+            } else if (cmd.type == VkIrCommand::Type::CopyAccelerationStructure) {
+                auto* dst = device_->accelStructs_.Get(cmd.asDst, device_->GetId());
+                auto* src = device_->accelStructs_.Get(cmd.asSrc, device_->GetId());
+                if (!dst || !src) {
+                    rollbackAs();
+                    return Result::Failure(ErrorCode::StaleHandle, "AS handle stale in CopyAS");
+                }
+                bool srcReady =
+                    (src->lastWriteQueue != nullptr && src->lastWriteValue != 0) &&
+                    (src->lastWriteQueue == this ||
+                     src->lastWriteQueue->GetCompletedValue() >= src->lastWriteValue ||
+                     HasSatisfyingWaitToken(desc.waitTokens, src->lastWriteQueue,
+                                            src->lastWriteValue));
+                if (!srcReady) {
+                    rollbackAs();
+                    return Result::Failure(
+                        ErrorCode::ValidationFailed,
+                        "CopyAccelerationStructure src AS not built or missing waitToken");
+                }
+                saveAsForRollback(cmd.asDst, *dst);
+                if (cmd.asCopyMode == AccelerationStructureCopyMode::Clone) {
+                    dst->geomSigs = src->geomSigs;
+                    dst->builtInstanceCount = src->builtInstanceCount;
+                    dst->clonedWithoutInputBuffers = true;
+                } else if (cmd.asCopyMode == AccelerationStructureCopyMode::Compact) {
+                    uint64_t csz = src->cachedCompactedSize.load(std::memory_order_acquire);
+                    if (csz > 0) dst->sizeBytes = csz;
+                }
+                if (dst->initialBuildQueue == nullptr) {
+                    dst->initialBuildQueue = this;
+                    dst->initialBuildValue = nextVal;
+                }
+                dst->lastWriteQueue = this;
+                dst->lastWriteValue = nextVal;
+            } else if (cmd.type == VkIrCommand::Type::SetBindingSet) {
+                if (auto* bs = device_->bindingSets_.Get(cmd.bindingSet, device_->GetId())) {
+                    for (const auto& item : bs->items) {
+                        if (item.accelerationStructure.IsValid()) {
+                            auto* asObj = device_->accelStructs_.Get(item.accelerationStructure,
+                                                                     device_->GetId());
+                            if (!asObj) {
+                                rollbackAs();
+                                return Result::Failure(ErrorCode::StaleHandle,
+                                                       "TLAS in BindingSet is stale");
+                            }
+                            bool okRef =
+                                (asObj->lastWriteQueue != nullptr &&
+                                 asObj->lastWriteValue != 0) &&
+                                (asObj->lastWriteQueue == this ||
+                                 asObj->lastWriteQueue->GetCompletedValue() >=
+                                     asObj->lastWriteValue ||
+                                 HasSatisfyingWaitToken(desc.waitTokens, asObj->lastWriteQueue,
+                                                        asObj->lastWriteValue));
+                            if (!okRef) {
+                                rollbackAs();
+                                return Result::Failure(
+                                    ErrorCode::ValidationFailed,
+                                    "TLAS referenced without prior Build or cross-queue waitToken");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. 两阶段 IR Finalize 到真实 VkCommandBuffer + 批合并 vkCmdPipelineBarrier2
     std::vector<VkCommandBufferSubmitInfo> cmdInfos;
     VkSemaphore presentRenderFinishedSem = VK_NULL_HANDLE;
     uint64_t barrierCount = 0;
     uint64_t drawCount = 0;
     uint64_t dispatchCount = 0;
 
-    FenceValue nextVal = fence_.GetLastSignaledValue() + 1;
-
     for (VulkanCommandList* cl : lists) {
         VkCommandBuffer cb = cl->GetVkCommandBuffer();
         const bool isAuto = cl->IsAutomaticBarriers();
 
         VkResult vr = dp.vkResetCommandBuffer(cb, 0);
-        if (vr != VK_SUCCESS) return VkResultToRhi(vr, "vkResetCommandBuffer");
+        if (vr != VK_SUCCESS) {
+            rollbackAs();
+            return VkResultToRhi(vr, "vkResetCommandBuffer");
+        }
 
         VkCommandBufferBeginInfo bi{};
         bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         vr = dp.vkBeginCommandBuffer(cb, &bi);
-        if (vr != VK_SUCCESS) return VkResultToRhi(vr, "vkBeginCommandBuffer");
+        if (vr != VK_SUCCESS) {
+            rollbackAs();
+            return VkResultToRhi(vr, "vkBeginCommandBuffer");
+        }
 
+        std::vector<VkMemoryBarrier2> pendingMemBarriers;
         std::vector<VkBufferMemoryBarrier2> pendingBufBarriers;
         std::vector<VkImageMemoryBarrier2> pendingImgBarriers;
 
         auto flushBatchedBarriers = [&]() {
-            if (pendingBufBarriers.empty() && pendingImgBarriers.empty()) return;
+            if (pendingMemBarriers.empty() && pendingBufBarriers.empty() &&
+                pendingImgBarriers.empty()) {
+                return;
+            }
             VkDependencyInfo di{};
             di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            di.memoryBarrierCount = static_cast<uint32_t>(pendingMemBarriers.size());
+            di.pMemoryBarriers = pendingMemBarriers.empty() ? nullptr : pendingMemBarriers.data();
             di.bufferMemoryBarrierCount = static_cast<uint32_t>(pendingBufBarriers.size());
-            di.pBufferMemoryBarriers = pendingBufBarriers.empty() ? nullptr : pendingBufBarriers.data();
+            di.pBufferMemoryBarriers =
+                pendingBufBarriers.empty() ? nullptr : pendingBufBarriers.data();
             di.imageMemoryBarrierCount = static_cast<uint32_t>(pendingImgBarriers.size());
-            di.pImageMemoryBarriers = pendingImgBarriers.empty() ? nullptr : pendingImgBarriers.data();
+            di.pImageMemoryBarriers =
+                pendingImgBarriers.empty() ? nullptr : pendingImgBarriers.data();
             dp.vkCmdPipelineBarrier2(cb, &di);
-            barrierCount += pendingBufBarriers.size() + pendingImgBarriers.size();
+            barrierCount += pendingMemBarriers.size() + pendingBufBarriers.size() +
+                            pendingImgBarriers.size();
+            pendingMemBarriers.clear();
             pendingBufBarriers.clear();
             pendingImgBarriers.clear();
+        };
+
+        auto emitGlobalAsBarrierIfPending = [&]() {
+            if (!isAuto || stagedPendingBlas.empty()) return;
+            VkMemoryBarrier2 mb{};
+            mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+            mb.srcStageMask = filterStages(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR);
+            mb.srcAccessMask = filterAccess(VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
+            mb.dstStageMask = filterStages(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+                                           VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
+                                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+            mb.dstAccessMask = filterAccess(VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+            pendingMemBarriers.push_back(mb);
+            for (uint32_t slot : stagedPendingBlas) {
+                stagedStates[{2, slot, 0, 0, queueId_}] = {
+                    ResourceState::AccelerationStructureRead, false};
+            }
+            stagedPendingBlas.clear();
+            flushBatchedBarriers();
         };
 
         auto queueBufferTransition = [&](Handle<Buffer> bh, ResourceState target, bool isWrite) {
@@ -172,17 +538,18 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
             if (!b) return;
             VulkanDevice::StateKey key{0, bh.index, 0, 0, queueId_};
             auto it = stagedStates.find(key);
-            ResourceState cur = (it != stagedStates.end()) ? it->second.state : ResourceState::Undefined;
+            ResourceState cur =
+                (it != stagedStates.end()) ? it->second.state : ResourceState::Undefined;
             bool prevW = (it != stagedStates.end()) ? it->second.lastWasWrite : false;
             if (cur != target || prevW || isWrite) {
                 auto srcM = ToVkStateMapping(cur);
                 auto dstM = ToVkStateMapping(target);
                 VkBufferMemoryBarrier2 bmb{};
                 bmb.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
-                bmb.srcStageMask = srcM.stageMask;
-                bmb.srcAccessMask = srcM.accessMask;
-                bmb.dstStageMask = dstM.stageMask;
-                bmb.dstAccessMask = dstM.accessMask;
+                bmb.srcStageMask = filterStages(srcM.stageMask);
+                bmb.srcAccessMask = filterAccess(srcM.accessMask);
+                bmb.dstStageMask = filterStages(dstM.stageMask);
+                bmb.dstAccessMask = filterAccess(dstM.accessMask);
                 bmb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                 bmb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                 bmb.buffer = b->buffer;
@@ -201,17 +568,18 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
             if (!t) return;
             VulkanDevice::StateKey key{1, th.index, baseMip, baseLayer, queueId_};
             auto it = stagedStates.find(key);
-            ResourceState cur = (it != stagedStates.end()) ? it->second.state : ResourceState::Undefined;
+            ResourceState cur =
+                (it != stagedStates.end()) ? it->second.state : ResourceState::Undefined;
             bool prevW = (it != stagedStates.end()) ? it->second.lastWasWrite : false;
             if (cur != target || prevW || isWrite) {
                 auto srcM = ToVkStateMapping(cur);
                 auto dstM = ToVkStateMapping(target);
                 VkImageMemoryBarrier2 imb{};
                 imb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-                imb.srcStageMask = srcM.stageMask;
-                imb.srcAccessMask = srcM.accessMask;
-                imb.dstStageMask = dstM.stageMask;
-                imb.dstAccessMask = dstM.accessMask;
+                imb.srcStageMask = filterStages(srcM.stageMask);
+                imb.srcAccessMask = filterAccess(srcM.accessMask);
+                imb.dstStageMask = filterStages(dstM.stageMask);
+                imb.dstAccessMask = filterAccess(dstM.accessMask);
                 imb.oldLayout = srcM.layout;
                 imb.newLayout = dstM.layout;
                 imb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -259,29 +627,78 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                         queueBufferTransition(item.buffer, ResourceState::ConstantBuffer, false);
                         break;
                     case BindingType::ReadOnlyStorageBuffer:
-                        queueBufferTransition(item.buffer, ResourceState::StorageRead, false);
+                        if (item.bufferView.IsValid()) {
+                            if (auto* bv = device_->bufferViews_.Get(item.bufferView,
+                                                                     device_->GetId())) {
+                                queueBufferTransition(bv->buffer, ResourceState::StorageRead,
+                                                      false);
+                            }
+                        } else {
+                            queueBufferTransition(item.buffer, ResourceState::StorageRead, false);
+                        }
                         break;
                     case BindingType::StorageBuffer:
-                        queueBufferTransition(item.buffer, ResourceState::StorageReadWrite, true);
+                        if (item.bufferView.IsValid()) {
+                            if (auto* bv = device_->bufferViews_.Get(item.bufferView,
+                                                                     device_->GetId())) {
+                                queueBufferTransition(bv->buffer, ResourceState::StorageReadWrite,
+                                                      true);
+                            }
+                        } else {
+                            queueBufferTransition(item.buffer, ResourceState::StorageReadWrite,
+                                                  true);
+                        }
                         break;
                     case BindingType::SampledTexture:
                     case BindingType::CombinedTextureSampler:
-                        if (auto* tv = device_->textureViews_.Get(item.textureView, device_->GetId())) {
+                        if (auto* tv =
+                                device_->textureViews_.Get(item.textureView, device_->GetId())) {
                             queueImageTransition(tv->texture, tv->baseMip, tv->mipCount,
                                                  tv->baseArrayLayer, tv->arrayLayerCount,
                                                  tv->aspect, ResourceState::ShaderRead, false);
                         }
                         break;
                     case BindingType::StorageTexture:
-                        if (auto* tv = device_->textureViews_.Get(item.textureView, device_->GetId())) {
+                        if (auto* tv =
+                                device_->textureViews_.Get(item.textureView, device_->GetId())) {
                             queueImageTransition(tv->texture, tv->baseMip, tv->mipCount,
                                                  tv->baseArrayLayer, tv->arrayLayerCount,
                                                  tv->aspect, ResourceState::StorageReadWrite, true);
                         }
                         break;
+                    case BindingType::AccelerationStructure:
+                        emitGlobalAsBarrierIfPending();
+                        break;
                     default:
                         break;
                 }
+            }
+        };
+
+        auto queueBindlessHeapTransitions = [&](Handle<BindlessHeap> bhh) {
+            if (!isAuto) return;
+            auto* heap = device_->bindlessHeaps_.Get(bhh, device_->GetId());
+            if (!heap) return;
+            std::vector<Handle<TextureView>> sampledViews;
+            std::vector<Handle<TextureView>> storageViews;
+            std::vector<Handle<Buffer>> storageBuffers;
+            heap->CollectWrittenResources(sampledViews, storageViews, storageBuffers);
+            for (auto vh : sampledViews) {
+                if (auto* tv = device_->textureViews_.Get(vh, device_->GetId())) {
+                    queueImageTransition(tv->texture, tv->baseMip, tv->mipCount, tv->baseArrayLayer,
+                                         tv->arrayLayerCount, tv->aspect, ResourceState::ShaderRead,
+                                         false);
+                }
+            }
+            for (auto vh : storageViews) {
+                if (auto* tv = device_->textureViews_.Get(vh, device_->GetId())) {
+                    queueImageTransition(tv->texture, tv->baseMip, tv->mipCount, tv->baseArrayLayer,
+                                         tv->arrayLayerCount, tv->aspect,
+                                         ResourceState::StorageReadWrite, true);
+                }
+            }
+            for (auto bh : storageBuffers) {
+                queueBufferTransition(bh, ResourceState::StorageReadWrite, true);
             }
         };
 
@@ -304,6 +721,15 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                     }
                     break;
                 }
+                case VkIrCommand::Type::SetRayTracingPipeline: {
+                    if (auto* rt = device_->rtPipelines_.Get(cmd.rtPipeline, device_->GetId())) {
+                        activeBindPoint = VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR;
+                        activeLayout = rt->layout;
+                        dp.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
+                                             rt->pipeline);
+                    }
+                    break;
+                }
                 case VkIrCommand::Type::SetBindingSet: {
                     if (!insideRendering) {
                         queueBindingSetTransitions(cmd.bindingSet);
@@ -314,6 +740,27 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                     if (bs && pl) {
                         dp.vkCmdBindDescriptorSets(cb, activeBindPoint, pl->layout, cmd.u32A, 1,
                                                    &bs->set, 0, nullptr);
+                    }
+                    break;
+                }
+                case VkIrCommand::Type::SetBindlessHeap: {
+                    if (!insideRendering) {
+                        queueBindlessHeapTransitions(cmd.bindlessHeap);
+                        flushBatchedBarriers();
+                    }
+                    auto* heap = device_->bindlessHeaps_.Get(cmd.bindlessHeap, device_->GetId());
+                    auto* pl = device_->pipelineLayouts_.Get(activeLayout, device_->GetId());
+                    if (heap && pl && cmd.u32A < pl->bindingLayouts.size()) {
+                        auto* bl = device_->bindingLayouts_.Get(pl->bindingLayouts[cmd.u32A],
+                                                                device_->GetId());
+                        if (bl && bl->isBindlessLayout) {
+                            VkDescriptorSet dset = heap->GetOrCreateDescriptorSet(
+                                cmd.u32B, bl->bindlessStageFlags, bl->layout);
+                            if (dset) {
+                                dp.vkCmdBindDescriptorSets(cb, activeBindPoint, pl->layout,
+                                                           cmd.u32A, 1, &dset, 0, nullptr);
+                            }
+                        }
                     }
                     break;
                 }
@@ -350,7 +797,6 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                     break;
                 }
                 case VkIrCommand::Type::SetViewport: {
-                    // 1.3 约定 7：Vulkan 负高度视口实现 Y 向下坐标系一致
                     VkViewport vp{};
                     vp.x = cmd.viewport.x;
                     vp.y = cmd.viewport.y + cmd.viewport.height;
@@ -368,7 +814,7 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                     break;
                 }
                 case VkIrCommand::Type::SetStencilReference: {
-                    dp.vkCmdSetStencilReference(cb, 3u, cmd.u32A);  // FRONT_AND_BACK
+                    dp.vkCmdSetStencilReference(cb, 3u, cmd.u32A);
                     break;
                 }
                 case VkIrCommand::Type::SetBlendConstants: {
@@ -376,7 +822,6 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                     break;
                 }
                 case VkIrCommand::Type::BeginRenderPass: {
-                    // 预扫描当前 RenderPass 内部用到的缓冲区/纹理并提前在 vkCmdBeginRendering 之前批合并屏障
                     for (size_t look = cmdIdx + 1; look < cmds.size(); ++look) {
                         const auto& sub = cmds[look];
                         if (sub.type == VkIrCommand::Type::EndRenderPass) break;
@@ -385,16 +830,20 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                         } else if (sub.type == VkIrCommand::Type::SetIndexBuffer) {
                             queueBufferTransition(sub.bufA, ResourceState::IndexBuffer, false);
                         } else if (sub.type == VkIrCommand::Type::DrawIndirect ||
-                                   sub.type == VkIrCommand::Type::DrawIndexedIndirect) {
+                                   sub.type == VkIrCommand::Type::DrawIndexedIndirect ||
+                                   sub.type == VkIrCommand::Type::DispatchMeshIndirect) {
                             queueBufferTransition(sub.bufA, ResourceState::IndirectArgument, false);
                         } else if (sub.type == VkIrCommand::Type::SetBindingSet) {
                             queueBindingSetTransitions(sub.bindingSet);
+                        } else if (sub.type == VkIrCommand::Type::SetBindlessHeap) {
+                            queueBindlessHeapTransitions(sub.bindlessHeap);
                         }
                     }
 
                     std::vector<VkRenderingAttachmentInfo> colorAtts;
                     VkRenderingAttachmentInfo depthAtt{};
                     bool hasDepth = false;
+                    bool hasStencil = false;
                     Extent2D ext{0, 0};
 
                     for (const auto& ca : cmd.passColors) {
@@ -420,10 +869,12 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                         rai.clearValue.color.float32[2] = ca.clear.color.b;
                         rai.clearValue.color.float32[3] = ca.clear.color.a;
                         if (ca.resolveView.IsValid()) {
-                            if (auto* rtv = device_->textureViews_.Get(ca.resolveView, device_->GetId())) {
+                            if (auto* rtv =
+                                    device_->textureViews_.Get(ca.resolveView, device_->GetId())) {
                                 queueImageTransition(rtv->texture, rtv->baseMip, 1,
                                                      rtv->baseArrayLayer, rtv->arrayLayerCount,
-                                                     rtv->aspect, ResourceState::RenderTarget, true);
+                                                     rtv->aspect, ResourceState::RenderTarget,
+                                                     true);
                                 rai.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
                                 rai.resolveImageView = rtv->view;
                                 rai.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -432,12 +883,16 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                         colorAtts.push_back(rai);
                     }
                     if (cmd.hasPassDepth) {
-                        if (auto* tv = device_->textureViews_.Get(cmd.passDepth.view, device_->GetId())) {
+                        if (auto* tv =
+                                device_->textureViews_.Get(cmd.passDepth.view, device_->GetId())) {
                             auto* tex = device_->textures_.Get(tv->texture, device_->GetId());
                             if (tex && ext.width == 0) {
-                                ext = {std::max<uint32_t>(1, tex->info.extent.width >> tv->baseMip),
-                                       std::max<uint32_t>(1, tex->info.extent.height >> tv->baseMip)};
+                                ext = {
+                                    std::max<uint32_t>(1, tex->info.extent.width >> tv->baseMip),
+                                    std::max<uint32_t>(1, tex->info.extent.height >> tv->baseMip)};
                             }
+                            FormatInfo dfi = GetStaticFormatInfo(tv->format, TextureAspect::All);
+                            hasStencil = dfi.stencil;
                             ResourceState dstSt = cmd.passDepth.readOnly
                                                       ? ResourceState::DepthRead
                                                       : ResourceState::DepthReadWrite;
@@ -451,14 +906,27 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                                     ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
                                     : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
                             depthAtt.loadOp = ToVkLoadOp(cmd.passDepth.loadOp);
-                            depthAtt.storeOp = ToVkStoreOp(cmd.passDepth.storeOp, cmd.passDepth.readOnly);
+                            depthAtt.storeOp =
+                                ToVkStoreOp(cmd.passDepth.storeOp, cmd.passDepth.readOnly);
                             depthAtt.clearValue.depthStencil.depth = cmd.passDepth.clear.depth;
                             depthAtt.clearValue.depthStencil.stencil = cmd.passDepth.clear.stencil;
+                            if (cmd.passDepth.resolveView.IsValid()) {
+                                if (auto* rtv = device_->textureViews_.Get(
+                                        cmd.passDepth.resolveView, device_->GetId())) {
+                                    queueImageTransition(rtv->texture, rtv->baseMip, 1,
+                                                         rtv->baseArrayLayer, rtv->arrayLayerCount,
+                                                         rtv->aspect, ResourceState::DepthReadWrite,
+                                                         true);
+                                    depthAtt.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+                                    depthAtt.resolveImageView = rtv->view;
+                                    depthAtt.resolveImageLayout =
+                                        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                                }
+                            }
                             hasDepth = true;
                         }
                     }
 
-                    // 在进入 Dynamic Rendering 前一次性发射本 Pass 合并后的全部屏障
                     flushBatchedBarriers();
 
                     currentPassExtent = ext;
@@ -471,12 +939,14 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                     ri.renderArea = {{area.x, area.y}, {area.width, area.height}};
                     ri.layerCount = 1;
                     ri.colorAttachmentCount = static_cast<uint32_t>(colorAtts.size());
-                    ri.pColorAttachments = colorAtts.data();
-                    if (hasDepth) ri.pDepthAttachment = &depthAtt;
+                    ri.pColorAttachments = colorAtts.empty() ? nullptr : colorAtts.data();
+                    if (hasDepth) {
+                        ri.pDepthAttachment = &depthAtt;
+                        if (hasStencil) ri.pStencilAttachment = &depthAtt;
+                    }
                     dp.vkCmdBeginRendering(cb, &ri);
                     insideRendering = true;
 
-                    // C-30: BeginRenderPass 自动重置视口和裁剪为当前 renderArea
                     VkViewport vp{static_cast<float>(area.x),
                                   static_cast<float>(area.y + area.height),
                                   static_cast<float>(area.width),
@@ -522,6 +992,7 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                     break;
                 }
                 case VkIrCommand::Type::Dispatch: {
+                    flushBatchedBarriers();
                     dp.vkCmdDispatch(cb, cmd.u32A, cmd.u32B, cmd.u32C);
                     ++dispatchCount;
                     break;
@@ -530,6 +1001,261 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                     emitBufferTransition(cmd.bufA, ResourceState::IndirectArgument, false);
                     if (auto* b = device_->buffers_.Get(cmd.bufA, device_->GetId())) {
                         dp.vkCmdDispatchIndirect(cb, b->buffer, cmd.offsetA);
+                        ++dispatchCount;
+                    }
+                    break;
+                }
+                case VkIrCommand::Type::DispatchMesh: {
+                    if (dp.vkCmdDrawMeshTasksEXT) {
+                        dp.vkCmdDrawMeshTasksEXT(cb, cmd.u32A, cmd.u32B, cmd.u32C);
+                        ++drawCount;
+                    }
+                    break;
+                }
+                case VkIrCommand::Type::DispatchMeshIndirect: {
+                    if (!insideRendering) {
+                        emitBufferTransition(cmd.bufA, ResourceState::IndirectArgument, false);
+                    }
+                    if (dp.vkCmdDrawMeshTasksIndirectEXT) {
+                        if (auto* b = device_->buffers_.Get(cmd.bufA, device_->GetId())) {
+                            dp.vkCmdDrawMeshTasksIndirectEXT(cb, b->buffer, cmd.offsetA, 1, 12);
+                            ++drawCount;
+                        }
+                    }
+                    break;
+                }
+                case VkIrCommand::Type::BuildAccelerationStructure: {
+                    auto* dst = device_->accelStructs_.Get(cmd.asDst, device_->GetId());
+                    if (!dst || !dp.vkCmdBuildAccelerationStructuresKHR) break;
+
+                    if (dst->type == AccelerationStructureType::TopLevel) {
+                        emitGlobalAsBarrierIfPending();
+                    }
+
+                    const bool isUpdate =
+                        (cmd.asBuildMode == AccelerationStructureBuildMode::Update);
+                    const auto& geomsToUse =
+                        (!cmd.asGeometries.empty() ||
+                         dst->type == AccelerationStructureType::TopLevel)
+                            ? cmd.asGeometries
+                            : dst->lastGeometries;
+                    Handle<Buffer> instBufH =
+                        cmd.bufA.IsValid() ? cmd.bufA : dst->lastInstanceBuffer;
+                    uint64_t instOff =
+                        cmd.bufA.IsValid() ? cmd.offsetA : dst->lastInstanceOffset;
+                    uint32_t instCnt =
+                        cmd.u32A > 0 ? cmd.u32A : dst->builtInstanceCount;
+
+                    if (isAuto) {
+                        VkMemoryBarrier2 inMb{};
+                        inMb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+                        inMb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                        inMb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+                        inMb.dstStageMask =
+                            filterStages(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR);
+                        inMb.dstAccessMask =
+                            filterAccess(VK_ACCESS_2_SHADER_READ_BIT |
+                                         VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                                         VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
+                        pendingMemBarriers.push_back(inMb);
+                        flushBatchedBarriers();
+                    }
+
+                    uint64_t scratchSize =
+                        isUpdate ? std::max<uint64_t>(dst->updateScratchBytes, dst->buildScratchBytes)
+                                 : dst->buildScratchBytes;
+                    Handle<Buffer> scratchH{};
+                    if (!device_->AllocateInternalDeviceBuffer(
+                             std::max<uint64_t>(scratchSize, 256ull),
+                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                 VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false, false, scratchH)
+                             .ok()) {
+                        break;
+                    }
+                    cl->AddFlushedStagingBuffer(scratchH);
+                    auto* scratchObj = device_->buffers_.Get(scratchH, device_->GetId());
+
+                    std::vector<VkAccelerationStructureGeometryKHR> vkGeoms;
+                    std::vector<VkAccelerationStructureBuildRangeInfoKHR> vkRanges;
+                    if (dst->type == AccelerationStructureType::TopLevel) {
+                        auto* ib = device_->buffers_.Get(instBufH, device_->GetId());
+                        if (!ib) break;
+                        VkAccelerationStructureGeometryKHR g{};
+                        g.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+                        g.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+                        g.geometry.instances.sType =
+                            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
+                        g.geometry.instances.arrayOfPointers = VK_FALSE;
+                        g.geometry.instances.data.deviceAddress =
+                            ib->internalDeviceAddress + instOff;
+                        vkGeoms.push_back(g);
+                        vkRanges.push_back({instCnt, 0, 0, 0});
+                    } else {
+                        for (const auto& gd : geomsToUse) {
+                            VkAccelerationStructureGeometryKHR g{};
+                            g.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+                            if (gd.kind == GeometryDesc::Kind::Triangles) {
+                                const auto& t = gd.triangles;
+                                auto* vb = device_->buffers_.Get(t.vertexBuffer, device_->GetId());
+                                if (!vb) continue;
+                                g.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+                                g.flags = t.opaque ? static_cast<VkFlags>(VK_GEOMETRY_OPAQUE_BIT_KHR) : 0u;
+                                g.geometry.triangles.sType =
+                                    VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+                                g.geometry.triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+                                g.geometry.triangles.vertexData.deviceAddress =
+                                    vb->internalDeviceAddress + t.vertexOffset;
+                                g.geometry.triangles.vertexStride = t.vertexStride;
+                                g.geometry.triangles.maxVertex = t.vertexCount - 1;
+                                uint32_t primCnt = 0;
+                                if (t.indexCount > 0) {
+                                    auto* ib =
+                                        device_->buffers_.Get(t.indexBuffer, device_->GetId());
+                                    if (!ib) continue;
+                                    g.geometry.triangles.indexType =
+                                        (t.indexFormat == IndexFormat::UInt16)
+                                            ? VK_INDEX_TYPE_UINT16
+                                            : VK_INDEX_TYPE_UINT32;
+                                    g.geometry.triangles.indexData.deviceAddress =
+                                        ib->internalDeviceAddress + t.indexOffset;
+                                    primCnt = t.indexCount / 3;
+                                } else {
+                                    g.geometry.triangles.indexType = VK_INDEX_TYPE_NONE_KHR;
+                                    primCnt = t.vertexCount / 3;
+                                }
+                                vkGeoms.push_back(g);
+                                vkRanges.push_back({primCnt, 0, 0, 0});
+                            } else {
+                                const auto& a = gd.aabbs;
+                                auto* ab = device_->buffers_.Get(a.buffer, device_->GetId());
+                                if (!ab) continue;
+                                g.geometryType = VK_GEOMETRY_TYPE_AABBS_KHR;
+                                g.geometry.aabbs.sType =
+                                    VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR;
+                                g.geometry.aabbs.data.deviceAddress =
+                                    ab->internalDeviceAddress + a.offset;
+                                g.geometry.aabbs.stride = a.stride;
+                                vkGeoms.push_back(g);
+                                vkRanges.push_back({a.count, 0, 0, 0});
+                            }
+                        }
+                    }
+
+                    VkAccelerationStructureBuildGeometryInfoKHR bgi{};
+                    bgi.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
+                    bgi.type = (dst->type == AccelerationStructureType::TopLevel)
+                                   ? VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR
+                                   : VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+                    bgi.flags = BuildVkAsBuildFlagsCmd(dst->allowUpdate, dst->allowCompaction,
+                                                       cmd.asBuildFlags);
+                    bgi.mode = isUpdate ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR
+                                        : VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+                    bgi.srcAccelerationStructure = isUpdate ? dst->accel : VK_NULL_HANDLE;
+                    bgi.dstAccelerationStructure = dst->accel;
+                    bgi.geometryCount = static_cast<uint32_t>(vkGeoms.size());
+                    bgi.pGeometries = vkGeoms.data();
+                    bgi.scratchData.deviceAddress = scratchObj->internalDeviceAddress;
+
+                    const VkAccelerationStructureBuildRangeInfoKHR* pRange = vkRanges.data();
+                    dp.vkCmdBuildAccelerationStructuresKHR(cb, 1, &bgi, &pRange);
+
+                    stagedStates[{2, cmd.asDst.index, 0, 0, queueId_}] = {
+                        ResourceState::AccelerationStructureWrite, true};
+                    stagedPendingBlas.insert(cmd.asDst.index);
+
+                    if (dst->allowCompaction && dst->compactQueryPool &&
+                        dp.vkCmdWriteAccelerationStructuresPropertiesKHR) {
+                        dst->cachedCompactedSize.store(0, std::memory_order_release);
+                        VkMemoryBarrier2 qmb{};
+                        qmb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+                        qmb.srcStageMask =
+                            filterStages(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR);
+                        qmb.srcAccessMask =
+                            filterAccess(VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
+                        qmb.dstStageMask =
+                            filterStages(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR);
+                        qmb.dstAccessMask =
+                            filterAccess(VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+                        VkDependencyInfo qdi{};
+                        qdi.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                        qdi.memoryBarrierCount = 1;
+                        qdi.pMemoryBarriers = &qmb;
+                        dp.vkCmdPipelineBarrier2(cb, &qdi);
+                        dp.vkCmdResetQueryPool(cb, dst->compactQueryPool, 0, 1);
+                        dp.vkCmdWriteAccelerationStructuresPropertiesKHR(
+                            cb, 1, &dst->accel,
+                            VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
+                            dst->compactQueryPool, 0);
+                    }
+                    break;
+                }
+                case VkIrCommand::Type::CopyAccelerationStructure: {
+                    auto* dst = device_->accelStructs_.Get(cmd.asDst, device_->GetId());
+                    auto* src = device_->accelStructs_.Get(cmd.asSrc, device_->GetId());
+                    if (!dst || !src || !dp.vkCmdCopyAccelerationStructureKHR) break;
+                    if (isAuto) {
+                        VkMemoryBarrier2 mb{};
+                        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+                        mb.srcStageMask =
+                            filterStages(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR);
+                        mb.srcAccessMask =
+                            filterAccess(VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
+                        mb.dstStageMask =
+                            filterStages(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR);
+                        mb.dstAccessMask =
+                            filterAccess(VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                                         VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
+                        pendingMemBarriers.push_back(mb);
+                        flushBatchedBarriers();
+                    }
+                    VkCopyAccelerationStructureInfoKHR ci{};
+                    ci.sType = VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR;
+                    ci.src = src->accel;
+                    ci.dst = dst->accel;
+                    ci.mode = (cmd.asCopyMode == AccelerationStructureCopyMode::Compact)
+                                  ? VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR
+                                  : VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR;
+                    dp.vkCmdCopyAccelerationStructureKHR(cb, &ci);
+                    stagedStates[{2, cmd.asDst.index, 0, 0, queueId_}] = {
+                        ResourceState::AccelerationStructureWrite, true};
+                    stagedPendingBlas.insert(cmd.asDst.index);
+                    break;
+                }
+                case VkIrCommand::Type::DispatchRays: {
+                    emitGlobalAsBarrierIfPending();
+                    flushBatchedBarriers();
+                    auto* sbt = device_->sbts_.Get(cmd.sbt, device_->GetId());
+                    if (sbt && dp.vkCmdTraceRaysKHR) {
+                        sbt->everSubmitted = true;
+                        uint32_t rgenIdx = static_cast<uint32_t>(cmd.offsetA & 0xFFFFFFFFu);
+                        uint32_t missIdx = static_cast<uint32_t>(cmd.offsetA >> 32u);
+                        uint32_t hitIdx = static_cast<uint32_t>(cmd.offsetB & 0xFFFFFFFFu);
+                        uint32_t callIdx = static_cast<uint32_t>(cmd.offsetB >> 32u);
+                        auto rgen = sbt->GetVkRegion(SbtRegion::RayGen, rgenIdx, true);
+                        auto miss = sbt->GetVkRegion(SbtRegion::Miss, missIdx, false);
+                        auto hit = sbt->GetVkRegion(SbtRegion::Hit, hitIdx, false);
+                        auto call = sbt->GetVkRegion(SbtRegion::Callable, callIdx, false);
+                        dp.vkCmdTraceRaysKHR(cb, &rgen, &miss, &hit, &call, cmd.u32A, cmd.u32B,
+                                             cmd.u32C);
+                        ++dispatchCount;
+                    }
+                    break;
+                }
+                case VkIrCommand::Type::DispatchRaysIndirect: {
+                    emitGlobalAsBarrierIfPending();
+                    emitBufferTransition(cmd.bufA, ResourceState::IndirectArgument, false);
+                    auto* sbt = device_->sbts_.Get(cmd.sbt, device_->GetId());
+                    auto* args = device_->buffers_.Get(cmd.bufA, device_->GetId());
+                    if (sbt && args && dp.vkCmdTraceRaysIndirectKHR) {
+                        sbt->everSubmitted = true;
+                        auto rgen = sbt->GetVkRegion(SbtRegion::RayGen, cmd.u32A, true);
+                        auto miss = sbt->GetVkRegion(SbtRegion::Miss, cmd.u32B, false);
+                        auto hit = sbt->GetVkRegion(SbtRegion::Hit, cmd.u32C, false);
+                        auto call = sbt->GetVkRegion(SbtRegion::Callable, cmd.u32D, false);
+                        dp.vkCmdTraceRaysIndirectKHR(
+                            cb, &rgen, &miss, &hit, &call,
+                            args->internalDeviceAddress + cmd.offsetA);
                         ++dispatchCount;
                     }
                     break;
@@ -636,12 +1362,12 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                         ir.dstOffset = {c.dstOffset.x, c.dstOffset.y, c.dstOffset.z};
                         ir.extent = {c.extent.width, c.extent.height, c.extent.depth};
                         dp.vkCmdResolveImage(cb, src->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                             dst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ir);
+                                             dst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                                             &ir);
                     }
                     break;
                 }
                 case VkIrCommand::Type::ClearRenderTarget: {
-                    // 附录 A / Q-68: Vulkan Pass 外清屏使用空 Dynamic Rendering (LOAD_OP_CLEAR + STORE_OP_STORE)
                     if (auto* tv = device_->textureViews_.Get(cmd.viewA, device_->GetId())) {
                         auto* tex = device_->textures_.Get(tv->texture, device_->GetId());
                         if (tex) {
@@ -660,9 +1386,10 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                             rai.clearValue.color.float32[3] = cmd.clearValue.color.a;
                             VkRenderingInfo ri{};
                             ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-                            ri.renderArea = {{0, 0},
-                                             {std::max<uint32_t>(1, tex->info.extent.width >> tv->baseMip),
-                                              std::max<uint32_t>(1, tex->info.extent.height >> tv->baseMip)}};
+                            ri.renderArea = {
+                                {0, 0},
+                                {std::max<uint32_t>(1, tex->info.extent.width >> tv->baseMip),
+                                 std::max<uint32_t>(1, tex->info.extent.height >> tv->baseMip)}};
                             ri.layerCount = tv->arrayLayerCount;
                             ri.colorAttachmentCount = 1;
                             ri.pColorAttachments = &rai;
@@ -676,6 +1403,7 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                     if (auto* tv = device_->textureViews_.Get(cmd.viewA, device_->GetId())) {
                         auto* tex = device_->textures_.Get(tv->texture, device_->GetId());
                         if (tex) {
+                            FormatInfo dfi = GetStaticFormatInfo(tv->format, TextureAspect::All);
                             emitImageTransition(tv->texture, tv->baseMip, 1, tv->baseArrayLayer,
                                                 tv->arrayLayerCount, tv->aspect,
                                                 ResourceState::DepthWrite, true);
@@ -689,11 +1417,13 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                             dai.clearValue.depthStencil.stencil = cmd.clearStencil;
                             VkRenderingInfo ri{};
                             ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-                            ri.renderArea = {{0, 0},
-                                             {std::max<uint32_t>(1, tex->info.extent.width >> tv->baseMip),
-                                              std::max<uint32_t>(1, tex->info.extent.height >> tv->baseMip)}};
+                            ri.renderArea = {
+                                {0, 0},
+                                {std::max<uint32_t>(1, tex->info.extent.width >> tv->baseMip),
+                                 std::max<uint32_t>(1, tex->info.extent.height >> tv->baseMip)}};
                             ri.layerCount = tv->arrayLayerCount;
                             ri.pDepthAttachment = &dai;
+                            if (dfi.stencil) ri.pStencilAttachment = &dai;
                             dp.vkCmdBeginRendering(cb, &ri);
                             dp.vkCmdEndRendering(cb);
                         }
@@ -747,6 +1477,7 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                     break;
                 }
                 case VkIrCommand::Type::ResourceBarrier: {
+                    std::vector<VkMemoryBarrier2> manualMemBarriers;
                     std::vector<VkBufferMemoryBarrier2> manualBufBarriers;
                     std::vector<VkImageMemoryBarrier2> manualImgBarriers;
                     size_t endIdx = cmdIdx;
@@ -761,15 +1492,16 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                              bd.after == ResourceState::CopyDst ||
                              bd.after == ResourceState::RenderTarget ||
                              bd.after == ResourceState::DepthWrite ||
-                             bd.after == ResourceState::DepthReadWrite);
+                             bd.after == ResourceState::DepthReadWrite ||
+                             bd.after == ResourceState::AccelerationStructureWrite);
                         if (bd.buffer.IsValid()) {
                             if (auto* b = device_->buffers_.Get(bd.buffer, device_->GetId())) {
                                 VkBufferMemoryBarrier2 bmb{};
                                 bmb.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
-                                bmb.srcStageMask = srcM.stageMask;
-                                bmb.srcAccessMask = srcM.accessMask;
-                                bmb.dstStageMask = dstM.stageMask;
-                                bmb.dstAccessMask = dstM.accessMask;
+                                bmb.srcStageMask = filterStages(srcM.stageMask);
+                                bmb.srcAccessMask = filterAccess(srcM.accessMask);
+                                bmb.dstStageMask = filterStages(dstM.stageMask);
+                                bmb.dstAccessMask = filterAccess(dstM.accessMask);
                                 bmb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                                 bmb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                                 bmb.buffer = b->buffer;
@@ -790,10 +1522,10 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                                         : bd.range.arrayLayerCount;
                                 VkImageMemoryBarrier2 imb{};
                                 imb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-                                imb.srcStageMask = srcM.stageMask;
-                                imb.srcAccessMask = srcM.accessMask;
-                                imb.dstStageMask = dstM.stageMask;
-                                imb.dstAccessMask = dstM.accessMask;
+                                imb.srcStageMask = filterStages(srcM.stageMask);
+                                imb.srcAccessMask = filterAccess(srcM.accessMask);
+                                imb.dstStageMask = filterStages(dstM.stageMask);
+                                imb.dstAccessMask = filterAccess(dstM.accessMask);
                                 imb.oldLayout = srcM.layout;
                                 imb.newLayout = dstM.layout;
                                 imb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -807,12 +1539,29 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                                               bd.range.baseArrayLayer, queueId_}] = {
                                     bd.after, afterIsWrite};
                             }
+                        } else if (bd.accelerationStructure.IsValid()) {
+                            VkMemoryBarrier2 mb{};
+                            mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+                            mb.srcStageMask = filterStages(srcM.stageMask);
+                            mb.srcAccessMask = filterAccess(srcM.accessMask);
+                            mb.dstStageMask = filterStages(dstM.stageMask);
+                            mb.dstAccessMask = filterAccess(dstM.accessMask);
+                            manualMemBarriers.push_back(mb);
+                            stagedStates[{2, bd.accelerationStructure.index, 0, 0, queueId_}] = {
+                                bd.after, afterIsWrite};
+                            if (!afterIsWrite) {
+                                stagedPendingBlas.erase(bd.accelerationStructure.index);
+                            }
                         }
                         ++endIdx;
                     }
-                    if (!manualBufBarriers.empty() || !manualImgBarriers.empty()) {
+                    if (!manualMemBarriers.empty() || !manualBufBarriers.empty() ||
+                        !manualImgBarriers.empty()) {
                         VkDependencyInfo di{};
                         di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                        di.memoryBarrierCount = static_cast<uint32_t>(manualMemBarriers.size());
+                        di.pMemoryBarriers =
+                            manualMemBarriers.empty() ? nullptr : manualMemBarriers.data();
                         di.bufferMemoryBarrierCount =
                             static_cast<uint32_t>(manualBufBarriers.size());
                         di.pBufferMemoryBarriers =
@@ -822,16 +1571,39 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                         di.pImageMemoryBarriers =
                             manualImgBarriers.empty() ? nullptr : manualImgBarriers.data();
                         dp.vkCmdPipelineBarrier2(cb, &di);
-                        barrierCount += manualBufBarriers.size() + manualImgBarriers.size();
+                        barrierCount += manualMemBarriers.size() + manualBufBarriers.size() +
+                                        manualImgBarriers.size();
                     }
                     cmdIdx = endIdx - 1;
+                    break;
+                }
+                case VkIrCommand::Type::BeginDebugLabel: {
+                    if (dp.vkCmdBeginDebugUtilsLabelEXT) {
+                        VkDebugUtilsLabelEXT lbl{};
+                        lbl.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT;
+                        lbl.pLabelName = cmd.debugLabel.c_str();
+                        lbl.color[0] = 0.2f;
+                        lbl.color[1] = 0.6f;
+                        lbl.color[2] = 1.0f;
+                        lbl.color[3] = 1.0f;
+                        dp.vkCmdBeginDebugUtilsLabelEXT(cb, &lbl);
+                    }
+                    break;
+                }
+                case VkIrCommand::Type::EndDebugLabel: {
+                    if (dp.vkCmdEndDebugUtilsLabelEXT) {
+                        dp.vkCmdEndDebugUtilsLabelEXT(cb);
+                    }
                     break;
                 }
             }
         }
 
         vr = dp.vkEndCommandBuffer(cb);
-        if (vr != VK_SUCCESS) return VkResultToRhi(vr, "vkEndCommandBuffer");
+        if (vr != VK_SUCCESS) {
+            rollbackAs();
+            return VkResultToRhi(vr, "vkEndCommandBuffer");
+        }
 
         VkCommandBufferSubmitInfo cbsi{};
         cbsi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
@@ -839,7 +1611,7 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
         cmdInfos.push_back(cbsi);
     }
 
-    // 4. 提交到真实 VkQueue（vkQueueSubmit2 + 信号 Timeline Semaphore）
+    // 5. 提交到真实 VkQueue（vkQueueSubmit2 + 信号 Timeline Semaphore）
     FenceValue signaledVal = fence_.AdvanceSignaled();
     std::vector<VkSemaphoreSubmitInfo> sigSems;
     VkSemaphoreSubmitInfo sigInfo{};
@@ -869,6 +1641,7 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
 
     VkResult vr = dp.vkQueueSubmit2(queue_, 1, &si2, VK_NULL_HANDLE);
     if (vr != VK_SUCCESS) {
+        rollbackAs();
         if (vr == VK_ERROR_DEVICE_LOST) {
             device_->SetFatalError(ErrorCode::DeviceLost, "vkQueueSubmit2 returned DEVICE_LOST");
         }
@@ -876,7 +1649,16 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
     }
 
     device_->globalStates_ = std::move(stagedStates);
+    device_->transientInitializedSubresources_ = std::move(stagedTransientInit);
+    device_->pendingBlasWritesPerQueue_[queueId_ % kMaxQueues] = std::move(stagedPendingBlas);
+
+    SubmissionToken tok{device_->GetId(), queueId_, signaledVal};
     for (VulkanCommandList* cl : lists) {
+        for (const auto& bh : cl->GetReferencedBindlessHeaps()) {
+            if (auto* heap = device_->bindlessHeaps_.Get(bh, device_->GetId())) {
+                heap->RecordInFlightUse(tok);
+            }
+        }
         cl->MarkSubmitted(this, signaledVal);
         cl->RetireFlushedStagingBuffers();
         for (VulkanCommandList* sec : cl->GetReferencedSecondaries()) {
@@ -888,7 +1670,6 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
         device_->statDrawCalls_.fetch_add(drawCount, std::memory_order_relaxed);
         device_->statDispatchCalls_.fetch_add(dispatchCount, std::memory_order_relaxed);
     }
-    SubmissionToken tok{device_->GetId(), queueId_, signaledVal};
     if (presentRenderFinishedSem) {
         device_->BindTokenToPresentSemaphore(tok, presentRenderFinishedSem);
     }
@@ -971,6 +1752,12 @@ Result VulkanCommandList::Begin() {
     lastError_.clear();
     commands_.clear();
     referencedSecondaries_.clear();
+    referencedBindlessHeaps_.clear();
+    activeBindPoint_ = BindPoint::None;
+    boundGraphicsPipeline_ = {};
+    boundComputePipeline_ = {};
+    boundRtPipeline_ = {};
+    hasIndexBuffer_ = false;
     if (level_ == CommandListLevel::Secondary) {
         state_ = CommandListState::InsideRenderPass;
         inRenderPass_ = true;
@@ -1024,35 +1811,106 @@ Result VulkanCommandList::Reset() {
     lastError_.clear();
     commands_.clear();
     referencedSecondaries_.clear();
+    referencedBindlessHeaps_.clear();
+    activeBindPoint_ = BindPoint::None;
+    boundGraphicsPipeline_ = {};
+    boundComputePipeline_ = {};
+    boundRtPipeline_ = {};
+    hasIndexBuffer_ = false;
     return Result::Success();
 }
 
 void VulkanCommandList::SetPipeline(Handle<Pipeline> h) {
     if (!EnsureRecording("SetPipeline")) return;
+    if (queueType_ == QueueType::Copy) {
+        ReportError("validation", "SetPipeline forbidden on Copy queue");
+        return;
+    }
+    auto* p = device_->pipelines_.Get(h, device_->GetId());
+    if (!p || !p->entry ||
+        p->entry->status.load(std::memory_order_acquire) != PipelineStatus::Ready) {
+        ReportError("validation", "SetPipeline with invalid or non-Ready pipeline");
+        return;
+    }
+    if (queueType_ == QueueType::Compute && p->entry->type != PipelineType::Compute) {
+        ReportError("validation", "Compute queue only allows Compute pipelines");
+        return;
+    }
+    if (p->entry->type == PipelineType::Compute) {
+        activeBindPoint_ = BindPoint::Compute;
+        boundComputePipeline_ = h;
+    } else {
+        activeBindPoint_ = BindPoint::Graphics;
+        boundGraphicsPipeline_ = h;
+    }
     VkIrCommand c{};
     c.type = VkIrCommand::Type::SetPipeline;
     c.pipeline = h;
     commands_.push_back(std::move(c));
 }
+
 void VulkanCommandList::SetBindingSet(uint32_t slot, Handle<BindingSet> h) {
     if (!EnsureRecording("SetBindingSet")) return;
+    if (queueType_ == QueueType::Copy) {
+        ReportError("validation", "SetBindingSet unsupported on Copy queue");
+        return;
+    }
+    if (activeBindPoint_ == BindPoint::None) {
+        ReportError("binding", "SetBindingSet called before any pipeline is bound");
+        return;
+    }
+    if (!device_->bindingSets_.Get(h, device_->GetId())) {
+        ReportError("binding", "Invalid/stale BindingSet handle");
+        return;
+    }
     VkIrCommand c{};
     c.type = VkIrCommand::Type::SetBindingSet;
     c.u32A = slot;
     c.bindingSet = h;
     commands_.push_back(std::move(c));
 }
-void VulkanCommandList::SetBindlessHeap(uint32_t, uint32_t, Handle<BindlessHeap>) {
-    ReportError("validation", "Bindless unsupported on current Vulkan Caps");
+
+void VulkanCommandList::SetBindlessHeap(uint32_t setSlot, uint32_t bindingBase,
+                                        Handle<BindlessHeap> h) {
+    if (!EnsureRecording("SetBindlessHeap")) return;
+    if (!device_->GetCaps().bindless || queueType_ == QueueType::Copy) {
+        ReportError("binding", "SetBindlessHeap unsupported on current queue/Caps");
+        return;
+    }
+    if (activeBindPoint_ == BindPoint::None) {
+        ReportError("binding", "SetBindlessHeap called before any pipeline is bound");
+        return;
+    }
+    if (!device_->bindlessHeaps_.Get(h, device_->GetId())) {
+        ReportError("binding", "Invalid/stale BindlessHeap handle");
+        return;
+    }
+    referencedBindlessHeaps_.push_back(h);
+    VkIrCommand c{};
+    c.type = VkIrCommand::Type::SetBindlessHeap;
+    c.bindlessHeap = h;
+    c.u32A = setSlot;
+    c.u32B = bindingBase;
+    commands_.push_back(std::move(c));
 }
+
 void VulkanCommandList::SetPushConstants(uint32_t offset, std::span<const std::byte> data) {
     if (!EnsureRecording("SetPushConstants")) return;
+    if (queueType_ == QueueType::Copy || activeBindPoint_ == BindPoint::None) {
+        ReportError("validation", "SetPushConstants requires active pipeline on non-Copy queue");
+        return;
+    }
+    if ((offset % 4) != 0 || (data.size() % 4) != 0) {
+        ReportError("validation", "SetPushConstants offset and size must be 4-byte aligned");
+        return;
+    }
     VkIrCommand c{};
     c.type = VkIrCommand::Type::SetPushConstants;
     c.u32A = offset;
     c.pushData.assign(data.begin(), data.end());
     commands_.push_back(std::move(c));
 }
+
 void VulkanCommandList::SetVertexBuffer(uint32_t slot, Handle<Buffer> h, uint64_t offset) {
     if (!EnsureRecording("SetVertexBuffer")) return;
     VkIrCommand c{};
@@ -1062,6 +1920,7 @@ void VulkanCommandList::SetVertexBuffer(uint32_t slot, Handle<Buffer> h, uint64_
     c.offsetA = offset;
     commands_.push_back(std::move(c));
 }
+
 void VulkanCommandList::SetVertexBuffers(uint32_t firstSlot,
                                          std::span<const Handle<Buffer>> buffers,
                                          std::span<const uint64_t> offsets) {
@@ -1070,8 +1929,10 @@ void VulkanCommandList::SetVertexBuffers(uint32_t firstSlot,
         SetVertexBuffer(firstSlot + static_cast<uint32_t>(i), buffers[i], offsets[i]);
     }
 }
+
 void VulkanCommandList::SetIndexBuffer(Handle<Buffer> h, uint64_t offset, IndexFormat fmt) {
     if (!EnsureRecording("SetIndexBuffer")) return;
+    hasIndexBuffer_ = true;
     VkIrCommand c{};
     c.type = VkIrCommand::Type::SetIndexBuffer;
     c.bufA = h;
@@ -1079,6 +1940,7 @@ void VulkanCommandList::SetIndexBuffer(Handle<Buffer> h, uint64_t offset, IndexF
     c.u32A = static_cast<uint32_t>(fmt);
     commands_.push_back(std::move(c));
 }
+
 void VulkanCommandList::SetViewport(const Viewport& vp) {
     if (!EnsureRecording("SetViewport")) return;
     VkIrCommand c{};
@@ -1086,6 +1948,7 @@ void VulkanCommandList::SetViewport(const Viewport& vp) {
     c.viewport = vp;
     commands_.push_back(std::move(c));
 }
+
 void VulkanCommandList::SetScissor(const Rect& sc) {
     if (!EnsureRecording("SetScissor")) return;
     VkIrCommand c{};
@@ -1093,6 +1956,7 @@ void VulkanCommandList::SetScissor(const Rect& sc) {
     c.scissor = sc;
     commands_.push_back(std::move(c));
 }
+
 void VulkanCommandList::SetStencilReference(uint8_t ref) {
     if (!EnsureRecording("SetStencilReference")) return;
     VkIrCommand c{};
@@ -1100,6 +1964,7 @@ void VulkanCommandList::SetStencilReference(uint8_t ref) {
     c.u32A = ref;
     commands_.push_back(std::move(c));
 }
+
 void VulkanCommandList::SetBlendConstants(std::span<const float, 4> rgba) {
     if (!EnsureRecording("SetBlendConstants")) return;
     VkIrCommand c{};
@@ -1107,14 +1972,23 @@ void VulkanCommandList::SetBlendConstants(std::span<const float, 4> rgba) {
     for (int i = 0; i < 4; ++i) c.blendConstants[i] = rgba[i];
     commands_.push_back(std::move(c));
 }
+
 void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc) {
     if (!EnsureRecording("BeginRenderPass")) return;
     if (level_ != CommandListLevel::Primary) {
         ReportError("validation", "Secondary CommandList cannot call BeginRenderPass");
         return;
     }
+    if (queueType_ != QueueType::Graphics) {
+        ReportError("validation", "BeginRenderPass only allowed on Graphics queue");
+        return;
+    }
     if (inRenderPass_) {
         ReportError("validation", "Nested BeginRenderPass");
+        return;
+    }
+    if (desc.colorAttachments.empty() && !desc.hasDepthStencil) {
+        ReportError("validation", "Empty RenderPass");
         return;
     }
     currentPassColorFormats_.clear();
@@ -1123,28 +1997,82 @@ void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc) {
     currentPassDepthReadOnly_ = false;
     Extent2D ext{0, 0};
     for (const auto& ca : desc.colorAttachments) {
-        if (auto* tv = device_->textureViews_.Get(ca.view, device_->GetId())) {
-            currentPassColorFormats_.push_back(tv->format);
-            if (auto* tex = device_->textures_.Get(tv->texture, device_->GetId())) {
-                currentPassSampleCount_ = tex->info.sampleCount;
-                if (ext.width == 0) {
-                    ext = {std::max<uint32_t>(1, tex->info.extent.width >> tv->baseMip),
-                           std::max<uint32_t>(1, tex->info.extent.height >> tv->baseMip)};
-                }
+        auto* tv = device_->textureViews_.Get(ca.view, device_->GetId());
+        if (!tv) {
+            ReportError("validation", "Invalid RenderPass color attachment view");
+            return;
+        }
+        auto* tex = device_->textures_.Get(tv->texture, device_->GetId());
+        if (!tex) {
+            ReportError("validation", "RenderPass color attachment texture missing");
+            return;
+        }
+        if (ca.readOnly) {
+            ReportError("validation", "Color attachment cannot set readOnly=true (C-53)");
+            return;
+        }
+        if (ca.resolveView.IsValid()) {
+            if (!device_->GetCaps().msaaResolve) {
+                ReportError("validation", "Color resolveView requires Caps.msaaResolve");
+                return;
             }
+            auto* rtv = device_->textureViews_.Get(ca.resolveView, device_->GetId());
+            auto* rtex = rtv ? device_->textures_.Get(rtv->texture, device_->GetId()) : nullptr;
+            if (!rtv || !rtex || tex->info.sampleCount <= 1 || rtex->info.sampleCount != 1 ||
+                rtv->format != tv->format) {
+                ReportError("validation", "Color resolveView sampleCount/format mismatch (C-29)");
+                return;
+            }
+        }
+        currentPassColorFormats_.push_back(tv->format);
+        currentPassSampleCount_ = tex->info.sampleCount;
+        if (ext.width == 0) {
+            ext = {std::max<uint32_t>(1, tex->info.extent.width >> tv->baseMip),
+                   std::max<uint32_t>(1, tex->info.extent.height >> tv->baseMip)};
         }
     }
     if (desc.hasDepthStencil) {
-        if (auto* tv = device_->textureViews_.Get(desc.depthStencil.view, device_->GetId())) {
-            currentPassDepthFormat_ = tv->format;
-            currentPassDepthReadOnly_ = desc.depthStencil.readOnly;
-            if (auto* tex = device_->textures_.Get(tv->texture, device_->GetId())) {
-                currentPassSampleCount_ = tex->info.sampleCount;
-                if (ext.width == 0) {
-                    ext = {std::max<uint32_t>(1, tex->info.extent.width >> tv->baseMip),
-                           std::max<uint32_t>(1, tex->info.extent.height >> tv->baseMip)};
-                }
+        const auto& da = desc.depthStencil;
+        auto* tv = device_->textureViews_.Get(da.view, device_->GetId());
+        if (!tv) {
+            ReportError("validation", "Invalid RenderPass depth attachment view");
+            return;
+        }
+        auto* tex = device_->textures_.Get(tv->texture, device_->GetId());
+        if (!tex) {
+            ReportError("validation", "RenderPass depth attachment texture missing");
+            return;
+        }
+        if (da.readOnly &&
+            (da.loadOp != LoadOp::Load || da.storeOp != StoreOp::Store || da.resolveView.IsValid())) {
+            ReportError("validation",
+                        "readOnly depth/stencil requires LoadOp::Load, StoreOp::Store, no resolveView");
+            return;
+        }
+        if (da.resolveView.IsValid()) {
+            if (!device_->GetCaps().msaaResolve || !device_->GetCaps().depthResolve) {
+                ReportError("validation", "Depth resolveView requires Caps.depthResolve");
+                return;
             }
+            if (!Has(tex->info.usage, TextureUsage::Sampled)) {
+                ReportError("validation",
+                            "Depth resolveView source texture must declare TextureUsage::Sampled (Q-146)");
+                return;
+            }
+            auto* rtv = device_->textureViews_.Get(da.resolveView, device_->GetId());
+            auto* rtex = rtv ? device_->textures_.Get(rtv->texture, device_->GetId()) : nullptr;
+            if (!rtv || !rtex || tex->info.sampleCount <= 1 || rtex->info.sampleCount != 1 ||
+                rtv->format != tv->format || !Has(rtex->info.usage, TextureUsage::DepthStencil)) {
+                ReportError("validation", "Depth resolveView invalid target (C-29)");
+                return;
+            }
+        }
+        currentPassDepthFormat_ = tv->format;
+        currentPassDepthReadOnly_ = da.readOnly;
+        currentPassSampleCount_ = tex->info.sampleCount;
+        if (ext.width == 0) {
+            ext = {std::max<uint32_t>(1, tex->info.extent.width >> tv->baseMip),
+                   std::max<uint32_t>(1, tex->info.extent.height >> tv->baseMip)};
         }
     }
     currentPassArea_ = desc.renderArea;
@@ -1162,6 +2090,7 @@ void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc) {
     c.passArea = desc.renderArea;
     commands_.push_back(std::move(c));
 }
+
 void VulkanCommandList::EndRenderPass() {
     if (!EnsureRecording("EndRenderPass")) return;
     if (level_ != CommandListLevel::Primary) {
@@ -1178,6 +2107,7 @@ void VulkanCommandList::EndRenderPass() {
     c.type = VkIrCommand::Type::EndRenderPass;
     commands_.push_back(std::move(c));
 }
+
 void VulkanCommandList::ExecuteSecondary(std::span<CommandList* const> secondaries) {
     if (!EnsureRecording("ExecuteSecondary")) return;
     if (level_ != CommandListLevel::Primary) {
@@ -1241,9 +2171,13 @@ void VulkanCommandList::ExecuteSecondary(std::span<CommandList* const> secondari
         for (const auto& scmd : sec->commands_) {
             commands_.push_back(scmd);
         }
+        for (const auto& bh : sec->referencedBindlessHeaps_) {
+            referencedBindlessHeaps_.push_back(bh);
+        }
         referencedSecondaries_.push_back(sec);
     }
 }
+
 void VulkanCommandList::Draw(uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) {
     if (!EnsureRecording("Draw")) return;
     if (!inRenderPass_) {
@@ -1255,6 +2189,7 @@ void VulkanCommandList::Draw(uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi)
     c.u32A = vc; c.u32B = ic; c.u32C = fv; c.u32D = fi;
     commands_.push_back(std::move(c));
 }
+
 void VulkanCommandList::DrawIndexed(uint32_t ic, uint32_t inst, uint32_t fi, int32_t vo, uint32_t finst) {
     if (!EnsureRecording("DrawIndexed")) return;
     if (!inRenderPass_) {
@@ -1266,6 +2201,7 @@ void VulkanCommandList::DrawIndexed(uint32_t ic, uint32_t inst, uint32_t fi, int
     c.u32A = ic; c.u32B = inst; c.u32C = fi; c.i32A = vo; c.u32D = finst;
     commands_.push_back(std::move(c));
 }
+
 void VulkanCommandList::DrawIndirect(Handle<Buffer> args, uint64_t off, uint32_t cnt, uint32_t stride) {
     if (!EnsureRecording("DrawIndirect")) return;
     if (!inRenderPass_) {
@@ -1277,6 +2213,7 @@ void VulkanCommandList::DrawIndirect(Handle<Buffer> args, uint64_t off, uint32_t
     c.bufA = args; c.offsetA = off; c.u32A = cnt; c.u32B = stride;
     commands_.push_back(std::move(c));
 }
+
 void VulkanCommandList::DrawIndexedIndirect(Handle<Buffer> args, uint64_t off, uint32_t cnt, uint32_t stride) {
     if (!EnsureRecording("DrawIndexedIndirect")) return;
     if (!inRenderPass_) {
@@ -1288,6 +2225,7 @@ void VulkanCommandList::DrawIndexedIndirect(Handle<Buffer> args, uint64_t off, u
     c.bufA = args; c.offsetA = off; c.u32A = cnt; c.u32B = stride;
     commands_.push_back(std::move(c));
 }
+
 void VulkanCommandList::Dispatch(uint32_t x, uint32_t y, uint32_t z) {
     if (!EnsureRecording("Dispatch")) return;
     if (inRenderPass_) {
@@ -1299,6 +2237,7 @@ void VulkanCommandList::Dispatch(uint32_t x, uint32_t y, uint32_t z) {
     c.u32A = x; c.u32B = y; c.u32C = z;
     commands_.push_back(std::move(c));
 }
+
 void VulkanCommandList::DispatchIndirect(Handle<Buffer> args, uint64_t off) {
     if (!EnsureRecording("DispatchIndirect")) return;
     if (inRenderPass_) {
@@ -1310,29 +2249,340 @@ void VulkanCommandList::DispatchIndirect(Handle<Buffer> args, uint64_t off) {
     c.bufA = args; c.offsetA = off;
     commands_.push_back(std::move(c));
 }
-void VulkanCommandList::DispatchMesh(uint32_t, uint32_t, uint32_t) {
-    ReportError("validation", "Mesh shader unsupported on current Vulkan Caps");
+
+void VulkanCommandList::DispatchMesh(uint32_t x, uint32_t y, uint32_t z) {
+    if (!EnsureRecording("DispatchMesh")) return;
+    const auto& caps = device_->GetCaps();
+    if (!caps.meshShader || !inRenderPass_ || queueType_ != QueueType::Graphics) {
+        ReportError("validation", "DispatchMesh requires Caps.meshShader inside RenderPass on Graphics queue");
+        return;
+    }
+    auto* p = device_->pipelines_.Get(boundGraphicsPipeline_, device_->GetId());
+    if (!p || !p->entry || p->entry->type != PipelineType::Mesh) {
+        ReportError("validation", "DispatchMesh requires bound Mesh pipeline");
+        return;
+    }
+    VkIrCommand c{};
+    c.type = VkIrCommand::Type::DispatchMesh;
+    c.u32A = x;
+    c.u32B = y;
+    c.u32C = z;
+    commands_.push_back(std::move(c));
 }
-void VulkanCommandList::DispatchMeshIndirect(Handle<Buffer>, uint64_t) {
-    ReportError("validation", "Mesh shader unsupported on current Vulkan Caps");
+
+void VulkanCommandList::DispatchMeshIndirect(Handle<Buffer> args, uint64_t offset) {
+    if (!EnsureRecording("DispatchMeshIndirect")) return;
+    const auto& caps = device_->GetCaps();
+    if (!caps.meshShader || !caps.meshShaderIndirect || !inRenderPass_ ||
+        queueType_ != QueueType::Graphics) {
+        ReportError("validation", "DispatchMeshIndirect unsupported or outside RenderPass");
+        return;
+    }
+    auto* p = device_->pipelines_.Get(boundGraphicsPipeline_, device_->GetId());
+    if (!p || !p->entry || p->entry->type != PipelineType::Mesh) {
+        ReportError("validation", "DispatchMeshIndirect requires bound Mesh pipeline");
+        return;
+    }
+    auto* b = device_->buffers_.Get(args, device_->GetId());
+    if (!b || !Has(b->info.usage, BufferUsage::Indirect) || (offset % 4) != 0 ||
+        offset + 12 > b->info.size) {
+        ReportError("validation", "Invalid DispatchMeshIndirect args");
+        return;
+    }
+    VkIrCommand c{};
+    c.type = VkIrCommand::Type::DispatchMeshIndirect;
+    c.bufA = args;
+    c.offsetA = offset;
+    commands_.push_back(std::move(c));
 }
-void VulkanCommandList::SetRayTracingPipeline(Handle<RayTracingPipeline>) {
-    ReportError("validation", "RayTracing unsupported on current Vulkan Caps");
+
+void VulkanCommandList::SetRayTracingPipeline(Handle<RayTracingPipeline> h) {
+    if (!EnsureRecording("SetRayTracingPipeline")) return;
+    if (!device_->GetCaps().rayTracing || queueType_ != QueueType::Graphics || inRenderPass_) {
+        ReportError("validation", "SetRayTracingPipeline requires Caps.rayTracing outside RenderPass on Graphics queue");
+        return;
+    }
+    auto* rt = device_->rtPipelines_.Get(h, device_->GetId());
+    if (!rt || rt->GetStatus() != PipelineStatus::Ready) {
+        ReportError("validation", "Invalid or non-Ready RayTracingPipeline");
+        return;
+    }
+    activeBindPoint_ = BindPoint::RayTracing;
+    boundRtPipeline_ = h;
+    VkIrCommand c{};
+    c.type = VkIrCommand::Type::SetRayTracingPipeline;
+    c.rtPipeline = h;
+    commands_.push_back(std::move(c));
 }
-void VulkanCommandList::BuildAccelerationStructure(const AccelerationStructureBuildDesc&) {
-    ReportError("validation", "RayTracing unsupported on current Vulkan Caps");
+
+void VulkanCommandList::BuildAccelerationStructure(const AccelerationStructureBuildDesc& desc) {
+    if (!EnsureRecording("BuildAccelerationStructure")) return;
+    if (!device_->GetCaps().rayTracing || queueType_ != QueueType::Graphics || inRenderPass_) {
+        ReportError("validation", "BuildAccelerationStructure precondition failed");
+        return;
+    }
+    auto* dst = device_->accelStructs_.Get(desc.dst, device_->GetId());
+    if (!dst) {
+        ReportError("validation", "Invalid AccelerationStructure handle");
+        return;
+    }
+    if (desc.mode == AccelerationStructureBuildMode::Update &&
+        (!dst->allowUpdate || !device_->GetCaps().rayTracingUpdate)) {
+        ReportError("validation", "AS does not allow Update");
+        return;
+    }
+    if (dst->type == AccelerationStructureType::TopLevel) {
+        if (desc.mode == AccelerationStructureBuildMode::Build) {
+            auto* ib = device_->buffers_.Get(desc.instanceBuffer, device_->GetId());
+            if (!ib || !Has(ib->info.usage, BufferUsage::AccelerationStructureInput) ||
+                desc.instanceCount == 0 || desc.instanceCount > dst->maxInstanceCount ||
+                (desc.instanceOffset % 16) != 0 ||
+                desc.instanceOffset + static_cast<uint64_t>(desc.instanceCount) * 64 > ib->info.size) {
+                ReportError("validation", "Invalid TLAS instanceBuffer/count/offset");
+                return;
+            }
+        } else {
+            bool hasBuf = desc.instanceBuffer.IsValid();
+            if (hasBuf != (desc.instanceCount > 0)) {
+                ReportError("validation", "TLAS Update requires both or neither instanceBuffer/count");
+                return;
+            }
+            if (hasBuf) {
+                if (dst->builtInstanceCount > 0 && desc.instanceCount != dst->builtInstanceCount) {
+                    ReportError("validation", "TLAS Update cannot change instanceCount (C-40)");
+                    return;
+                }
+                auto* ib = device_->buffers_.Get(desc.instanceBuffer, device_->GetId());
+                if (!ib || !Has(ib->info.usage, BufferUsage::AccelerationStructureInput) ||
+                    (desc.instanceOffset % 16) != 0 ||
+                    desc.instanceOffset + static_cast<uint64_t>(desc.instanceCount) * 64 >
+                        ib->info.size) {
+                    ReportError("validation", "Invalid TLAS Update instanceBuffer");
+                    return;
+                }
+            }
+        }
+    } else {
+        if (desc.mode == AccelerationStructureBuildMode::Build) {
+            if (desc.geometries.size() != dst->geomSigs.size()) {
+                ReportError("validation", "BLAS Build geometry count mismatch");
+                return;
+            }
+        } else if (!desc.geometries.empty() && desc.geometries.size() != dst->geomSigs.size()) {
+            ReportError("validation", "BLAS Update geometry count mismatch (C-40)");
+            return;
+        }
+        for (size_t i = 0; i < desc.geometries.size(); ++i) {
+            const auto& g = desc.geometries[i];
+            const auto& sig = dst->geomSigs[i];
+            if (g.kind != sig.kind) {
+                ReportError("validation", "BLAS geometry kind mismatch (C-40)");
+                return;
+            }
+            if (g.kind == GeometryDesc::Kind::Triangles) {
+                const auto& t = g.triangles;
+                auto* vb = device_->buffers_.Get(t.vertexBuffer, device_->GetId());
+                if (!vb || !Has(vb->info.usage, BufferUsage::AccelerationStructureInput) ||
+                    (t.vertexOffset % 4) != 0 || (t.vertexStride != 12 && t.vertexStride != 16) ||
+                    t.vertexCount == 0 || t.vertexCount > sig.maxVertexCount ||
+                    t.vertexOffset + static_cast<uint64_t>(t.vertexCount - 1) * t.vertexStride + 12 >
+                        vb->info.size) {
+                    ReportError("validation", "Invalid BLAS triangle vertex buffer/count");
+                    return;
+                }
+                bool isIndexed = t.indexCount > 0;
+                if (isIndexed != sig.indexed || (isIndexed && t.indexFormat != sig.indexFormat)) {
+                    ReportError("validation", "BLAS Build/Update cannot change index mode/format");
+                    return;
+                }
+                if (isIndexed) {
+                    auto* ib = device_->buffers_.Get(t.indexBuffer, device_->GetId());
+                    uint64_t idxAlign = (t.indexFormat == IndexFormat::UInt16) ? 2 : 4;
+                    if (!ib || !Has(ib->info.usage, BufferUsage::AccelerationStructureInput) ||
+                        (t.indexOffset % idxAlign) != 0 || (t.indexCount % 3) != 0 ||
+                        t.indexCount > sig.maxIndexCount ||
+                        t.indexOffset + static_cast<uint64_t>(t.indexCount) * idxAlign >
+                            ib->info.size) {
+                        ReportError("validation", "Invalid BLAS triangle index buffer/count");
+                        return;
+                    }
+                } else if (t.indexBuffer.IsValid() || (t.vertexCount % 3) != 0) {
+                    ReportError("validation", "Non-indexed BLAS triangles invalid");
+                    return;
+                }
+                if (desc.mode == AccelerationStructureBuildMode::Update && sig.builtVertexCount > 0 &&
+                    (t.vertexCount != sig.builtVertexCount || t.indexCount != sig.builtIndexCount)) {
+                    ReportError("validation", "BLAS Update cannot change primitive counts (C-40)");
+                    return;
+                }
+            } else {
+                const auto& a = g.aabbs;
+                auto* ab = device_->buffers_.Get(a.buffer, device_->GetId());
+                if (!ab || !Has(ab->info.usage, BufferUsage::AccelerationStructureInput) ||
+                    a.count == 0 || a.count > sig.maxAabbCount || (a.offset % 8) != 0 ||
+                    (a.stride % 8) != 0 || a.stride < 24 ||
+                    a.offset + static_cast<uint64_t>(a.count - 1) * a.stride + 24 > ab->info.size) {
+                    ReportError("validation", "Invalid BLAS AABB buffer/count/stride");
+                    return;
+                }
+                if (desc.mode == AccelerationStructureBuildMode::Update && sig.builtAabbCount > 0 &&
+                    a.count != sig.builtAabbCount) {
+                    ReportError("validation", "BLAS Update cannot change AABB count (C-40)");
+                    return;
+                }
+            }
+        }
+    }
+
+    VkIrCommand c{};
+    c.type = VkIrCommand::Type::BuildAccelerationStructure;
+    c.asDst = desc.dst;
+    c.asBuildMode = desc.mode;
+    c.asBuildFlags = desc.flags;
+    c.bufA = desc.instanceBuffer;
+    c.offsetA = desc.instanceOffset;
+    c.u32A = desc.instanceCount;
+    c.asGeometries.assign(desc.geometries.begin(), desc.geometries.end());
+    commands_.push_back(std::move(c));
 }
-void VulkanCommandList::CopyAccelerationStructure(Handle<AccelerationStructure>,
-                                                  Handle<AccelerationStructure>,
-                                                  AccelerationStructureCopyMode) {
-    ReportError("validation", "RayTracing unsupported on current Vulkan Caps");
+
+void VulkanCommandList::CopyAccelerationStructure(Handle<AccelerationStructure> dstH,
+                                                  Handle<AccelerationStructure> srcH,
+                                                  AccelerationStructureCopyMode mode) {
+    if (!EnsureRecording("CopyAccelerationStructure")) return;
+    if (!device_->GetCaps().rayTracing || queueType_ != QueueType::Graphics || inRenderPass_) {
+        ReportError("validation", "CopyAccelerationStructure precondition failed");
+        return;
+    }
+    auto* dst = device_->accelStructs_.Get(dstH, device_->GetId());
+    auto* src = device_->accelStructs_.Get(srcH, device_->GetId());
+    if (!dst || !src || dst->type != src->type) {
+        ReportError("validation", "Invalid dst/src AccelerationStructure in Copy");
+        return;
+    }
+    if (mode == AccelerationStructureCopyMode::Clone) {
+        if (dst->sizeBytes < src->sizeBytes || (dst->allowUpdate && !src->allowUpdate) ||
+            (dst->allowCompaction && !src->allowCompaction)) {
+            ReportError("validation", "Clone target size or flags incompatible with src");
+            return;
+        }
+    } else {
+        if (!device_->GetCaps().rayTracingCompaction || !dst->isCompactTarget ||
+            dst->compactSource != srcH) {
+            ReportError("validation", "Compact target invalid or compactSource mismatch");
+            return;
+        }
+    }
+    VkIrCommand c{};
+    c.type = VkIrCommand::Type::CopyAccelerationStructure;
+    c.asDst = dstH;
+    c.asSrc = srcH;
+    c.asCopyMode = mode;
+    commands_.push_back(std::move(c));
 }
-void VulkanCommandList::DispatchRays(const DispatchRaysDesc&) {
-    ReportError("validation", "RayTracing unsupported on current Vulkan Caps");
+
+void VulkanCommandList::DispatchRays(const DispatchRaysDesc& desc) {
+    if (!EnsureRecording("DispatchRays")) return;
+    if (!device_->GetCaps().rayTracing || queueType_ != QueueType::Graphics || inRenderPass_) {
+        ReportError("validation", "DispatchRays must be outside RenderPass on Graphics queue");
+        return;
+    }
+    if (!boundRtPipeline_.IsValid()) {
+        ReportError("validation", "DispatchRays requires bound RayTracingPipeline (C-42)");
+        return;
+    }
+    auto* sbt = device_->sbts_.Get(desc.sbt, device_->GetId());
+    if (!sbt || !sbt->IsBuilt() || sbt->pipeline != boundRtPipeline_) {
+        ReportError("validation", "DispatchRays SBT unbuilt or pipeline mismatch (C-42)");
+        return;
+    }
+    if (desc.width == 0 || desc.height == 0 || desc.depth == 0) {
+        ReportError("validation", "DispatchRays dimensions must be > 0");
+        return;
+    }
+    uint64_t totalInv = static_cast<uint64_t>(desc.width) * desc.height * desc.depth;
+    if (device_->GetCaps().maxRayDispatchInvocations != kUnlimited &&
+        totalInv > device_->GetCaps().maxRayDispatchInvocations) {
+        ReportError("validation", "DispatchRays invocations exceed Caps");
+        return;
+    }
+    if (desc.rayGenIndex >= sbt->GetRecordCount(SbtRegion::RayGen)) {
+        ReportError("validation", "DispatchRays rayGenIndex out of bounds");
+        return;
+    }
+    auto checkRegionIdx = [&](SbtRegion reg, uint32_t idx) -> bool {
+        uint32_t cnt = sbt->GetRecordCount(reg);
+        if (cnt == 0) return idx == 0;
+        return idx < cnt;
+    };
+    if (!checkRegionIdx(SbtRegion::Miss, desc.missIndex) ||
+        !checkRegionIdx(SbtRegion::Hit, desc.hitGroupIndex) ||
+        !checkRegionIdx(SbtRegion::Callable, desc.callableIndex)) {
+        ReportError("validation", "DispatchRays region index out of bounds");
+        return;
+    }
+    VkIrCommand c{};
+    c.type = VkIrCommand::Type::DispatchRays;
+    c.sbt = desc.sbt;
+    c.u32A = desc.width;
+    c.u32B = desc.height;
+    c.u32C = desc.depth;
+    c.offsetA = (static_cast<uint64_t>(desc.missIndex) << 32u) | desc.rayGenIndex;
+    c.offsetB = (static_cast<uint64_t>(desc.callableIndex) << 32u) | desc.hitGroupIndex;
+    commands_.push_back(std::move(c));
 }
-void VulkanCommandList::DispatchRaysIndirect(const DispatchRaysIndirectDesc&) {
-    ReportError("validation", "RayTracing unsupported on current Vulkan Caps");
+
+void VulkanCommandList::DispatchRaysIndirect(const DispatchRaysIndirectDesc& desc) {
+    if (!EnsureRecording("DispatchRaysIndirect")) return;
+    if (!device_->GetCaps().rayTracing || !device_->GetCaps().rayTracingIndirect ||
+        queueType_ != QueueType::Graphics || inRenderPass_) {
+        ReportError("validation", "DispatchRaysIndirect unsupported or inside RenderPass");
+        return;
+    }
+    if (!boundRtPipeline_.IsValid()) {
+        ReportError("validation", "DispatchRaysIndirect requires bound RayTracingPipeline (C-42)");
+        return;
+    }
+    auto* sbt = device_->sbts_.Get(desc.sbt, device_->GetId());
+    if (!sbt || !sbt->IsBuilt() || sbt->pipeline != boundRtPipeline_) {
+        ReportError("validation", "DispatchRaysIndirect SBT unbuilt or pipeline mismatch");
+        return;
+    }
+    auto* args = device_->buffers_.Get(desc.args, device_->GetId());
+    if (!args || !Has(args->info.usage, BufferUsage::Indirect) ||
+        !Has(args->info.usage, BufferUsage::Storage) || (desc.argsOffset % 4) != 0 ||
+        desc.argsOffset + 12 > args->info.size) {
+        ReportError("validation",
+                    "DispatchRaysIndirect args must have Indirect|Storage usage and 4B alignment (Q-132)");
+        return;
+    }
+    if (desc.rayGenIndex >= sbt->GetRecordCount(SbtRegion::RayGen)) {
+        ReportError("validation", "DispatchRaysIndirect rayGenIndex out of bounds");
+        return;
+    }
+    auto checkRegionIdx = [&](SbtRegion reg, uint32_t idx) -> bool {
+        uint32_t cnt = sbt->GetRecordCount(reg);
+        if (cnt == 0) return idx == 0;
+        return idx < cnt;
+    };
+    if (!checkRegionIdx(SbtRegion::Miss, desc.missIndex) ||
+        !checkRegionIdx(SbtRegion::Hit, desc.hitGroupIndex) ||
+        !checkRegionIdx(SbtRegion::Callable, desc.callableIndex)) {
+        ReportError("validation", "DispatchRaysIndirect region index out of bounds");
+        return;
+    }
+    VkIrCommand c{};
+    c.type = VkIrCommand::Type::DispatchRaysIndirect;
+    c.sbt = desc.sbt;
+    c.bufA = desc.args;
+    c.offsetA = desc.argsOffset;
+    c.u32A = desc.rayGenIndex;
+    c.u32B = desc.missIndex;
+    c.u32C = desc.hitGroupIndex;
+    c.u32D = desc.callableIndex;
+    commands_.push_back(std::move(c));
 }
+
 void VulkanCommandList::CopyBuffer(Handle<Buffer> dst, uint64_t dstOff, Handle<Buffer> src,
                                    uint64_t srcOff, uint64_t size) {
     if (!EnsureRecording("CopyBuffer")) return;
@@ -1486,8 +2736,23 @@ void VulkanCommandList::ResourceBarrier(const BarrierDesc& b) {
 void VulkanCommandList::ResourceBarriers(std::span<const BarrierDesc> bs) {
     for (const auto& b : bs) ResourceBarrier(b);
 }
-void VulkanCommandList::BeginDebugLabel(const char*) {}
-void VulkanCommandList::EndDebugLabel() {}
+void VulkanCommandList::BeginDebugLabel(const char* name) {
+    if (state_ != CommandListState::Recording && state_ != CommandListState::InsideRenderPass) {
+        return;
+    }
+    VkIrCommand c{};
+    c.type = VkIrCommand::Type::BeginDebugLabel;
+    c.debugLabel = name ? name : "";
+    commands_.push_back(std::move(c));
+}
+void VulkanCommandList::EndDebugLabel() {
+    if (state_ != CommandListState::Recording && state_ != CommandListState::InsideRenderPass) {
+        return;
+    }
+    VkIrCommand c{};
+    c.type = VkIrCommand::Type::EndDebugLabel;
+    commands_.push_back(std::move(c));
+}
 
 // ============================================================================
 // VulkanUploadManager / VulkanReadbackManager
@@ -1950,6 +3215,17 @@ Result VulkanTransientPool::AcquireTexture(const TransientTextureDesc& d, Handle
     obj->isTransient = true;
     obj->isAliasedReuse = aliased;
     out = device_->textures_.Allocate(device_->GetId(), std::move(obj), true, false);
+    {
+        std::lock_guard<std::mutex> stLock(device_->stateMutex_);
+        for (auto it = device_->transientInitializedSubresources_.begin();
+             it != device_->transientInitializedSubresources_.end();) {
+            if (it->resourceSlot == out.index) {
+                it = device_->transientInitializedSubresources_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
     ++liveTextures_;
     frameTextures_.push_back(out);
     return Result::Success();
@@ -1960,6 +3236,19 @@ Result VulkanTransientPool::EndFrame() {
     if (passActive_ != 0) return Result::Failure(ErrorCode::InvalidState);
     VkQueueWatermark wms[kMaxQueues];
     uint32_t n = device_->CaptureQueueWatermarks(wms);
+    {
+        std::lock_guard<std::mutex> stLock(device_->stateMutex_);
+        for (auto th : frameTextures_) {
+            for (auto it = device_->transientInitializedSubresources_.begin();
+                 it != device_->transientInitializedSubresources_.end();) {
+                if (it->resourceSlot == th.index) {
+                    it = device_->transientInitializedSubresources_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+    }
     for (auto th : frameTextures_) {
         (void)device_->textures_.MarkPendingDelete(th, device_->GetId(), wms, n, true);
     }
