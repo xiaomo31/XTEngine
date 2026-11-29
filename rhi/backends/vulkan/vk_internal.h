@@ -10,6 +10,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -46,6 +47,7 @@ public:
         DeviceId deviceId = 0;
         bool poolOwned = false;
         bool swapChainOwned = false;
+        bool sbtOwned = false;
         VkQueueWatermark watermarks[kMaxQueues]{};
         uint32_t watermarkCount = 0;
         std::unique_ptr<Obj> object;
@@ -54,7 +56,7 @@ public:
     VkSlotPool() { slots_.emplace_back(); }
 
     Handle<Tag> Allocate(DeviceId devId, std::unique_ptr<Obj> obj, bool poolOwned = false,
-                         bool swapChainOwned = false) {
+                         bool swapChainOwned = false, bool sbtOwned = false) {
         std::lock_guard<std::mutex> lock(mutex_);
         uint32_t idx = 0;
         if (!freeList_.empty()) {
@@ -71,6 +73,7 @@ public:
         s.deviceId = devId;
         s.poolOwned = poolOwned;
         s.swapChainOwned = swapChainOwned;
+        s.sbtOwned = sbtOwned;
         s.watermarkCount = 0;
         s.object = std::move(obj);
         return Handle<Tag>{idx, s.generation, devId};
@@ -85,6 +88,11 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         if (ValidateLocked(h, expectedDevId) != ErrorCode::Ok) return nullptr;
         return slots_[h.index].object.get();
+    }
+
+    size_t PendingDeleteCount() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return pendingDelete_.size();
     }
 
     void ForEachAlive(const std::function<void(uint32_t, Handle<Tag>, Obj&)>& fn) {
@@ -104,7 +112,7 @@ public:
         ErrorCode ec = ValidateLocked(h, expectedDevId);
         if (ec != ErrorCode::Ok) return Result::Failure(ec);
         Slot& s = slots_[h.index];
-        if (!bypassOwnership && (s.poolOwned || s.swapChainOwned)) {
+        if (!bypassOwnership && (s.poolOwned || s.swapChainOwned || s.sbtOwned)) {
             return Result::Failure(ErrorCode::ValidationFailed,
                                    "Cannot directly Destroy managed handle");
         }
@@ -131,6 +139,7 @@ public:
         s.state = VkSlotState::Free;
         s.poolOwned = false;
         s.swapChainOwned = false;
+        s.sbtOwned = false;
         s.watermarkCount = 0;
         freeList_.push_back(h.index);
     }
@@ -158,6 +167,7 @@ public:
             s.state = VkSlotState::Free;
             s.poolOwned = false;
             s.swapChainOwned = false;
+            s.sbtOwned = false;
             s.watermarkCount = 0;
             freeList_.push_back(idx);
         }
@@ -175,6 +185,7 @@ public:
                 s.state = VkSlotState::Free;
                 s.poolOwned = false;
                 s.swapChainOwned = false;
+                s.sbtOwned = false;
                 s.watermarkCount = 0;
             }
         }
@@ -212,6 +223,7 @@ struct VkBufferObj {
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     bool ownsMemory = true;
+    uint64_t internalDeviceAddress = 0;
     BufferInfo info{};
     SharingMode sharing = SharingMode::Exclusive;
     bool mapped = false;
@@ -265,6 +277,8 @@ struct VkShaderObj {
     VkShaderModule module = VK_NULL_HANDLE;
     ShaderStage stage = ShaderStage::Vertex;
     std::string entryPoint;
+    std::vector<ShaderResourceBinding> reflectionResources;
+    std::vector<ShaderVertexInput> reflectionVertexInputs;
     ShaderReflection reflection{};
     std::atomic<uint32_t> pipelineRefs{0};
 };
@@ -272,7 +286,10 @@ struct VkShaderObj {
 struct VkBindingLayoutObj {
     VkDescriptorSetLayout layout = VK_NULL_HANDLE;
     std::vector<BindingLayoutItem> items;
+    std::vector<Handle<Sampler>> immutableSamplerHandles;
     bool isBindlessLayout = false;
+    uint32_t bindlessBase = 0;
+    VkFlags bindlessStageFlags = 0;
     std::atomic<uint32_t> refCount{0};
 };
 
@@ -332,6 +349,180 @@ struct VkQueryPoolObj {
     FenceValue lastWriteValue = 0;
 };
 
+// ============================================================================
+// M8 VulkanBindlessHeap & M9 Ray Tracing Objects
+// ============================================================================
+enum class VkBindlessSlotState : uint8_t { Free, Bound, PendingFree };
+
+class VulkanBindlessHeap : public BindlessHeap {
+public:
+    VulkanBindlessHeap(VulkanDevice* device, uint32_t heapId, const BindlessHeapDesc& desc,
+                       VkDescriptorPool pool);
+    ~VulkanBindlessHeap() override;
+
+    Result Allocate(BindlessType, BindlessIndex* out) override;
+    Result WriteTexture(BindlessIndex, Handle<TextureView>) override;
+    Result WriteStorageTexture(BindlessIndex, Handle<TextureView>) override;
+    Result WriteSampler(BindlessIndex, Handle<Sampler>) override;
+    Result WriteBuffer(BindlessIndex, Handle<Buffer>, uint64_t offset, uint64_t size) override;
+    Result Free(BindlessIndex, std::span<const SubmissionToken> lastUses) override;
+
+    void RecordInFlightUse(const SubmissionToken& tok);
+    void ReclaimPending();
+    VkDescriptorSet GetOrCreateDescriptorSet(uint32_t bindingBase, VkFlags stageFlags,
+                                             VkDescriptorSetLayout compatibleLayout);
+    void CollectWrittenResources(std::vector<Handle<TextureView>>& outSampledViews,
+                                 std::vector<Handle<TextureView>>& outStorageViews,
+                                 std::vector<Handle<Buffer>>& outStorageBuffers) const;
+    void DestroyNative();
+
+private:
+    struct Slot {
+        VkBindlessSlotState state = VkBindlessSlotState::Free;
+        uint32_t generation = 1;
+        bool written = false;
+        Handle<TextureView> viewH{};
+        Handle<Sampler> samplerH{};
+        Handle<Buffer> bufferH{};
+        VkImageView vkView = VK_NULL_HANDLE;
+        VkSampler vkSampler = VK_NULL_HANDLE;
+        VkBuffer vkBuffer = VK_NULL_HANDLE;
+        uint64_t bufOffset = 0;
+        uint64_t bufSize = 0;
+        std::vector<SubmissionToken> safeTokens;
+    };
+    struct TypePool {
+        std::vector<Slot> slots;
+        std::vector<uint32_t> freeList;
+        std::vector<uint32_t> pendingFree;
+    };
+    struct CachedSetKey {
+        uint32_t bindingBase = 0;
+        VkFlags stageFlags = 0;
+        bool operator<(const CachedSetKey& o) const {
+            return std::tie(bindingBase, stageFlags) < std::tie(o.bindingBase, o.stageFlags);
+        }
+    };
+
+    Result ValidateIndexLocked(BindlessIndex idx, BindlessType expectedType);
+    bool CheckUpdateAllowedLocked();
+    void WriteSlotToSetLocked(VkDescriptorSet set, uint32_t bindingBase, BindlessType type,
+                              uint32_t slotIdx, const Slot& s);
+
+    VulkanDevice* device_ = nullptr;
+    uint32_t heapId_ = 0;
+    VkDescriptorPool pool_ = VK_NULL_HANDLE;
+    mutable std::mutex mutex_;
+    TypePool pools_[4];
+    std::vector<SubmissionToken> inFlightTokens_;
+    std::map<CachedSetKey, VkDescriptorSet> cachedSets_;
+};
+
+struct VkAccelerationStructureObj : public AccelerationStructure {
+    struct GeomSignature {
+        GeometryDesc::Kind kind = GeometryDesc::Kind::Triangles;
+        bool indexed = false;
+        IndexFormat indexFormat = IndexFormat::UInt32;
+        uint32_t maxVertexCount = 0;
+        uint32_t maxIndexCount = 0;
+        uint32_t maxAabbCount = 0;
+        uint32_t builtVertexCount = 0;
+        uint32_t builtIndexCount = 0;
+        uint32_t builtAabbCount = 0;
+    };
+
+    VkAccelerationStructureKHR accel = VK_NULL_HANDLE;
+    Handle<Buffer> backingBuffer;
+    VkQueryPool compactQueryPool = VK_NULL_HANDLE;
+    AccelerationStructureType type = AccelerationStructureType::BottomLevel;
+    uint64_t sizeBytes = 0;
+    uint64_t buildScratchBytes = 0;
+    uint64_t updateScratchBytes = 0;
+    mutable std::atomic<uint64_t> cachedCompactedSize{0};
+    uint64_t deviceAddress = 0;
+    bool allowUpdate = false;
+    bool allowCompaction = false;
+    bool isCompactTarget = false;
+    Handle<AccelerationStructure> compactSource;
+    uint32_t maxInstanceCount = 0;
+    uint32_t builtInstanceCount = 0;
+    bool clonedWithoutInputBuffers = false;
+    std::vector<GeomSignature> geomSigs;
+    std::vector<GeometryDesc> lastGeometries;
+    Handle<Buffer> lastInstanceBuffer;
+    uint64_t lastInstanceOffset = 0;
+
+    VulkanQueue* initialBuildQueue = nullptr;
+    FenceValue initialBuildValue = 0;
+    VulkanQueue* lastWriteQueue = nullptr;
+    FenceValue lastWriteValue = 0;
+
+    AccelerationStructureType GetType() const override { return type; }
+    uint64_t GetDeviceAddress() const override { return deviceAddress; }
+    uint64_t GetSize() const override { return sizeBytes; }
+    bool IsBuilt() const override { return initialBuildQueue != nullptr && initialBuildValue != 0; }
+    bool IsBuildCompleteOnCpu() const;
+};
+
+struct VkRayTracingPipelineObj : public RayTracingPipeline {
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    Handle<PipelineLayout> layout;
+    std::vector<ShaderGroupDesc> groups;
+    std::vector<Handle<Shader>> shaders;
+    std::vector<std::byte> groupHandlesBlob;
+    uint32_t handleSize = 32;
+    uint32_t maxRecursionDepth = 1;
+    uint32_t maxPayloadSize = 0;
+    uint32_t maxAttributeSize = 8;
+    PipelineStatus status = PipelineStatus::Ready;
+    std::atomic<uint32_t> sbtRefs{0};
+
+    PipelineStatus GetStatus() const override { return status; }
+    uint32_t GetGroupCount() const override { return static_cast<uint32_t>(groups.size()); }
+    Result GetGroupType(uint32_t groupIndex, ShaderStage* out) const override {
+        if (!out) return Result::Failure(ErrorCode::InvalidArgument);
+        if (groupIndex >= groups.size()) return Result::Failure(ErrorCode::InvalidArgument);
+        *out = groups[groupIndex].type;
+        return Result::Success();
+    }
+};
+
+struct VkShaderBindingTableObj : public ShaderBindingTable {
+    VulkanDevice* device = nullptr;
+    Handle<RayTracingPipeline> pipeline;
+    Handle<Buffer> internalBuffer;
+    void* mappedBase = nullptr;
+    uint64_t baseDeviceAddress = 0;
+    uint32_t handleSize = 32;
+    uint32_t counts[4] = {0, 0, 0, 0};
+    uint32_t strides[4] = {0, 0, 0, 0};
+    uint64_t regionOffsets[4] = {0, 0, 0, 0};
+    uint32_t maxLocalDataSize = 0;
+    bool allowLocalDataUpdate = false;
+    bool built = false;
+    bool everSubmitted = false;
+    std::vector<bool> written[4];
+    std::vector<uint32_t> groupIndices[4];
+    std::vector<std::vector<std::byte>> localData[4];
+
+    Result WriteRecord(const SbtRecord&) override;
+    Result Build() override;
+    Result UpdateLocalData(SbtRegion, uint32_t index, std::span<const std::byte> data,
+                           const SubmissionToken& readyAfter) override;
+    bool IsBuilt() const override { return built; }
+    uint32_t GetRecordCount(SbtRegion r) const override {
+        uint32_t idx = static_cast<uint32_t>(r);
+        return idx < 4 ? counts[idx] : 0;
+    }
+    uint32_t GetRecordStride(SbtRegion r) const override {
+        uint32_t idx = static_cast<uint32_t>(r);
+        return idx < 4 ? strides[idx] : 0;
+    }
+    Handle<Buffer> GetBuffer() const override { return internalBuffer; }
+    VkStridedDeviceAddressRegionKHR GetVkRegion(SbtRegion r, uint32_t startIndex,
+                                                bool singleRecord) const;
+};
+
 class VkDebugLayer : public DebugLayer {
 public:
     explicit VkDebugLayer(bool enabled) : enabled_(enabled) {}
@@ -384,7 +575,7 @@ private:
 class VulkanQueue : public Queue {
 public:
     VulkanQueue(VulkanDevice* device, QueueType type, uint32_t queueId, uint32_t familyIndex,
-                VkQueue queue, VkSemaphore timelineSem);
+                VkFlags queueFlags, VkQueue queue, VkSemaphore timelineSem);
     ~VulkanQueue() override;
 
     Result Submit(const SubmitDesc& desc, SubmissionToken* out) override;
@@ -397,6 +588,7 @@ public:
 
     uint32_t GetQueueId() const { return queueId_; }
     uint32_t GetFamilyIndex() const { return familyIndex_; }
+    VkFlags GetQueueFlags() const { return queueFlags_; }
     VkQueue GetVkQueue() const { return queue_; }
     VulkanFence& GetVulkanFence() { return fence_; }
 
@@ -405,10 +597,16 @@ private:
     QueueType type_ = QueueType::Graphics;
     uint32_t queueId_ = 0;
     uint32_t familyIndex_ = 0;
+    VkFlags queueFlags_ = 0;
     VkQueue queue_ = VK_NULL_HANDLE;
     VulkanFence fence_;
     std::mutex submitMutex_;
 };
+
+inline bool VkAccelerationStructureObj::IsBuildCompleteOnCpu() const {
+    return initialBuildQueue != nullptr && initialBuildValue != 0 &&
+           initialBuildQueue->GetCompletedValue() >= initialBuildValue;
+}
 
 // ============================================================================
 // VulkanCommandList（两阶段 IR 录制，Submit 期 finalize 到真实 VkCommandBuffer）
@@ -416,7 +614,9 @@ private:
 struct VkIrCommand {
     enum class Type : uint8_t {
         SetPipeline,
+        SetRayTracingPipeline,
         SetBindingSet,
+        SetBindlessHeap,
         SetPushConstants,
         SetVertexBuffer,
         SetIndexBuffer,
@@ -432,6 +632,12 @@ struct VkIrCommand {
         DrawIndexedIndirect,
         Dispatch,
         DispatchIndirect,
+        DispatchMesh,
+        DispatchMeshIndirect,
+        BuildAccelerationStructure,
+        CopyAccelerationStructure,
+        DispatchRays,
+        DispatchRaysIndirect,
         CopyBuffer,
         CopyTexture,
         CopyBufferToTexture,
@@ -446,11 +652,18 @@ struct VkIrCommand {
         WriteTimestamp,
         PrepareForPresent,
         ResourceBarrier,
+        BeginDebugLabel,
+        EndDebugLabel,
     };
 
     Type type = Type::Draw;
     Handle<Pipeline> pipeline;
+    Handle<RayTracingPipeline> rtPipeline;
     Handle<BindingSet> bindingSet;
+    Handle<BindlessHeap> bindlessHeap;
+    Handle<AccelerationStructure> asDst;
+    Handle<AccelerationStructure> asSrc;
+    Handle<ShaderBindingTable> sbt;
     Handle<Buffer> bufA;
     Handle<Buffer> bufB;
     Handle<Texture> texA;
@@ -466,6 +679,10 @@ struct VkIrCommand {
     uint32_t u32C = 0;
     uint32_t u32D = 0;
     int32_t i32A = 0;
+    AccelerationStructureBuildMode asBuildMode = AccelerationStructureBuildMode::Build;
+    AccelerationStructureBuildFlags asBuildFlags = AccelerationStructureBuildFlags::None;
+    AccelerationStructureCopyMode asCopyMode = AccelerationStructureCopyMode::Clone;
+    std::vector<GeometryDesc> asGeometries;
     Viewport viewport{};
     Rect scissor{};
     float blendConstants[4] = {0, 0, 0, 0};
@@ -473,6 +690,7 @@ struct VkIrCommand {
     float clearDepth = 1.0f;
     uint8_t clearStencil = 0;
     TimestampPoint tsPoint = TimestampPoint::BottomOfPipe;
+    std::string debugLabel;
     std::vector<std::byte> pushData;
     std::vector<RenderPassAttachment> passColors;
     RenderPassAttachment passDepth{};
@@ -547,7 +765,7 @@ public:
     void ResourceBarrier(const BarrierDesc&) override;
     void ResourceBarriers(std::span<const BarrierDesc>) override;
     void BeginDebugLabel(const char* name) override;
-    void EndDebugLabel(   ) override;
+    void EndDebugLabel() override;
 
     QueueType GetQueueType() const { return queueType_; }
     bool IsAutomaticBarriers() const { return autoBarriers_; }
@@ -557,6 +775,9 @@ public:
     const std::vector<VkIrCommand>& GetCommands() const { return commands_; }
     const std::vector<VulkanCommandList*>& GetReferencedSecondaries() const {
         return referencedSecondaries_;
+    }
+    const std::vector<Handle<BindlessHeap>>& GetReferencedBindlessHeaps() const {
+        return referencedBindlessHeaps_;
     }
     VkCommandBuffer GetVkCommandBuffer() const { return cmdBuf_; }
     void MarkSubmitted(VulkanQueue* q, FenceValue v) {
@@ -569,6 +790,7 @@ public:
     void RetireFlushedStagingBuffers();
 
 private:
+    enum class BindPoint : uint8_t { None, Graphics, Compute, RayTracing };
     bool EnsureRecording(const char* op);
     void ReportError(const char* cat, const std::string& msg);
 
@@ -595,11 +817,18 @@ private:
     bool currentPassDepthReadOnly_ = false;
     Rect currentPassArea_{};
 
+    BindPoint activeBindPoint_ = BindPoint::None;
+    Handle<Pipeline> boundGraphicsPipeline_{};
+    Handle<Pipeline> boundComputePipeline_{};
+    Handle<RayTracingPipeline> boundRtPipeline_{};
+    bool hasIndexBuffer_ = false;
+
     bool inRenderPass_ = false;
     bool hasError_ = false;
     std::string lastError_;
     std::vector<VkIrCommand> commands_;
     std::vector<VulkanCommandList*> referencedSecondaries_;
+    std::vector<Handle<BindlessHeap>> referencedBindlessHeaps_;
     std::vector<Handle<Buffer>> flushedStagingBuffers_;
 };
 
@@ -693,8 +922,9 @@ public:
     VulkanDevice(DeviceId id, VkInstance instance, const VkInstanceProcs& ip,
                  VkPhysicalDevice physDev, VkDevice vkDev, const VkDeviceProcs& dp,
                  const AdapterInfo& adapter, const DeviceDesc& desc,
-                 const std::vector<std::pair<QueueType, uint32_t>>& queueFamilies,
-                 bool swapchainExtEnabled = false);
+                 const std::vector<std::tuple<QueueType, uint32_t, VkFlags>>& queueFamilies,
+                 bool swapchainExtEnabled = false,
+                 VkDebugUtilsMessengerEXT debugMessenger = VK_NULL_HANDLE);
     ~VulkanDevice() override;
 
     DeviceId GetId() const override { return id_; }
@@ -756,11 +986,11 @@ public:
     UploadManager* GetUploadManager() override { return isShutdown_ ? nullptr : &uploadManager_; }
     ReadbackManager* GetReadbackManager() override { return isShutdown_ ? nullptr : &readbackManager_; }
     DebugLayer* GetDebugLayer() override { return &debugLayer_; }
-    BindlessHeap* GetBindlessHeap(Handle<BindlessHeap>) override { return nullptr; }
+    BindlessHeap* GetBindlessHeap(Handle<BindlessHeap>) override;
     TransientResourcePool* GetTransientPool(Handle<TransientResourcePool>) override;
-    RayTracingPipeline* GetRayTracingPipeline(Handle<RayTracingPipeline>) override { return nullptr; }
-    ShaderBindingTable* GetShaderBindingTable(Handle<ShaderBindingTable>) override { return nullptr; }
-    AccelerationStructure* GetAccelerationStructure(Handle<AccelerationStructure>) override { return nullptr; }
+    RayTracingPipeline* GetRayTracingPipeline(Handle<RayTracingPipeline>) override;
+    ShaderBindingTable* GetShaderBindingTable(Handle<ShaderBindingTable>) override;
+    AccelerationStructure* GetAccelerationStructure(Handle<AccelerationStructure>) override;
     SwapChain* GetSwapChain(Handle<SwapChain>) override;
 
     Result Destroy(Handle<Buffer>) override;
@@ -776,11 +1006,11 @@ public:
     Result Destroy(Handle<QueryPool>) override;
     Result Destroy(Handle<CommandList>) override;
     Result Destroy(Handle<SwapChain>) override;
-    Result Destroy(Handle<BindlessHeap>) override { return Result::Failure(ErrorCode::InvalidHandle); }
+    Result Destroy(Handle<BindlessHeap>) override;
     Result Destroy(Handle<TransientResourcePool>) override;
-    Result Destroy(Handle<AccelerationStructure>) override { return Result::Failure(ErrorCode::InvalidHandle); }
-    Result Destroy(Handle<RayTracingPipeline>) override { return Result::Failure(ErrorCode::InvalidHandle); }
-    Result Destroy(Handle<ShaderBindingTable>) override { return Result::Failure(ErrorCode::InvalidHandle); }
+    Result Destroy(Handle<AccelerationStructure>) override;
+    Result Destroy(Handle<RayTracingPipeline>) override;
+    Result Destroy(Handle<ShaderBindingTable>) override;
 
     void CollectGarbage() override;
     Result WaitIdle() override;
@@ -799,6 +1029,18 @@ public:
     VulkanQueue* FindQueueById(uint32_t qid) const;
     VulkanQueue* FindQueueByType(QueueType qt) const;
     bool IsIssuedQueueSubmitToken(const SubmissionToken& t) const;
+    Result AllocateInternalDeviceBuffer(uint64_t sizeBytes, VkFlags vkUsage, VkFlags memProps,
+                                        bool poolOwned, bool sbtOwned, Handle<Buffer>& out);
+    void ReleaseInternalDeviceBuffer(Handle<Buffer> h);
+    void DestroyAccelerationStructureNative(VkAccelerationStructureObj& as);
+    void DestroyRayTracingPipelineNative(VkRayTracingPipelineObj& rt);
+    void DestroyShaderBindingTableNative(VkShaderBindingTableObj& sbt);
+
+    uint32_t GetRtHandleSize() const { return rtHandleSize_; }
+    uint32_t GetRtBaseAlignment() const { return rtBaseAlign_; }
+    uint32_t GetAsScratchAlignment() const { return asScratchAlign_; }
+    const uint32_t* GetMaxTaskWorkgroupSize() const { return maxTaskWorkgroupSize_; }
+    bool IsNullDescriptorEnabled() const { return nullDescriptorEnabled_; }
 
     // 供平台层 SwapChain 访问
     VkInstance GetVkInstance() const { return instance_; }
@@ -821,7 +1063,7 @@ public:
 
     // 全局资源状态表（5.2 两阶段屏障解析）
     struct StateKey {
-        uint8_t kind = 0;  // 0=Buffer, 1=Texture
+        uint8_t kind = 0;  // 0=Buffer, 1=Texture, 2=AccelerationStructure
         uint32_t slot = 0;
         uint32_t mip = 0;
         uint32_t layer = 0;
@@ -834,6 +1076,15 @@ public:
     struct TrackedState {
         ResourceState state = ResourceState::Undefined;
         bool lastWasWrite = false;
+    };
+    struct TransientSubresourceKey {
+        uint32_t resourceSlot = 0;
+        uint32_t mip = 0;
+        uint32_t arrayLayer = 0;
+        bool operator<(const TransientSubresourceKey& o) const {
+            return std::tie(resourceSlot, mip, arrayLayer) <
+                   std::tie(o.resourceSlot, o.mip, o.arrayLayer);
+        }
     };
 
     VkSlotPool<Buffer, VkBufferObj> buffers_;
@@ -849,10 +1100,16 @@ public:
     VkSlotPool<QueryPool, VkQueryPoolObj> queryPools_;
     VkSlotPool<CommandList, VulkanCommandList> commandLists_;
     VkSlotPool<SwapChain, SwapChain> swapChains_;
+    VkSlotPool<BindlessHeap, VulkanBindlessHeap> bindlessHeaps_;
     VkSlotPool<TransientResourcePool, VulkanTransientPool> transientPools_;
+    VkSlotPool<AccelerationStructure, VkAccelerationStructureObj> accelStructs_;
+    VkSlotPool<RayTracingPipeline, VkRayTracingPipelineObj> rtPipelines_;
+    VkSlotPool<ShaderBindingTable, VkShaderBindingTableObj> sbts_;
 
     mutable std::mutex stateMutex_;
     std::map<StateKey, TrackedState> globalStates_;
+    std::set<TransientSubresourceKey> transientInitializedSubresources_;
+    std::set<uint32_t> pendingBlasWritesPerQueue_[kMaxQueues];
 
     bool statsEnabled_ = false;
     std::atomic<uint64_t> statResourceBytes_{0};
@@ -861,6 +1118,8 @@ public:
     std::atomic<uint64_t> statDispatchCalls_{0};
     std::atomic<uint64_t> statCacheHits_{0};
     std::atomic<uint64_t> statCompiles_{0};
+    std::atomic<uint64_t> statAsyncCompiles_{0};
+    std::atomic<uint64_t> statFailedCompiles_{0};
     std::atomic<uint64_t> statLivePipelines_{0};
 
 private:
@@ -872,11 +1131,18 @@ private:
     DeviceId id_ = 0;
     VkInstance instance_ = VK_NULL_HANDLE;
     VkInstanceProcs ip_{};
+    VkDebugUtilsMessengerEXT debugMessenger_ = VK_NULL_HANDLE;
     VkPhysicalDevice physDev_ = VK_NULL_HANDLE;
     VkDevice vkDev_ = VK_NULL_HANDLE;
     VkDeviceProcs dp_{};
     VkPhysicalDeviceMemoryProperties memProps_{};
     VkPipelineCache vkPipelineCache_ = VK_NULL_HANDLE;
+
+    uint32_t rtHandleSize_ = 32;
+    uint32_t rtBaseAlign_ = 64;
+    uint32_t asScratchAlign_ = 256;
+    uint32_t maxTaskWorkgroupSize_[3] = {0, 0, 0};
+    bool nullDescriptorEnabled_ = false;
 
     AdapterInfo adapterInfo_{};
     Caps caps_{};
@@ -899,8 +1165,10 @@ private:
     std::map<std::pair<uint32_t, FenceValue>, VkSemaphore> tokenPresentWaitSems_;
     bool swapchainExtEnabled_ = false;
 
+    std::atomic<uint32_t> nextBindlessHeapId_{1};
     std::atomic<bool> hasActiveTransientPool_{false};
     mutable std::mutex pipelineCacheMutex_;
+    mutable std::mutex vkPipelineBuildMutex_;
     bool anyPipelineCreated_ = false;
     std::unordered_map<std::string, std::shared_ptr<VkPipelineCacheEntry>> pipelineCache_;
 

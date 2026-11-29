@@ -44,6 +44,8 @@ const VkGlobalProcs& LoadVulkanGlobalProcs() {
     if (!s_procs.vkGetInstanceProcAddr) return s_procs;
     s_procs.vkEnumerateInstanceVersion = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
         s_procs.vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceVersion"));
+    s_procs.vkEnumerateInstanceLayerProperties = reinterpret_cast<PFN_vkEnumerateInstanceLayerProperties>(
+        s_procs.vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceLayerProperties"));
     s_procs.vkEnumerateInstanceExtensionProperties = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
         s_procs.vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties"));
     s_procs.vkCreateInstance = reinterpret_cast<PFN_vkCreateInstance>(
@@ -59,6 +61,7 @@ bool LoadVulkanInstanceProcs(VkInstance instance, VkInstanceProcs& out) {
     LOAD_IP(vkDestroyInstance);
     LOAD_IP(vkEnumeratePhysicalDevices);
     LOAD_IP(vkGetPhysicalDeviceProperties);
+    LOAD_IP(vkGetPhysicalDeviceProperties2);
     LOAD_IP(vkGetPhysicalDeviceFeatures2);
     LOAD_IP(vkGetPhysicalDeviceQueueFamilyProperties);
     LOAD_IP(vkGetPhysicalDeviceMemoryProperties);
@@ -71,7 +74,17 @@ bool LoadVulkanInstanceProcs(VkInstance instance, VkInstanceProcs& out) {
     LOAD_IP(vkGetPhysicalDeviceSurfaceFormatsKHR);
     LOAD_IP(vkGetPhysicalDeviceSurfaceCapabilitiesKHR);
     LOAD_IP(vkGetPhysicalDeviceSurfacePresentModesKHR);
+    LOAD_IP(vkCreateDebugUtilsMessengerEXT);
+    LOAD_IP(vkDestroyDebugUtilsMessengerEXT);
 #undef LOAD_IP
+    if (!out.vkGetPhysicalDeviceProperties2) {
+        out.vkGetPhysicalDeviceProperties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+            g.vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2KHR"));
+    }
+    if (!out.vkGetPhysicalDeviceFeatures2) {
+        out.vkGetPhysicalDeviceFeatures2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+            g.vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceFeatures2KHR"));
+    }
     return out.vkDestroyInstance && out.vkEnumeratePhysicalDevices && out.vkCreateDevice &&
            out.vkGetDeviceProcAddr;
 }
@@ -153,6 +166,8 @@ bool LoadVulkanDeviceProcs(const VkInstanceProcs& ip, VkDevice device, VkDeviceP
     LOAD_DP(vkCmdDrawIndexedIndirect);
     LOAD_DP(vkCmdDispatch);
     LOAD_DP(vkCmdDispatchIndirect);
+    LOAD_DP(vkCmdDrawMeshTasksEXT);
+    LOAD_DP(vkCmdDrawMeshTasksIndirectEXT);
     LOAD_DP(vkCmdCopyBuffer);
     LOAD_DP(vkCmdCopyImage);
     LOAD_DP(vkCmdCopyBufferToImage);
@@ -168,6 +183,19 @@ bool LoadVulkanDeviceProcs(const VkInstanceProcs& ip, VkDevice device, VkDeviceP
     LOAD_DP(vkGetSwapchainImagesKHR);
     LOAD_DP(vkAcquireNextImageKHR);
     LOAD_DP(vkQueuePresentKHR);
+    LOAD_DP(vkCreateAccelerationStructureKHR);
+    LOAD_DP(vkDestroyAccelerationStructureKHR);
+    LOAD_DP(vkGetAccelerationStructureBuildSizesKHR);
+    LOAD_DP(vkGetAccelerationStructureDeviceAddressKHR);
+    LOAD_DP(vkCmdBuildAccelerationStructuresKHR);
+    LOAD_DP(vkCmdCopyAccelerationStructureKHR);
+    LOAD_DP(vkCmdWriteAccelerationStructuresPropertiesKHR);
+    LOAD_DP(vkCreateRayTracingPipelinesKHR);
+    LOAD_DP(vkGetRayTracingShaderGroupHandlesKHR);
+    LOAD_DP(vkCmdTraceRaysKHR);
+    LOAD_DP(vkCmdTraceRaysIndirectKHR);
+    LOAD_DP(vkCmdBeginDebugUtilsLabelEXT);
+    LOAD_DP(vkCmdEndDebugUtilsLabelEXT);
 #undef LOAD_DP
     // Vulkan 1.1/1.2 驱动（如部分 Android/Termux 加载器）可能仅暴露 *KHR 扩展入口
     if (!out.vkCmdBeginRendering)
@@ -188,6 +216,16 @@ bool LoadVulkanDeviceProcs(const VkInstanceProcs& ip, VkDevice device, VkDeviceP
     if (!out.vkWaitSemaphores)
         out.vkWaitSemaphores = reinterpret_cast<PFN_vkWaitSemaphores>(
             ip.vkGetDeviceProcAddr(device, "vkWaitSemaphoresKHR"));
+    if (!out.vkGetBufferDeviceAddress)
+        out.vkGetBufferDeviceAddress = reinterpret_cast<PFN_vkGetBufferDeviceAddress>(
+            ip.vkGetDeviceProcAddr(device, "vkGetBufferDeviceAddressKHR"));
+    if (!out.vkCmdBeginDebugUtilsLabelEXT && ip.vkGetDeviceProcAddr) {
+        const auto& g = LoadVulkanGlobalProcs();
+        if (g.vkGetInstanceProcAddr) {
+            out.vkCmdBeginDebugUtilsLabelEXT = reinterpret_cast<PFN_vkCmdBeginDebugUtilsLabelEXT>(
+                ip.vkGetDeviceProcAddr(device, "vkCmdBeginDebugUtilsLabelEXT"));
+        }
+    }
     return out.vkDestroyDevice && out.vkGetDeviceQueue && out.vkCreateBuffer && out.vkCreateImage;
 }
 

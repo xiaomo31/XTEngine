@@ -1,11 +1,11 @@
 # RHI 设计文档
 
-版本：v1.1（Vulkan 实机验证修订）
-状态：接口冻结，已通过 Null 契约验证与 Vulkan 实机最小闭环（Mesa Lavapipe + Adreno 840）
+版本：v1.2（Vulkan M1～M9 高阶特性全量对齐版）
+状态：接口冻结，已通过 Null 与真实 Vulkan 后端（Mesa Lavapipe + `VK_LAYER_KHRONOS_validation` + Adreno 840）M1～M9 全量验证
 适用范围：渲染器与图形后端（Vulkan / D3D12 / Metal / 其他）之间的抽象层
 核心约束：渲染器仅依赖 RHI 契约；RHI 集中管控后端差异；允许受控泄漏，不允许原生类型随意渗透。
 
-> 版本说明：v1.1 保持 v1.0 全部公共接口与核心契约（C-01～C-55、T-01～T-40）向后兼容，基于 Vulkan 后端落地与真机（Mesa llvmpipe Vulkan 1.3 + Adreno 840 Vulkan 1.4.363 + GLFW/X11）彩色三角形端到端跑通期间暴露的工程与驱动适配问题，补充目录布局约定、WSI/SwapChain 移动端能力协商、FIFO 超时与 `VK_NOT_READY` 处理、两阶段 IR 暂存回收时机、Vulkan 1.3/1.4 Core 与 1.1/1.2 `*KHR` 扩展回退及诊断增强，决策记录扩展至 Q-162，遗留问题新增 R-09。历史演进与逐项决策见第 10 章与附录 C。
+> 版本说明：v1.2 在保持 v1.0/v1.1 全部公共接口与核心契约（C-01～C-55、T-01～T-40）完全兼容的基础上，补齐了 `rhi/backends/vulkan/` 的全部 M8/M9 与高阶扩展落地（`VulkanBindlessHeap` + `VK_EXT_robustness2` `nullDescriptor`、`VK_KHR_acceleration_structure` 构建/更新/压缩、`VK_KHR_ray_tracing_pipeline` + SBT + `VK_KHR_ray_query`、`VK_EXT_mesh_shader`、SPIR-V 二进制反射、真异步 PSO 编译、自定义边界色、顶点属性除数、MSAA 深度解析、多计数器管线统计与 Khronos 验证层集成）。历史演进与逐项决策见第 10 章与附录 C。
 > 阅读方式：第 2、3 章定义边界与不变量；第 4 章为接口契约与数据结构；第 5 章为关键机制实现约束；第 6、7 章是评审与验收依据。伪代码不约束具体编码风格，但其中的语义、校验顺序与错误码具备约束力。
 
 ## 目录
@@ -3367,6 +3367,7 @@ SbtLayout ComputeSbtLayout(const ShaderBindingTableDesc& d, uint32_t handleSize)
 | v0.9-r1～r43 | 逐项跨后端可实施性勘误（Q-35～Q-155）：闭合 Vulkan/D3D12/Metal 规范边界与校验细节，涵盖 `PrepareForPresent`、只读深度/模板附件（C-53）、深度/模板 `aspect` 分离传输（C-54）、`MapBuffer`/`UnmapBuffer`（C-55）、`DeclarePasses` 与手动模式纯别名屏障时机、三类队列命令与查询权限矩阵、直接拷贝/回读硬性对齐下限、子资源粒度自动屏障、Bindless 跨堆校验与手动屏障边界、AS `Clone`/`Compact`/`Update` 水位与回滚、D3D12 隐式解析与 `DispatchRaysIndirect` 映射等；契约至 C-55、验收至 T-40、决策至 Q-155 |
 | v1.0 | 正式冻结发布：基于 v0.9-r43 实施基线完成文档整理与规范化，移除开发期增量勘误堆叠与内联版本号噪声，保持全部接口签名、契约（C-01～C-55）、验收项（T-01～T-40）与决策记录（Q-01～Q-155）完整不变 |
 | v1.1 | Vulkan 实机验证修订（Q-156～Q-162、新增 R-09）：基于 Null 契约测试与 Vulkan（Mesa Lavapipe + Adreno 840 Vulkan 1.4.363 + GLFW/X11）彩色三角形端到端跑通经验，补充扁平目录布局约定（2.1）、WSI 扩展/表面所有权与移动端 `SurfaceFormats`/`preTransform`/`compositeAlpha` 协商（4.9）、FIFO 有限阻塞超时与 `VK_NOT_READY`→`Timeout` 映射（4.9/5.4）、两阶段 IR 上传暂存回收时机（5.4）、Vulkan 1.3/1.4 Core 与 1.1/1.2 `*KHR` 扩展回退及管线失败诊断（5.7/附录 A）、异步管线 `weak_ptr` 防泄漏（5.13），并在 10.2 登记纯 Vulkan 1.1 老机型降级项 R-09 |
+| v1.2 | Vulkan M1～M9 高阶特性全量落地：在 `rhi/backends/vulkan/`（新增 `vk_bindless_rt.cpp`）补齐 `VulkanBindlessHeap`（`VK_EXT_descriptor_indexing` 四子表动态索引 + `VK_EXT_robustness2` `nullDescriptor`）、`VK_KHR_acceleration_structure`（BLAS/TLAS 构建/在线更新/压缩查询与 `Compact` 拷贝 + `C-47` 提交期原子回滚）、`VK_KHR_ray_tracing_pipeline` + `ShaderBindingTable`（含 `shaderRecordEXT` 局部数据写入与 `UpdateLocalData`）+ `VK_KHR_ray_query`、`VK_EXT_mesh_shader`（Task/Mesh 管线与直接/间接分发）、轻量 SPIR-V 二进制反射、后台线程真异步管线编译 `CreatePipelineAsync`、`VK_EXT_custom_border_color`、`VK_EXT_vertex_attribute_divisor`、`VK_KHR_depth_stencil_resolve`、多计数器 `PipelineStatistics` 解包，以及 `VK_LAYER_KHRONOS_validation` + `VK_EXT_debug_utils` 调试层桥接，在 `test_vulkan_backend` 开启官方验证层实现 393 项断言零报错通过 |
 
 ## 附录 D 压缩与深度格式
 
