@@ -29,6 +29,9 @@ struct HudOverlayData {
 
     bool gpuDrivenActive = false;
     bool parallelRecording = false;
+    bool bindlessActive = false;
+    bool rayTracedShadowsActive = false;
+    bool meshletActive = false;
 
     // 自绘文本 / IME 输入叠加状态（由上层从 TextAndClipboardService 同步）
     bool imeActive = false;

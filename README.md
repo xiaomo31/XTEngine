@@ -11,19 +11,20 @@
 - `rhi/platform/`：受控平台层（`window_host` 窗口模式/HiDPI/最小化/Headless 兜底、`vulkan_wsi` 表面桥接、`display_manager` 多显示器与毫赫兹刷新率/HDR 枚举、`input_system` 单调时间戳输入/Raw Mouse/Pointer Lock/失焦解锁/独立手柄、`text_clipboard` UTF-8 剪贴板/CJK IME 隔离/文件拖放、`power_present` RAII 防屏保休眠与直出检测）
 - `renderer/`：零原生类型、帧内零 `WaitIdle` 的高层渲染模块：
   - `renderer/minimal_renderer.{h,cpp}`：最小绘制闭环
-  - `renderer/scene_renderer.{h,cpp}`：新一代多通道端到端场景渲染器（串联 `DepthPrepass` + `R-01` 异步 Compute 视锥剔除重叠 + Early-Z `OpaqueScenePass` 多线程 `Secondary` 录制 + ACES `PostProcessToneMap` + 自绘 `DebugHudOverlay`）
-  - `renderer/graph/render_graph.{h,cpp}`：声明式 `RenderGraph`（DAG 队列感知拓扑排序、`R-01` Async Compute 细粒度重叠与精确跨队列栅栏、死通道剔除、外部资源/`SwapChain` 闭合、`TransientResourcePool` 内存别名、多线程并行录制）
+  - `renderer/scene_renderer.{h,cpp}`：新一代高阶多通道端到端场景渲染器（串联 `DepthPrepass`、动态 BLAS/TLAS 构建/更新、`R-01` 异步 Compute 视锥剔除/Meshlet 间接参数生成重叠、`RayQueryShadowPass` 光追阴影与接触 AO、Bindless 多材质 GGX 微表面 PBR `OpaqueScenePass` 多线程 `Secondary` 录制、ACES `PostProcessToneMap` 与自绘 `DebugHudOverlay`，并支持按 `Caps` 自动优雅降级）
+  - `renderer/graph/render_graph.{h,cpp}`：声明式 `RenderGraph`（支持纹理/缓冲/`AccelerationStructure` 外部导入与 `BindlessHeap` 帧级注入、DAG 队列感知拓扑排序、`R-01` Async Compute 细粒度重叠与精确跨队列栅栏、WAW 强屏障、死通道剔除、外部资源/`SwapChain` 闭合、`TransientResourcePool` 内存别名、多线程并行录制）
   - `renderer/passes/gpu_driven_culler.{h,cpp}`：GPU-Driven Compute 视锥剔除 + `DrawIndexedIndirect` 调度器（含 `Caps` 驱动的确定性 CPU 视锥剔除回退路径）
-  - `renderer/passes/debug_hud_pass.{h,cpp}`：程序化 5x7 ASCII/CJK 标记字库与 Alpha 混合自绘调试统计 / IME 预编辑文本框叠加通道
-  - `renderer/scene/fps_camera.{h,cpp}`：平台无关 3D FPS 漫游相机、`[0, 1]` 深度透视矩阵与 Gribb-Hartmann 世界视锥平面提取
-- `examples/window_app/main.cpp`：端到端场景窗口主循环示例（串联 `WindowHost`、`DisplayManager`、`InputController`/`GamepadSubsystem` FPS 漫游、`TextAndClipboardService` 自绘 IME 叠加、`PlatformPowerAndPresent` 与 `SceneRenderer`）
+  - `renderer/passes/meshlet_pass.{h,cpp}`：`R-03` Task + Mesh Shader 两级 GPU-Driven 剔除与渲染一体化通道（Async Compute 粗粒度分片剔除产出 `DispatchMeshIndirect` + Task 32 线程细粒度包围球视锥剔除 + Mesh 簇化生成立方体几何）
+  - `renderer/passes/debug_hud_pass.{h,cpp}`：程序化 5x7 ASCII/CJK 标记字库与 Alpha 混合自绘调试统计 / 高阶特性指示（`BL` / `RT-SHD` / `MESH`）/ IME 预编辑文本框叠加通道
+  - `renderer/scene/fps_camera.{h,cpp}`：平台无关 3D FPS 漫游相机、`[0, 1]` 深度透视/逆透视矩阵与 Gribb-Hartmann 世界视锥平面提取
+- `examples/window_app/main.cpp`：端到端高阶场景窗口主循环示例（默认启用 `SceneRendererConfig::HighEnd()`，支持运行时 `1`/`2`/`3` 热键动态切换 Bindless / 光追阴影 / Meshlet 管线，串联 `WindowHost`、`DisplayManager`、`InputController`/`GamepadSubsystem`、`TextAndClipboardService` 与 `PlatformPowerAndPresent`）
 - `scripts/ci_check.py`：`T-01` 原生类型与 `WaitIdle` CI 静态契约扫描脚本
 - `tests/`：
   - `test_m1_core_device` / `test_m2_m3_barriers_transfer` / `test_m4_m7_pipeline_query_lost` / `test_m8_m9_bindless_transient_rt`：RHI 核心契约套件
   - `test_vulkan_backend`：真实 Vulkan 后端 M1～M9 全量端到端测试（开启 `VK_LAYER_KHRONOS_validation` 零报错验证 SPIR-V 反射、异步 PSO、属性除数、MSAA 深度解析、管线统计、自定义边界色、Bindless 四表动态索引与 `nullDescriptor`、Task+Mesh 着色器、BLAS 压缩 + TLAS 更新 + `RayTracingPipeline`/SBT + `RayQuery`）
   - `test_graphics_architecture`：《图形API 设计文档》M1～M5 全契约与真实 Vulkan 多线程 Secondary / RenderGraph / GPU-Driven 端到端测试
   - `test_window_platform`：《窗口系统 设计文档》M1～M5 全契约自动化测试
-  - `test_scene_renderer`：`SceneRenderer` 端到端集成测试（验证 `R-01` Async Compute 重叠、`FpsCamera` 视锥裁剪、真实 Vulkan GPU-Driven + 多线程 Secondary 与 CPU 回退逐字节像素一致、自绘 HUD/IME 叠加、稳态 100% 池/缓存命中率及 `Caps` 回退）
+  - `test_scene_renderer`：`SceneRenderer` 与 `RenderGraph` 端到端集成测试（覆盖 `R-01` Async Compute 重叠、`RenderGraph` `AccelerationStructure` 依赖屏障与跨队列同步、真实 Vulkan `VK_LAYER_KHRONOS_validation` 零报错下的 Bindless 多材质 GGX PBR + 动态 TLAS `RayQuery` 阴影/AO + `R-03` Task/Meshlet 与 Vertex 管线像素级一致性、稳态 100% 池/缓存命中率及受限 `Caps` 自动降级）
 
 ## 构建与运行
 

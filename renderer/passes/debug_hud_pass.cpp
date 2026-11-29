@@ -528,9 +528,11 @@ rhi::Result DebugHudPass::PrepareFrameVertices(rhi::ResourcePool& resourcePool,
     PushUtf8Text(cpuVertices_, pad + 4.0f * scale, pad + 5.0f * scale + lineStep, scale, lineBuf,
                  {0.68f, 0.92f, 0.75f, 1.0f});
 
-    std::snprintf(lineBuf, sizeof(lineBuf), "CULL [%s] %u/%u | MT:%s",
-                  data.gpuDrivenActive ? "GPU-IND" : "CPU-FB", data.visibleInstances,
-                  data.totalInstances, data.parallelRecording ? "ON" : "OFF");
+    const char* cullModeStr =
+        data.meshletActive ? "TASK-MS" : (data.gpuDrivenActive ? "GPU-IND" : "CPU-FB");
+    std::snprintf(lineBuf, sizeof(lineBuf), "CULL [%s] %u/%u | MT:%s", cullModeStr,
+                  data.visibleInstances, data.totalInstances,
+                  data.parallelRecording ? "ON" : "OFF");
     PushUtf8Text(cpuVertices_, pad + 4.0f * scale, pad + 5.0f * scale + 2.0f * lineStep, scale,
                  lineBuf, {1.0f, 0.86f, 0.42f, 1.0f});
 
@@ -545,6 +547,13 @@ rhi::Result DebugHudPass::PrepareFrameVertices(rhi::ResourcePool& resourcePool,
                   static_cast<unsigned long long>(data.resPoolHits));
     PushUtf8Text(cpuVertices_, pad + 4.0f * scale, pad + 5.0f * scale + 4.0f * lineStep, scale,
                  lineBuf, {0.82f, 0.78f, 0.96f, 1.0f});
+
+    std::snprintf(lineBuf, sizeof(lineBuf), "FEAT BL:%s RT-SHD:%s MESH:%s",
+                  data.bindlessActive ? "ON" : "--",
+                  data.rayTracedShadowsActive ? "ON" : "--",
+                  data.meshletActive ? "ON" : "--");
+    PushUtf8Text(cpuVertices_, pad + 4.0f * scale, pad + 5.0f * scale + 5.0f * lineStep, scale,
+                 lineBuf, {0.42f, 0.96f, 0.88f, 1.0f});
 
     // 2. 自绘文本与 IME 组合串输入框（验证窗口文档 C-08 自绘 UI 融合）
     const float imeY = pad + panelH + 4.0f * scale;
@@ -614,6 +623,13 @@ rhi::Result DebugHudPass::RecordOverlay(rhi::CommandList& cmd,
     }
 
     if (atlasNeedsInitialBarrier_) {
+        rhi::BarrierDesc preBd{};
+        preBd.texture = fontAtlasTex_;
+        preBd.range = {0, 1, 0, 1};
+        preBd.before = rhi::ResourceState::Undefined;
+        preBd.after = rhi::ResourceState::CopyDst;
+        cmd.ResourceBarrier(preBd);
+
         rhi::Result fr = device_->GetUploadManager()->Flush(cmd);
         if (!fr.ok()) return fr;
         rhi::BarrierDesc bd{};

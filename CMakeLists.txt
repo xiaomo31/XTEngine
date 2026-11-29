@@ -66,6 +66,7 @@ add_library(minimal_renderer STATIC
     renderer/scene_renderer.cpp
     renderer/graph/render_graph.cpp
     renderer/passes/gpu_driven_culler.cpp
+    renderer/passes/meshlet_pass.cpp
     renderer/passes/debug_hud_pass.cpp
     renderer/scene/fps_camera.cpp
 )

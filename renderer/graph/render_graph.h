@@ -18,11 +18,13 @@ enum class ResourceAccess : uint32_t {
     ReadVertex,
     ReadIndex,
     ReadIndirectArgs,
+    ReadAccelerationStructure,
     WriteRenderTarget,
     WriteDepthStencil,
     ReadDepthStencil,
     WriteStorage,
     ReadWriteStorage,
+    WriteAccelerationStructure,
     CopySrc,
     CopyDst,
 };
@@ -44,12 +46,17 @@ public:
     rhi::Handle<rhi::Texture> GetTexture(uint32_t virtualResourceId) const;
     rhi::Handle<rhi::TextureView> GetTextureView(uint32_t virtualResourceId) const;
     rhi::Handle<rhi::Buffer> GetBuffer(uint32_t virtualResourceId) const;
+    rhi::Handle<rhi::AccelerationStructure> GetAccelerationStructure(
+        uint32_t virtualResourceId) const;
+    rhi::Handle<rhi::BindlessHeap> GetBindlessHeap() const noexcept { return bindlessHeap_; }
 
 private:
     friend class RenderGraph;
     std::vector<rhi::Handle<rhi::Texture>> textures_;
     std::vector<rhi::Handle<rhi::TextureView>> textureViews_;
     std::vector<rhi::Handle<rhi::Buffer>> buffers_;
+    std::vector<rhi::Handle<rhi::AccelerationStructure>> accelStructs_;
+    rhi::Handle<rhi::BindlessHeap> bindlessHeap_{};
 };
 
 struct RenderGraphStats {
@@ -78,6 +85,9 @@ public:
     virtual uint32_t ImportExternalBuffer(rhi::Handle<rhi::Buffer> buf,
                                           rhi::ResourceState initialState,
                                           rhi::ResourceState finalState) = 0;
+    virtual uint32_t ImportExternalAccelerationStructure(
+        rhi::Handle<rhi::AccelerationStructure> as, rhi::ResourceState initialState,
+        rhi::ResourceState finalState) = 0;
 
     // 导入交换链当前帧后备缓冲：自动按需挂载 imageReady 等待信号，并在帧末转换至 Present 及录制 PrepareForPresent
     virtual uint32_t ImportSwapChainImage(rhi::Handle<rhi::SwapChain> swapChain,
@@ -109,6 +119,12 @@ public:
     // 可选注入外部创建的 TransientResourcePool（若未设置且后端支持 memoryAliasing 则按需自建）
     void SetTransientPool(rhi::Handle<rhi::TransientResourcePool> externalPool);
 
+    // 注册本帧供各 Pass 共用的全局 BindlessHeap 句柄（通过 RenderGraphPassResources::GetBindlessHeap 获取）
+    void SetBindlessHeap(rhi::Handle<rhi::BindlessHeap> heap) noexcept {
+        frameBindlessHeap_ = heap;
+    }
+    rhi::Handle<rhi::BindlessHeap> GetBindlessHeap() const noexcept { return frameBindlessHeap_; }
+
     uint32_t CreateTransientTexture(const rhi::TextureDesc& desc) override;
     uint32_t CreateTransientBuffer(const rhi::BufferDesc& desc) override;
 
@@ -118,6 +134,9 @@ public:
     uint32_t ImportExternalBuffer(rhi::Handle<rhi::Buffer> buf,
                                   rhi::ResourceState initialState,
                                   rhi::ResourceState finalState) override;
+    uint32_t ImportExternalAccelerationStructure(rhi::Handle<rhi::AccelerationStructure> as,
+                                                 rhi::ResourceState initialState,
+                                                 rhi::ResourceState finalState) override;
     uint32_t ImportSwapChainImage(rhi::Handle<rhi::SwapChain> swapChain,
                                   rhi::Handle<rhi::Texture> backbufferTex,
                                   uint32_t imageIndex,
@@ -157,6 +176,7 @@ private:
         TransientBuffer,
         ExternalTexture,
         ExternalBuffer,
+        ExternalAccelerationStructure,
     };
 
     struct VirtualResourceNode {
@@ -165,6 +185,7 @@ private:
         rhi::BufferDesc bufDesc{};
         rhi::Handle<rhi::Texture> externalTex{};
         rhi::Handle<rhi::Buffer> externalBuf{};
+        rhi::Handle<rhi::AccelerationStructure> externalAs{};
         rhi::ResourceState initialState = rhi::ResourceState::Undefined;
         rhi::ResourceState finalState = rhi::ResourceState::Undefined;
         rhi::Handle<rhi::SwapChain> swapChain{};
@@ -222,6 +243,7 @@ private:
     rhi::Device* boundDevice_ = nullptr;
     rhi::Handle<rhi::TransientResourcePool> ownedTransientPool_{};
     rhi::Handle<rhi::TransientResourcePool> externalTransientPool_{};
+    rhi::Handle<rhi::BindlessHeap> frameBindlessHeap_{};
     uint64_t executionFrameCounter_ = 0;
 
     std::vector<VirtualResourceNode> resources_;

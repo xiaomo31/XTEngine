@@ -21,6 +21,7 @@ bool IsWriteAccess(ResourceAccess a) noexcept {
         case ResourceAccess::WriteDepthStencil:
         case ResourceAccess::WriteStorage:
         case ResourceAccess::ReadWriteStorage:
+        case ResourceAccess::WriteAccelerationStructure:
         case ResourceAccess::CopyDst:
             return true;
         default:
@@ -30,7 +31,9 @@ bool IsWriteAccess(ResourceAccess a) noexcept {
 
 bool IsUnorderedOrCopyWriteState(rhi::ResourceState st) noexcept {
     return st == rhi::ResourceState::StorageWrite ||
-           st == rhi::ResourceState::StorageReadWrite || st == rhi::ResourceState::CopyDst;
+           st == rhi::ResourceState::StorageReadWrite ||
+           st == rhi::ResourceState::AccelerationStructureWrite ||
+           st == rhi::ResourceState::CopyDst;
 }
 
 bool IsStateValidOnQueue(rhi::ResourceState st, rhi::QueueType queue) noexcept {
@@ -44,7 +47,8 @@ bool IsStateValidOnQueue(rhi::ResourceState st, rhi::QueueType queue) noexcept {
                st != rhi::ResourceState::DepthReadWrite &&
                st != rhi::ResourceState::ResolveSrc && st != rhi::ResourceState::ResolveDst &&
                st != rhi::ResourceState::Present && st != rhi::ResourceState::VertexBuffer &&
-               st != rhi::ResourceState::IndexBuffer;
+               st != rhi::ResourceState::IndexBuffer &&
+               st != rhi::ResourceState::AccelerationStructureWrite;
     }
     return true;
 }
@@ -79,6 +83,12 @@ rhi::Handle<rhi::Buffer> RenderGraphPassResources::GetBuffer(uint32_t id) const 
     return (id < buffers_.size()) ? buffers_[id] : rhi::Handle<rhi::Buffer>{};
 }
 
+rhi::Handle<rhi::AccelerationStructure> RenderGraphPassResources::GetAccelerationStructure(
+    uint32_t id) const {
+    return (id < accelStructs_.size()) ? accelStructs_[id]
+                                       : rhi::Handle<rhi::AccelerationStructure>{};
+}
+
 RenderGraph::~RenderGraph() {
     if (boundDevice_ && ownedTransientPool_.IsValid()) {
         (void)boundDevice_->Destroy(ownedTransientPool_);
@@ -89,6 +99,7 @@ RenderGraph::~RenderGraph() {
 void RenderGraph::Reset() {
     resources_.clear();
     passes_.clear();
+    frameBindlessHeap_ = {};
     isCompiled_ = false;
     plan_ = CompiledPlan{};
 }
@@ -167,6 +178,20 @@ uint32_t RenderGraph::ImportExternalBuffer(rhi::Handle<rhi::Buffer> buf,
     return id;
 }
 
+uint32_t RenderGraph::ImportExternalAccelerationStructure(
+    rhi::Handle<rhi::AccelerationStructure> as, rhi::ResourceState initialState,
+    rhi::ResourceState finalState) {
+    VirtualResourceNode node{};
+    node.kind = ResourceKind::ExternalAccelerationStructure;
+    node.externalAs = as;
+    node.initialState = initialState;
+    node.finalState = finalState;
+    uint32_t id = static_cast<uint32_t>(resources_.size());
+    resources_.push_back(std::move(node));
+    isCompiled_ = false;
+    return id;
+}
+
 uint32_t RenderGraph::ImportSwapChainImage(rhi::Handle<rhi::SwapChain> swapChain,
                                            rhi::Handle<rhi::Texture> backbufferTex,
                                            uint32_t imageIndex,
@@ -224,6 +249,8 @@ std::pair<rhi::ResourceState, bool> RenderGraph::MapAccess(ResourceAccess access
             return {rhi::ResourceState::IndexBuffer, false};
         case ResourceAccess::ReadIndirectArgs:
             return {rhi::ResourceState::IndirectArgument, false};
+        case ResourceAccess::ReadAccelerationStructure:
+            return {rhi::ResourceState::AccelerationStructureRead, false};
         case ResourceAccess::WriteRenderTarget:
             return {rhi::ResourceState::RenderTarget, true};
         case ResourceAccess::WriteDepthStencil:
@@ -234,6 +261,8 @@ std::pair<rhi::ResourceState, bool> RenderGraph::MapAccess(ResourceAccess access
             return {rhi::ResourceState::StorageWrite, true};
         case ResourceAccess::ReadWriteStorage:
             return {rhi::ResourceState::StorageReadWrite, true};
+        case ResourceAccess::WriteAccelerationStructure:
+            return {rhi::ResourceState::AccelerationStructureWrite, true};
         case ResourceAccess::CopySrc:
             return {rhi::ResourceState::CopySrc, false};
         case ResourceAccess::CopyDst:
@@ -293,6 +322,11 @@ rhi::Result RenderGraph::Compile(rhi::Device& device) {
             return rhi::Result::Failure(rhi::ErrorCode::InvalidArgument,
                                         "Imported external buffer handle is invalid");
         }
+        if (rn.kind == ResourceKind::ExternalAccelerationStructure && !rn.externalAs.IsValid()) {
+            return rhi::Result::Failure(
+                rhi::ErrorCode::InvalidArgument,
+                "Imported external acceleration structure handle is invalid");
+        }
         if (rn.kind == ResourceKind::TransientTexture &&
             rhi::Has(rn.texDesc.usage, rhi::TextureUsage::Present)) {
             return rhi::Result::Failure(rhi::ErrorCode::InvalidArgument,
@@ -307,6 +341,21 @@ rhi::Result RenderGraph::Compile(rhi::Device& device) {
                                             "PassResourceUsage references invalid virtualResourceId");
             }
             const auto& rn = resources_[u.virtualResourceId];
+            bool isAs = (rn.kind == ResourceKind::ExternalAccelerationStructure);
+            bool isAsAccess = (u.access == ResourceAccess::ReadAccelerationStructure ||
+                               u.access == ResourceAccess::WriteAccelerationStructure);
+            if (isAs != isAsAccess) {
+                return rhi::Result::Failure(
+                    rhi::ErrorCode::ValidationFailed,
+                    "AccelerationStructure ResourceAccess mismatch with resource kind");
+            }
+            if (u.access == ResourceAccess::WriteAccelerationStructure &&
+                p.requestedQueue != rhi::QueueType::Graphics) {
+                return rhi::Result::Failure(rhi::ErrorCode::ValidationFailed,
+                                            "WriteAccelerationStructure requires Graphics queue");
+            }
+            if (isAs) continue;
+
             bool isTex = (rn.kind == ResourceKind::TransientTexture ||
                           rn.kind == ResourceKind::ExternalTexture);
             if (!isTex && (u.access == ResourceAccess::WriteRenderTarget ||
@@ -401,7 +450,8 @@ rhi::Result RenderGraph::Compile(rhi::Device& device) {
             for (const auto& u : passes_[pi].usages) {
                 const auto& rn = resources_[u.virtualResourceId];
                 bool isExternal = (rn.kind == ResourceKind::ExternalTexture ||
-                                   rn.kind == ResourceKind::ExternalBuffer);
+                                   rn.kind == ResourceKind::ExternalBuffer ||
+                                   rn.kind == ResourceKind::ExternalAccelerationStructure);
                 if (isExternal && IsWriteAccess(u.access)) {
                     isRoot = true;
                     break;
@@ -635,8 +685,9 @@ rhi::Result RenderGraph::Compile(rhi::Device& device) {
     // 闭合所有外部导入资源的 finalState（即使全部消费者 Pass 被剔除仍严格闭合 C-09）
     for (uint32_t rid = 0; rid < numRes; ++rid) {
         const auto& rn = resources_[rid];
-        bool isExt =
-            (rn.kind == ResourceKind::ExternalTexture || rn.kind == ResourceKind::ExternalBuffer);
+        bool isExt = (rn.kind == ResourceKind::ExternalTexture ||
+                      rn.kind == ResourceKind::ExternalBuffer ||
+                      rn.kind == ResourceKind::ExternalAccelerationStructure);
         if (!isExt) continue;
         if (curStates[rid].state != rn.finalState) {
             PlannedBarrier pb{};
@@ -754,6 +805,7 @@ rhi::BarrierDesc RenderGraph::MaterializeBarrier(const PlannedBarrier& pb,
     rhi::BarrierDesc bd{};
     bd.buffer = res.GetBuffer(pb.virtualResourceId);
     bd.texture = res.GetTexture(pb.virtualResourceId);
+    bd.accelerationStructure = res.GetAccelerationStructure(pb.virtualResourceId);
     bd.range = pb.range;
     bd.before = pb.before;
     bd.after = pb.after;
@@ -824,6 +876,8 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
     passRes.textures_.resize(numRes);
     passRes.textureViews_.resize(numRes);
     passRes.buffers_.resize(numRes);
+    passRes.accelStructs_.resize(numRes);
+    passRes.bindlessHeap_ = frameBindlessHeap_;
 
     std::vector<rhi::Handle<rhi::Texture>> fallbackTextures;
     std::vector<rhi::Handle<rhi::Buffer>> fallbackBuffers;
@@ -857,6 +911,8 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
             passRes.textures_[rid] = rn.externalTex;
         } else if (rn.kind == ResourceKind::ExternalBuffer) {
             passRes.buffers_[rid] = rn.externalBuf;
+        } else if (rn.kind == ResourceKind::ExternalAccelerationStructure) {
+            passRes.accelStructs_[rid] = rn.externalAs;
         } else if (rn.kind == ResourceKind::TransientTexture && lt.isLive) {
             rhi::Handle<rhi::Texture> th{};
             if (transientPool) {
