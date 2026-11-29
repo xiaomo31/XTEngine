@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -9,6 +10,7 @@
 #include "renderer/graph/render_graph.h"
 #include "renderer/passes/debug_hud_pass.h"
 #include "renderer/passes/gpu_driven_culler.h"
+#include "renderer/passes/meshlet_pass.h"
 #include "renderer/scene/fps_camera.h"
 #include "rhi/core/rhi.h"
 
@@ -21,6 +23,19 @@ struct SceneRendererConfig {
     bool forceCpuCullingFallback = false;
     bool enableHudOverlay = true;
     bool enableCulledDiagnosticPass = true;
+
+    // 高阶渲染特性开关（启用后按后端 Caps 自动协商激活，设备不支持时优雅降级）
+    bool enableBindlessMaterials = false; // M8 BindlessHeap 多材质 GGX 微表面 PBR 着色
+    bool enableRayTracedShadows = false;  // M9 动态 BLAS/TLAS + RayQuery 阴影与环境光遮蔽
+    bool enableMeshletPipeline = false;   // R-03 Task + Mesh Shader 两级 GPU-Driven 剔除与渲染
+
+    static SceneRendererConfig HighEnd() noexcept {
+        SceneRendererConfig cfg{};
+        cfg.enableBindlessMaterials = true;
+        cfg.enableRayTracedShadows = true;
+        cfg.enableMeshletPipeline = true;
+        return cfg;
+    }
 };
 
 struct SceneFrameTextState {
@@ -45,14 +60,23 @@ struct SceneRendererStats {
     uint32_t totalInstances = 0;
     uint32_t visibleInstances = 0;
     bool gpuDrivenActive = false;
+    bool bindlessActive = false;
+    bool rayTracedShadowsActive = false;
+    bool meshletActive = false;
+    bool meshletIndirectActive = false;
+    uint32_t tlasBuildCount = 0;
+    uint32_t tlasUpdateCount = 0;
 };
 
 // 新一代端到端场景渲染器：
-// 串联 RenderGraph（含 R-01 Async Compute 重叠）、CommandContext、阶段拆分 DescriptorCache、
-// ResourcePool、GPU-Driven IndirectDrawDispatcher、FpsCamera 与自绘 Debug/IME 叠加层。
+// 串联 RenderGraph（含 R-01 Async Compute 重叠与 AccelerationStructure 依赖调度）、
+// CommandContext、阶段拆分 DescriptorCache、ResourcePool、Bindless 多材质 GGX PBR、
+// 动态 BLAS/TLAS + RayQuery 混合光追阴影/AO、R-03 Task+Mesh GPU-Driven 管线与自绘 HUD/IME 叠加层。
 // 严格仅依赖 rhi/core 与标准库，零原生 API 类型，帧内零全局阻塞。
 class SceneRenderer {
 public:
+    static constexpr uint32_t kPbrMaterialCount = 4;
+
     SceneRenderer(rhi::Device& device, rhi::Handle<rhi::SwapChain> swapChain = {},
                   const SceneRendererConfig& config = {});
     ~SceneRenderer();
@@ -66,6 +90,7 @@ public:
 
     scene::FpsCamera& GetCamera() noexcept { return camera_; }
     const scene::FpsCamera& GetCamera() const noexcept { return camera_; }
+    const SceneRendererConfig& GetConfig() const noexcept { return config_; }
 
     // 交换链帧渲染入口（Acquire -> RenderGraph 多通道录制提交 -> Present）
     [[nodiscard]] rhi::Result RenderFrame(uint64_t frameIndex, float dtSeconds = 0.01667f);
@@ -80,9 +105,19 @@ public:
     void ShutdownResources();
 
     SceneRendererStats GetLastFrameStats() const noexcept { return lastStats_; }
-    bool IsGpuDrivenActive() const noexcept { return culler_.IsGpuDrivenActive(); }
+    bool IsGpuDrivenActive() const noexcept {
+        return meshletPass_.IsMeshletActive() || culler_.IsGpuDrivenActive();
+    }
+    bool IsBindlessActive() const noexcept { return bindlessActive_; }
+    bool IsRayTracedShadowsActive() const noexcept { return rayTracedShadowsActive_; }
+    bool IsMeshletActive() const noexcept { return meshletPass_.IsMeshletActive(); }
 
 private:
+    struct CachedViewEntry {
+        uint32_t generation = 0;
+        rhi::Handle<rhi::TextureView> view{};
+    };
+
     [[nodiscard]] rhi::Result ExecuteFrameGraph(
         uint64_t frameIndex, float dtSeconds, uint32_t width, uint32_t height,
         rhi::Format outputFormat, bool isSwapChainTarget, uint32_t swapImageIndex,
@@ -90,12 +125,22 @@ private:
         rhi::ResourceState targetFinalState, rhi::SubmissionToken* outFinalToken);
 
     [[nodiscard]] rhi::Result EnsureOutputPipelines(rhi::Format outputFormat);
-    rhi::Handle<rhi::TextureView> GetOrCreatePooledHdrView(rhi::Handle<rhi::Texture> hdrTex);
+    rhi::Handle<rhi::TextureView> GetOrCreatePooledView(
+        std::unordered_map<uint32_t, CachedViewEntry>& cache, rhi::Handle<rhi::Texture> tex,
+        rhi::Format format, const char* debugName);
 
     rhi::Device& device_;
     rhi::Handle<rhi::SwapChain> swapChain_{};
     SceneRendererConfig config_{};
     bool initialized_ = false;
+
+    bool anyHighEndRequested_ = false;
+    bool useHighEndShading_ = false;
+    bool bindlessActive_ = false;
+    bool rayTracedShadowsActive_ = false;
+    bool tlasBuiltOnce_ = false;
+    uint32_t tlasBuildCount_ = 0;
+    uint32_t tlasUpdateCount_ = 0;
 
     rhi::Format hdrFormat_ = rhi::Format::RGBA16Float;
     rhi::Format depthFormat_ = rhi::Format::D32Float;
@@ -109,6 +154,7 @@ private:
     std::unique_ptr<rhi::ResourcePool> resourcePool_;
     graph::RenderGraph renderGraph_;
     gpu_driven::IndirectDrawDispatcher culler_;
+    passes::MeshletPass meshletPass_;
     passes::DebugHudPass hudPass_;
 
     struct FrameSlot {
@@ -118,7 +164,7 @@ private:
     };
     std::vector<FrameSlot> frameSlots_;
 
-    // 静态常驻场景几何、实例与纹理
+    // 静态常驻场景几何、实例与基础纹理
     std::vector<gpu_driven::GpuInstanceInput> cpuInstances_;
     rhi::Handle<rhi::Buffer> sceneVertexBuffer_{};
     rhi::Handle<rhi::Buffer> sceneIndexBuffer_{};
@@ -126,8 +172,30 @@ private:
     rhi::Handle<rhi::Texture> albedoTexture_{};
     rhi::Handle<rhi::TextureView> albedoView_{};
     rhi::Handle<rhi::Sampler> linearSampler_{};
+    rhi::Handle<rhi::Sampler> clampSampler_{};
 
-    // 阶段拆分绑定布局与多 Pass 着色器/管线
+    // Bindless 多材质 GGX PBR 资源（M8）
+    rhi::Handle<rhi::BindlessHeap> bindlessHeap_{};
+    std::array<rhi::Handle<rhi::Texture>, kPbrMaterialCount * 2> pbrTextures_{};
+    std::array<rhi::Handle<rhi::TextureView>, kPbrMaterialCount * 2> pbrTextureViews_{};
+    rhi::Handle<rhi::Buffer> pbrMaterialBuffer_{};
+    std::vector<rhi::BindlessIndex> allocatedBindlessIndices_;
+    uint32_t bindlessSamplerSlot_ = 0;
+    uint32_t bindlessMaterialBufSlot_ = 0;
+
+    // 默认 1x1 白色阴影/AO 回退纹理与动态 BLAS/TLAS + RayQuery 阴影资源（M9）
+    rhi::Handle<rhi::Texture> defaultShadowAoTex_{};
+    rhi::Handle<rhi::TextureView> defaultShadowAoView_{};
+    rhi::Handle<rhi::Buffer> blasPositionBuffer_{};
+    rhi::Handle<rhi::Buffer> blasIndexBuffer_{};
+    rhi::Handle<rhi::AccelerationStructure> cubeBlas_{};
+    rhi::Handle<rhi::AccelerationStructure> sceneTlas_{};
+    rhi::Handle<rhi::Shader> rtShadowCs_{};
+    rhi::Handle<rhi::BindingLayout> rtShadowBL_{};
+    rhi::Handle<rhi::PipelineLayout> rtShadowPL_{};
+    rhi::Handle<rhi::Pipeline> rtShadowPipeline_{};
+
+    // 经典阶段拆分绑定布局与多 Pass 着色器/管线
     rhi::Handle<rhi::Shader> depthVs_{};
     rhi::Handle<rhi::Shader> sceneVs_{};
     rhi::Handle<rhi::Shader> sceneFs_{};
@@ -140,15 +208,24 @@ private:
     rhi::Handle<rhi::PipelineLayout> opaqueScenePL_{};
     rhi::Handle<rhi::Pipeline> opaqueScenePipeline_{};
 
+    // 高阶 PBR / Meshlet 共用绑定布局与管线
+    rhi::Handle<rhi::Shader> highEndLitVs_{};
+    rhi::Handle<rhi::Shader> highEndPbrFs_{};
+    rhi::Handle<rhi::BindingLayout> highEndFrameBL_{};    // Set 0: Camera UBO + Instance SSBO (VS/FS/Task/Mesh)
+    rhi::Handle<rhi::BindingLayout> highEndShadingBL_{};  // Set 1: ShadowAo + FallbackAlbedo + Sampler
+    rhi::Handle<rhi::BindingLayout> bindlessTableBL_{};   // Set 2: Dedicated BindlessTable
+    rhi::Handle<rhi::PipelineLayout> highEndDepthPL_{};
+    rhi::Handle<rhi::Pipeline> highEndDepthPipeline_{};
+    rhi::Handle<rhi::PipelineLayout> highEndOpaquePL_{};
+    rhi::Handle<rhi::Pipeline> highEndOpaquePipeline_{};
+
     rhi::Handle<rhi::BindingLayout> postProcessBL_{};
     rhi::Handle<rhi::PipelineLayout> postProcessPL_{};
     rhi::Handle<rhi::Pipeline> postProcessPipeline_{};
 
-    struct CachedViewEntry {
-        uint32_t generation = 0;
-        rhi::Handle<rhi::TextureView> view{};
-    };
     std::unordered_map<uint32_t, CachedViewEntry> pooledHdrViews_;
+    std::unordered_map<uint32_t, CachedViewEntry> pooledDepthViews_;
+    std::unordered_map<uint32_t, CachedViewEntry> pooledShadowAoViews_;
 };
 
 }  // namespace renderer

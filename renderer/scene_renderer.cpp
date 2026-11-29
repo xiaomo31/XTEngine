@@ -1,4 +1,5 @@
 #include "renderer/scene_renderer.h"
+#include "renderer/scene_high_end_shaders.h"
 
 #include <algorithm>
 #include <array>
@@ -551,9 +552,19 @@ struct alignas(16) CameraUniformBlock {
     scene::Mat4 viewProj{};
     float cameraPosAndTime[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float lightDirAndAmbient[4] = {0.42f, 0.80f, 0.42f, 0.28f};
+    scene::Mat4 invViewProj{};
+    float invViewportAndFlags[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint32_t bindlessSlots[4] = {0u, 0u, 0u, 0u};
     float pad[16] = {};
 };
-static_assert(sizeof(CameraUniformBlock) <= 256, "CameraUniformBlock fits in 256B UBO");
+static_assert(sizeof(CameraUniformBlock) == 256, "CameraUniformBlock fits exactly in 256B UBO");
+
+struct alignas(16) PbrMaterialGpuEntry {
+    uint32_t slotInfo[4] = {0u, 0u, 0u, 0u};        // [albedoSlot, mrSlot, samplerSlot, matType]
+    float baseTint[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    float pbrParams[4] = {0.3f, 0.1f, 0.0f, 0.2f};  // [roughness, metallic, emissive, instTintMix]
+};
+static_assert(sizeof(PbrMaterialGpuEntry) == 48, "PbrMaterialGpuEntry must match std430 layout");
 
 constexpr uint32_t kCubeIndexCount = 36;
 
@@ -605,7 +616,7 @@ void BuildUnitSphereInscribedCube(std::array<SceneVertex, 24>& outVerts,
     }
 }
 
-void BuildProceduralSceneInstances(uint32_t count,
+void BuildProceduralSceneInstances(uint32_t count, bool highEndLayout,
                                    std::vector<gpu_driven::GpuInstanceInput>& out) {
     out.clear();
     out.resize(std::max<uint32_t>(1u, count));
@@ -619,7 +630,7 @@ void BuildProceduralSceneInstances(uint32_t count,
         inst.firstInstance = i;
 
         if (i == 0) {
-            // 中心高对比度主雕像立方体（默认相机正视中心）
+            // 中心主雕像立方体（默认相机正视中心）
             inst.centerAndRadius[0] = 0.0f;
             inst.centerAndRadius[1] = 0.8f;
             inst.centerAndRadius[2] = 0.0f;
@@ -631,8 +642,48 @@ void BuildProceduralSceneInstances(uint32_t count,
             continue;
         }
 
-        const uint32_t ring = (i - 1) / 16u;
-        const uint32_t slot = (i - 1) % 16u;
+        if (highEndLayout) {
+            if (i == 1) {
+                // 右上悬浮太阳遮挡卫星（材质 1：拉丝赤金），在中心主雕像右半侧投下清晰光线追踪硬阴影
+                inst.centerAndRadius[0] = 1.05f;
+                inst.centerAndRadius[1] = 3.05f;
+                inst.centerAndRadius[2] = 1.65f;
+                inst.centerAndRadius[3] = 0.95f;
+                inst.color[0] = 1.0f;
+                inst.color[1] = 0.84f;
+                inst.color[2] = 0.38f;
+                inst.color[3] = 1.0f;
+                continue;
+            }
+            if (i == 2) {
+                // 宽幅石材广场基座（材质 2：钴蓝釉面方砖，顶面 y = -0.147），承接全场光追阴影与接触 AO
+                inst.centerAndRadius[0] = 0.0f;
+                inst.centerAndRadius[1] = -14.35f;
+                inst.centerAndRadius[2] = 0.0f;
+                inst.centerAndRadius[3] = 24.60f;
+                inst.color[0] = 0.80f;
+                inst.color[1] = 0.88f;
+                inst.color[2] = 0.98f;
+                inst.color[3] = 1.0f;
+                continue;
+            }
+            if (i == 3) {
+                // 前景左侧翡翠科技方碑（材质 3：翡翠发光纹理），使默认视角同屏展示全部 4 套 Bindless PBR 材质
+                inst.centerAndRadius[0] = -2.45f;
+                inst.centerAndRadius[1] = 0.65f;
+                inst.centerAndRadius[2] = 1.85f;
+                inst.centerAndRadius[3] = 0.92f;
+                inst.color[0] = 0.35f;
+                inst.color[1] = 0.96f;
+                inst.color[2] = 0.68f;
+                inst.color[3] = 1.0f;
+                continue;
+            }
+        }
+
+        const uint32_t idxBase = highEndLayout ? (i - 4u) : (i - 1u);
+        const uint32_t ring = idxBase / 16u;
+        const uint32_t slot = idxBase % 16u;
         const float angle = (static_cast<float>(slot) / 16.0f) * kTwoPi;
         const float ringRadius = 4.2f + static_cast<float>(ring) * 5.5f;
         const float height = ((slot % 2u == 0u) ? 0.4f : 1.6f) + static_cast<float>(ring) * 0.35f;
@@ -646,6 +697,103 @@ void BuildProceduralSceneInstances(uint32_t count,
         inst.color[1] = 0.30f + 0.65f * (0.5f + 0.5f * std::sin(angle + 1.1f));
         inst.color[2] = 0.35f + 0.60f * (0.5f + 0.5f * std::cos(angle * 2.0f));
         inst.color[3] = 1.0f;
+    }
+}
+
+void BuildProceduralPbrMaterialTextures(uint32_t matIdx, uint32_t dim,
+                                        std::vector<uint8_t>& outAlbedo,
+                                        std::vector<uint8_t>& outMrEmissive) {
+    outAlbedo.resize(static_cast<size_t>(dim) * dim * 4u);
+    outMrEmissive.resize(static_cast<size_t>(dim) * dim * 4u);
+
+    for (uint32_t y = 0; y < dim; ++y) {
+        for (uint32_t x = 0; x < dim; ++x) {
+            const size_t off = (static_cast<size_t>(y) * dim + x) * 4u;
+            const bool tile = (((x / 8u) + (y / 8u)) & 1u) != 0u;
+            const bool grout = (x % 8u == 0u) || (y % 8u == 0u);
+
+            if (matIdx == 0u) {
+                // 材质 0：抛光暖白象牙大理石（低金属度、光滑高光）
+                const uint8_t vein = static_cast<uint8_t>(((x * 5u + y * 3u) & 15u) * 2u);
+                const uint8_t base = grout ? 175u : (tile ? 242u : 218u);
+                outAlbedo[off + 0] = static_cast<uint8_t>(std::min<uint32_t>(255u, base + 8u));
+                outAlbedo[off + 1] = static_cast<uint8_t>( base > vein / 2u ? base - vein / 2u : base );
+                outAlbedo[off + 2] = static_cast<uint8_t>( base > vein ? base - vein : base );
+                outAlbedo[off + 3] = 255u;
+
+                outMrEmissive[off + 0] = 0u;                         // Emissive
+                outMrEmissive[off + 1] = grout ? 210u : 72u;         // Roughness
+                outMrEmissive[off + 2] = 16u;                        // Metallic
+                outMrEmissive[off + 3] = 255u;
+            } else if (matIdx == 1u) {
+                // 材质 1：拉丝太阳赤金（高金属度、丝状粗糙度调制）
+                const uint8_t streak = static_cast<uint8_t>(((y * 13u + x * 2u) & 15u) * 3u);
+                outAlbedo[off + 0] = static_cast<uint8_t>(250u - streak / 3u);
+                outAlbedo[off + 1] = static_cast<uint8_t>(196u - streak / 2u);
+                outAlbedo[off + 2] = static_cast<uint8_t>(72u + streak / 3u);
+                outAlbedo[off + 3] = 255u;
+
+                outMrEmissive[off + 0] = 0u;
+                outMrEmissive[off + 1] = static_cast<uint8_t>(52u + streak);
+                outMrEmissive[off + 2] = 242u;
+                outMrEmissive[off + 3] = 255u;
+            } else if (matIdx == 2u) {
+                // 材质 2：钴蓝釉面广场方砖（深海蓝釉面 + 浅灰砖缝）
+                if (grout) {
+                    outAlbedo[off + 0] = 148u;
+                    outAlbedo[off + 1] = 160u;
+                    outAlbedo[off + 2] = 178u;
+                } else {
+                    outAlbedo[off + 0] = tile ? 48u : 36u;
+                    outAlbedo[off + 1] = tile ? 112u : 92u;
+                    outAlbedo[off + 2] = tile ? 228u : 198u;
+                }
+                outAlbedo[off + 3] = 255u;
+
+                outMrEmissive[off + 0] = 0u;
+                outMrEmissive[off + 1] = grout ? 220u : 58u;
+                outMrEmissive[off + 2] = grout ? 12u : 45u;
+                outMrEmissive[off + 3] = 255u;
+            } else {
+                // 材质 3：翡翠电路装甲板（半金属绿宝石 + 发光能量纹路）
+                const bool circuit = ((x % 16u == 7u) && (y % 16u < 12u)) ||
+                                     ((y % 16u == 7u) && (x % 16u < 12u));
+                outAlbedo[off + 0] = circuit ? 90u : 28u;
+                outAlbedo[off + 1] = circuit ? 255u : (tile ? 196u : 158u);
+                outAlbedo[off + 2] = circuit ? 185u : 112u;
+                outAlbedo[off + 3] = 255u;
+
+                outMrEmissive[off + 0] = circuit ? 255u : 18u;
+                outMrEmissive[off + 1] = circuit ? 40u : 88u;
+                outMrEmissive[off + 2] = circuit ? 220u : 165u;
+                outMrEmissive[off + 3] = 255u;
+            }
+        }
+    }
+}
+
+void FillTlasInstancesFromScene(const std::vector<gpu_driven::GpuInstanceInput>& sceneInstances,
+                                uint64_t blasDeviceAddr,
+                                std::vector<rhi::AccelerationStructureInstance>& outTlasInstances) {
+    outTlasInstances.assign(sceneInstances.size(), rhi::AccelerationStructureInstance{});
+    const uint32_t flags = static_cast<uint32_t>(
+        rhi::AccelerationStructureInstanceFlags::TriangleFrontCounterClockwise |
+        rhi::AccelerationStructureInstanceFlags::ForceOpaque);
+
+    for (size_t i = 0; i < sceneInstances.size(); ++i) {
+        const auto& src = sceneInstances[i];
+        auto& dst = outTlasInstances[i];
+        const float s = src.centerAndRadius[3];
+        dst.transform[0][0] = s;
+        dst.transform[0][3] = src.centerAndRadius[0];
+        dst.transform[1][1] = s;
+        dst.transform[1][3] = src.centerAndRadius[1];
+        dst.transform[2][2] = s;
+        dst.transform[2][3] = src.centerAndRadius[2];
+        dst.instanceCustomIndexAndMask =
+            (static_cast<uint32_t>(i) & 0x00FFFFFFu) | (0xFFu << 24u);
+        dst.sbtRecordOffsetAndFlags = (flags << 24u);
+        dst.accelerationStructureAddress = blasDeviceAddr;
     }
 }
 
@@ -665,6 +813,27 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         std::clamp<uint32_t>(config_.instanceCount, 1u,
                              std::max<uint32_t>(1u, caps.maxDrawIndirectCount));
     config_.workerContextCount = std::clamp<uint32_t>(config_.workerContextCount, 1u, 8u);
+
+    anyHighEndRequested_ = config_.enableBindlessMaterials || config_.enableRayTracedShadows ||
+                           config_.enableMeshletPipeline;
+
+    // 按后端 Caps 自动协商三大高阶特性，任一不支持均自动降级而不报错
+    bindlessActive_ = config_.enableBindlessMaterials && caps.bindless &&
+                      (caps.maxBindingSets == rhi::kUnlimited || caps.maxBindingSets >= 3u);
+
+    const auto rgba8Sup = device_.QueryFormatSupport(rhi::Format::RGBA8Unorm);
+    const auto depthSup = device_.QueryFormatSupport(depthFormat_);
+    rayTracedShadowsActive_ =
+        config_.enableRayTracedShadows && caps.rayTracing && caps.rayQuery && caps.computeShader &&
+        rhi::Has(rgba8Sup, rhi::FormatSupport::Storage | rhi::FormatSupport::Sampled) &&
+        rhi::Has(depthSup, rhi::FormatSupport::DepthStencil | rhi::FormatSupport::Sampled);
+
+    const bool canActivateMeshlet =
+        config_.enableMeshletPipeline && !config_.forceCpuCullingFallback && caps.meshShader &&
+        caps.taskShader && caps.maxMeshOutputVertices >= 24u &&
+        caps.maxMeshOutputPrimitives >= 12u && caps.maxMeshWorkgroupSize[0] >= 24u;
+
+    useHighEndShading_ = bindlessActive_ || rayTracedShadowsActive_ || canActivateMeshlet;
 
     // 选择 HDR 中间缓冲格式（优先 RGBA16Float，回退 RGBA8Unorm）
     const auto hdrSup = device_.QueryFormatSupport(rhi::Format::RGBA16Float);
@@ -732,7 +901,7 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     std::array<SceneVertex, 24> cubeVerts{};
     std::array<uint32_t, kCubeIndexCount> cubeIndices{};
     BuildUnitSphereInscribedCube(cubeVerts, cubeIndices);
-    BuildProceduralSceneInstances(config_.instanceCount, cpuInstances_);
+    BuildProceduralSceneInstances(config_.instanceCount, anyHighEndRequested_, cpuInstances_);
 
     rhi::BufferDesc vbDesc{};
     vbDesc.size = sizeof(cubeVerts);
@@ -790,8 +959,20 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     sd.minFilter = rhi::Filter::Linear;
     sd.magFilter = rhi::Filter::Linear;
     sd.mipFilter = rhi::Filter::Nearest;
+    sd.addressU = rhi::AddressMode::Repeat;
+    sd.addressV = rhi::AddressMode::Repeat;
     sd.debugName = "SceneLinearSampler";
     r = device_.CreateSampler(sd, linearSampler_);
+    if (!r.ok()) return r;
+
+    rhi::SamplerDesc clampSd{};
+    clampSd.minFilter = rhi::Filter::Nearest;
+    clampSd.magFilter = rhi::Filter::Nearest;
+    clampSd.mipFilter = rhi::Filter::Nearest;
+    clampSd.addressU = rhi::AddressMode::ClampToEdge;
+    clampSd.addressV = rhi::AddressMode::ClampToEdge;
+    clampSd.debugName = "SceneClampSampler";
+    r = device_.CreateSampler(clampSd, clampSampler_);
     if (!r.ok()) return r;
 
     r = device_.GetUploadManager()->UploadBuffer(
@@ -813,7 +994,7 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     r = device_.GetUploadManager()->UploadTexture(upTex);
     if (!r.ok()) return r;
 
-    // 4. 创建阶段拆分 BindingLayout 与多通道着色器/PSO
+    // 4. 创建基础阶段拆分 BindingLayout 与经典多通道着色器/PSO
     const auto lang = caps.shaderLanguage;
     r = device_.CreateShader(
         {rhi::ShaderStage::Vertex, lang,
@@ -845,7 +1026,6 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         postFs_);
     if (!r.ok()) return r;
 
-    // Set 0: 仅 Vertex 阶段可见（帧级相机矩阵 UBO + 常驻实例 SSBO）
     std::array<rhi::BindingLayoutItem, 2> vsLayoutItems{{
         {0, rhi::BindingType::UniformBuffer, 1, rhi::ShaderStageFlags::Vertex, false, {}},
         {1, rhi::BindingType::ReadOnlyStorageBuffer, 1, rhi::ShaderStageFlags::Vertex, false, {}},
@@ -853,7 +1033,6 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     r = device_.CreateBindingLayout({vsLayoutItems, "SceneVertexStageBL"}, sceneVertexBL_);
     if (!r.ok()) return r;
 
-    // Set 1: 仅 Fragment 阶段可见（材质贴图 + 采样器）
     std::array<rhi::BindingLayoutItem, 2> fsLayoutItems{{
         {0, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Fragment, false, {}},
         {1, rhi::BindingType::Sampler, 1, rhi::ShaderStageFlags::Fragment, false, {}},
@@ -876,7 +1055,6 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         {2, 0, rhi::Format::RG32Float, 24},
     }};
 
-    // DepthPrepass PSO（纯深度写出，无颜色附件）
     rhi::PipelineDesc depthPso{};
     depthPso.type = rhi::PipelineType::Graphics;
     depthPso.vertexShader = depthVs_;
@@ -892,7 +1070,6 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     r = device_.CreatePipeline(depthPso, depthPrepassPipeline_);
     if (!r.ok()) return r;
 
-    // OpaqueScene PSO（复用 DepthPrepass 深度执行只读 LessEqual Early-Z 测试，写出 HDR 场景缓冲）
     std::array<rhi::Format, 1> hdrFormats{hdrFormat_};
     rhi::PipelineDesc opaquePso{};
     opaquePso.type = rhi::PipelineType::Graphics;
@@ -911,6 +1088,308 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     r = device_.CreatePipeline(opaquePso, opaqueScenePipeline_);
     if (!r.ok()) return r;
 
+    // 5. 按需构建高阶渲染管线资源：Bindless 多材质 PBR + 动态 BLAS/TLAS RayQuery 阴影/AO + R-03 MeshletPass
+    if (useHighEndShading_) {
+        // 5.1 创建 1x1 白色默认阴影/AO 回退纹理（当光追未启用时绑定至 Set 1）
+        rhi::TextureDesc defSd{};
+        defSd.type = rhi::TextureType::Texture2D;
+        defSd.format = rhi::Format::RGBA8Unorm;
+        defSd.extent = {1, 1, 1};
+        defSd.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::CopyDst;
+        defSd.debugName = "DefaultWhiteShadowAo";
+        r = device_.CreateTexture(defSd, defaultShadowAoTex_);
+        if (!r.ok()) return r;
+
+        r = device_.CreateTextureView(
+            {defaultShadowAoTex_, rhi::TextureViewType::Texture2D, rhi::Format::RGBA8Unorm},
+            defaultShadowAoView_);
+        if (!r.ok()) return r;
+
+        const uint8_t whitePx[4] = {255u, 255u, 0u, 255u};
+        rhi::UploadTextureDesc upDef{};
+        upDef.texture = defaultShadowAoTex_;
+        upDef.extent = {1, 1, 1};
+        upDef.data = whitePx;
+        upDef.dataSize = sizeof(whitePx);
+        r = device_.GetUploadManager()->UploadTexture(upDef);
+        if (!r.ok()) return r;
+
+        // 5.2 初始化 BindlessHeap 与 4 套程序化 PBR 材质贴图及材质参数表 SSBO
+        if (bindlessActive_) {
+            rhi::BindlessHeapDesc bhd{};
+            bhd.sampledTextures = std::min<uint32_t>(32u, caps.maxBindlessSampledTextures);
+            bhd.storageTextures = std::min<uint32_t>(8u, caps.maxBindlessStorageTextures);
+            bhd.samplers = std::min<uint32_t>(8u, caps.maxBindlessSamplers);
+            bhd.buffers = std::min<uint32_t>(8u, caps.maxBindlessBuffers);
+            bhd.debugName = "ScenePbrBindlessHeap";
+            r = device_.CreateBindlessHeap(bhd, bindlessHeap_);
+            if (!r.ok()) return r;
+            rhi::BindlessHeap* heap = device_.GetBindlessHeap(bindlessHeap_);
+
+            rhi::BindlessIndex sampIdx{};
+            r = heap->Allocate(rhi::BindlessType::Sampler, &sampIdx);
+            if (!r.ok()) return r;
+            allocatedBindlessIndices_.push_back(sampIdx);
+            r = heap->WriteSampler(sampIdx, linearSampler_);
+            if (!r.ok()) return r;
+            bindlessSamplerSlot_ = sampIdx.slot;
+
+            std::array<PbrMaterialGpuEntry, kPbrMaterialCount> matEntries{};
+            const float matParamsTable[kPbrMaterialCount][8] = {
+                // baseTint(4), roughnessScale, metallicScale, emissiveStrength, instTintMix
+                {1.00f, 0.98f, 0.94f, 1.0f, 0.85f, 0.15f, 0.00f, 0.28f},  // 0: 抛光暖白象牙石材
+                {1.00f, 0.88f, 0.52f, 1.0f, 0.65f, 0.95f, 0.00f, 0.20f},  // 1: 拉丝太阳赤金
+                {0.92f, 0.96f, 1.00f, 1.0f, 0.72f, 0.25f, 0.00f, 0.18f},  // 2: 钴蓝釉面广场砖
+                {0.85f, 1.00f, 0.92f, 1.0f, 0.75f, 0.80f, 0.65f, 0.22f},  // 3: 翡翠发光电路装甲
+            };
+
+            std::vector<uint8_t> albBytes;
+            std::vector<uint8_t> mrBytes;
+            for (uint32_t m = 0; m < kPbrMaterialCount; ++m) {
+                BuildProceduralPbrMaterialTextures(m, kTexDim, albBytes, mrBytes);
+
+                for (uint32_t sub = 0; sub < 2; ++sub) {
+                    const uint32_t ti = m * 2u + sub;
+                    rhi::TextureDesc ptd{};
+                    ptd.type = rhi::TextureType::Texture2D;
+                    ptd.format = rhi::Format::RGBA8Unorm;
+                    ptd.extent = {kTexDim, kTexDim, 1};
+                    ptd.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::CopyDst;
+                    ptd.debugName = (sub == 0u) ? "BindlessPbrAlbedo" : "BindlessPbrMrEmissive";
+                    r = device_.CreateTexture(ptd, pbrTextures_[ti]);
+                    if (!r.ok()) return r;
+
+                    r = device_.CreateTextureView(
+                        {pbrTextures_[ti], rhi::TextureViewType::Texture2D,
+                         rhi::Format::RGBA8Unorm},
+                        pbrTextureViews_[ti]);
+                    if (!r.ok()) return r;
+
+                    rhi::UploadTextureDesc utd{};
+                    utd.texture = pbrTextures_[ti];
+                    utd.extent = {kTexDim, kTexDim, 1};
+                    utd.data = (sub == 0u) ? albBytes.data() : mrBytes.data();
+                    utd.dataSize = (sub == 0u) ? albBytes.size() : mrBytes.size();
+                    r = device_.GetUploadManager()->UploadTexture(utd);
+                    if (!r.ok()) return r;
+                }
+
+                rhi::BindlessIndex albIdx{};
+                rhi::BindlessIndex mrIdx{};
+                r = heap->Allocate(rhi::BindlessType::SampledTexture, &albIdx);
+                if (!r.ok()) return r;
+                allocatedBindlessIndices_.push_back(albIdx);
+                r = heap->Allocate(rhi::BindlessType::SampledTexture, &mrIdx);
+                if (!r.ok()) return r;
+                allocatedBindlessIndices_.push_back(mrIdx);
+
+                r = heap->WriteTexture(albIdx, pbrTextureViews_[m * 2u + 0u]);
+                if (!r.ok()) return r;
+                r = heap->WriteTexture(mrIdx, pbrTextureViews_[m * 2u + 1u]);
+                if (!r.ok()) return r;
+
+                matEntries[m].slotInfo[0] = albIdx.slot;
+                matEntries[m].slotInfo[1] = mrIdx.slot;
+                matEntries[m].slotInfo[2] = bindlessSamplerSlot_;
+                matEntries[m].slotInfo[3] = m;
+                for (int c = 0; c < 4; ++c) {
+                    matEntries[m].baseTint[c] = matParamsTable[m][c];
+                    matEntries[m].pbrParams[c] = matParamsTable[m][4 + c];
+                }
+            }
+
+            rhi::BufferDesc mbd{};
+            mbd.size = sizeof(matEntries);
+            mbd.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::CopyDst;
+            mbd.memory = rhi::MemoryType::GpuOnly;
+            mbd.debugName = "BindlessPbrMaterialTableSSBO";
+            r = device_.CreateBuffer(mbd, pbrMaterialBuffer_);
+            if (!r.ok()) return r;
+
+            r = device_.GetUploadManager()->UploadBuffer(
+                {pbrMaterialBuffer_, 0, sizeof(matEntries)},
+                std::as_bytes(std::span(matEntries)));
+            if (!r.ok()) return r;
+
+            rhi::BindlessIndex matBufIdx{};
+            r = heap->Allocate(rhi::BindlessType::Buffer, &matBufIdx);
+            if (!r.ok()) return r;
+            allocatedBindlessIndices_.push_back(matBufIdx);
+            r = heap->WriteBuffer(matBufIdx, pbrMaterialBuffer_, 0, sizeof(matEntries));
+            if (!r.ok()) return r;
+            bindlessMaterialBufSlot_ = matBufIdx.slot;
+
+            std::array<rhi::BindingLayoutItem, 1> blTableItem{{
+                {0, rhi::BindingType::BindlessTable, 0, rhi::ShaderStageFlags::Fragment, false, {}},
+            }};
+            r = device_.CreateBindingLayout({blTableItem, "SceneBindlessTableBL"},
+                                            bindlessTableBL_);
+            if (!r.ok()) return r;
+        }
+
+        // 5.3 初始化静态立方体 BLAS、动态场景 TLAS 与 RayQuery 阴影/AO 计算管线
+        if (rayTracedShadowsActive_) {
+            std::array<float, 24 * 3> blasPositions{};
+            for (size_t v = 0; v < 24; ++v) {
+                blasPositions[v * 3 + 0] = cubeVerts[v].px;
+                blasPositions[v * 3 + 1] = cubeVerts[v].py;
+                blasPositions[v * 3 + 2] = cubeVerts[v].pz;
+            }
+
+            rhi::BufferDesc bvb{};
+            bvb.size = sizeof(blasPositions);
+            bvb.usage = rhi::BufferUsage::AccelerationStructureInput | rhi::BufferUsage::CopyDst;
+            bvb.memory = rhi::MemoryType::GpuOnly;
+            bvb.debugName = "SceneCubeBlasPositions";
+            r = device_.CreateBuffer(bvb, blasPositionBuffer_);
+            if (!r.ok()) return r;
+
+            rhi::BufferDesc bib{};
+            bib.size = sizeof(cubeIndices);
+            bib.usage = rhi::BufferUsage::AccelerationStructureInput | rhi::BufferUsage::CopyDst;
+            bib.memory = rhi::MemoryType::GpuOnly;
+            bib.debugName = "SceneCubeBlasIndices";
+            r = device_.CreateBuffer(bib, blasIndexBuffer_);
+            if (!r.ok()) return r;
+
+            r = device_.GetUploadManager()->UploadBuffer(
+                {blasPositionBuffer_, 0, sizeof(blasPositions)},
+                std::as_bytes(std::span(blasPositions)));
+            if (!r.ok()) return r;
+            r = device_.GetUploadManager()->UploadBuffer(
+                {blasIndexBuffer_, 0, sizeof(cubeIndices)},
+                std::as_bytes(std::span(cubeIndices)));
+            if (!r.ok()) return r;
+
+            rhi::GeometryDesc geom{};
+            geom.kind = rhi::GeometryDesc::Kind::Triangles;
+            geom.triangles.vertexBuffer = blasPositionBuffer_;
+            geom.triangles.vertexOffset = 0;
+            geom.triangles.vertexCount = 24;
+            geom.triangles.vertexStride = 12;
+            geom.triangles.indexBuffer = blasIndexBuffer_;
+            geom.triangles.indexOffset = 0;
+            geom.triangles.indexCount = kCubeIndexCount;
+            geom.triangles.indexFormat = rhi::IndexFormat::UInt32;
+            geom.triangles.opaque = true;
+            std::array<rhi::GeometryDesc, 1> geoms{geom};
+
+            rhi::AccelerationStructureDesc blasDesc{};
+            blasDesc.type = rhi::AccelerationStructureType::BottomLevel;
+            blasDesc.geometries = geoms;
+            blasDesc.allowUpdate = false;
+            blasDesc.debugName = "SceneUnitCubeBLAS";
+            r = device_.CreateAccelerationStructure(blasDesc, cubeBlas_);
+            if (!r.ok()) return r;
+
+            rhi::AccelerationStructureDesc tlasDesc{};
+            tlasDesc.type = rhi::AccelerationStructureType::TopLevel;
+            tlasDesc.maxInstanceCount = static_cast<uint32_t>(cpuInstances_.size());
+            tlasDesc.allowUpdate = caps.rayTracingUpdate;
+            tlasDesc.debugName = "SceneDynamicTLAS";
+            r = device_.CreateAccelerationStructure(tlasDesc, sceneTlas_);
+            if (!r.ok()) return r;
+
+            r = device_.CreateShader(
+                {rhi::ShaderStage::Compute, lang,
+                 high_end_shaders::SpvBytes(high_end_shaders::kRayQueryShadowCompSpv), "main",
+                 "RayQueryShadowAoCS"},
+                rtShadowCs_);
+            if (!r.ok()) return r;
+
+            std::array<rhi::BindingLayoutItem, 5> rtItems{{
+                {0, rhi::BindingType::UniformBuffer, 1, rhi::ShaderStageFlags::Compute, false, {}},
+                {1, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Compute, false, {}},
+                {2, rhi::BindingType::Sampler, 1, rhi::ShaderStageFlags::Compute, false, {}},
+                {3, rhi::BindingType::AccelerationStructure, 1, rhi::ShaderStageFlags::Compute,
+                 false, {}},
+                {4, rhi::BindingType::StorageTexture, 1, rhi::ShaderStageFlags::Compute, false, {}},
+            }};
+            r = device_.CreateBindingLayout({rtItems, "RayQueryShadowAoBL"}, rtShadowBL_);
+            if (!r.ok()) return r;
+
+            std::array<rhi::Handle<rhi::BindingLayout>, 1> rtLayouts{rtShadowBL_};
+            r = device_.CreatePipelineLayout({rtLayouts, 0, "RayQueryShadowAoPL"}, rtShadowPL_);
+            if (!r.ok()) return r;
+
+            rhi::PipelineDesc rtPso{};
+            rtPso.type = rhi::PipelineType::Compute;
+            rtPso.computeShader = rtShadowCs_;
+            rtPso.layout = rtShadowPL_;
+            rtPso.debugName = "RayQueryShadowAoPSO";
+            r = device_.CreatePipeline(rtPso, rtShadowPipeline_);
+            if (!r.ok()) return r;
+        }
+
+        // 5.4 创建高阶 PBR 顶点/片元着色器、共用 Set0/Set1 布局及 R-03 MeshletPass
+        r = device_.CreateShader(
+            {rhi::ShaderStage::Vertex, lang,
+             high_end_shaders::SpvBytes(high_end_shaders::kHighEndLitVertSpv), "main",
+             "HighEndLitVS"},
+            highEndLitVs_);
+        if (!r.ok()) return r;
+
+        const auto fsSpv =
+            bindlessActive_
+                ? high_end_shaders::SpvBytes(high_end_shaders::kHighEndBindlessPbrFragSpv)
+                : high_end_shaders::SpvBytes(high_end_shaders::kHighEndFallbackPbrFragSpv);
+        r = device_.CreateShader(
+            {rhi::ShaderStage::Fragment, lang, fsSpv, "main", "HighEndPbrFS"}, highEndPbrFs_);
+        if (!r.ok()) return r;
+
+        rhi::ShaderStageFlags frameStages =
+            rhi::ShaderStageFlags::Vertex | rhi::ShaderStageFlags::Fragment;
+        if (canActivateMeshlet) {
+            frameStages =
+                frameStages | rhi::ShaderStageFlags::Task | rhi::ShaderStageFlags::Mesh;
+        }
+        std::array<rhi::BindingLayoutItem, 2> heFrameItems{{
+            {0, rhi::BindingType::UniformBuffer, 1, frameStages, false, {}},
+            {1, rhi::BindingType::ReadOnlyStorageBuffer, 1, frameStages, false, {}},
+        }};
+        r = device_.CreateBindingLayout({heFrameItems, "HighEndFrameSet0BL"}, highEndFrameBL_);
+        if (!r.ok()) return r;
+
+        std::array<rhi::BindingLayoutItem, 3> heShadeItems{{
+            {0, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Fragment, false, {}},
+            {1, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Fragment, false, {}},
+            {2, rhi::BindingType::Sampler, 1, rhi::ShaderStageFlags::Fragment, false, {}},
+        }};
+        r = device_.CreateBindingLayout({heShadeItems, "HighEndShadingSet1BL"}, highEndShadingBL_);
+        if (!r.ok()) return r;
+
+        std::array<rhi::Handle<rhi::BindingLayout>, 1> heDepthLayouts{highEndFrameBL_};
+        r = device_.CreatePipelineLayout({heDepthLayouts, 0, "HighEndDepthPL"}, highEndDepthPL_);
+        if (!r.ok()) return r;
+
+        rhi::PipelineDesc heDepthPso = depthPso;
+        heDepthPso.layout = highEndDepthPL_;
+        heDepthPso.debugName = "HighEndDepthPrepassPSO";
+        r = device_.CreatePipeline(heDepthPso, highEndDepthPipeline_);
+        if (!r.ok()) return r;
+
+        std::vector<rhi::Handle<rhi::BindingLayout>> heOpaqueLayouts{highEndFrameBL_,
+                                                                     highEndShadingBL_};
+        if (bindlessActive_) {
+            heOpaqueLayouts.push_back(bindlessTableBL_);
+        }
+        r = device_.CreatePipelineLayout({heOpaqueLayouts, 0, "HighEndOpaquePL"}, highEndOpaquePL_);
+        if (!r.ok()) return r;
+
+        rhi::PipelineDesc heOpaquePso = opaquePso;
+        heOpaquePso.vertexShader = highEndLitVs_;
+        heOpaquePso.fragmentShader = highEndPbrFs_;
+        heOpaquePso.layout = highEndOpaquePL_;
+        heOpaquePso.debugName = "HighEndVertexPbrPSO";
+        r = device_.CreatePipeline(heOpaquePso, highEndOpaquePipeline_);
+        if (!r.ok()) return r;
+
+        r = meshletPass_.Initialize(device_, hdrFormat_, depthFormat_, highEndFrameBL_,
+                                    highEndShadingBL_, bindlessTableBL_, highEndPbrFs_,
+                                    !canActivateMeshlet);
+        if (!r.ok()) return r;
+    }
+
     // PostProcess ToneMap 布局与管线
     r = device_.CreateBindingLayout({fsLayoutItems, "PostProcessBL"}, postProcessBL_);
     if (!r.ok()) return r;
@@ -921,7 +1400,7 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     r = EnsureOutputPipelines(initialOutFmt);
     if (!r.ok()) return r;
 
-    // 5. 初始化期一次性提交静态资产上传与转换屏障，保证第 0 帧 Async Compute 与 Graphics 并行零竞争
+    // 6. 初始化期一次性提交静态资产上传、转换屏障与静态立方体 BLAS 构建
     {
         auto& bootCtx = *frameSlots_[0].workerContexts[0];
         r = bootCtx.BeginFrame(0);
@@ -938,6 +1417,31 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         rhi::CommandList* upCl = device_.GetCommandList(upClH);
         r = upCl->Begin();
         if (!r.ok()) return r;
+
+        std::vector<rhi::BarrierDesc> preUploadBarriers;
+        auto addPreTexUpload = [&](rhi::Handle<rhi::Texture> tex) {
+            if (!tex.IsValid()) return;
+            rhi::BarrierDesc b{};
+            b.texture = tex;
+            b.range = {0, 1, 0, 1};
+            b.before = rhi::ResourceState::Undefined;
+            b.after = rhi::ResourceState::CopyDst;
+            preUploadBarriers.push_back(b);
+        };
+        addPreTexUpload(albedoTexture_);
+        if (config_.enableHudOverlay) {
+            addPreTexUpload(hudPass_.GetFontAtlasTexture());
+        }
+        addPreTexUpload(defaultShadowAoTex_);
+        if (bindlessActive_) {
+            for (const auto& pt : pbrTextures_) {
+                addPreTexUpload(pt);
+            }
+        }
+        if (!preUploadBarriers.empty()) {
+            upCl->ResourceBarriers(preUploadBarriers);
+        }
+
         r = device_.GetUploadManager()->Flush(*upCl);
         if (!r.ok()) return r;
 
@@ -955,6 +1459,7 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         initBarriers[3].range = {0, 1, 0, 1};
         initBarriers[3].before = rhi::ResourceState::CopyDst;
         initBarriers[3].after = rhi::ResourceState::ShaderRead;
+
         if (config_.enableHudOverlay && hudPass_.GetFontAtlasTexture().IsValid()) {
             rhi::BarrierDesc fb{};
             fb.texture = hudPass_.GetFontAtlasTexture();
@@ -964,7 +1469,76 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
             initBarriers.push_back(fb);
             hudPass_.MarkAtlasUploaded();
         }
+        if (defaultShadowAoTex_.IsValid()) {
+            rhi::BarrierDesc sb{};
+            sb.texture = defaultShadowAoTex_;
+            sb.range = {0, 1, 0, 1};
+            sb.before = rhi::ResourceState::CopyDst;
+            sb.after = rhi::ResourceState::ShaderRead;
+            initBarriers.push_back(sb);
+        }
+        if (bindlessActive_) {
+            for (const auto& pt : pbrTextures_) {
+                if (!pt.IsValid()) continue;
+                rhi::BarrierDesc tb{};
+                tb.texture = pt;
+                tb.range = {0, 1, 0, 1};
+                tb.before = rhi::ResourceState::CopyDst;
+                tb.after = rhi::ResourceState::ShaderRead;
+                initBarriers.push_back(tb);
+            }
+            if (pbrMaterialBuffer_.IsValid()) {
+                rhi::BarrierDesc mb{};
+                mb.buffer = pbrMaterialBuffer_;
+                mb.before = rhi::ResourceState::CopyDst;
+                mb.after = rhi::ResourceState::StorageRead;
+                initBarriers.push_back(mb);
+            }
+        }
+        if (rayTracedShadowsActive_) {
+            rhi::BarrierDesc bvb{};
+            bvb.buffer = blasPositionBuffer_;
+            bvb.before = rhi::ResourceState::CopyDst;
+            bvb.after = rhi::ResourceState::Common;
+            initBarriers.push_back(bvb);
+
+            rhi::BarrierDesc bib{};
+            bib.buffer = blasIndexBuffer_;
+            bib.before = rhi::ResourceState::CopyDst;
+            bib.after = rhi::ResourceState::Common;
+            initBarriers.push_back(bib);
+        }
+
         upCl->ResourceBarriers(initBarriers);
+
+        if (rayTracedShadowsActive_ && cubeBlas_.IsValid()) {
+            rhi::GeometryDesc geom{};
+            geom.kind = rhi::GeometryDesc::Kind::Triangles;
+            geom.triangles.vertexBuffer = blasPositionBuffer_;
+            geom.triangles.vertexOffset = 0;
+            geom.triangles.vertexCount = 24;
+            geom.triangles.vertexStride = 12;
+            geom.triangles.indexBuffer = blasIndexBuffer_;
+            geom.triangles.indexOffset = 0;
+            geom.triangles.indexCount = kCubeIndexCount;
+            geom.triangles.indexFormat = rhi::IndexFormat::UInt32;
+            geom.triangles.opaque = true;
+            std::array<rhi::GeometryDesc, 1> geoms{geom};
+
+            rhi::AccelerationStructureBuildDesc blasBuild{};
+            blasBuild.dst = cubeBlas_;
+            blasBuild.mode = rhi::AccelerationStructureBuildMode::Build;
+            blasBuild.flags = rhi::AccelerationStructureBuildFlags::PreferFastTrace;
+            blasBuild.geometries = geoms;
+            upCl->BuildAccelerationStructure(blasBuild);
+
+            rhi::BarrierDesc blasReady{};
+            blasReady.accelerationStructure = cubeBlas_;
+            blasReady.before = rhi::ResourceState::AccelerationStructureWrite;
+            blasReady.after = rhi::ResourceState::AccelerationStructureRead;
+            upCl->ResourceBarrier(blasReady);
+        }
+
         r = upCl->End();
         if (!r.ok()) return r;
 
@@ -1014,11 +1588,12 @@ rhi::Result SceneRenderer::EnsureOutputPipelines(rhi::Format outputFormat) {
     return rhi::Result::Success();
 }
 
-rhi::Handle<rhi::TextureView> SceneRenderer::GetOrCreatePooledHdrView(
-    rhi::Handle<rhi::Texture> hdrTex) {
-    auto it = pooledHdrViews_.find(hdrTex.index);
-    if (it != pooledHdrViews_.end()) {
-        if (it->second.generation == hdrTex.generation && it->second.view.IsValid()) {
+rhi::Handle<rhi::TextureView> SceneRenderer::GetOrCreatePooledView(
+    std::unordered_map<uint32_t, CachedViewEntry>& cache, rhi::Handle<rhi::Texture> tex,
+    rhi::Format format, const char* debugName) {
+    auto it = cache.find(tex.index);
+    if (it != cache.end()) {
+        if (it->second.generation == tex.generation && it->second.view.IsValid()) {
             return it->second.view;
         }
         if (it->second.view.IsValid()) {
@@ -1027,12 +1602,12 @@ rhi::Handle<rhi::TextureView> SceneRenderer::GetOrCreatePooledHdrView(
     }
     rhi::Handle<rhi::TextureView> view{};
     rhi::TextureViewDesc tvd{};
-    tvd.texture = hdrTex;
+    tvd.texture = tex;
     tvd.viewType = rhi::TextureViewType::Texture2D;
-    tvd.format = hdrFormat_;
-    tvd.debugName = "PooledSceneHdrView";
+    tvd.format = format;
+    tvd.debugName = debugName;
     if (device_.CreateTextureView(tvd, view).ok()) {
-        pooledHdrViews_[hdrTex.index] = {hdrTex.generation, view};
+        cache[tex.index] = {tex.generation, view};
     }
     return view;
 }
@@ -1067,7 +1642,6 @@ rhi::Result SceneRenderer::RenderFrame(uint64_t frameIndex, float dtSeconds) {
         return rhi::Result::Failure(rhi::ErrorCode::SwapChainOutOfDate, "SwapChain minimized");
     }
 
-    // 先等待当前帧槽的在飞队列提交完成，再获取下一帧交换链图像
     FrameSlot& slot = frameSlots_[frameIndex % frameSlots_.size()];
     for (const auto& tok : slot.inFlightTokens) {
         if (tok.IsValid()) {
@@ -1150,7 +1724,11 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     resourcePool_->AdvanceFrame();
     resourcePool_->TrimUnused(16);
 
-    // 1. 计算相机矩阵与视锥裁剪面，并从 ResourcePool 借出本帧动态缓冲与 HDR 颜色附件
+    const bool meshletActive = meshletPass_.IsMeshletActive();
+    const bool meshletIndirectActive = meshletPass_.IsIndirectMeshActive();
+    const uint32_t totalInst = static_cast<uint32_t>(cpuInstances_.size());
+
+    // 1. 计算相机矩阵与视锥裁剪面，并从 ResourcePool 借出本帧动态缓冲与附件
     const float aspect = static_cast<float>(width) / static_cast<float>(std::max(1u, height));
     const gpu_driven::FrustumPlanes frustum = camera_.ExtractFrustumPlanes(aspect);
 
@@ -1162,8 +1740,29 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     }
 
     rhi::Handle<rhi::Buffer> pooledCameraUbo{};
+    rhi::Handle<rhi::Buffer> pooledFrustumUbo{};
+    rhi::Handle<rhi::Buffer> pooledMeshIndirectArgs{};
+    rhi::Handle<rhi::Buffer> pooledTlasInstBuf{};
+    rhi::Handle<rhi::Texture> pooledHdrTex{};
+    rhi::Handle<rhi::Texture> pooledDepthTex{};
+    rhi::Handle<rhi::Texture> pooledShadowAoTex{};
+    rhi::Handle<rhi::Buffer> pooledHudVb{};
+
+    auto releaseFramePooled = [&](std::span<const rhi::SubmissionToken> toks) {
+        if (pooledHudVb.IsValid()) resourcePool_->ReleaseBuffer(pooledHudVb, toks);
+        if (pooledShadowAoTex.IsValid()) resourcePool_->ReleaseTexture(pooledShadowAoTex, toks);
+        if (pooledDepthTex.IsValid()) resourcePool_->ReleaseTexture(pooledDepthTex, toks);
+        if (pooledHdrTex.IsValid()) resourcePool_->ReleaseTexture(pooledHdrTex, toks);
+        if (pooledTlasInstBuf.IsValid()) resourcePool_->ReleaseBuffer(pooledTlasInstBuf, toks);
+        if (pooledMeshIndirectArgs.IsValid()) {
+            resourcePool_->ReleaseBuffer(pooledMeshIndirectArgs, toks);
+        }
+        if (pooledFrustumUbo.IsValid()) resourcePool_->ReleaseBuffer(pooledFrustumUbo, toks);
+        if (pooledCameraUbo.IsValid()) resourcePool_->ReleaseBuffer(pooledCameraUbo, toks);
+    };
+
     rhi::BufferDesc camUboDesc{};
-    camUboDesc.size = 256;
+    camUboDesc.size = sizeof(CameraUniformBlock);
     camUboDesc.usage = rhi::BufferUsage::Uniform;
     camUboDesc.memory = rhi::MemoryType::Upload;
     camUboDesc.debugName = "PooledSceneCameraUBO";
@@ -1173,6 +1772,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     {
         CameraUniformBlock ubo{};
         ubo.viewProj = camera_.GetViewProjMatrix(aspect);
+        ubo.invViewProj = camera_.GetInvViewProjMatrix(aspect);
         const scene::Vec3 cp = camera_.GetPosition();
         ubo.cameraPosAndTime[0] = cp.x;
         ubo.cameraPosAndTime[1] = cp.y;
@@ -1182,18 +1782,86 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         ubo.lightDirAndAmbient[1] = 0.80f;
         ubo.lightDirAndAmbient[2] = 0.42f;
         ubo.lightDirAndAmbient[3] = 0.28f;
+        ubo.invViewportAndFlags[0] = 1.0f / static_cast<float>(std::max(1u, width));
+        ubo.invViewportAndFlags[1] = 1.0f / static_cast<float>(std::max(1u, height));
+        ubo.invViewportAndFlags[2] = bindlessActive_ ? 1.0f : 0.0f;
+        ubo.invViewportAndFlags[3] = rayTracedShadowsActive_ ? 1.0f : 0.0f;
+        ubo.bindlessSlots[0] = 0u;
+        ubo.bindlessSlots[1] = bindlessSamplerSlot_;
+        ubo.bindlessSlots[2] = bindlessMaterialBufSlot_;
+        ubo.bindlessSlots[3] = kPbrMaterialCount;
 
         void* mapped = nullptr;
         r = device_.MapBuffer(pooledCameraUbo, &mapped);
         if (!r.ok()) {
-            resourcePool_->ReleaseBuffer(pooledCameraUbo, {});
+            releaseFramePooled({});
             return r;
         }
         std::memcpy(mapped, &ubo, sizeof(ubo));
         device_.UnmapBuffer(pooledCameraUbo);
     }
 
-    rhi::Handle<rhi::Texture> pooledHdrTex{};
+    if (meshletActive && meshletIndirectActive) {
+        rhi::BufferDesc fUboDesc{};
+        fUboDesc.size = 256;
+        fUboDesc.usage = rhi::BufferUsage::Uniform;
+        fUboDesc.memory = rhi::MemoryType::Upload;
+        fUboDesc.debugName = "PooledMeshletFrustumUBO";
+        r = resourcePool_->AcquireBuffer(fUboDesc, pooledFrustumUbo);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        void* mapped = nullptr;
+        r = device_.MapBuffer(pooledFrustumUbo, &mapped);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        std::memcpy(mapped, &frustum, sizeof(frustum));
+        device_.UnmapBuffer(pooledFrustumUbo);
+
+        rhi::BufferDesc miaDesc{};
+        miaDesc.size = passes::MeshletPass::kIndirectArgsBufferBytes;
+        miaDesc.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::Indirect;
+        miaDesc.memory = rhi::MemoryType::GpuOnly;
+        miaDesc.debugName = "PooledMeshletIndirectArgs";
+        r = resourcePool_->AcquireBuffer(miaDesc, pooledMeshIndirectArgs);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+    }
+
+    if (rayTracedShadowsActive_) {
+        rhi::BufferDesc tibDesc{};
+        tibDesc.size = std::max<size_t>(1, cpuInstances_.size()) *
+                       sizeof(rhi::AccelerationStructureInstance);
+        tibDesc.usage = rhi::BufferUsage::AccelerationStructureInput;
+        tibDesc.memory = rhi::MemoryType::Upload;
+        tibDesc.debugName = "PooledTlasInstancesUpload";
+        r = resourcePool_->AcquireBuffer(tibDesc, pooledTlasInstBuf);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+
+        std::vector<rhi::AccelerationStructureInstance> tlasInstances;
+        const uint64_t blasAddr =
+            device_.GetAccelerationStructure(cubeBlas_)->GetDeviceAddress();
+        FillTlasInstancesFromScene(cpuInstances_, blasAddr, tlasInstances);
+
+        void* mapped = nullptr;
+        r = device_.MapBuffer(pooledTlasInstBuf, &mapped);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        std::memcpy(mapped, tlasInstances.data(),
+                    tlasInstances.size() * sizeof(rhi::AccelerationStructureInstance));
+        device_.UnmapBuffer(pooledTlasInstBuf);
+    }
+
     rhi::TextureDesc hdrDesc{};
     hdrDesc.type = rhi::TextureType::Texture2D;
     hdrDesc.format = hdrFormat_;
@@ -1203,17 +1871,56 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     hdrDesc.debugName = "PooledSceneHdrColor";
     r = resourcePool_->AcquireTexture(hdrDesc, pooledHdrTex);
     if (!r.ok()) {
-        resourcePool_->ReleaseBuffer(pooledCameraUbo, {});
+        releaseFramePooled({});
         return r;
     }
-    rhi::Handle<rhi::TextureView> pooledHdrView = GetOrCreatePooledHdrView(pooledHdrTex);
+    rhi::Handle<rhi::TextureView> pooledHdrView =
+        GetOrCreatePooledView(pooledHdrViews_, pooledHdrTex, hdrFormat_, "PooledSceneHdrView");
     if (!pooledHdrView.IsValid()) {
-        resourcePool_->ReleaseTexture(pooledHdrTex, {});
-        resourcePool_->ReleaseBuffer(pooledCameraUbo, {});
+        releaseFramePooled({});
         return rhi::Result::Failure(rhi::ErrorCode::InternalError, "Failed to create HDR view");
     }
 
-    rhi::Handle<rhi::Buffer> pooledHudVb{};
+    rhi::Handle<rhi::TextureView> pooledDepthView{};
+    rhi::Handle<rhi::TextureView> pooledShadowAoView{};
+    if (rayTracedShadowsActive_) {
+        rhi::TextureDesc dDesc{};
+        dDesc.type = rhi::TextureType::Texture2D;
+        dDesc.format = depthFormat_;
+        dDesc.extent = {width, height, 1};
+        dDesc.usage = rhi::TextureUsage::DepthStencil | rhi::TextureUsage::Sampled;
+        dDesc.memory = rhi::MemoryType::GpuOnly;
+        dDesc.debugName = "PooledSceneSampledDepth";
+        r = resourcePool_->AcquireTexture(dDesc, pooledDepthTex);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        pooledDepthView = GetOrCreatePooledView(pooledDepthViews_, pooledDepthTex, depthFormat_,
+                                                "PooledSceneDepthView");
+
+        rhi::TextureDesc sDesc{};
+        sDesc.type = rhi::TextureType::Texture2D;
+        sDesc.format = rhi::Format::RGBA8Unorm;
+        sDesc.extent = {width, height, 1};
+        sDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled;
+        sDesc.memory = rhi::MemoryType::GpuOnly;
+        sDesc.debugName = "PooledShadowAoMask";
+        r = resourcePool_->AcquireTexture(sDesc, pooledShadowAoTex);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        pooledShadowAoView = GetOrCreatePooledView(
+            pooledShadowAoViews_, pooledShadowAoTex, rhi::Format::RGBA8Unorm,
+            "PooledShadowAoView");
+        if (!pooledDepthView.IsValid() || !pooledShadowAoView.IsValid()) {
+            releaseFramePooled({});
+            return rhi::Result::Failure(rhi::ErrorCode::InternalError,
+                                        "Failed to create RT depth/shadow views");
+        }
+    }
+
     if (config_.enableHudOverlay) {
         passes::HudOverlayData hud{};
         hud.frameIndex = frameIndex;
@@ -1224,7 +1931,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         hud.cameraPos[2] = cp.z;
         hud.cameraYawDeg = camera_.GetYawDeg();
         hud.cameraPitchDeg = camera_.GetPitchDeg();
-        hud.totalInstances = static_cast<uint32_t>(cpuInstances_.size());
+        hud.totalInstances = totalInst;
         hud.visibleInstances = cpuVisibleEstimate;
         hud.livePasses = lastStats_.graph.livePasses;
         hud.culledPasses = lastStats_.graph.culledPasses;
@@ -1233,8 +1940,11 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         hud.cmdPoolHits = lastStats_.cmdContextHits;
         hud.descCacheHits = lastStats_.descriptorCacheHits;
         hud.resPoolHits = lastStats_.resourcePoolBufferHits + lastStats_.resourcePoolTextureHits;
-        hud.gpuDrivenActive = culler_.IsGpuDrivenActive();
+        hud.gpuDrivenActive = meshletActive || culler_.IsGpuDrivenActive();
         hud.parallelRecording = (config_.workerContextCount > 1);
+        hud.bindlessActive = bindlessActive_;
+        hud.rayTracedShadowsActive = rayTracedShadowsActive_;
+        hud.meshletActive = meshletActive;
         hud.imeActive = textState_.imeActive;
         hud.imePreedit = textState_.imePreedit;
         hud.imeCursorOffset = textState_.imeCursorOffset;
@@ -1244,80 +1954,145 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
 
         r = hudPass_.PrepareFrameVertices(*resourcePool_, width, height, hud, pooledHudVb);
         if (!r.ok()) {
-            resourcePool_->ReleaseTexture(pooledHdrTex, {});
-            resourcePool_->ReleaseBuffer(pooledCameraUbo, {});
+            releaseFramePooled({});
             return r;
         }
     }
 
-    auto releaseFramePooled = [&](std::span<const rhi::SubmissionToken> toks) {
-        if (pooledHudVb.IsValid()) resourcePool_->ReleaseBuffer(pooledHudVb, toks);
-        resourcePool_->ReleaseTexture(pooledHdrTex, toks);
-        resourcePool_->ReleaseBuffer(pooledCameraUbo, toks);
-    };
-
-    // 2. 预取阶段拆分描述符集（Vertex Set 0 与 Fragment Set 1 各自独立缓存复用）
-    std::array<rhi::BindingItem, 2> vsItems{};
-    vsItems[0].binding = 0;
-    vsItems[0].buffer = pooledCameraUbo;
-    vsItems[1].binding = 1;
-    vsItems[1].buffer = instanceBuffer_;
-    rhi::Handle<rhi::BindingSet> vsSet{};
-    r = descriptorCache_->AcquireStageSplitSet(
-        {sceneVertexBL_, vsItems, "SceneVertexSet0"},
-        {rhi::ShaderStageFlags::Vertex, 0, true}, vsSet);
-    if (!r.ok()) {
-        releaseFramePooled({});
-        return r;
-    }
-
-    std::array<rhi::BindingItem, 2> fsItems{};
-    fsItems[0].binding = 0;
-    fsItems[0].textureView = albedoView_;
-    fsItems[1].binding = 1;
-    fsItems[1].sampler = linearSampler_;
-    rhi::Handle<rhi::BindingSet> fsSet{};
-    r = descriptorCache_->AcquireStageSplitSet(
-        {sceneFragmentBL_, fsItems, "SceneFragmentSet1"},
-        {rhi::ShaderStageFlags::Fragment, 1, true}, fsSet);
-    if (!r.ok()) {
-        releaseFramePooled({});
-        return r;
-    }
-
-    std::array<rhi::BindingItem, 2> postItems{};
-    postItems[0].binding = 0;
-    postItems[0].textureView = pooledHdrView;
-    postItems[1].binding = 1;
-    postItems[1].sampler = linearSampler_;
+    // 2. 预取阶段拆分描述符集（所有句柄均源自常驻资源或池化资源，稳态 100% 缓存命中）
+    rhi::Handle<rhi::BindingSet> frameSet0{};
+    rhi::Handle<rhi::BindingSet> shadingSet1{};
+    rhi::Handle<rhi::BindingSet> rtShadowSet{};
     rhi::Handle<rhi::BindingSet> postSet{};
-    r = descriptorCache_->AcquireStageSplitSet(
-        {postProcessBL_, postItems, "PostProcessSet0"},
-        {rhi::ShaderStageFlags::Fragment, 0, true}, postSet);
-    if (!r.ok()) {
-        releaseFramePooled({});
-        return r;
+
+    if (useHighEndShading_) {
+        std::array<rhi::BindingItem, 2> f0Items{};
+        f0Items[0].binding = 0;
+        f0Items[0].buffer = pooledCameraUbo;
+        f0Items[1].binding = 1;
+        f0Items[1].buffer = instanceBuffer_;
+        r = descriptorCache_->AcquireStageSplitSet(
+            {highEndFrameBL_, f0Items, "HighEndFrameSet0"},
+            {rhi::ShaderStageFlags::AllGraphics, 0, true}, frameSet0);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+
+        std::array<rhi::BindingItem, 3> s1Items{};
+        s1Items[0].binding = 0;
+        s1Items[0].textureView =
+            rayTracedShadowsActive_ ? pooledShadowAoView : defaultShadowAoView_;
+        s1Items[1].binding = 1;
+        s1Items[1].textureView = albedoView_;
+        s1Items[2].binding = 2;
+        s1Items[2].sampler = linearSampler_;
+        r = descriptorCache_->AcquireStageSplitSet(
+            {highEndShadingBL_, s1Items, "HighEndShadingSet1"},
+            {rhi::ShaderStageFlags::Fragment, 1, true}, shadingSet1);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+
+        if (rayTracedShadowsActive_) {
+            std::array<rhi::BindingItem, 5> rtItems{};
+            rtItems[0].binding = 0;
+            rtItems[0].buffer = pooledCameraUbo;
+            rtItems[1].binding = 1;
+            rtItems[1].textureView = pooledDepthView;
+            rtItems[2].binding = 2;
+            rtItems[2].sampler = clampSampler_;
+            rtItems[3].binding = 3;
+            rtItems[3].accelerationStructure = sceneTlas_;
+            rtItems[4].binding = 4;
+            rtItems[4].textureView = pooledShadowAoView;
+            r = descriptorCache_->AcquireStageSplitSet(
+                {rtShadowBL_, rtItems, "RayQueryShadowSet0"},
+                {rhi::ShaderStageFlags::Compute, 0, true}, rtShadowSet);
+            if (!r.ok()) {
+                releaseFramePooled({});
+                return r;
+            }
+        }
+    } else {
+        std::array<rhi::BindingItem, 2> vsItems{};
+        vsItems[0].binding = 0;
+        vsItems[0].buffer = pooledCameraUbo;
+        vsItems[1].binding = 1;
+        vsItems[1].buffer = instanceBuffer_;
+        r = descriptorCache_->AcquireStageSplitSet(
+            {sceneVertexBL_, vsItems, "SceneVertexSet0"},
+            {rhi::ShaderStageFlags::Vertex, 0, true}, frameSet0);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+
+        std::array<rhi::BindingItem, 2> fsItems{};
+        fsItems[0].binding = 0;
+        fsItems[0].textureView = albedoView_;
+        fsItems[1].binding = 1;
+        fsItems[1].sampler = linearSampler_;
+        r = descriptorCache_->AcquireStageSplitSet(
+            {sceneFragmentBL_, fsItems, "SceneFragmentSet1"},
+            {rhi::ShaderStageFlags::Fragment, 1, true}, shadingSet1);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+    }
+
+    {
+        std::array<rhi::BindingItem, 2> postItems{};
+        postItems[0].binding = 0;
+        postItems[0].textureView = pooledHdrView;
+        postItems[1].binding = 1;
+        postItems[1].sampler = linearSampler_;
+        r = descriptorCache_->AcquireStageSplitSet(
+            {postProcessBL_, postItems, "PostProcessSet0"},
+            {rhi::ShaderStageFlags::Fragment, 0, true}, postSet);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
     }
 
     // 3. 构建声明式 RenderGraph 多通道 DAG
     renderGraph_.Reset();
+    if (bindlessActive_ && bindlessHeap_.IsValid()) {
+        renderGraph_.SetBindlessHeap(bindlessHeap_);
+    }
 
-    rhi::TextureDesc depthDesc{};
-    depthDesc.type = rhi::TextureType::Texture2D;
-    depthDesc.format = depthFormat_;
-    depthDesc.extent = {width, height, 1};
-    depthDesc.usage = rhi::TextureUsage::DepthStencil;
-    depthDesc.debugName = "TransientSceneDepth";
-    const uint32_t vSceneDepth = renderGraph_.CreateTransientTexture(depthDesc);
+    uint32_t vSceneDepth = 0;
+    if (rayTracedShadowsActive_) {
+        vSceneDepth = renderGraph_.ImportExternalTexture(
+            pooledDepthTex, rhi::ResourceState::Undefined, rhi::ResourceState::DepthRead);
+    } else {
+        rhi::TextureDesc depthDesc{};
+        depthDesc.type = rhi::TextureType::Texture2D;
+        depthDesc.format = depthFormat_;
+        depthDesc.extent = {width, height, 1};
+        depthDesc.usage = rhi::TextureUsage::DepthStencil;
+        depthDesc.debugName = "TransientSceneDepth";
+        vSceneDepth = renderGraph_.CreateTransientTexture(depthDesc);
+    }
 
-    const uint64_t argsBytes =
-        std::max<size_t>(1, cpuInstances_.size()) * sizeof(gpu_driven::DrawIndexedIndirectCmd);
-    rhi::BufferDesc argsBd{};
-    argsBd.size = argsBytes;
-    argsBd.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::Indirect;
-    argsBd.memory = rhi::MemoryType::GpuOnly;
-    argsBd.debugName = "TransientIndirectArgs";
-    const uint32_t vIndirectArgs = renderGraph_.CreateTransientBuffer(argsBd);
+    uint32_t vIndirectArgs = 0;
+    if (meshletActive && meshletIndirectActive) {
+        vIndirectArgs = renderGraph_.ImportExternalBuffer(
+            pooledMeshIndirectArgs, rhi::ResourceState::Undefined,
+            rhi::ResourceState::IndirectArgument);
+    } else {
+        const uint64_t argsBytes =
+            std::max<size_t>(1, cpuInstances_.size()) * sizeof(gpu_driven::DrawIndexedIndirectCmd);
+        rhi::BufferDesc argsBd{};
+        argsBd.size = argsBytes;
+        argsBd.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::Indirect;
+        argsBd.memory = rhi::MemoryType::GpuOnly;
+        argsBd.debugName = "TransientIndirectArgs";
+        vIndirectArgs = renderGraph_.CreateTransientBuffer(argsBd);
+    }
 
     rhi::BufferDesc visCntBd{};
     visCntBd.size = 16;
@@ -1327,13 +2102,27 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     visCntBd.debugName = "TransientVisibleCount";
     const uint32_t vVisibleCount = renderGraph_.CreateTransientBuffer(visCntBd);
 
-    // 与 vVisibleCount ([2, 2]) 寿命严格不相交的后处理临时瞬态缓冲 ([4, 4])，触发 TransientResourcePool 内存别名复用
+    // 与 vVisibleCount 寿命严格不相交的后处理瞬态缓冲，触发 TransientResourcePool 内存别名复用
     rhi::BufferDesc postScratchBd{};
     postScratchBd.size = 256;
     postScratchBd.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::CopyDst;
     postScratchBd.memory = rhi::MemoryType::GpuOnly;
     postScratchBd.debugName = "TransientPostScratch";
     const uint32_t vPostScratch = renderGraph_.CreateTransientBuffer(postScratchBd);
+
+    uint32_t vSceneTlas = 0;
+    uint32_t vShadowAoMask = 0;
+    const bool tlasUseUpdate =
+        rayTracedShadowsActive_ && tlasBuiltOnce_ && device_.GetCaps().rayTracingUpdate;
+    if (rayTracedShadowsActive_) {
+        const rhi::ResourceState tlasInitState =
+            tlasBuiltOnce_ ? rhi::ResourceState::AccelerationStructureRead
+                           : rhi::ResourceState::Undefined;
+        vSceneTlas = renderGraph_.ImportExternalAccelerationStructure(
+            sceneTlas_, tlasInitState, rhi::ResourceState::AccelerationStructureRead);
+        vShadowAoMask = renderGraph_.ImportExternalTexture(
+            pooledShadowAoTex, rhi::ResourceState::Undefined, rhi::ResourceState::ShaderRead);
+    }
 
     const uint32_t vSceneHdr = renderGraph_.ImportExternalTexture(
         pooledHdrTex, rhi::ResourceState::Undefined, rhi::ResourceState::ShaderRead);
@@ -1347,17 +2136,17 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                                                      targetFinalState);
     }
 
-    // Pass 1: DepthPrepass (Graphics 队列)
+    // Pass 1: DepthPrepass (Graphics 队列 —— R-03 Meshlet 启用时直接由 Task+Mesh 输出深度，否则传统顶点绘制)
     std::array<graph::PassResourceUsage, 1> depthUsages{{
         {vSceneDepth, graph::ResourceAccess::WriteDepthStencil, {0, 1, 0, 1}},
     }};
-    const uint32_t totalInst = static_cast<uint32_t>(cpuInstances_.size());
     renderGraph_.AddPass(
         "DepthPrepass", rhi::QueueType::Graphics, depthUsages,
-        [this, vSceneDepth, vsSet, width, height, totalInst](
+        [this, vSceneDepth, pooledDepthView, frameSet0, meshletActive, width, height, totalInst](
             rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
             rhi::RenderPassAttachment depthAtt{};
-            depthAtt.view = res.GetTextureView(vSceneDepth);
+            depthAtt.view =
+                pooledDepthView.IsValid() ? pooledDepthView : res.GetTextureView(vSceneDepth);
             depthAtt.loadOp = rhi::LoadOp::Clear;
             depthAtt.storeOp = rhi::StoreOp::Store;
             depthAtt.clear.kind = rhi::ClearValue::Kind::DepthStencil;
@@ -1372,31 +2161,86 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             rp.debugName = "DepthPrepass";
 
             cl.BeginRenderPass(rp);
-            cl.SetPipeline(depthPrepassPipeline_);
-            cl.SetBindingSet(0, vsSet);
-            cl.SetVertexBuffer(0, sceneVertexBuffer_, 0);
-            cl.SetIndexBuffer(sceneIndexBuffer_, 0, rhi::IndexFormat::UInt32);
-            cl.DrawIndexed(kCubeIndexCount, totalInst, 0, 0, 0);
+            if (meshletActive) {
+                meshletPass_.RecordDepthSlice(cl, frameSet0, 0u, totalInst, false);
+            } else {
+                cl.SetPipeline(useHighEndShading_ ? highEndDepthPipeline_ : depthPrepassPipeline_);
+                cl.SetBindingSet(0, frameSet0);
+                cl.SetVertexBuffer(0, sceneVertexBuffer_, 0);
+                cl.SetIndexBuffer(sceneIndexBuffer_, 0, rhi::IndexFormat::UInt32);
+                cl.DrawIndexed(kCubeIndexCount, totalInst, 0, 0, 0);
+            }
             cl.EndRenderPass();
         });
 
-    // Pass 2: GpuFrustumCull (Async Compute 队列 —— 与 DepthPrepass 零数据依赖，由 R-01 自动并行重叠)
+    // Pass 1B (可选): TlasBuildUpdatePass (Graphics 队列 —— 首帧 Build，后续帧动态 Update)
+    if (rayTracedShadowsActive_) {
+        std::array<graph::PassResourceUsage, 1> tlasUsages{{
+            {vSceneTlas, graph::ResourceAccess::WriteAccelerationStructure, {}},
+        }};
+        renderGraph_.AddPass(
+            "TlasBuildUpdatePass", rhi::QueueType::Graphics, tlasUsages,
+            [vSceneTlas, pooledTlasInstBuf, totalInst, tlasUseUpdate](
+                rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
+                rhi::AccelerationStructureBuildDesc build{};
+                build.dst = res.GetAccelerationStructure(vSceneTlas);
+                build.mode = tlasUseUpdate ? rhi::AccelerationStructureBuildMode::Update
+                                           : rhi::AccelerationStructureBuildMode::Build;
+                build.flags = rhi::AccelerationStructureBuildFlags::PreferFastTrace;
+                build.instanceBuffer = pooledTlasInstBuf;
+                build.instanceOffset = 0;
+                build.instanceCount = totalInst;
+                cl.BuildAccelerationStructure(build);
+            });
+    }
+
+    // Pass 2: GpuFrustumCull / MeshletPrepareIndirect (Async Compute 队列 —— 与 Graphics 前置通道零依赖并行重叠)
     std::array<graph::PassResourceUsage, 2> cullUsages{{
         {vIndirectArgs, graph::ResourceAccess::WriteStorage, {}},
         {vVisibleCount, graph::ResourceAccess::WriteStorage, {}},
     }};
     rhi::Result cullRecordErr = rhi::Result::Success();
+    const uint32_t midInst = totalInst / 2u;
     renderGraph_.AddPass(
-        "GpuFrustumCull", rhi::QueueType::Compute, cullUsages,
-        [this, vIndirectArgs, vVisibleCount, frustum, totalInst, &cullRecordErr](
+        meshletActive ? "MeshletPrepareIndirect" : "GpuFrustumCull", rhi::QueueType::Compute,
+        cullUsages,
+        [this, vIndirectArgs, vVisibleCount, pooledFrustumUbo, frustum, meshletActive,
+         meshletIndirectActive, midInst, totalInst, &cullRecordErr](
             rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
-            gpu_driven::GpuCullDispatchDesc cd{};
-            cd.instanceDataBuffer = instanceBuffer_;
-            cd.drawArgsOutputBuffer = res.GetBuffer(vIndirectArgs);
-            cd.drawCountBuffer = res.GetBuffer(vVisibleCount);
-            cd.maxDrawCount = totalInst;
-            cullRecordErr = culler_.RecordCullPass(cl, cd, frustum, false);
+            if (meshletActive) {
+                cl.ClearBuffer(res.GetBuffer(vVisibleCount), 0, 4, 0u);
+                if (meshletIndirectActive) {
+                    cullRecordErr = meshletPass_.RecordPrepareIndirectPass(
+                        cl, *descriptorCache_, pooledFrustumUbo, instanceBuffer_,
+                        res.GetBuffer(vIndirectArgs), 0u, midInst, midInst, totalInst - midInst,
+                        totalInst);
+                }
+            } else {
+                gpu_driven::GpuCullDispatchDesc cd{};
+                cd.instanceDataBuffer = instanceBuffer_;
+                cd.drawArgsOutputBuffer = res.GetBuffer(vIndirectArgs);
+                cd.drawCountBuffer = res.GetBuffer(vVisibleCount);
+                cd.maxDrawCount = totalInst;
+                cullRecordErr = culler_.RecordCullPass(cl, cd, frustum, false);
+            }
         });
+
+    // Pass 2B (可选): RayQueryShadowPass (Graphics 队列 —— 读取 DepthPrepass 深度与动态 TLAS，写出屏幕空间阴影与 AO 掩码)
+    if (rayTracedShadowsActive_) {
+        std::array<graph::PassResourceUsage, 3> rtShadowUsages{{
+            {vSceneDepth, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vSceneTlas, graph::ResourceAccess::ReadAccelerationStructure, {}},
+            {vShadowAoMask, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
+        }};
+        renderGraph_.AddPass(
+            "RayQueryShadowPass", rhi::QueueType::Graphics, rtShadowUsages,
+            [this, rtShadowSet, width, height](rhi::CommandList& cl,
+                                               const graph::RenderGraphPassResources&) {
+                cl.SetPipeline(rtShadowPipeline_);
+                cl.SetBindingSet(0, rtShadowSet);
+                cl.Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
+            });
+    }
 
     // 可选诊断死通道：仅写未被任何外部目标引用的瞬态纹理，验证真实管线中的 Dead-Pass 自动剔除
     if (config_.enableCulledDiagnosticPass) {
@@ -1415,21 +2259,24 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                              [](rhi::CommandList&, const graph::RenderGraphPassResources&) {});
     }
 
-    // Pass 3: OpaqueScenePass (Graphics 队列，汇合 DepthPrepass 与 Async Compute 剔除结果)
-    std::array<graph::PassResourceUsage, 3> opaqueUsages{{
+    // Pass 3: OpaqueScenePass (Graphics 队列，汇合 DepthPrepass、RayQueryShadowPass 与 Async Compute 剔除结果)
+    std::vector<graph::PassResourceUsage> opaqueUsages{
         {vSceneDepth, graph::ResourceAccess::ReadDepthStencil, {0, 1, 0, 1}},
         {vIndirectArgs, graph::ResourceAccess::ReadIndirectArgs, {}},
         {vSceneHdr, graph::ResourceAccess::WriteRenderTarget, {0, 1, 0, 1}},
-    }};
+    };
+    if (rayTracedShadowsActive_) {
+        opaqueUsages.push_back({vShadowAoMask, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+    }
 
     std::array<rhi::Handle<rhi::CommandList>, 2> trackedSecondaries{};
     rhi::Result secRecordErr = rhi::Result::Success();
 
     renderGraph_.AddPass(
         "OpaqueScenePass", rhi::QueueType::Graphics, opaqueUsages,
-        [this, &slot, vSceneDepth, vIndirectArgs, pooledHdrView, vsSet, fsSet, frustum, width,
-         height, totalInst, &trackedSecondaries, &secRecordErr](
-            rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
+        [this, &slot, vSceneDepth, vIndirectArgs, pooledDepthView, pooledHdrView, frameSet0,
+         shadingSet1, frustum, meshletActive, width, height, totalInst, &trackedSecondaries,
+         &secRecordErr](rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
             rhi::RenderPassAttachment colorAtt{};
             colorAtt.view = pooledHdrView;
             colorAtt.loadOp = rhi::LoadOp::Clear;
@@ -1439,7 +2286,8 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             std::array<rhi::RenderPassAttachment, 1> colors{colorAtt};
 
             rhi::RenderPassAttachment depthAtt{};
-            depthAtt.view = res.GetTextureView(vSceneDepth);
+            depthAtt.view =
+                pooledDepthView.IsValid() ? pooledDepthView : res.GetTextureView(vSceneDepth);
             depthAtt.loadOp = rhi::LoadOp::Load;
             depthAtt.storeOp = rhi::StoreOp::Store;
             depthAtt.readOnly = true;
@@ -1452,11 +2300,25 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             rp.debugName = "OpaqueScenePass";
 
             const rhi::Handle<rhi::Buffer> indirectArgsBuf = res.GetBuffer(vIndirectArgs);
-            auto recordSlice = [&](rhi::CommandList& drawCl, uint32_t firstIdx, uint32_t count) {
+            const rhi::Handle<rhi::BindlessHeap> rgHeap = res.GetBindlessHeap();
+
+            auto recordSlice = [&](rhi::CommandList& drawCl, uint32_t firstIdx, uint32_t count,
+                                   uint64_t meshIndirectSlotIdx) {
                 if (count == 0) return;
-                drawCl.SetPipeline(opaqueScenePipeline_);
-                drawCl.SetBindingSet(0, vsSet);
-                drawCl.SetBindingSet(1, fsSet);
+                if (meshletActive) {
+                    meshletPass_.RecordOpaqueSlice(drawCl, frameSet0, shadingSet1, rgHeap,
+                                                   firstIdx, count, indirectArgsBuf,
+                                                   meshIndirectSlotIdx * 16ull);
+                    return;
+                }
+
+                drawCl.SetPipeline(useHighEndShading_ ? highEndOpaquePipeline_
+                                                      : opaqueScenePipeline_);
+                drawCl.SetBindingSet(0, frameSet0);
+                drawCl.SetBindingSet(1, shadingSet1);
+                if (useHighEndShading_ && bindlessActive_ && rgHeap.IsValid()) {
+                    drawCl.SetBindlessHeap(2, 0, rgHeap);
+                }
                 drawCl.SetVertexBuffer(0, sceneVertexBuffer_, 0);
                 drawCl.SetIndexBuffer(sceneIndexBuffer_, 0, rhi::IndexFormat::UInt32);
                 if (culler_.IsGpuDrivenActive()) {
@@ -1504,7 +2366,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                     secPtrs[0] = device_.GetCommandList(trackedSecondaries[0]);
                     secRes[0] = secPtrs[0]->Begin();
                     if (!secRes[0].ok()) return;
-                    recordSlice(*secPtrs[0], ranges[0][0], ranges[0][1]);
+                    recordSlice(*secPtrs[0], ranges[0][0], ranges[0][1], 0ull);
                     secRes[0] = secPtrs[0]->End();
                 });
                 std::thread t1([&, this]() {
@@ -1517,7 +2379,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                     secPtrs[1] = device_.GetCommandList(trackedSecondaries[1]);
                     secRes[1] = secPtrs[1]->Begin();
                     if (!secRes[1].ok()) return;
-                    recordSlice(*secPtrs[1], ranges[1][0], ranges[1][1]);
+                    recordSlice(*secPtrs[1], ranges[1][0], ranges[1][1], 1ull);
                     secRes[1] = secPtrs[1]->End();
                 });
                 t0.join();
@@ -1531,7 +2393,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                     cl.ExecuteSecondary(secPtrs);
                 }
             } else {
-                recordSlice(cl, 0u, totalInst);
+                recordSlice(cl, 0u, totalInst, 2ull);
             }
             cl.EndRenderPass();
         });
@@ -1600,7 +2462,6 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     rhi::SubmissionToken finalTok{};
     r = renderGraph_.ExecuteParallel(device_, ctxPtrs, &finalTok);
 
-    // 归还次级命令列表至各自的 Secondary CommandContext 跟踪池
     for (size_t i = 0; i < trackedSecondaries.size(); ++i) {
         if (trackedSecondaries[i].IsValid() && i < slot.secondaryContexts.size()) {
             (void)slot.secondaryContexts[i]->FinalizeAndTrack(trackedSecondaries[i], finalTok);
@@ -1615,6 +2476,15 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     if (!cullRecordErr.ok()) return cullRecordErr;
     if (!secRecordErr.ok()) return secRecordErr;
     if (!hudRecordErr.ok()) return hudRecordErr;
+
+    if (rayTracedShadowsActive_) {
+        if (tlasUseUpdate) {
+            ++tlasUpdateCount_;
+        } else {
+            ++tlasBuildCount_;
+            tlasBuiltOnce_ = true;
+        }
+    }
 
     // 4. 汇总本帧可观测统计快照
     lastStats_.graph = renderGraph_.GetStats();
@@ -1646,7 +2516,13 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     lastStats_.resourcePoolTextureMisses = rpStats.textureMisses;
     lastStats_.totalInstances = totalInst;
     lastStats_.visibleInstances = cpuVisibleEstimate;
-    lastStats_.gpuDrivenActive = culler_.IsGpuDrivenActive();
+    lastStats_.gpuDrivenActive = meshletActive || culler_.IsGpuDrivenActive();
+    lastStats_.bindlessActive = bindlessActive_;
+    lastStats_.rayTracedShadowsActive = rayTracedShadowsActive_;
+    lastStats_.meshletActive = meshletActive;
+    lastStats_.meshletIndirectActive = meshletIndirectActive;
+    lastStats_.tlasBuildCount = tlasBuildCount_;
+    lastStats_.tlasUpdateCount = tlasUpdateCount_;
 
     if (outFinalToken) *outFinalToken = finalTok;
     return rhi::Result::Success();
@@ -1673,6 +2549,7 @@ void SceneRenderer::ShutdownResources() {
 
     renderGraph_.Shutdown(device_);
     hudPass_.Shutdown();
+    meshletPass_.Shutdown();
     culler_.Shutdown();
 
     if (descriptorCache_) {
@@ -1680,100 +2557,102 @@ void SceneRenderer::ShutdownResources() {
         descriptorCache_.reset();
     }
 
-    for (auto& [_, entry] : pooledHdrViews_) {
-        if (entry.view.IsValid()) {
-            (void)device_.Destroy(entry.view);
+    auto destroyCachedViews = [this](std::unordered_map<uint32_t, CachedViewEntry>& map) {
+        for (auto& [_, entry] : map) {
+            if (entry.view.IsValid()) {
+                (void)device_.Destroy(entry.view);
+            }
         }
-    }
-    pooledHdrViews_.clear();
+        map.clear();
+    };
+    destroyCachedViews(pooledHdrViews_);
+    destroyCachedViews(pooledDepthViews_);
+    destroyCachedViews(pooledShadowAoViews_);
 
     if (resourcePool_) {
         resourcePool_->Shutdown();
         resourcePool_.reset();
     }
 
-    // 严格先销毁 PSO，再销毁 PipelineLayout / BindingLayout / Shader（C-28）
-    if (postProcessPipeline_.IsValid()) {
-        (void)device_.Destroy(postProcessPipeline_);
-        postProcessPipeline_ = {};
-    }
-    if (opaqueScenePipeline_.IsValid()) {
-        (void)device_.Destroy(opaqueScenePipeline_);
-        opaqueScenePipeline_ = {};
-    }
-    if (depthPrepassPipeline_.IsValid()) {
-        (void)device_.Destroy(depthPrepassPipeline_);
-        depthPrepassPipeline_ = {};
-    }
-    if (postProcessPL_.IsValid()) {
-        (void)device_.Destroy(postProcessPL_);
-        postProcessPL_ = {};
-    }
-    if (opaqueScenePL_.IsValid()) {
-        (void)device_.Destroy(opaqueScenePL_);
-        opaqueScenePL_ = {};
-    }
-    if (depthPrepassPL_.IsValid()) {
-        (void)device_.Destroy(depthPrepassPL_);
-        depthPrepassPL_ = {};
-    }
-    if (postProcessBL_.IsValid()) {
-        (void)device_.Destroy(postProcessBL_);
-        postProcessBL_ = {};
-    }
-    if (sceneFragmentBL_.IsValid()) {
-        (void)device_.Destroy(sceneFragmentBL_);
-        sceneFragmentBL_ = {};
-    }
-    if (sceneVertexBL_.IsValid()) {
-        (void)device_.Destroy(sceneVertexBL_);
-        sceneVertexBL_ = {};
-    }
-    if (postFs_.IsValid()) {
-        (void)device_.Destroy(postFs_);
-        postFs_ = {};
-    }
-    if (postVs_.IsValid()) {
-        (void)device_.Destroy(postVs_);
-        postVs_ = {};
-    }
-    if (sceneFs_.IsValid()) {
-        (void)device_.Destroy(sceneFs_);
-        sceneFs_ = {};
-    }
-    if (sceneVs_.IsValid()) {
-        (void)device_.Destroy(sceneVs_);
-        sceneVs_ = {};
-    }
-    if (depthVs_.IsValid()) {
-        (void)device_.Destroy(depthVs_);
-        depthVs_ = {};
-    }
-    if (linearSampler_.IsValid()) {
-        (void)device_.Destroy(linearSampler_);
-        linearSampler_ = {};
-    }
-    if (albedoView_.IsValid()) {
-        (void)device_.Destroy(albedoView_);
-        albedoView_ = {};
-    }
-    if (albedoTexture_.IsValid()) {
-        (void)device_.Destroy(albedoTexture_);
-        albedoTexture_ = {};
-    }
-    if (instanceBuffer_.IsValid()) {
-        (void)device_.Destroy(instanceBuffer_);
-        instanceBuffer_ = {};
-    }
-    if (sceneIndexBuffer_.IsValid()) {
-        (void)device_.Destroy(sceneIndexBuffer_);
-        sceneIndexBuffer_ = {};
-    }
-    if (sceneVertexBuffer_.IsValid()) {
-        (void)device_.Destroy(sceneVertexBuffer_);
-        sceneVertexBuffer_ = {};
+    if (bindlessHeap_.IsValid()) {
+        if (rhi::BindlessHeap* heap = device_.GetBindlessHeap(bindlessHeap_)) {
+            for (const auto& idx : allocatedBindlessIndices_) {
+                (void)heap->Free(idx, {});
+            }
+        }
+        allocatedBindlessIndices_.clear();
+        (void)device_.Destroy(bindlessHeap_);
+        bindlessHeap_ = {};
     }
 
+    // 严格先销毁 PSO，再销毁 PipelineLayout / BindingLayout / Shader / 资源（C-28）
+    auto destroyHandle = [this](auto& h) {
+        if (h.IsValid()) {
+            (void)device_.Destroy(h);
+            h = {};
+        }
+    };
+
+    destroyHandle(postProcessPipeline_);
+    destroyHandle(highEndOpaquePipeline_);
+    destroyHandle(highEndDepthPipeline_);
+    destroyHandle(rtShadowPipeline_);
+    destroyHandle(opaqueScenePipeline_);
+    destroyHandle(depthPrepassPipeline_);
+
+    destroyHandle(postProcessPL_);
+    destroyHandle(highEndOpaquePL_);
+    destroyHandle(highEndDepthPL_);
+    destroyHandle(rtShadowPL_);
+    destroyHandle(opaqueScenePL_);
+    destroyHandle(depthPrepassPL_);
+
+    destroyHandle(postProcessBL_);
+    destroyHandle(bindlessTableBL_);
+    destroyHandle(highEndShadingBL_);
+    destroyHandle(highEndFrameBL_);
+    destroyHandle(rtShadowBL_);
+    destroyHandle(sceneFragmentBL_);
+    destroyHandle(sceneVertexBL_);
+
+    destroyHandle(postFs_);
+    destroyHandle(postVs_);
+    destroyHandle(highEndPbrFs_);
+    destroyHandle(highEndLitVs_);
+    destroyHandle(rtShadowCs_);
+    destroyHandle(sceneFs_);
+    destroyHandle(sceneVs_);
+    destroyHandle(depthVs_);
+
+    destroyHandle(sceneTlas_);
+    destroyHandle(cubeBlas_);
+    destroyHandle(blasIndexBuffer_);
+    destroyHandle(blasPositionBuffer_);
+
+    destroyHandle(clampSampler_);
+    destroyHandle(linearSampler_);
+    destroyHandle(defaultShadowAoView_);
+    destroyHandle(defaultShadowAoTex_);
+
+    for (auto& pv : pbrTextureViews_) destroyHandle(pv);
+    for (auto& pt : pbrTextures_) destroyHandle(pt);
+    destroyHandle(pbrMaterialBuffer_);
+
+    destroyHandle(albedoView_);
+    destroyHandle(albedoTexture_);
+    destroyHandle(instanceBuffer_);
+    destroyHandle(sceneIndexBuffer_);
+    destroyHandle(sceneVertexBuffer_);
+
+    anyHighEndRequested_ = false;
+    useHighEndShading_ = false;
+    bindlessActive_ = false;
+    rayTracedShadowsActive_ = false;
+    tlasBuiltOnce_ = false;
+    tlasBuildCount_ = 0;
+    tlasUpdateCount_ = 0;
+    bindlessSamplerSlot_ = 0;
+    bindlessMaterialBufSlot_ = 0;
     currentOutputFormat_ = rhi::Format::Undefined;
     initialized_ = false;
 }

@@ -24,6 +24,7 @@ struct alignas(16) Mat4 {
                                      float zFar) noexcept;
     static Mat4 LookAtRH(const Vec3& eye, const Vec3& target, const Vec3& up) noexcept;
     static Mat4 Multiply(const Mat4& a, const Mat4& b) noexcept;
+    static Mat4 Invert(const Mat4& m) noexcept;
 };
 
 // 平台无关的相机输入增量（由上层平台桥接器从 InputController / GamepadSubsystem 采样填充）
@@ -62,6 +63,7 @@ public:
     Mat4 GetViewMatrix() const noexcept;
     Mat4 GetProjMatrix(float aspect) const noexcept;
     Mat4 GetViewProjMatrix(float aspect) const noexcept;
+    Mat4 GetInvViewProjMatrix(float aspect) const noexcept;
 
     // 从当前 ViewProj 矩阵提取世界空间归一化 6 视锥平面（供 GPU Compute 剔除与 CPU 回退共用）
     gpu_driven::FrustumPlanes ExtractFrustumPlanes(float aspect) const noexcept;

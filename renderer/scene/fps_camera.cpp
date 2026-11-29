@@ -100,6 +100,45 @@ Mat4 Mat4::Multiply(const Mat4& a, const Mat4& b) noexcept {
     return out;
 }
 
+Mat4 Mat4::Invert(const Mat4& in) noexcept {
+    double a[4][8]{};
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            a[r][c] = static_cast<double>(in.m[c * 4 + r]);
+            a[r][4 + c] = (r == c) ? 1.0 : 0.0;
+        }
+    }
+    for (int col = 0; col < 4; ++col) {
+        int pivot = col;
+        double maxAbs = std::abs(a[col][col]);
+        for (int r = col + 1; r < 4; ++r) {
+            double v = std::abs(a[r][col]);
+            if (v > maxAbs) {
+                maxAbs = v;
+                pivot = r;
+            }
+        }
+        if (maxAbs < 1e-12) return Identity();
+        if (pivot != col) {
+            for (int k = 0; k < 8; ++k) std::swap(a[col][k], a[pivot][k]);
+        }
+        double invDiag = 1.0 / a[col][col];
+        for (int k = 0; k < 8; ++k) a[col][k] *= invDiag;
+        for (int r = 0; r < 4; ++r) {
+            if (r == col) continue;
+            double factor = a[r][col];
+            for (int k = 0; k < 8; ++k) a[r][k] -= factor * a[col][k];
+        }
+    }
+    Mat4 out{};
+    for (int c = 0; c < 4; ++c) {
+        for (int r = 0; r < 4; ++r) {
+            out.m[c * 4 + r] = static_cast<float>(a[r][4 + c]);
+        }
+    }
+    return out;
+}
+
 void FpsCamera::SetAngles(float yawRad, float pitchRad) noexcept {
     yawRad_ = yawRad;
     pitchRad_ = std::clamp(pitchRad, -kMaxPitchRad, kMaxPitchRad);
@@ -177,6 +216,10 @@ Mat4 FpsCamera::GetProjMatrix(float aspect) const noexcept {
 
 Mat4 FpsCamera::GetViewProjMatrix(float aspect) const noexcept {
     return Mat4::Multiply(GetProjMatrix(aspect), GetViewMatrix());
+}
+
+Mat4 FpsCamera::GetInvViewProjMatrix(float aspect) const noexcept {
+    return Mat4::Invert(GetViewProjMatrix(aspect));
 }
 
 gpu_driven::FrustumPlanes FpsCamera::ExtractFrustumPlanes(float aspect) const noexcept {

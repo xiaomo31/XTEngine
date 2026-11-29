@@ -1,7 +1,7 @@
 # 图形 API 与渲染后端架构设计文档
 
-版本：v1.3（基于 `RHI v1.2`、多通道 `SceneRenderer` 与 Vulkan 高阶特性全量对齐）
-状态：架构基线冻结，RHI 核心层、Null 后端与真实 Vulkan 后端 M1～M9 全量能力已端到端验证
+版本：v1.4（基于 `RHI v1.2`、高阶多通道 `SceneRenderer`（Bindless PBR / 动态 TLAS `RayQuery` / `R-03` Meshlet）与 Vulkan 全量对齐）
+状态：架构基线冻结，RHI 核心层、Null 后端、真实 Vulkan 后端 M1～M9 与高层 `RenderGraph` / `SceneRenderer` 高阶渲染特性均已端到端验证
 适用范围：上层渲染器（Renderer）、Render Graph、图形命令调度与底层 RHI/图形后端（Vulkan / D3D12 / Metal / Null）之间的架构与工程边界
 核心约束：上层渲染器仅依赖 RHI 契约；RHI 保持“薄”封装；并行录制隔离线程状态；同步与资源生命周期显式化，禁止原生 API 类型向上渗透。
 
@@ -660,7 +660,7 @@ struct GpuCullDispatchDesc {
 | --- | --- | --- | --- |
 | R-01 | Render Graph 异步计算（Async Compute）细粒度重叠策略 | **已落地**：`RenderGraph::Compile` 引入跨队列同步深度分层与同队列内聚拓扑排序，并按真实 DAG 数据依赖精确注入 `waitBatchIndices` 与跨队列 `postBarriers`，使无依赖的 Graphics（如 `DepthPrepass`）与 Async Compute（如 `GpuFrustumCull`）零等待并行重叠 | 已在 `render_graph.cpp` 与 `test_scene_renderer.cpp` 验证 |
 | R-02 | ExecuteIndirect / MultiDrawIndirectCount 的多后端统一增强 | 针对旧版驱动对 `CountBuffer` 的支持差异补齐兼容层 | D3D12 与 Vulkan 真机压测阶段评估 |
-| R-03 | Mesh Shader 与 GPU-Driven 剔除一体化管线 | Task + Mesh 阶段替代传统 `DrawIndexedIndirect` 的统一渲染通道抽象 | `Caps.meshShader` 在目标平台普及后启动 |
+| R-03 | Mesh Shader 与 GPU-Driven 剔除一体化管线 | **已落地**：`renderer::passes::MeshletPass` 实现 Async Compute 粗粒度分片剔除产出 `DispatchMeshIndirect` + Task 32 线程细粒度包围球视锥剔除（`EmitMeshTasksEXT`）+ Mesh 簇化生成几何的两级 GPU-Driven 通道，并在 `Caps.meshShader && Caps.taskShader` 不支持时自动回退至传统顶点管线 | 已在 `meshlet_pass.cpp`、`scene_renderer.cpp` 与 `test_scene_renderer.cpp` 验证 |
 
 ---
 
@@ -672,7 +672,7 @@ struct GpuCullDispatchDesc {
 | 资源状态与屏障 | `D3D12_RESOURCE_BARRIER`（Transition / UAV / Aliasing） | `VkImageMemoryBarrier2` / `VkBufferMemoryBarrier2`（Sync2） | 驱动自动 Hazard Tracking + 显式 `MTLFence` / `memoryBarrier` | 上层统一使用 `ResourceState` 与 `RenderGraph` 推导 |
 | 描述符管理 | `ID3D12DescriptorHeap`（Shader-Visible 环形堆 + CPU 缓存） | `VkDescriptorSet` + `VkDescriptorPool` 轮转 + 阶段拆分缓存 | `MTLArgumentBuffer` / 直接槽位绑定 | 上层通过不可变 `BindingSet` + 阶段拆分绑定；高频走 `BindlessHeap` |
 | 瞬态资源与别名 | Placed Resource on `ID3D12Heap` + Aliasing Barrier | `VkDeviceMemory` 子偏移绑定 + 内存屏障 | `MTLHeap` + `makeAliasable` | 由 `RenderGraph` 计算区间，RHI `TransientResourcePool` 实现别名 |
-| GPU 驱动渲染 | `ExecuteIndirect`（`CommandSignature`） | `vkCmdDrawIndexedIndirect` / `vkCmdDrawIndexedIndirectCount` | `MTLIndirectCommandBuffer`（ICB） | 依赖 `Caps.indirectDraw`，D3D12/Metal 需关注命令签名与 ICB 编码差异 |
+| GPU 驱动渲染 | `ExecuteIndirect`（`CommandSignature`） | `vkCmdDrawIndexedIndirect` / `vkCmdDrawIndexedIndirectCount` / `vkCmdDrawMeshTasksIndirectEXT` | `MTLIndirectCommandBuffer`（ICB） | 依赖 `Caps.indirectDraw` / `Caps.meshShaderIndirect`，不支持时自动降级回退 |
 
 ---
 
@@ -697,6 +697,7 @@ struct GpuCullDispatchDesc {
 | v1.1 | 完成 M1～M5 全量代码实现与验证：落地 `CommandList` 主/次级状态机、`CommandContext`、`DescriptorCache`（含 Vulkan 多池自动轮转）、`ResourcePool`、`renderer::graph::RenderGraph` 及 `renderer::gpu_driven::IndirectDrawDispatcher`，并通过 `test_graphics_architecture`（Null + Vulkan `llvmpipe`）验证 |
 | v1.2 | 落地端到端多通道 `SceneRenderer`、`DebugHudPass`、`FpsCamera`、`RenderGraph::ImportSwapChainImage` 与 `R-01` Async Compute 细粒度重叠调度，升级 `window_app` 完整接入平台输入/IME/电源与场景渲染管线，并通过 `test_scene_renderer`（Null + Vulkan 1.3 逐字节像素一致性与稳态 100% 池复用）验证 |
 | v1.3 | 补齐 `rhi/backends/vulkan/` M1～M9 全量高阶能力（`VulkanBindlessHeap` + `nullDescriptor`、BLAS/TLAS 构建/更新/压缩、`RayTracingPipeline` + SBT + `RayQuery`、Task/Mesh 着色器、SPIR-V 反射、后台异步 PSO 编译、自定义边界色、属性除数、MSAA 深度解析、管线统计与 `VK_LAYER_KHRONOS_validation` 桥接），通过 `test_vulkan_backend` 真实验证层零报错回归 |
+| v1.4 | 将高阶渲染特性注入 `RenderGraph` 与 `SceneRenderer`：`RenderGraph` 扩展 `ImportExternalAccelerationStructure`（自动推导 AS 构建/更新 WAW、跨队列 `postBarriers` 与 `C-09` 收尾闭合）与 `SetBindlessHeap`；落地遗留项 `R-03`（`MeshletPass` 两级 GPU-Driven Task+Mesh 剔除与渲染管线）；`SceneRenderer` 集成 Bindless 多材质 GGX 微表面 PBR、静态 BLAS + 动态帧级更新 TLAS + `RayQueryShadowPass` 混合光追阴影/AO 及受限 `Caps` 自动优雅降级，并通过真实 Vulkan `VK_LAYER_KHRONOS_validation` 零报错端到端像素回归 |
 
 ---
 

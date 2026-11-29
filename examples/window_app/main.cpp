@@ -20,6 +20,9 @@ constexpr uint32_t kKeyQ = 'Q';
 constexpr uint32_t kKeyShift = 340u;
 constexpr uint32_t kKeyEnter = 257u;
 constexpr uint32_t kKeyEscape = 256u;
+constexpr uint32_t kKey1 = '1';
+constexpr uint32_t kKey2 = '2';
+constexpr uint32_t kKey3 = '3';
 
 struct AppInputTracker {
     bool keyW = false;
@@ -30,12 +33,18 @@ struct AppInputTracker {
     bool keyQ = false;
     bool keyShift = false;
     bool windowFocused = true;
+    bool toggleBindlessRequested = false;
+    bool toggleRtShadowRequested = false;
+    bool toggleMeshletRequested = false;
 
     renderer::scene::CameraInputState ConsumeFrameInput(
         rhi::platform::WindowHost& window, rhi::platform::InputController& input,
         rhi::platform::TextAndClipboardService& textSvc,
         const rhi::platform::GamepadSubsystem& gamepad) {
         renderer::scene::CameraInputState state{};
+        toggleBindlessRequested = false;
+        toggleRtShadowRequested = false;
+        toggleMeshletRequested = false;
 
         for (const auto& ev : input.GetEvents()) {
             switch (ev.type) {
@@ -49,7 +58,7 @@ struct AppInputTracker {
                 case rhi::platform::InputEventType::KeyDown:
                 case rhi::platform::InputEventType::KeyUp: {
                     const bool down = (ev.type == rhi::platform::InputEventType::KeyDown);
-                    // IME 激活期间不把字母键当作移动热键（窗口文档 C-08）
+                    // IME 激活期间不把字母或数字键当作控制热键（窗口文档 C-08）
                     if (textSvc.IsTextInputActive() && ev.keyCode != kKeyEnter &&
                         ev.keyCode != kKeyEscape) {
                         break;
@@ -61,6 +70,9 @@ struct AppInputTracker {
                     else if (ev.keyCode == kKeyE || ev.keyCode == 'e') keyE = down;
                     else if (ev.keyCode == kKeyQ || ev.keyCode == 'q') keyQ = down;
                     else if (ev.keyCode == kKeyShift) keyShift = down;
+                    else if (down && ev.keyCode == kKey1) toggleBindlessRequested = true;
+                    else if (down && ev.keyCode == kKey2) toggleRtShadowRequested = true;
+                    else if (down && ev.keyCode == kKey3) toggleMeshletRequested = true;
                     else if (down && ev.keyCode == kKeyEnter) {
                         if (textSvc.IsTextInputActive()) {
                             textSvc.EndTextInput(window);
@@ -91,7 +103,7 @@ struct AppInputTracker {
         if (keyA) state.moveRight -= 1.0f;
         if (keyE) state.moveUp += 1.0f;
         if (keyQ) state.moveUp -= 1.0f;
-        state.sprint = keyShift || ((input.GetEvents().empty() ? false : false));
+        state.sprint = keyShift;
 
         rhi::platform::GamepadState gp{};
         if (!textSvc.IsTextInputActive() && gamepad.PollGamepad(0, windowFocused, gp) &&
@@ -251,7 +263,9 @@ int main() {
     std::cout << "[WindowApp] RHI Device: " << device->GetAdapterInfo().name
               << " (apiVersion=" << device->GetCaps().apiVersion
               << ", computeQueue=" << (device->GetCaps().computeQueue ? "on" : "off")
-              << ", indirectDraw=" << (device->GetCaps().indirectDraw ? "on" : "off") << ")\n";
+              << ", bindless=" << (device->GetCaps().bindless ? "on" : "off")
+              << ", rayQuery=" << (device->GetCaps().rayQuery ? "on" : "off")
+              << ", meshShader=" << (device->GetCaps().meshShader ? "on" : "off") << ")\n";
 
     // 3. 创建 Surface（真窗口下）与 SwapChain
     rhi::Handle<rhi::SwapChain> swapChain{};
@@ -289,23 +303,23 @@ int main() {
         return 1;
     }
 
-    // 4. 初始化新一代多通道场景渲染器（RenderGraph + GPU-Driven + StageSplit DescriptorCache + HUD）
-    renderer::SceneRendererConfig sceneCfg{};
+    // 4. 初始化高阶多通道场景渲染器（Bindless PBR + 动态 TLAS RayQuery 阴影/AO + R-03 Meshlet + HUD）
+    renderer::SceneRendererConfig sceneCfg = renderer::SceneRendererConfig::HighEnd();
     sceneCfg.instanceCount = 64;
     sceneCfg.workerContextCount = 2;
     sceneCfg.useSecondaryInOpaquePass = true;
     sceneCfg.enableHudOverlay = true;
     sceneCfg.enableCulledDiagnosticPass = true;
 
-    renderer::SceneRenderer sceneRenderer(*device, swapChain, sceneCfg);
-    r = sceneRenderer.Initialize();
+    auto sceneRenderer = std::make_unique<renderer::SceneRenderer>(*device, swapChain, sceneCfg);
+    r = sceneRenderer->Initialize();
     if (!r.ok()) {
         std::cerr << "SceneRenderer::Initialize failed: " << r.message << "\n";
         (void)device->Shutdown();
         return 1;
     }
 
-    // 5. 端到端主循环（输入采样 -> FPS 相机推进 -> IME/文本叠加同步 -> RenderGraph 多通道渲染）
+    // 5. 端到端主循环（输入采样 -> 1/2/3 高阶开关切换 -> FPS 相机推进 -> IME 叠加 -> RenderGraph 渲染）
     AppInputTracker inputTracker{};
     uint64_t frameIndex = 0;
     auto prevTime = std::chrono::steady_clock::now();
@@ -329,16 +343,35 @@ int main() {
         if (host->ConsumeResized()) {
             const rhi::Extent2D sz = host->GetFramebufferSize();
             (void)sc->Resize(sz.width, sz.height);
-            sceneRenderer.OnResize(sz.width, sz.height);
+            sceneRenderer->OnResize(sz.width, sz.height);
         }
         if (sc->GetExtent().width == 0 || sc->GetExtent().height == 0) {
             continue;
         }
 
-        // 推进 FPS 漫游相机与自绘 IME 文本叠加层状态
         const auto camInput =
             inputTracker.ConsumeFrameInput(*host, *inputCtrl, *textSvc, *gamepadSub);
-        sceneRenderer.UpdateCamera(camInput, dtSeconds);
+        if (inputTracker.toggleBindlessRequested || inputTracker.toggleRtShadowRequested ||
+            inputTracker.toggleMeshletRequested) {
+            const auto savedPos = sceneRenderer->GetCamera().GetPosition();
+            const float savedYaw = sceneRenderer->GetCamera().GetYawRad();
+            const float savedPitch = sceneRenderer->GetCamera().GetPitchRad();
+            if (inputTracker.toggleBindlessRequested) {
+                sceneCfg.enableBindlessMaterials = !sceneCfg.enableBindlessMaterials;
+            }
+            if (inputTracker.toggleRtShadowRequested) {
+                sceneCfg.enableRayTracedShadows = !sceneCfg.enableRayTracedShadows;
+            }
+            if (inputTracker.toggleMeshletRequested) {
+                sceneCfg.enableMeshletPipeline = !sceneCfg.enableMeshletPipeline;
+            }
+            sceneRenderer->ShutdownResources();
+            sceneRenderer = std::make_unique<renderer::SceneRenderer>(*device, swapChain, sceneCfg);
+            if (!sceneRenderer->Initialize().ok()) break;
+            sceneRenderer->GetCamera().SetPosition(savedPos.x, savedPos.y, savedPos.z);
+            sceneRenderer->GetCamera().SetAngles(savedYaw, savedPitch);
+        }
+        sceneRenderer->UpdateCamera(camInput, dtSeconds);
 
         renderer::SceneFrameTextState textOverlay{};
         textOverlay.imeActive = textSvc->IsTextInputActive();
@@ -348,16 +381,16 @@ int main() {
         textOverlay.imeSelectionLength = comp.selectionLength;
         textOverlay.committedText = textSvc->GetLastCommittedText();
         textOverlay.droppedFileCount = static_cast<uint32_t>(textSvc->GetDroppedFiles().size());
-        sceneRenderer.SetTextOverlayState(textOverlay);
+        sceneRenderer->SetTextOverlayState(textOverlay);
 
-        r = sceneRenderer.RenderFrame(frameIndex, dtSeconds);
+        r = sceneRenderer->RenderFrame(frameIndex, dtSeconds);
         if (r.code == rhi::ErrorCode::Timeout || r.code == rhi::ErrorCode::NotReady) {
             continue;
         }
         if (r.code == rhi::ErrorCode::SwapChainOutOfDate) {
             const rhi::Extent2D sz = host->GetFramebufferSize();
             (void)sc->Resize(sz.width, sz.height);
-            sceneRenderer.OnResize(sz.width, sz.height);
+            sceneRenderer->OnResize(sz.width, sz.height);
             continue;
         }
         if (r.code == rhi::ErrorCode::DeviceLost) {
@@ -371,20 +404,25 @@ int main() {
         ++frameIndex;
     }
 
-    const auto st = sceneRenderer.GetLastFrameStats();
-    const auto camPos = sceneRenderer.GetCamera().GetPosition();
+    const auto st = sceneRenderer->GetLastFrameStats();
+    const auto camPos = sceneRenderer->GetCamera().GetPosition();
     std::cout << "[WindowApp] Rendered " << frameIndex << " frames cleanly | "
               << "LivePasses=" << st.graph.livePasses
               << " (Culled=" << st.graph.culledPasses << ")"
               << ", Batches=" << st.graph.submissionBatches
               << ", AsyncOverlapPasses=" << st.graph.asyncOverlapPasses
+              << ", Features=[BL:" << (st.bindlessActive ? "ON" : "OFF")
+              << ",RT:" << (st.rayTracedShadowsActive ? "ON" : "OFF")
+              << ",MESH:" << (st.meshletActive ? "ON" : "OFF") << "]"
+              << ", TLAS(Build=" << st.tlasBuildCount << ",Update=" << st.tlasUpdateCount << ")"
               << ", Visible=" << st.visibleInstances << "/" << st.totalInstances
               << ", CamPos=(" << camPos.x << "," << camPos.y << "," << camPos.z << ")"
               << ", CommittedText=\"" << textSvc->GetLastCommittedText() << "\"\n";
 
     // 6. 显式退出协议（释放电源抑制 -> 销毁渲染器资源 -> WaitIdle -> Shutdown）
     powerSvc.reset();
-    sceneRenderer.ShutdownResources();
+    sceneRenderer->ShutdownResources();
+    sceneRenderer.reset();
     (void)device->WaitIdle();
     (void)device->Shutdown();
     device.reset();
