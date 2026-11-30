@@ -7,7 +7,7 @@
 
 > 版本说明：v1.2 在保持 v1.0/v1.1 全部公共接口与核心契约（C-01～C-55、T-01～T-40）完全兼容的基础上，补齐了 `rhi/backends/vulkan/` 的全部 M8/M9 与高阶扩展落地（`VulkanBindlessHeap` + `VK_EXT_robustness2` `nullDescriptor`、`VK_KHR_acceleration_structure` 构建/更新/压缩、`VK_KHR_ray_tracing_pipeline` + SBT + `VK_KHR_ray_query`、`VK_EXT_mesh_shader`、SPIR-V 二进制反射、真异步 PSO 编译、自定义边界色、顶点属性除数、MSAA 深度解析、多计数器管线统计与 Khronos 验证层集成）。v1.3 将 `rhi/core` 的主/次级命令列表、`CommandContext`、`DescriptorCache`、`ResourcePool` 与跨 API 屏障映射的规范正文统一收口到本文（4.3、4.19、5.2）。历史演进与逐项决策见第 10 章与附录 C。
 > 阅读方式：第 2、3 章定义边界与不变量；第 4 章为接口契约与数据结构；第 5 章为关键机制实现约束；第 6、7 章是评审与验收依据。伪代码不约束具体编码风格，但其中的语义、校验顺序与错误码具备约束力。
-> 文档体系：本文（编号前缀 `RHI-`）是 `rhi/core` + `rhi/backends` 的唯一权威规范；其上层的 Render Graph、GPU-Driven 与 `SceneRenderer` 见 [渲染架构设计文档.md](./渲染架构设计文档.md)（`RA-`），平台窗口/输入/显示见 [窗口系统 设计文档.md](./窗口系统%20设计文档.md)（`WIN-`）。跨文档编号引用规则见文末“文档维护约定”。
+> 文档体系：总览与边界规则见 [docs/README.md](./README.md)。本文（编号前缀 `RHI-`）是 `rhi/core` + `rhi/backends` 的唯一权威规范；其上层的 Render Graph、GPU-Driven 与 `SceneRenderer` 见 [渲染架构设计文档.md](./渲染架构设计文档.md)（`RA-`），平台窗口/输入/显示见 [平台与窗口设计文档.md](./平台与窗口设计文档.md)（`WIN-`）。跨文档编号引用规则见文末“文档维护约定”。
 
 ## 目录
 
@@ -3588,6 +3588,6 @@ SbtLayout ComputeSbtLayout(const ShaderBindingTableDesc& d, uint32_t handleSize)
 - 接口语义变更必须同步更新第 4 章与第 6 章契约矩阵；只改伪代码不改契约视为未完成。
 - 新增机制必须给出：不变量、失败模式、可验证方式（单测/CI/验证层）。
 - 每次版本升级在附录 C 记录变更；已评审的强制契约不得在未评审的情况下放宽。
-- **文档体系与职责边界**：本文是 `rhi/`（`rhi/core` + `rhi/backends`）接口与契约的**唯一权威来源**（含 4.19 `CommandContext` / `DescriptorCache` / `ResourcePool` 与 5.2 跨 API 屏障映射）；`renderer/` 帧图与渲染器架构见 [渲染架构设计文档.md](./渲染架构设计文档.md)，`rhi/platform/` 窗口/输入/显示见 [窗口系统 设计文档.md](./窗口系统%20设计文档.md)。其他文档不得复制本文的接口签名、状态机或映射表，只允许以相对链接引用对应章节。
+- **文档体系与职责边界**：本文是 `rhi/`（`rhi/core` + `rhi/backends`）接口与契约的**唯一权威来源**（含 4.19 `CommandContext` / `DescriptorCache` / `ResourcePool` 与 5.2 跨 API 屏障映射）；`renderer/` 帧图与渲染器架构见 [渲染架构设计文档.md](./渲染架构设计文档.md)，`rhi/platform/` 窗口/输入/显示见 [平台与窗口设计文档.md](./平台与窗口设计文档.md)。其他文档不得复制本文的接口签名、状态机或映射表，只允许以相对链接引用对应章节。
 - **编号命名空间**：三篇文档的 `C-*`/`T-*`/`Q-*`/`R-*`/`M*` 各自独立编号、互不冲突。文档内部引用本文编号时使用裸编号；跨文档引用必须加前缀——`RHI-`（本文）、`RA-`（渲染架构设计文档）、`WIN-`（窗口系统设计文档），如 `RHI-C-48`、`RA-R-03`、`WIN-C-05`。代码注释中的裸编号默认指向所在模块对应文档（`rhi/core`、`rhi/backends` 与 `tests/test_m*` → RHI；`renderer/`、`tests/test_graphics_architecture.cpp`、`tests/test_scene_renderer.cpp` → RA；`rhi/platform/`、`tests/test_window_platform.cpp` → WIN），跨模块引用时同样须加前缀。
 
