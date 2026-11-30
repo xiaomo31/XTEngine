@@ -1,4 +1,4 @@
-# RHI v1.2 与渲染/窗口平台参考实现（Null / Vulkan 1.4 / RenderGraph / Bindless PBR / RayQuery / Meshlet / WSI 平台层）
+# RHI v1.3 与渲染/窗口平台参考实现（Null / Vulkan 1.4 / RenderGraph / Bindless PBR / RayQuery / Meshlet / WSI 平台层）
 
 依据 [docs/README.md](docs/README.md) 索引下的 [RHI设计文档.md](docs/RHI设计文档.md)、[渲染架构设计文档.md](docs/渲染架构设计文档.md) 与 [平台与窗口设计文档.md](docs/平台与窗口设计文档.md) 实现的现代 C++20 跨平台渲染硬件接口（RHI）、高层声明式帧图（`RenderGraph`）、GPU 驱动间接/Meshlet 渲染与游戏引擎窗口/输入/显示/电源平台层套件。
 
