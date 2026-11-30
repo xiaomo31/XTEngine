@@ -1,0 +1,49 @@
+# 设计文档索引与架构边界
+
+本目录存放仓库的三篇核心架构设计文档，按代码分层一一对应，严格遵守**单一权威来源（Single Source of Truth）**与**单向依赖**原则。
+
+## 1. 整体分层
+
+```
++-----------------------------------------------------------------------+
+|                       examples/ (应用主循环示例)                        |
++-------------------+-----------------------------------+---------------+
+                    |                                   |
+                    v                                   v
++---------------------------------------+   +---------------------------+
+| renderer/ (上层渲染架构)                |   | rhi/platform/ (平台与窗口) |
+| RenderGraph / GPU-Driven / Meshlet /  |   | Window / WSI / Display /  |
+| SceneRenderer / HUD / Camera          |   | Input / IME / Power       |
+| 规范: 渲染架构设计文档.md (RA-)         |   | 规范: 平台与窗口设计文档.md |
++-------------------+-------------------+   +-------------+-------------+
+                    | 仅依赖 rhi/core（零原生类型）          | 受控 WSI 桥接
+                    v                                     v
++-----------------------------------------------------------------------+
+| rhi/core/ + rhi/backends/ (RHI 抽象层与多后端实现)                      |
+| Device / CommandList / Queue / Bindless / RT / Mesh / SwapChain /     |
+| CommandContext / DescriptorCache / ResourcePool / Null & Vulkan 后端   |
+| 规范: RHI设计文档.md (RHI-)                                             |
++-----------------------------------------------------------------------+
+```
+
+## 2. 文档地图与目录归属
+
+| 文档 | 编号前缀 | 覆盖目录 | 核心职责 | 明确不管什么 |
+| --- | --- | --- | --- | --- |
+| [RHI设计文档.md](./RHI设计文档.md) | `RHI-` | `rhi/core/`、`rhi/backends/` | 底层 RHI 接口与句柄/错误码契约、`CommandList` 主次级状态机、两阶段屏障与跨 API 映射、`rhi/core` 工具层（`CommandContext` / `DescriptorCache` / `ResourcePool`）、Null / Vulkan / D3D12 / Metal 后端约束、M1～M9 验收与决策档案 | 场景图、材质、帧图调度、窗口/输入事件 |
+| [渲染架构设计文档.md](./渲染架构设计文档.md) | `RA-` | `renderer/` | 声明式 `RenderGraph`（DAG 拓扑、`R-01` 异步计算重叠、AS 调度、瞬态别名）、GPU-Driven / `R-03` `MeshletPass`、多通道 `SceneRenderer`（Bindless PBR + 动态 TLAS `RayQuery` 阴影/AO）、自绘 HUD 与能力回退策略 | RHI 底层接口签名、原生 API 映射、系统窗口与输入 |
+| [平台与窗口设计文档.md](./平台与窗口设计文档.md) | `WIN-` | `rhi/platform/` | 窗口模式与 HiDPI、WSI 表面桥接、多显示器与 HDR/毫赫兹刷新率枚举、单调时间戳输入/Raw Mouse/指针锁定/独立手柄、UTF-8 剪贴板/CJK IME 隔离/拖放、RAII 电源抑制与 DRM-KMS 直出 | 渲染管线逻辑、RHI 资源/命令抽象、原生系统 UI 控件 |
+
+## 3. 跨文档编号命名空间
+
+三篇文档各自维护独立的 `C-*`（契约）、`T-*`（验收测试）、`Q-*`（决策）、`R-*`（遗留项）、`M*`（里程碑）编号序列，互不冲突：
+
+- **文档内部引用**：使用裸编号（如 `C-09`、`R-03`）。
+- **跨文档引用**：必须加前缀——`RHI-`、`RA-`、`WIN-`（如 `RHI-C-48`、`RA-R-03`、`WIN-C-05`）。
+- **代码与测试注释**：默认指向所在模块对应的文档（`rhi/core`、`rhi/backends`、`tests/test_m*`、`tests/test_vulkan_backend.cpp` → `RHI-`；`renderer/`、`tests/test_graphics_architecture.cpp`、`tests/test_scene_renderer.cpp` → `RA-`；`rhi/platform/`、`tests/test_window_platform.cpp` → `WIN-`）；跨模块引用须加前缀。
+
+## 4. 文档维护原则
+
+1. **禁止跨文档复制规范正文**：RHI 接口签名、状态机、错误码表和跨 API 屏障表只在 [RHI设计文档.md](./RHI设计文档.md) 维护，其他文档只写本层视角摘要并通过相对链接引用。
+2. **链接一律使用仓库相对路径**：禁止写入本机绝对路径（`file:///...`）。
+3. **接口语义与契约同步更新**：修改任何公共接口、状态机或跨层边界时，须在同一次 PR 中同步更新对应文档的接口章节、契约矩阵与附录 C 变更记录。
