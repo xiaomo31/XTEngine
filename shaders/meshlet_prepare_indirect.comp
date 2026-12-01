@@ -1,0 +1,73 @@
+#version 450
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform FrustumUBO {
+    vec4 planes[6];
+} uFrustum;
+
+struct InstanceData {
+    vec4 centerAndRadius;
+    vec4 color;
+    uint indexCount;
+    uint firstIndex;
+    int vertexOffset;
+    uint firstInstance;
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer InstanceBuf {
+    InstanceData instances[];
+} bInst;
+
+layout(std430, set = 0, binding = 2) writeonly buffer OutDispatchBuf {
+    uvec4 cmds[3];
+} bOut;
+
+layout(push_constant) uniform Push {
+    uint slice0Start;
+    uint slice0Count;
+    uint slice1Start;
+    uint slice1Count;
+    uint fullCount;
+    uint slice0Clusters;
+    uint slice1Clusters;
+    uint fullClusters;
+} pc;
+
+bool TestSphere(vec3 c, float r) {
+    for (int i = 0; i < 6; ++i) {
+        if (dot(uFrustum.planes[i].xyz, c) + uFrustum.planes[i].w < -r) {
+            return false;
+        }
+    }
+    return true;
+}
+
+uint CountVisibleInstances(uint startIdx, uint cnt) {
+    uint vis = 0u;
+    for (uint i = 0u; i < cnt; ++i) {
+        vec4 cr = bInst.instances[startIdx + i].centerAndRadius;
+        if (TestSphere(cr.xyz, cr.w)) {
+            vis += 1u;
+        }
+    }
+    return vis;
+}
+
+void main() {
+    uint v0 = CountVisibleInstances(pc.slice0Start, pc.slice0Count);
+    uint v1 = CountVisibleInstances(pc.slice1Start, pc.slice1Count);
+    uint vf = CountVisibleInstances(0u, pc.fullCount);
+
+    uint c0 = (pc.slice0Clusters > 0u) ? pc.slice0Clusters : pc.slice0Count;
+    uint c1 = (pc.slice1Clusters > 0u) ? pc.slice1Clusters : pc.slice1Count;
+    uint cf = (pc.fullClusters > 0u) ? pc.fullClusters : pc.fullCount;
+
+    uint g0 = (v0 > 0u) ? ((c0 + 31u) / 32u) : 0u;
+    uint g1 = (v1 > 0u) ? ((c1 + 31u) / 32u) : 0u;
+    uint gf = (vf > 0u) ? ((cf + 31u) / 32u) : 0u;
+
+    bOut.cmds[0] = uvec4(g0, 1u, 1u, v0);
+    bOut.cmds[1] = uvec4(g1, 1u, 1u, v1);
+    bOut.cmds[2] = uvec4(gf, 1u, 1u, vf);
+}

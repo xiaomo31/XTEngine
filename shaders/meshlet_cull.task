@@ -1,0 +1,137 @@
+#version 460
+#extension GL_EXT_mesh_shader : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform CameraUBO {
+    mat4 viewProj;
+    vec4 cameraPosAndTime;
+    vec4 lightDirAndAmbient;
+    mat4 invViewProj;
+    vec4 invViewportAndFlags;
+    uvec4 bindlessSlots;
+} uCam;
+
+struct InstanceData {
+    vec4 centerAndRadius;
+    vec4 color;
+    uint indexCount;
+    uint firstIndex;
+    int vertexOffset;
+    uint firstInstance;
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer InstanceBuf {
+    InstanceData instances[];
+} bInst;
+
+struct MeshletGpuDesc {
+    uint vertexOffset;
+    uint vertexCount;
+    uint triangleOffset;
+    uint triangleCount;
+    vec4 boundSphere;       // xyz = local center, w = local radius
+    vec4 coneApexAndCutoff; // xyz = local apex, w = sin(halfAngle) (>= 1.0 disables cone cull)
+    vec4 coneAxisAndPad;    // xyz = unit average normal
+};
+
+layout(std430, set = 0, binding = 3) readonly buffer MeshletDescBuf {
+    MeshletGpuDesc meshlets[];
+} bMeshlets;
+
+layout(std430, set = 0, binding = 6) readonly buffer ClusterItemBuf {
+    uvec2 items[];  // x = instanceIndex, y = meshletIndex
+} bClusters;
+
+layout(push_constant) uniform Push {
+    uint firstCluster;
+    uint clusterCount;
+    uint flags;        // bit 0: disableFrustumCull, bit 1: disableConeCull
+    uint pad;
+} pc;
+
+struct TaskPayload {
+    uvec2 items[32];   // surviving (instanceIndex, meshletIndex) pairs
+};
+
+taskPayloadSharedEXT TaskPayload payload;
+shared uint sVisibleCount;
+
+vec4 NormalizePlane(vec4 p) {
+    float len = length(p.xyz);
+    return (len > 1e-6) ? (p / len) : p;
+}
+
+bool SphereInFrustum(vec3 center, float radius) {
+    mat4 m = uCam.viewProj;
+    vec4 row0 = vec4(m[0][0], m[1][0], m[2][0], m[3][0]);
+    vec4 row1 = vec4(m[0][1], m[1][1], m[2][1], m[3][1]);
+    vec4 row2 = vec4(m[0][2], m[1][2], m[2][2], m[3][2]);
+    vec4 row3 = vec4(m[0][3], m[1][3], m[2][3], m[3][3]);
+
+    vec4 planes[6];
+    planes[0] = NormalizePlane(row3 + row0);
+    planes[1] = NormalizePlane(row3 - row0);
+    planes[2] = NormalizePlane(row3 + row1);
+    planes[3] = NormalizePlane(row3 - row1);
+    planes[4] = NormalizePlane(row2);
+    planes[5] = NormalizePlane(row3 - row2);
+
+    for (int i = 0; i < 6; ++i) {
+        if (dot(planes[i].xyz, center) + planes[i].w < -radius) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    if (lid == 0u) {
+        sVisibleCount = 0u;
+    }
+    barrier();
+
+    uint localIdx = gl_WorkGroupID.x * 32u + lid;
+    if (localIdx < pc.clusterCount) {
+        uint clusterIdx = pc.firstCluster + localIdx;
+        uvec2 item = bClusters.items[clusterIdx];
+        InstanceData inst = bInst.instances[item.x];
+        MeshletGpuDesc m = bMeshlets.meshlets[item.y];
+
+        bool visible = (m.vertexCount > 0u && m.triangleCount > 0u);
+        bool disableFrustum = (pc.flags & 1u) != 0u;
+        bool disableCone = (pc.flags & 2u) != 0u;
+
+        if (visible && !disableFrustum) {
+            // 1. Instance-level sphere frustum check
+            visible = SphereInFrustum(inst.centerAndRadius.xyz, inst.centerAndRadius.w);
+            // 2. Meshlet-level local sphere transformed to world space
+            if (visible) {
+                vec3 mWorldCenter = m.boundSphere.xyz * inst.centerAndRadius.w + inst.centerAndRadius.xyz;
+                float mWorldRadius = m.boundSphere.w * inst.centerAndRadius.w;
+                visible = SphereInFrustum(mWorldCenter, mWorldRadius);
+            }
+        }
+
+        // 3. Meshlet normal-cone backface culling (exact apex test)
+        if (visible && !disableCone && m.coneApexAndCutoff.w < 0.999) {
+            vec3 apexWorld = m.coneApexAndCutoff.xyz * inst.centerAndRadius.w + inst.centerAndRadius.xyz;
+            vec3 toApex = apexWorld - uCam.cameraPosAndTime.xyz;
+            float dist = length(toApex);
+            if (dist > 1e-5) {
+                if (dot(toApex / dist, m.coneAxisAndPad.xyz) >= m.coneApexAndCutoff.w) {
+                    visible = false;
+                }
+            }
+        }
+
+        if (visible) {
+            uint slot = atomicAdd(sVisibleCount, 1u);
+            payload.items[slot] = item;
+        }
+    }
+    barrier();
+
+    EmitMeshTasksEXT(sVisibleCount, 1u, 1u);
+}

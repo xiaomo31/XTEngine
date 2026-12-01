@@ -29,6 +29,9 @@ struct SceneRendererConfig {
     bool enableRayTracedShadows = false;  // M9 动态 BLAS/TLAS + RayQuery 阴影与环境光遮蔽
     bool enableMeshletPipeline = false;   // R-03 Task + Mesh Shader 两级 GPU-Driven 剔除与渲染
 
+    // 可选 glTF 2.0 / GLB 场景路径（为空时使用内置程序化立方体场景）
+    std::string gltfModelPath;
+
     static SceneRendererConfig HighEnd() noexcept {
         SceneRendererConfig cfg{};
         cfg.enableBindlessMaterials = true;
@@ -59,6 +62,8 @@ struct SceneRendererStats {
     uint64_t resourcePoolTextureMisses = 0;
     uint32_t totalInstances = 0;
     uint32_t visibleInstances = 0;
+    uint32_t totalMeshlets = 0;
+    bool gltfLoaded = false;
     bool gpuDrivenActive = false;
     bool bindlessActive = false;
     bool rayTracedShadowsActive = false;
@@ -71,7 +76,8 @@ struct SceneRendererStats {
 // 新一代端到端场景渲染器：
 // 串联 RenderGraph（含 R-01 Async Compute 重叠与 AccelerationStructure 依赖调度）、
 // CommandContext、阶段拆分 DescriptorCache、ResourcePool、Bindless 多材质 GGX PBR、
-// 动态 BLAS/TLAS + RayQuery 混合光追阴影/AO、R-03 Task+Mesh GPU-Driven 管线与自绘 HUD/IME 叠加层。
+// 动态 BLAS/TLAS + RayQuery 混合光追阴影/AO、R-03 数据驱动 Task+Mesh GPU-Driven 管线、
+// glTF 2.0 / GLB 资产加载与自绘 HUD/IME 叠加层。
 // 严格仅依赖 rhi/core 与标准库，零原生 API 类型，帧内零全局阻塞。
 class SceneRenderer {
 public:
@@ -111,6 +117,8 @@ public:
     bool IsBindlessActive() const noexcept { return bindlessActive_; }
     bool IsRayTracedShadowsActive() const noexcept { return rayTracedShadowsActive_; }
     bool IsMeshletActive() const noexcept { return meshletPass_.IsMeshletActive(); }
+    bool IsGltfLoaded() const noexcept { return gltfLoaded_; }
+    uint32_t GetTotalMeshletCount() const noexcept { return totalClusterCount_; }
 
 private:
     struct CachedViewEntry {
@@ -164,20 +172,29 @@ private:
     };
     std::vector<FrameSlot> frameSlots_;
 
-    // 静态常驻场景几何、实例与基础纹理
+    // 静态常驻场景几何、实例、Meshlet 簇数据与基础纹理
+    bool gltfLoaded_ = false;
+    uint32_t materialCount_ = kPbrMaterialCount;
+    uint32_t totalClusterCount_ = 0;
     std::vector<gpu_driven::GpuInstanceInput> cpuInstances_;
+    std::vector<uint32_t> instanceMeshletCounts_;
+    std::vector<uint32_t> instanceBlasIndices_;
     rhi::Handle<rhi::Buffer> sceneVertexBuffer_{};
     rhi::Handle<rhi::Buffer> sceneIndexBuffer_{};
     rhi::Handle<rhi::Buffer> instanceBuffer_{};
+    rhi::Handle<rhi::Buffer> meshletDescBuffer_{};
+    rhi::Handle<rhi::Buffer> meshletVertIndexBuffer_{};
+    rhi::Handle<rhi::Buffer> meshletTriBuffer_{};
+    rhi::Handle<rhi::Buffer> meshletClusterBuffer_{};
     rhi::Handle<rhi::Texture> albedoTexture_{};
     rhi::Handle<rhi::TextureView> albedoView_{};
     rhi::Handle<rhi::Sampler> linearSampler_{};
     rhi::Handle<rhi::Sampler> clampSampler_{};
 
-    // Bindless 多材质 GGX PBR 资源（M8）
+    // Bindless 多材质 GGX PBR 资源（M8，支持程序化与 glTF 真实贴图）
     rhi::Handle<rhi::BindlessHeap> bindlessHeap_{};
-    std::array<rhi::Handle<rhi::Texture>, kPbrMaterialCount * 2> pbrTextures_{};
-    std::array<rhi::Handle<rhi::TextureView>, kPbrMaterialCount * 2> pbrTextureViews_{};
+    std::vector<rhi::Handle<rhi::Texture>> pbrTextures_;
+    std::vector<rhi::Handle<rhi::TextureView>> pbrTextureViews_;
     rhi::Handle<rhi::Buffer> pbrMaterialBuffer_{};
     std::vector<rhi::BindlessIndex> allocatedBindlessIndices_;
     uint32_t bindlessSamplerSlot_ = 0;
@@ -188,7 +205,7 @@ private:
     rhi::Handle<rhi::TextureView> defaultShadowAoView_{};
     rhi::Handle<rhi::Buffer> blasPositionBuffer_{};
     rhi::Handle<rhi::Buffer> blasIndexBuffer_{};
-    rhi::Handle<rhi::AccelerationStructure> cubeBlas_{};
+    std::vector<rhi::Handle<rhi::AccelerationStructure>> primitiveBlases_;
     rhi::Handle<rhi::AccelerationStructure> sceneTlas_{};
     rhi::Handle<rhi::Shader> rtShadowCs_{};
     rhi::Handle<rhi::BindingLayout> rtShadowBL_{};

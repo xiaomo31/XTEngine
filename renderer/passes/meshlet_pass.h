@@ -6,11 +6,11 @@
 
 namespace renderer::passes {
 
-// R-03: Task + Mesh Shader 与 GPU-Driven 视锥剔除一体化渲染通道抽象
-// 支持两级层级剔除：
+// R-03: 数据驱动两级 GPU-Driven Task + Mesh Shader 渲染通道抽象
+// 支持任意三角网格切分出的 Meshlet 簇（64 顶点 / 64 图元上限）：
 //   1. Async Compute 粗粒度分片视锥剔除 -> 产出 DispatchMeshIndirect 参数缓冲；
-//   2. Task Shader 32 线程细粒度逐实例/Meshlet 包围球视锥剔除 -> EmitMeshTasksEXT；
-//   3. Mesh Shader 程序化/簇化生成立方体 Meshlet 顶点与图元 -> DepthPrepass / PBR 片元着色。
+//   2. Task Shader 32 线程细粒度逐实例与逐 Meshlet 包围球视锥剔除 + 法线锥背面剔除 -> EmitMeshTasksEXT；
+//   3. Mesh Shader 64 线程从 SSBO 读取真实 Meshlet 顶点与打包三角形索引 -> DepthPrepass / PBR 片元着色。
 // 当 Caps.meshShader 或 Caps.taskShader 不支持时自动标记回退，由调用方无缝切换至传统顶点管线。
 class MeshletPass {
 public:
@@ -37,21 +37,24 @@ public:
         rhi::CommandList& cmd, rhi::DescriptorCache& descriptorCache,
         rhi::Handle<rhi::Buffer> frustumUbo, rhi::Handle<rhi::Buffer> instanceBuffer,
         rhi::Handle<rhi::Buffer> outDispatchArgsBuffer, uint32_t slice0Start,
-        uint32_t slice0Count, uint32_t slice1Start, uint32_t slice1Count,
-        uint32_t fullCount) const;
+        uint32_t slice0Count, uint32_t slice1Start, uint32_t slice1Count, uint32_t fullCount,
+        uint32_t slice0Clusters = 0, uint32_t slice1Clusters = 0,
+        uint32_t fullClusters = 0) const;
 
-    // 在 RenderPass 内录制 DepthPrepass Meshlet 批次（Task 视锥剔除 + Mesh 深度几何）
+    // 在 RenderPass 内录制 DepthPrepass Meshlet 批次（Task 视锥/法线锥剔除 + Mesh 深度几何）
     void RecordDepthSlice(rhi::CommandList& cmd, rhi::Handle<rhi::BindingSet> set0,
-                          uint32_t firstInstance, uint32_t instanceCount,
-                          bool disableTaskFrustumCull = false) const;
+                          uint32_t firstCluster, uint32_t clusterCount,
+                          bool disableTaskFrustumCull = false,
+                          bool disableConeCull = false) const;
 
     // 在 RenderPass 内录制不透明着色 Meshlet 批次（支持 Primary/Secondary 与 DispatchMeshIndirect）
     void RecordOpaqueSlice(rhi::CommandList& cmd, rhi::Handle<rhi::BindingSet> set0,
                            rhi::Handle<rhi::BindingSet> set1,
                            rhi::Handle<rhi::BindlessHeap> bindlessHeap,
-                           uint32_t firstInstance, uint32_t instanceCount,
+                           uint32_t firstCluster, uint32_t clusterCount,
                            rhi::Handle<rhi::Buffer> indirectArgsBuffer = {},
-                           uint64_t indirectByteOffset = 0) const;
+                           uint64_t indirectByteOffset = 0,
+                           bool disableConeCull = false) const;
 
 private:
     rhi::Device* device_ = nullptr;
