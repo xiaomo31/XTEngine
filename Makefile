@@ -50,6 +50,8 @@ PLATFORM_SRCS := \
 RENDERER_SRCS := \
 	renderer/minimal_renderer.cpp \
 	renderer/scene_renderer.cpp \
+	renderer/assets/meshlet_builder.cpp \
+	renderer/assets/gltf_loader.cpp \
 	renderer/graph/render_graph.cpp \
 	renderer/passes/gpu_driven_culler.cpp \
 	renderer/passes/meshlet_pass.cpp \
@@ -68,11 +70,15 @@ TEST_BINS := \
 	build/test_vulkan_backend \
 	build/test_graphics_architecture \
 	build/test_window_platform \
-	build/test_scene_renderer
+	build/test_scene_renderer \
+	build/test_asset_pipeline
 
-.PHONY: all test ci clean
+.PHONY: all shaders test ci clean
 
 all: $(TEST_BINS) build/window_app
+
+shaders:
+	python3 scripts/compile_shaders.py
 
 build/%.o: %.cpp
 	@mkdir -p $(dir $@)
@@ -103,6 +109,7 @@ test: all ci
 
 ci:
 	python3 scripts/ci_check.py
+	python3 scripts/compile_shaders.py --check
 
 clean:
 	rm -rf build

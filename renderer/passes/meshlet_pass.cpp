@@ -4,7 +4,8 @@
 #include <span>
 #include <vector>
 
-#include "renderer/scene_high_end_shaders.h"
+#include "renderer/assets/meshlet_builder.h"
+#include "renderer/generated/compiled_shaders.h"
 
 namespace renderer::passes {
 
@@ -21,8 +22,9 @@ rhi::Result MeshletPass::Initialize(
 
     const rhi::Caps& caps = device.GetCaps();
     if (forceFallback || !caps.meshShader || !caps.taskShader ||
-        caps.maxMeshOutputVertices < 24u || caps.maxMeshOutputPrimitives < 12u ||
-        caps.maxMeshWorkgroupSize[0] < 24u) {
+        caps.maxMeshOutputVertices < assets::kMaxMeshletVertices ||
+        caps.maxMeshOutputPrimitives < assets::kMaxMeshletTriangles ||
+        caps.maxMeshWorkgroupSize[0] < assets::kMaxMeshletVertices) {
         meshletActive_ = false;
         indirectMeshActive_ = false;
         return rhi::Result::Success();
@@ -37,7 +39,7 @@ rhi::Result MeshletPass::Initialize(
     const auto lang = caps.shaderLanguage;
     rhi::Result r = device.CreateShader(
         {rhi::ShaderStage::Task, lang,
-         high_end_shaders::SpvBytes(high_end_shaders::kMeshletTaskSpv), "main",
+         compiled_shaders::SpvBytes(compiled_shaders::kMeshletTaskSpv), "main",
          "MeshletCullTask"},
         taskShader_);
     if (!r.ok()) {
@@ -47,7 +49,7 @@ rhi::Result MeshletPass::Initialize(
 
     r = device.CreateShader(
         {rhi::ShaderStage::Mesh, lang,
-         high_end_shaders::SpvBytes(high_end_shaders::kMeshletDepthMeshSpv), "main",
+         compiled_shaders::SpvBytes(compiled_shaders::kMeshletDepthMeshSpv), "main",
          "MeshletDepthMS"},
         depthMeshShader_);
     if (!r.ok()) {
@@ -57,7 +59,7 @@ rhi::Result MeshletPass::Initialize(
 
     r = device.CreateShader(
         {rhi::ShaderStage::Mesh, lang,
-         high_end_shaders::SpvBytes(high_end_shaders::kMeshletLitMeshSpv), "main",
+         compiled_shaders::SpvBytes(compiled_shaders::kMeshletLitMeshSpv), "main",
          "MeshletLitMS"},
         litMeshShader_);
     if (!r.ok()) {
@@ -128,7 +130,7 @@ rhi::Result MeshletPass::Initialize(
     if (caps.meshShaderIndirect && caps.computeShader) {
         r = device.CreateShader(
             {rhi::ShaderStage::Compute, lang,
-             high_end_shaders::SpvBytes(high_end_shaders::kMeshletPrepareIndirectCompSpv),
+             compiled_shaders::SpvBytes(compiled_shaders::kMeshletPrepareIndirectCompSpv),
              "main", "MeshletPrepareIndirectCS"},
             prepareCs_);
         if (r.ok()) {
@@ -221,7 +223,8 @@ rhi::Result MeshletPass::RecordPrepareIndirectPass(
     rhi::CommandList& cmd, rhi::DescriptorCache& descriptorCache,
     rhi::Handle<rhi::Buffer> frustumUbo, rhi::Handle<rhi::Buffer> instanceBuffer,
     rhi::Handle<rhi::Buffer> outDispatchArgsBuffer, uint32_t slice0Start, uint32_t slice0Count,
-    uint32_t slice1Start, uint32_t slice1Count, uint32_t fullCount) const {
+    uint32_t slice1Start, uint32_t slice1Count, uint32_t fullCount, uint32_t slice0Clusters,
+    uint32_t slice1Clusters, uint32_t fullClusters) const {
     if (!meshletActive_ || !indirectMeshActive_) {
         return rhi::Result::Success();
     }
@@ -239,15 +242,14 @@ rhi::Result MeshletPass::RecordPrepareIndirectPass(
     items[2].buffer = outDispatchArgsBuffer;
 
     rhi::Handle<rhi::BindingSet> prepSet{};
-    // outDispatchArgsBuffer 来自瞬态池时每帧句柄可能复用，使用帧托管或缓存集均安全；
-    // 为保证稳态零额外 Miss，若句柄不变自动命中缓存，句柄变化则走帧生命周期托管集
     rhi::Result r = descriptorCache.AcquireStageSplitSet(
         {prepareBL_, items, "MeshletPrepareIndirectSet"},
         {rhi::ShaderStageFlags::Compute, 0, true}, prepSet);
     if (!r.ok()) return r;
 
     const uint32_t pc[8] = {
-        slice0Start, slice0Count, slice1Start, slice1Count, fullCount, 0u, 0u, 0u,
+        slice0Start,   slice0Count,    slice1Start,    slice1Count,
+        fullCount,     slice0Clusters, slice1Clusters, fullClusters,
     };
 
     cmd.SetPipeline(preparePipeline_);
@@ -258,12 +260,13 @@ rhi::Result MeshletPass::RecordPrepareIndirectPass(
 }
 
 void MeshletPass::RecordDepthSlice(rhi::CommandList& cmd, rhi::Handle<rhi::BindingSet> set0,
-                                   uint32_t firstInstance, uint32_t instanceCount,
-                                   bool disableTaskFrustumCull) const {
-    if (!meshletActive_ || instanceCount == 0u) return;
+                                   uint32_t firstCluster, uint32_t clusterCount,
+                                   bool disableTaskFrustumCull, bool disableConeCull) const {
+    if (!meshletActive_ || clusterCount == 0u) return;
 
-    const uint32_t pc[4] = {firstInstance, instanceCount, disableTaskFrustumCull ? 1u : 0u, 0u};
-    const uint32_t groupsX = (instanceCount + kTaskGroupSize - 1u) / kTaskGroupSize;
+    const uint32_t flags = (disableTaskFrustumCull ? 1u : 0u) | (disableConeCull ? 2u : 0u);
+    const uint32_t pc[4] = {firstCluster, clusterCount, flags, 0u};
+    const uint32_t groupsX = (clusterCount + kTaskGroupSize - 1u) / kTaskGroupSize;
 
     cmd.SetPipeline(depthPipeline_);
     cmd.SetBindingSet(0, set0);
@@ -274,12 +277,13 @@ void MeshletPass::RecordDepthSlice(rhi::CommandList& cmd, rhi::Handle<rhi::Bindi
 void MeshletPass::RecordOpaqueSlice(rhi::CommandList& cmd, rhi::Handle<rhi::BindingSet> set0,
                                     rhi::Handle<rhi::BindingSet> set1,
                                     rhi::Handle<rhi::BindlessHeap> bindlessHeap,
-                                    uint32_t firstInstance, uint32_t instanceCount,
+                                    uint32_t firstCluster, uint32_t clusterCount,
                                     rhi::Handle<rhi::Buffer> indirectArgsBuffer,
-                                    uint64_t indirectByteOffset) const {
-    if (!meshletActive_ || instanceCount == 0u) return;
+                                    uint64_t indirectByteOffset, bool disableConeCull) const {
+    if (!meshletActive_ || clusterCount == 0u) return;
 
-    const uint32_t pc[4] = {firstInstance, instanceCount, 0u, 0u};
+    const uint32_t flags = disableConeCull ? 2u : 0u;
+    const uint32_t pc[4] = {firstCluster, clusterCount, flags, 0u};
 
     cmd.SetPipeline(opaquePipeline_);
     cmd.SetBindingSet(0, set0);
@@ -292,7 +296,7 @@ void MeshletPass::RecordOpaqueSlice(rhi::CommandList& cmd, rhi::Handle<rhi::Bind
     if (indirectMeshActive_ && indirectArgsBuffer.IsValid()) {
         cmd.DispatchMeshIndirect(indirectArgsBuffer, indirectByteOffset);
     } else {
-        const uint32_t groupsX = (instanceCount + kTaskGroupSize - 1u) / kTaskGroupSize;
+        const uint32_t groupsX = (clusterCount + kTaskGroupSize - 1u) / kTaskGroupSize;
         cmd.DispatchMesh(groupsX, 1u, 1u);
     }
 }

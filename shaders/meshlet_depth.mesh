@@ -1,0 +1,89 @@
+#version 460
+#extension GL_EXT_mesh_shader : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(triangles, max_vertices = 64, max_primitives = 64) out;
+
+layout(set = 0, binding = 0) uniform CameraUBO {
+    mat4 viewProj;
+    vec4 cameraPosAndTime;
+    vec4 lightDirAndAmbient;
+    mat4 invViewProj;
+    vec4 invViewportAndFlags;
+    uvec4 bindlessSlots;
+} uCam;
+
+struct InstanceData {
+    vec4 centerAndRadius;
+    vec4 color;
+    uint indexCount;
+    uint firstIndex;
+    int vertexOffset;
+    uint firstInstance;
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer InstanceBuf {
+    InstanceData instances[];
+} bInst;
+
+struct PackedSceneVertex {
+    float px, py, pz;
+    float nx, ny, nz;
+    float u, v;
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer SceneVertexBuf {
+    PackedSceneVertex vertices[];
+} bVerts;
+
+struct MeshletGpuDesc {
+    uint vertexOffset;
+    uint vertexCount;
+    uint triangleOffset;
+    uint triangleCount;
+    vec4 boundSphere;
+    vec4 coneApexAndCutoff;
+    vec4 coneAxisAndPad;
+};
+
+layout(std430, set = 0, binding = 3) readonly buffer MeshletDescBuf {
+    MeshletGpuDesc meshlets[];
+} bMeshlets;
+
+layout(std430, set = 0, binding = 4) readonly buffer MeshletVertIndexBuf {
+    uint vertexIndices[];
+} bMeshletVerts;
+
+layout(std430, set = 0, binding = 5) readonly buffer MeshletTriBuf {
+    uint packedTriangles[];
+} bMeshletTris;
+
+struct TaskPayload {
+    uvec2 items[32];
+};
+
+taskPayloadSharedEXT TaskPayload payload;
+
+void main() {
+    uint lid = gl_LocalInvocationIndex;
+    uvec2 item = payload.items[gl_WorkGroupID.x];
+    InstanceData inst = bInst.instances[item.x];
+    MeshletGpuDesc m = bMeshlets.meshlets[item.y];
+
+    SetMeshOutputsEXT(m.vertexCount, m.triangleCount);
+
+    if (lid < m.vertexCount) {
+        uint vIdx = bMeshletVerts.vertexIndices[m.vertexOffset + lid];
+        PackedSceneVertex v = bVerts.vertices[vIdx];
+        vec3 worldPos = vec3(v.px, v.py, v.pz) * inst.centerAndRadius.w + inst.centerAndRadius.xyz;
+        gl_MeshVerticesEXT[lid].gl_Position = uCam.viewProj * vec4(worldPos, 1.0);
+    }
+
+    if (lid < m.triangleCount) {
+        uint packed = bMeshletTris.packedTriangles[m.triangleOffset + lid];
+        uint i0 = packed & 0xFFu;
+        uint i1 = (packed >> 8u) & 0xFFu;
+        uint i2 = (packed >> 16u) & 0xFFu;
+        gl_PrimitiveTriangleIndicesEXT[lid] = uvec3(i0, i1, i2);
+    }
+}

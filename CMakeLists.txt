@@ -64,6 +64,8 @@ endif()
 add_library(minimal_renderer STATIC
     renderer/minimal_renderer.cpp
     renderer/scene_renderer.cpp
+    renderer/assets/meshlet_builder.cpp
+    renderer/assets/gltf_loader.cpp
     renderer/graph/render_graph.cpp
     renderer/passes/gpu_driven_culler.cpp
     renderer/passes/meshlet_pass.cpp
@@ -82,10 +84,11 @@ foreach(test_name
     test_m4_m7_pipeline_query_lost
     test_m8_m9_bindless_transient_rt
     test_graphics_architecture
-    test_scene_renderer)
+    test_scene_renderer
+    test_asset_pipeline)
     add_executable(${test_name} tests/${test_name}.cpp)
     target_link_libraries(${test_name} PRIVATE rhi_backends minimal_renderer)
-    add_test(NAME ${test_name} COMMAND ${test_name})
+    add_test(NAME ${test_name} COMMAND ${test_name} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endforeach()
 
 foreach(plat_test_name
@@ -93,5 +96,5 @@ foreach(plat_test_name
     test_window_platform)
     add_executable(${plat_test_name} tests/${plat_test_name}.cpp)
     target_link_libraries(${plat_test_name} PRIVATE rhi_backends rhi_platform minimal_renderer)
-    add_test(NAME ${plat_test_name} COMMAND ${plat_test_name})
+    add_test(NAME ${plat_test_name} COMMAND ${plat_test_name} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endforeach()

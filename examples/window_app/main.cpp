@@ -178,7 +178,18 @@ void InjectHeadlessDemoScenario(uint64_t frameIndex, rhi::platform::WindowHost& 
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    std::string gltfModelPath;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--gltf" && i + 1 < argc) {
+            gltfModelPath = argv[++i];
+        } else if (arg == "--help" || arg == "-h") {
+            std::cout << "Usage: window_app [--gltf <path/to/model.glb|model.gltf>]\n";
+            return 0;
+        }
+    }
+
     // 1. 创建平台窗口宿主与配套显示/输入/文本/电源子系统
     rhi::platform::WindowDesc winDesc{};
     winDesc.width = 1280;
@@ -310,6 +321,7 @@ int main() {
     sceneCfg.useSecondaryInOpaquePass = true;
     sceneCfg.enableHudOverlay = true;
     sceneCfg.enableCulledDiagnosticPass = true;
+    sceneCfg.gltfModelPath = gltfModelPath;
 
     auto sceneRenderer = std::make_unique<renderer::SceneRenderer>(*device, swapChain, sceneCfg);
     r = sceneRenderer->Initialize();
@@ -317,6 +329,10 @@ int main() {
         std::cerr << "SceneRenderer::Initialize failed: " << r.message << "\n";
         (void)device->Shutdown();
         return 1;
+    }
+    if (sceneRenderer->IsGltfLoaded()) {
+        std::cout << "[WindowApp] Loaded glTF scene: " << gltfModelPath
+                  << " | MeshletClusters=" << sceneRenderer->GetTotalMeshletCount() << "\n";
     }
 
     // 5. 端到端主循环（输入采样 -> 1/2/3 高阶开关切换 -> FPS 相机推进 -> IME 叠加 -> RenderGraph 渲染）
@@ -413,9 +429,11 @@ int main() {
               << ", AsyncOverlapPasses=" << st.graph.asyncOverlapPasses
               << ", Features=[BL:" << (st.bindlessActive ? "ON" : "OFF")
               << ",RT:" << (st.rayTracedShadowsActive ? "ON" : "OFF")
-              << ",MESH:" << (st.meshletActive ? "ON" : "OFF") << "]"
+              << ",MESH:" << (st.meshletActive ? "ON" : "OFF")
+              << ",GLTF:" << (st.gltfLoaded ? "ON" : "OFF") << "]"
               << ", TLAS(Build=" << st.tlasBuildCount << ",Update=" << st.tlasUpdateCount << ")"
               << ", Visible=" << st.visibleInstances << "/" << st.totalInstances
+              << ", Meshlets=" << st.totalMeshlets
               << ", CamPos=(" << camPos.x << "," << camPos.y << "," << camPos.z << ")"
               << ", CommittedText=\"" << textSvc->GetLastCommittedText() << "\"\n";
 
