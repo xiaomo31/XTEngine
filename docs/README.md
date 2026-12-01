@@ -14,7 +14,7 @@
 | renderer/ (上层渲染架构)                |   | rhi/platform/ (平台与窗口) |
 | RenderGraph / GPU-Driven / Meshlet /  |   | Window / WSI / Display /  |
 | SceneRenderer / HUD / Camera          |   | Input / IME / Power       |
-| 规范: 渲染架构设计文档.md (RA-)         |   | 规范: 平台与窗口设计文档.md |
+| 规范: 渲染架构设计文档.md (RA-)         |   | 规范: 平台与窗口设计文档.md (WIN-) |
 +-------------------+-------------------+   +-------------+-------------+
                     | 仅依赖 rhi/core（零原生类型）          | 受控 WSI 桥接
                     v                                     v
