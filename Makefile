@@ -5,11 +5,11 @@ LDFLAGS ?= -ldl -pthread
 ifeq ($(USE_GLFW),1)
 CXXFLAGS += -DRHI_USE_GLFW=1
 LDFLAGS += -lglfw
-endif
-
-ifeq ($(USE_SDL2),1)
+else ifeq ($(USE_SDL2),1)
 CXXFLAGS += -DRHI_USE_SDL2=1
 LDFLAGS += -lSDL2
+else
+CXXFLAGS += -DRHI_FORCE_HEADLESS=1
 endif
 
 CORE_SRCS := \
