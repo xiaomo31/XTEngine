@@ -1,0 +1,62 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D tDepth;
+layout(set = 0, binding = 1) uniform sampler sClamp;
+layout(set = 0, binding = 2, r32f) uniform readonly image2D uSrcMip;
+layout(set = 0, binding = 3, r32f) uniform writeonly image2D uDstMip;
+
+layout(push_constant) uniform Push {
+    uint srcWidth;
+    uint srcHeight;
+    uint dstWidth;
+    uint dstHeight;
+    uint mode;  // 0 = copy depth to mip 0, 1 = conservative max downsample mip k-1 -> mip k
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} pc;
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= int(pc.dstWidth) || gid.y >= int(pc.dstHeight)) {
+        return;
+    }
+
+    if (pc.mode == 0u) {
+        vec2 uv = (vec2(gid) + vec2(0.5)) / vec2(max(pc.dstWidth, 1u), max(pc.dstHeight, 1u));
+        float d = textureLod(sampler2D(tDepth, sClamp), uv, 0.0).r;
+        imageStore(uDstMip, gid, vec4(d, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    ivec2 maxCoord = ivec2(int(pc.srcWidth) - 1, int(pc.srcHeight) - 1);
+    ivec2 base = gid * 2;
+
+    float d00 = imageLoad(uSrcMip, clamp(base + ivec2(0, 0), ivec2(0), maxCoord)).r;
+    float d10 = imageLoad(uSrcMip, clamp(base + ivec2(1, 0), ivec2(0), maxCoord)).r;
+    float d01 = imageLoad(uSrcMip, clamp(base + ivec2(0, 1), ivec2(0), maxCoord)).r;
+    float d11 = imageLoad(uSrcMip, clamp(base + ivec2(1, 1), ivec2(0), maxCoord)).r;
+    float maxD = max(max(d00, d10), max(d01, d11));
+
+    // Conservative 3rd texel coverage when source dimension is odd and > 1
+    bool oddX = (pc.srcWidth > 1u) && ((pc.srcWidth & 1u) != 0u);
+    bool oddY = (pc.srcHeight > 1u) && ((pc.srcHeight & 1u) != 0u);
+    if (oddX) {
+        float d20 = imageLoad(uSrcMip, clamp(base + ivec2(2, 0), ivec2(0), maxCoord)).r;
+        float d21 = imageLoad(uSrcMip, clamp(base + ivec2(2, 1), ivec2(0), maxCoord)).r;
+        maxD = max(maxD, max(d20, d21));
+    }
+    if (oddY) {
+        float d02 = imageLoad(uSrcMip, clamp(base + ivec2(0, 2), ivec2(0), maxCoord)).r;
+        float d12 = imageLoad(uSrcMip, clamp(base + ivec2(1, 2), ivec2(0), maxCoord)).r;
+        maxD = max(maxD, max(d02, d12));
+    }
+    if (oddX && oddY) {
+        float d22 = imageLoad(uSrcMip, clamp(base + ivec2(2, 2), ivec2(0), maxCoord)).r;
+        maxD = max(maxD, d22);
+    }
+
+    imageStore(uDstMip, gid, vec4(maxD, 0.0, 0.0, 1.0));
+}

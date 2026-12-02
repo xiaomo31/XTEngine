@@ -59,6 +59,9 @@ public:
                               uint32_t drawCount, uint32_t stride) = 0;
     virtual void DrawIndexedIndirect(Handle<Buffer> args, uint64_t offset,
                                      uint32_t drawCount, uint32_t stride) = 0;
+    virtual void DrawIndexedIndirectCount(Handle<Buffer> args, uint64_t argsOffset,
+                                          Handle<Buffer> countBuffer, uint64_t countOffset,
+                                          uint32_t maxDrawCount, uint32_t stride) = 0;
     virtual void Dispatch(uint32_t x, uint32_t y, uint32_t z) = 0;
     virtual void DispatchIndirect(Handle<Buffer> args, uint64_t offset) = 0;
     virtual void DispatchMesh(uint32_t x, uint32_t y, uint32_t z) = 0;

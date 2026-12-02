@@ -112,6 +112,7 @@ struct VkDeviceProcs {
     PFN_vkCmdDrawIndexed vkCmdDrawIndexed = nullptr;
     PFN_vkCmdDrawIndirect vkCmdDrawIndirect = nullptr;
     PFN_vkCmdDrawIndexedIndirect vkCmdDrawIndexedIndirect = nullptr;
+    PFN_vkCmdDrawIndexedIndirectCount vkCmdDrawIndexedIndirectCount = nullptr;
     PFN_vkCmdDispatch vkCmdDispatch = nullptr;
     PFN_vkCmdDispatchIndirect vkCmdDispatchIndirect = nullptr;
     PFN_vkCmdDrawMeshTasksEXT vkCmdDrawMeshTasksEXT = nullptr;

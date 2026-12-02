@@ -17,6 +17,15 @@ public:
     static constexpr uint32_t kTaskGroupSize = 32;
     static constexpr uint64_t kIndirectArgsBufferBytes = 48;  // 3 * uvec4 (slice0, slice1, full)
 
+    // 对应 shaders/meshlet_cull.task push_constant.flags
+    static constexpr uint32_t kFlagDisableFrustum = 1u << 0u;
+    static constexpr uint32_t kFlagDisableCone = 1u << 1u;
+    static constexpr uint32_t kFlagHiZPhase1 = 1u << 2u;
+    static constexpr uint32_t kFlagHiZPhase2 = 1u << 3u;
+    static constexpr uint32_t kFlagUsePrecomputedVis = 1u << 4u;
+    static constexpr uint32_t kFlagRecordStats = 1u << 5u;
+    static constexpr uint32_t kFlagSinglePhaseHiZ = 1u << 6u;
+
     MeshletPass() = default;
     ~MeshletPass();
 
@@ -41,13 +50,25 @@ public:
         uint32_t slice0Clusters = 0, uint32_t slice1Clusters = 0,
         uint32_t fullClusters = 0) const;
 
-    // 在 RenderPass 内录制 DepthPrepass Meshlet 批次（Task 视锥/法线锥剔除 + Mesh 深度几何）
+    // 在 RenderPass 内录制 DepthPrepass Meshlet 批次（支持显式剔除标志位：Hi-Z Phase1/Phase2 与统计）
+    void RecordDepthSliceWithFlags(rhi::CommandList& cmd, rhi::Handle<rhi::BindingSet> set0,
+                                   uint32_t firstCluster, uint32_t clusterCount,
+                                   uint32_t cullFlags) const;
+
     void RecordDepthSlice(rhi::CommandList& cmd, rhi::Handle<rhi::BindingSet> set0,
                           uint32_t firstCluster, uint32_t clusterCount,
                           bool disableTaskFrustumCull = false,
                           bool disableConeCull = false) const;
 
-    // 在 RenderPass 内录制不透明着色 Meshlet 批次（支持 Primary/Secondary 与 DispatchMeshIndirect）
+    // 在 RenderPass 内录制不透明着色 Meshlet 批次（支持 Primary/Secondary、DispatchMeshIndirect 与预计算可见性）
+    void RecordOpaqueSliceWithFlags(rhi::CommandList& cmd, rhi::Handle<rhi::BindingSet> set0,
+                                    rhi::Handle<rhi::BindingSet> set1,
+                                    rhi::Handle<rhi::BindlessHeap> bindlessHeap,
+                                    uint32_t firstCluster, uint32_t clusterCount,
+                                    uint32_t cullFlags,
+                                    rhi::Handle<rhi::Buffer> indirectArgsBuffer = {},
+                                    uint64_t indirectByteOffset = 0) const;
+
     void RecordOpaqueSlice(rhi::CommandList& cmd, rhi::Handle<rhi::BindingSet> set0,
                            rhi::Handle<rhi::BindingSet> set1,
                            rhi::Handle<rhi::BindlessHeap> bindlessHeap,

@@ -1202,6 +1202,9 @@ rhi::Result LoadGltfFromMemory(std::span<const uint8_t> bytes, const std::string
             const int32_t uvAccIdx = attrs->Find("TEXCOORD_0")
                                          ? static_cast<int32_t>(attrs->Find("TEXCOORD_0")->AsInt(-1))
                                          : -1;
+            const int32_t tanAccIdx = attrs->Find("TANGENT")
+                                          ? static_cast<int32_t>(attrs->Find("TANGENT")->AsInt(-1))
+                                          : -1;
 
             std::vector<SceneVertex> worldVerts(vCount);
             size_t dummyStride = 0;
@@ -1242,6 +1245,20 @@ rhi::Result LoadGltfFromMemory(std::span<const uint8_t> bytes, const std::string
                     // 无 UV 时生成安全平面投影坐标
                     worldVerts[v].u = worldVerts[v].px * 0.5f + 0.5f;
                     worldVerts[v].v = worldVerts[v].pz * 0.5f + 0.5f;
+                }
+                if (tanAccIdx >= 0) {
+                    const uint8_t* tPtr = getAccessorElem(static_cast<uint32_t>(tanAccIdx), v, dummyStride);
+                    if (tPtr) {
+                        const int tComp = accessors[static_cast<size_t>(tanAccIdx)].componentType;
+                        const uint32_t tSz = ComponentByteSize(tComp);
+                        const float ltx = ReadFloatComponent(tPtr + 0 * tSz, tComp, false);
+                        const float lty = ReadFloatComponent(tPtr + 1 * tSz, tComp, false);
+                        const float ltz = ReadFloatComponent(tPtr + 2 * tSz, tComp, false);
+                        const float ltw = ReadFloatComponent(tPtr + 3 * tSz, tComp, false);
+                        TransformNormal(worldMat, ltx, lty, ltz, worldVerts[v].tx, worldVerts[v].ty,
+                                        worldVerts[v].tz);
+                        worldVerts[v].tw = (ltw < 0.0f) ? -1.0f : 1.0f;
+                    }
                 }
             }
 
@@ -1302,6 +1319,10 @@ rhi::Result LoadGltfFromMemory(std::span<const uint8_t> bytes, const std::string
                         v.nx = 0.0f; v.ny = 1.0f; v.nz = 0.0f;
                     }
                 }
+            }
+
+            if (tanAccIdx < 0) {
+                ComputeVertexTangents(worldVerts, localIndices);
             }
 
             // 计算世界包围球，并将顶点归一化到 [-1, 1] 单位球局部空间（v_norm = (v_world - c) / r）

@@ -1,0 +1,200 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform CullUBO {
+    vec4 planes[6];
+    mat4 viewProj;
+    mat4 prevViewProj;
+    vec4 cameraPosAndNear;  // xyz = camPos, w = nearZ
+    vec4 hizParams;         // x = hizW, y = hizH, z = mipCount, w = hizEnabled
+    uvec4 countsAndFlags;   // x = instanceCount, y = phase (0=Phase1, 1=Phase2), z = compact, w = twoPhase
+} uCull;
+
+struct InstanceData {
+    vec4 centerAndRadius;
+    vec4 color;
+    uint indexCount;
+    uint firstIndex;
+    int vertexOffset;
+    uint firstInstance;
+};
+
+struct DrawIndexedIndirectCmd {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int vertexOffset;
+    uint firstInstance;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer InstanceBuf {
+    InstanceData instances[];
+} bInst;
+
+layout(std430, set = 0, binding = 2) writeonly buffer OutArgsBuf {
+    DrawIndexedIndirectCmd cmds[];
+} bOutArgs;
+
+layout(std430, set = 0, binding = 3) buffer DrawCountBuf {
+    uint drawCount;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} bDrawCount;
+
+layout(std430, set = 0, binding = 4) buffer OccludedListBuf {
+    uint occludedCount;
+    uint occludedIndices[];
+} bOccluded;
+
+layout(std430, set = 0, binding = 5) buffer GpuStatsBuf {
+    uint visibleInstances;
+    uint frustumCulled;
+    uint hizCulled;
+    uint visibleMeshlets;
+} bStats;
+
+layout(set = 0, binding = 6) uniform texture2D tHiZ;
+layout(set = 0, binding = 7) uniform sampler sClamp;
+
+bool TestSphereFrustum(vec3 c, float r) {
+    for (int i = 0; i < 6; ++i) {
+        if (dot(uCull.planes[i].xyz, c) + uCull.planes[i].w < -r) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool IsOccludedByHiZ(vec3 center, float radius, mat4 vp) {
+    if (uCull.hizParams.w < 0.5) {
+        return false;
+    }
+    float distToCam = length(center - uCull.cameraPosAndNear.xyz);
+    if (distToCam <= radius + max(uCull.cameraPosAndNear.w * 2.0, 0.25)) {
+        return false;
+    }
+
+    vec3 mn = center - vec3(radius);
+    vec3 mx = center + vec3(radius);
+    vec2 uvMin = vec2(1.0);
+    vec2 uvMax = vec2(0.0);
+    float minZ = 1.0;
+
+    for (int corner = 0; corner < 8; ++corner) {
+        vec3 p = vec3(
+            ((corner & 1) != 0) ? mx.x : mn.x,
+            ((corner & 2) != 0) ? mx.y : mn.y,
+            ((corner & 4) != 0) ? mx.z : mn.z
+        );
+        vec4 clip = vp * vec4(p, 1.0);
+        if (clip.w <= 0.001) {
+            return false;
+        }
+        vec3 ndc = clip.xyz / clip.w;
+        vec2 uv = ndc.xy * 0.5 + vec2(0.5);
+        uvMin = min(uvMin, uv);
+        uvMax = max(uvMax, uv);
+        minZ = min(minZ, ndc.z);
+    }
+
+    if (minZ <= 0.0) {
+        return false;
+    }
+    uvMin = clamp(uvMin, vec2(0.0), vec2(1.0));
+    uvMax = clamp(uvMax, vec2(0.0), vec2(1.0));
+    if (uvMin.x >= uvMax.x || uvMin.y >= uvMax.y) {
+        return false;
+    }
+
+    float spanX = (uvMax.x - uvMin.x) * uCull.hizParams.x;
+    float spanY = (uvMax.y - uvMin.y) * uCull.hizParams.y;
+    float maxSpan = max(spanX, spanY);
+    float mip = clamp(ceil(log2(max(maxSpan, 1.0))), 0.0, max(uCull.hizParams.z - 1.0, 0.0));
+
+    float d00 = textureLod(sampler2D(tHiZ, sClamp), vec2(uvMin.x, uvMin.y), mip).r;
+    float d10 = textureLod(sampler2D(tHiZ, sClamp), vec2(uvMax.x, uvMin.y), mip).r;
+    float d01 = textureLod(sampler2D(tHiZ, sClamp), vec2(uvMin.x, uvMax.y), mip).r;
+    float d11 = textureLod(sampler2D(tHiZ, sClamp), vec2(uvMax.x, uvMax.y), mip).r;
+    float occDepth = max(max(d00, d10), max(d01, d11));
+
+    return (minZ > occDepth + 0.0005);
+}
+
+void EmitDraw(uint slot, InstanceData inst, bool visible) {
+    DrawIndexedIndirectCmd cmd;
+    cmd.indexCount = inst.indexCount;
+    cmd.instanceCount = visible ? 1u : 0u;
+    cmd.firstIndex = inst.firstIndex;
+    cmd.vertexOffset = inst.vertexOffset;
+    cmd.firstInstance = inst.firstInstance;
+    cmd.pad0 = 0u;
+    cmd.pad1 = 0u;
+    cmd.pad2 = 0u;
+    bOutArgs.cmds[slot] = cmd;
+}
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    uint phase = uCull.countsAndFlags.y;
+    bool compact = (uCull.countsAndFlags.z != 0u);
+    bool twoPhase = (uCull.countsAndFlags.w != 0u);
+
+    if (phase == 0u) {
+        if (tid >= uCull.countsAndFlags.x) {
+            return;
+        }
+        InstanceData inst = bInst.instances[tid];
+        bool inFrustum = TestSphereFrustum(inst.centerAndRadius.xyz, inst.centerAndRadius.w);
+        if (!inFrustum) {
+            atomicAdd(bStats.frustumCulled, 1u);
+            if (!compact) {
+                EmitDraw(tid, inst, false);
+            }
+            return;
+        }
+
+        bool occluded = IsOccludedByHiZ(inst.centerAndRadius.xyz, inst.centerAndRadius.w,
+                                        uCull.prevViewProj);
+        if (occluded) {
+            if (twoPhase) {
+                uint oSlot = atomicAdd(bOccluded.occludedCount, 1u);
+                bOccluded.occludedIndices[oSlot] = tid;
+            } else {
+                atomicAdd(bStats.hizCulled, 1u);
+            }
+            if (!compact) {
+                EmitDraw(tid, inst, false);
+            }
+            return;
+        }
+
+        atomicAdd(bStats.visibleInstances, 1u);
+        uint dstSlot = compact ? atomicAdd(bDrawCount.drawCount, 1u) : tid;
+        EmitDraw(dstSlot, inst, true);
+    } else {
+        // Phase 2: Re-test only Phase 1 Hi-Z occluded instances against current-frame Hi-Z
+        uint occCount = bOccluded.occludedCount;
+        if (tid >= occCount) {
+            return;
+        }
+        uint instIdx = bOccluded.occludedIndices[tid];
+        if (instIdx >= uCull.countsAndFlags.x) {
+            return;
+        }
+        InstanceData inst = bInst.instances[instIdx];
+        bool stillOccluded = IsOccludedByHiZ(inst.centerAndRadius.xyz, inst.centerAndRadius.w,
+                                             uCull.viewProj);
+        if (stillOccluded) {
+            atomicAdd(bStats.hizCulled, 1u);
+            return;
+        }
+        atomicAdd(bStats.visibleInstances, 1u);
+        uint dstSlot = atomicAdd(bDrawCount.drawCount, 1u);
+        EmitDraw(dstSlot, inst, true);
+    }
+}

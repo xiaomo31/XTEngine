@@ -187,6 +187,67 @@ BoundingSphere ComputeBoundingSphere(std::span<const SceneVertex> vertices) {
     return bs;
 }
 
+void ComputeVertexTangents(std::span<SceneVertex> vertices, std::span<const uint32_t> indices) {
+    if (vertices.empty()) return;
+    std::vector<Vec3f> tan1(vertices.size(), Vec3f{});
+    std::vector<Vec3f> tan2(vertices.size(), Vec3f{});
+
+    for (size_t t = 0; t + 2 < indices.size(); t += 3) {
+        const uint32_t i0 = indices[t + 0];
+        const uint32_t i1 = indices[t + 1];
+        const uint32_t i2 = indices[t + 2];
+        if (i0 >= vertices.size() || i1 >= vertices.size() || i2 >= vertices.size()) continue;
+
+        const SceneVertex& v0 = vertices[i0];
+        const SceneVertex& v1 = vertices[i1];
+        const SceneVertex& v2 = vertices[i2];
+
+        const float x1 = v1.px - v0.px;
+        const float y1 = v1.py - v0.py;
+        const float z1 = v1.pz - v0.pz;
+        const float x2 = v2.px - v0.px;
+        const float y2 = v2.py - v0.py;
+        const float z2 = v2.pz - v0.pz;
+
+        const float s1 = v1.u - v0.u;
+        const float t1 = v1.v - v0.v;
+        const float s2 = v2.u - v0.u;
+        const float t2 = v2.v - v0.v;
+
+        const float det = s1 * t2 - s2 * t1;
+        if (std::abs(det) < 1e-8f) continue;
+        const float invDet = 1.0f / det;
+
+        const Vec3f sdir{(t2 * x1 - t1 * x2) * invDet, (t2 * y1 - t1 * y2) * invDet,
+                         (t2 * z1 - t1 * z2) * invDet};
+        const Vec3f tdir{(s1 * x2 - s2 * x1) * invDet, (s1 * y2 - s2 * y1) * invDet,
+                         (s1 * z2 - s2 * z1) * invDet};
+
+        for (uint32_t idx : {i0, i1, i2}) {
+            tan1[idx] = tan1[idx] + sdir;
+            tan2[idx] = tan2[idx] + tdir;
+        }
+    }
+
+    for (size_t i = 0; i < vertices.size(); ++i) {
+        SceneVertex& v = vertices[i];
+        const Vec3f n = NormalizeSafe({v.nx, v.ny, v.nz});
+        Vec3f t = tan1[i];
+        // Gram-Schmidt 正交化
+        t = NormalizeSafe(t - n * Dot(n, t));
+        if (LengthSq(t) < 1e-6f) {
+            const Vec3f up = (std::abs(n.y) < 0.95f) ? Vec3f{0.0f, 1.0f, 0.0f}
+                                                     : Vec3f{1.0f, 0.0f, 0.0f};
+            t = NormalizeSafe(Cross(up, n));
+        }
+        const float handedness = (Dot(Cross(n, t), tan2[i]) < 0.0f) ? -1.0f : 1.0f;
+        v.tx = t.x;
+        v.ty = t.y;
+        v.tz = t.z;
+        v.tw = handedness;
+    }
+}
+
 MeshletBuildOutput BuildMeshlets(std::span<const SceneVertex> vertices,
                                  std::span<const uint32_t> indices, uint32_t baseVertexOffset,
                                  uint32_t maxVertices, uint32_t maxTriangles) {

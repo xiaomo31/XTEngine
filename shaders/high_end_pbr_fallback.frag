@@ -18,6 +18,7 @@ layout(location = 1) in vec3 inNormal;
 layout(location = 2) in vec2 inUv;
 layout(location = 3) in vec4 inColor;
 layout(location = 4) flat in uint inMaterialId;
+layout(location = 5) in vec4 inTangent;
 
 layout(location = 0) out vec4 outHdrColor;
 

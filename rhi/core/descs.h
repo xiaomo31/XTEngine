@@ -313,6 +313,9 @@ struct ReadbackDesc {
     Extent3D extent{};
     uint64_t bufferOffset = 0;
     uint64_t rowPitch = 0;
+    Handle<Buffer> srcBuffer{};   // 非空时执行 Buffer -> ReadbackBuffer 异步回读
+    uint64_t srcOffset = 0;
+    uint64_t srcSize = 0;
 };
 
 struct ReadbackTicket {

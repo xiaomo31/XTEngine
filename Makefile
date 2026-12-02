@@ -54,6 +54,9 @@ RENDERER_SRCS := \
 	renderer/assets/gltf_loader.cpp \
 	renderer/graph/render_graph.cpp \
 	renderer/passes/gpu_driven_culler.cpp \
+	renderer/passes/hiz_pyramid_pass.cpp \
+	renderer/passes/ibl_baker.cpp \
+	renderer/passes/post_process_pass.cpp \
 	renderer/passes/meshlet_pass.cpp \
 	renderer/passes/debug_hud_pass.cpp \
 	renderer/scene/fps_camera.cpp
@@ -71,7 +74,9 @@ TEST_BINS := \
 	build/test_graphics_architecture \
 	build/test_window_platform \
 	build/test_scene_renderer \
-	build/test_asset_pipeline
+	build/test_asset_pipeline \
+	build/test_hiz_occlusion_culling \
+	build/test_lighting_postprocess
 
 .PHONY: all shaders test ci clean
 

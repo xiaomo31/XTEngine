@@ -1,0 +1,63 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D tSkyEnv;
+layout(set = 0, binding = 1) uniform sampler sLinear;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D uOutIrradiance;
+
+const float kPi = 3.14159265359;
+
+vec3 EquirectUvToDir(vec2 uv) {
+    float phi = (uv.x - 0.5) * (2.0 * kPi);
+    float theta = uv.y * kPi;
+    float sinT = sin(theta);
+    return vec3(sinT * cos(phi), cos(theta), sinT * sin(phi));
+}
+
+vec2 DirToEquirectUv(vec3 d) {
+    float phi = atan(d.z, d.x);
+    float theta = acos(clamp(d.y, -1.0, 1.0));
+    return vec2(phi / (2.0 * kPi) + 0.5, theta / kPi);
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dims = imageSize(uOutIrradiance);
+    if (gid.x >= dims.x || gid.y >= dims.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + vec2(0.5)) / vec2(dims);
+    vec3 N = normalize(EquirectUvToDir(uv));
+    vec3 up = (abs(N.y) < 0.99) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 T = normalize(cross(up, N));
+    vec3 B = cross(N, T);
+
+    vec3 irradiance = vec3(0.0);
+    const int kPhiSteps = 24;
+    const int kThetaSteps = 10;
+    float dPhi = (2.0 * kPi) / float(kPhiSteps);
+    float dTheta = (0.5 * kPi) / float(kThetaSteps);
+    float totalWeight = 0.0;
+
+    for (int ip = 0; ip < kPhiSteps; ++ip) {
+        float phi = (float(ip) + 0.5) * dPhi;
+        float cosP = cos(phi);
+        float sinP = sin(phi);
+        for (int it = 0; it < kThetaSteps; ++it) {
+            float theta = (float(it) + 0.5) * dTheta;
+            float sinT = sin(theta);
+            float cosT = cos(theta);
+            vec3 localDir = vec3(sinT * cosP, sinT * sinP, cosT);
+            vec3 sampleDir = normalize(T * localDir.x + B * localDir.y + N * localDir.z);
+            vec3 envSample = texture(sampler2D(tSkyEnv, sLinear), DirToEquirectUv(sampleDir)).rgb;
+            float w = cosT * sinT;
+            irradiance += envSample * w;
+            totalWeight += w;
+        }
+    }
+
+    irradiance = (totalWeight > 1e-5) ? (irradiance / totalWeight) : vec3(0.2);
+    imageStore(uOutIrradiance, gid, vec4(irradiance, 1.0));
+}

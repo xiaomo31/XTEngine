@@ -22,9 +22,14 @@ struct alignas(16) CameraUniformBlock {
     scene::Mat4 invViewProj{};
     float invViewportAndFlags[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     uint32_t bindlessSlots[4] = {0u, 0u, 0u, 0u};
-    float pad[16] = {};
+    scene::Mat4 prevViewProj{};
+    float hizParams[4] = {1.0f, 1.0f, 1.0f, 0.0f};
+    float jitterAndPrevJitter[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint32_t extraSlots[4] = {0u, 0u, 0u, 0u};
+    float lightingParams[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float reserved[16] = {};
 };
-static_assert(sizeof(CameraUniformBlock) == 256, "CameraUniformBlock fits exactly in 256B UBO");
+static_assert(sizeof(CameraUniformBlock) == 384, "CameraUniformBlock fits in 384B UBO");
 
 struct alignas(16) PbrMaterialGpuEntry {
     uint32_t slotInfo[4] = {0u, 0u, 0u, 0u};        // [albedoSlot, mrSlot, samplerSlot, matType]
@@ -81,6 +86,7 @@ void BuildUnitSphereInscribedCube(std::array<SceneVertex, 24>& outVerts,
         outIndices[idx + 4] = base + 2;
         outIndices[idx + 5] = base + 3;
     }
+    assets::ComputeVertexTangents(outVerts, outIndices);
 }
 
 void BuildProceduralSceneInstances(uint32_t count, bool highEndLayout,
@@ -239,6 +245,33 @@ void BuildProceduralPbrMaterialTextures(uint32_t matIdx, uint32_t dim,
     }
 }
 
+// 生成程序化斜角浮雕法线贴图（切线空间编码 [0,255]，用于验证 TBN 法线扰动）
+void BuildProceduralNormalMap(uint32_t matIdx, uint32_t dim, std::vector<uint8_t>& outRgba) {
+    outRgba.resize(static_cast<size_t>(dim) * dim * 4u);
+    const float freq = (matIdx == 0u) ? 4.0f : (matIdx == 1u ? 6.0f : 3.0f);
+    const float amp = (matIdx == 2u) ? 0.55f : 0.72f;
+    for (uint32_t y = 0; y < dim; ++y) {
+        const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(dim);
+        for (uint32_t x = 0; x < dim; ++x) {
+            const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(dim);
+            const float gx = std::cos(u * freq * 6.2831853f) * amp;
+            const float gy = std::cos(v * freq * 6.2831853f) * amp;
+            float nx = -gx;
+            float ny = -gy;
+            float nz = 1.0f;
+            const float invL = 1.0f / std::sqrt(nx * nx + ny * ny + nz * nz);
+            nx *= invL;
+            ny *= invL;
+            nz *= invL;
+            const size_t o = (static_cast<size_t>(y) * dim + x) * 4u;
+            outRgba[o + 0] = static_cast<uint8_t>(std::clamp((nx * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f));
+            outRgba[o + 1] = static_cast<uint8_t>(std::clamp((ny * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f));
+            outRgba[o + 2] = static_cast<uint8_t>(std::clamp((nz * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f));
+            outRgba[o + 3] = 255u;
+        }
+    }
+}
+
 void FillTlasInstancesFromScene(const std::vector<gpu_driven::GpuInstanceInput>& sceneInstances,
                                 const std::vector<uint64_t>& blasAddrs,
                                 const std::vector<uint32_t>& instanceBlasIndices,
@@ -284,11 +317,13 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
                              std::max<uint32_t>(1u, caps.maxDrawIndirectCount));
     config_.workerContextCount = std::clamp<uint32_t>(config_.workerContextCount, 1u, 8u);
 
-    anyHighEndRequested_ = config_.enableBindlessMaterials || config_.enableRayTracedShadows ||
+    const bool wantBindless = config_.enableBindlessMaterials || config_.enableIbl ||
+                              config_.enableNormalMapping || config_.enablePointLights;
+    anyHighEndRequested_ = wantBindless || config_.enableRayTracedShadows ||
                            config_.enableMeshletPipeline;
 
-    // 按后端 Caps 自动协商三大高阶特性，任一不支持均自动降级而不报错
-    bindlessActive_ = config_.enableBindlessMaterials && caps.bindless &&
+    // 按后端 Caps 自动协商高阶特性，任一不支持均自动降级而不报错
+    bindlessActive_ = wantBindless && caps.bindless &&
                       (caps.maxBindingSets == rhi::kUnlimited || caps.maxBindingSets >= 3u);
 
     const auto rgba8Sup = device_.QueryFormatSupport(rhi::Format::RGBA8Unorm);
@@ -334,12 +369,43 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     r = culler_.Initialize(device_, hdrFormat_, config_.forceCpuCullingFallback);
     if (!r.ok()) return r;
 
+    r = hizPass_.Initialize(device_);
+    if (!r.ok()) return r;
+
+    r = postPass_.Initialize(device_);
+    if (!r.ok()) return r;
+
+    if (config_.enableIbl && bindlessActive_) {
+        r = iblBaker_.Initialize(device_);
+        if (!r.ok()) return r;
+    }
+
+    const auto r32Sup = device_.QueryFormatSupport(rhi::Format::R32Float);
+    const bool hizFormatsOk =
+        rhi::Has(r32Sup, rhi::FormatSupport::Storage | rhi::FormatSupport::Sampled) &&
+        rhi::Has(depthSup, rhi::FormatSupport::DepthStencil | rhi::FormatSupport::Sampled);
+    hizOcclusionActive_ =
+        config_.enableHiZOcclusionCulling && !config_.forceCpuCullingFallback &&
+        hizPass_.IsSupported() && hizFormatsOk && (culler_.IsGpuDrivenActive() || canActivateMeshlet);
+    twoPhaseHiZActive_ = hizOcclusionActive_ && config_.enableTwoPhaseHiZ;
+    gpuStatsReadbackActive_ =
+        config_.enableGpuStatsReadback && (culler_.IsGpuDrivenActive() || canActivateMeshlet);
+
+    iblActive_ = config_.enableIbl && bindlessActive_ && iblBaker_.IsSupported();
+    normalMappingActive_ = config_.enableNormalMapping && bindlessActive_;
+    pointLightsActive_ = config_.enablePointLights && bindlessActive_;
+    softShadowsActive_ =
+        rayTracedShadowsActive_ && config_.enableSoftShadows && postPass_.IsShadowDenoiseSupported();
+    bloomActive_ = config_.enableBloom && postPass_.IsBloomSupported();
+    taaActive_ = config_.enableTaa && postPass_.IsTaaSupported() &&
+                 rhi::Has(depthSup, rhi::FormatSupport::DepthStencil | rhi::FormatSupport::Sampled);
+
     if (config_.enableHudOverlay) {
         r = hudPass_.Initialize(device_, initialOutFmt);
         if (!r.ok()) return r;
     }
 
-    // 2. 初始化每帧槽多线程 CommandContext 与次级录制上下文
+    // 2. 初始化每帧槽多线程 CommandContext、次级录制上下文与异步 GPU 统计回读缓冲
     frameSlots_.resize(slots);
     for (uint32_t s = 0; s < slots; ++s) {
         frameSlots_[s].workerContexts.resize(config_.workerContextCount);
@@ -365,6 +431,15 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
                 r = rhi::CreateCommandContext(device_, scpd, frameSlots_[s].secondaryContexts[w]);
                 if (!r.ok()) return r;
             }
+        }
+        if (gpuStatsReadbackActive_) {
+            rhi::BufferDesc rbDesc{};
+            rbDesc.size = sizeof(gpu_driven::GpuCullStats);
+            rbDesc.usage = rhi::BufferUsage::CopyDst;
+            rbDesc.memory = rhi::MemoryType::Readback;
+            rbDesc.debugName = "FrameSlotGpuStatsReadback";
+            r = device_.CreateBuffer(rbDesc, frameSlots_[s].statsReadbackBuf);
+            if (!r.ok()) return r;
         }
     }
 
@@ -436,7 +511,18 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         sceneVerts.assign(cubeVerts.begin(), cubeVerts.end());
         sceneIndices.assign(cubeIndices.begin(), cubeIndices.end());
         meshletData = assets::BuildMeshlets(sceneVerts, sceneIndices, 0u);
-        BuildProceduralSceneInstances(config_.instanceCount, anyHighEndRequested_, cpuInstances_);
+        if (!config_.customProceduralInstances.empty()) {
+            cpuInstances_ = config_.customProceduralInstances;
+            for (uint32_t i = 0; i < cpuInstances_.size(); ++i) {
+                cpuInstances_[i].indexCount = kCubeIndexCount;
+                cpuInstances_[i].firstIndex = 0;
+                cpuInstances_[i].vertexOffset = 0;
+                cpuInstances_[i].firstInstance = i;
+            }
+        } else {
+            BuildProceduralSceneInstances(config_.instanceCount, anyHighEndRequested_,
+                                          cpuInstances_);
+        }
 
         const uint32_t instCount = static_cast<uint32_t>(cpuInstances_.size());
         const uint32_t cubeMeshletCount = static_cast<uint32_t>(meshletData.meshlets.size());
@@ -476,6 +562,25 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     instDesc.debugName = "SceneInstancesSSBO";
     r = device_.CreateBuffer(instDesc, instanceBuffer_);
     if (!r.ok()) return r;
+
+    {
+        rhi::BufferDesc gsDesc{};
+        gsDesc.size = sizeof(gpu_driven::GpuCullStats);
+        gsDesc.usage =
+            rhi::BufferUsage::Storage | rhi::BufferUsage::CopyDst | rhi::BufferUsage::CopySrc;
+        gsDesc.memory = rhi::MemoryType::GpuOnly;
+        gsDesc.debugName = "SceneGpuCullStatsSSBO";
+        r = device_.CreateBuffer(gsDesc, gpuStatsBuffer_);
+        if (!r.ok()) return r;
+
+        rhi::BufferDesc visDesc{};
+        visDesc.size = std::max<size_t>(1, totalClusterCount_) * sizeof(uint32_t);
+        visDesc.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::CopyDst;
+        visDesc.memory = rhi::MemoryType::GpuOnly;
+        visDesc.debugName = "SceneMeshletVisSSBO";
+        r = device_.CreateBuffer(visDesc, meshletVisBuffer_);
+        if (!r.ok()) return r;
+    }
 
     if (canActivateMeshlet && !meshletData.meshlets.empty() && !clusterItems.empty()) {
         rhi::BufferDesc mDescBd{};
@@ -722,16 +827,16 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         r = device_.GetUploadManager()->UploadTexture(upDef);
         if (!r.ok()) return r;
 
-        // 5.2 初始化 BindlessHeap 与 PBR 材质贴图（glTF 真实贴图或 4 套程序化贴图）及材质参数表 SSBO
+        // 5.2 初始化 BindlessHeap 与 PBR 材质贴图（含法线贴图、Compute IBL 与多点光源 SSBO）
         if (bindlessActive_) {
             const uint32_t reqSampled =
-                gltfLoaded_ ? std::max<uint32_t>(32u, static_cast<uint32_t>(gltfAsset.textures.size()) + 8u)
-                            : 32u;
+                gltfLoaded_ ? std::max<uint32_t>(48u, static_cast<uint32_t>(gltfAsset.textures.size()) + 16u)
+                            : 48u;
             rhi::BindlessHeapDesc bhd{};
             bhd.sampledTextures = std::min<uint32_t>(reqSampled, caps.maxBindlessSampledTextures);
             bhd.storageTextures = std::min<uint32_t>(8u, caps.maxBindlessStorageTextures);
             bhd.samplers = std::min<uint32_t>(8u, caps.maxBindlessSamplers);
-            bhd.buffers = std::min<uint32_t>(8u, caps.maxBindlessBuffers);
+            bhd.buffers = std::min<uint32_t>(16u, caps.maxBindlessBuffers);
             bhd.debugName = "ScenePbrBindlessHeap";
             r = device_.CreateBindlessHeap(bhd, bindlessHeap_);
             if (!r.ok()) return r;
@@ -782,6 +887,11 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
                 return rhi::Result::Success();
             };
 
+            const uint8_t flatNormalRgba[4] = {128u, 128u, 255u, 255u};
+            uint32_t defaultFlatNormalSlot = 0;
+            r = uploadBindlessTex(1, 1, flatNormalRgba, "DefaultFlatNormal", defaultFlatNormalSlot);
+            if (!r.ok()) return r;
+
             std::vector<PbrMaterialGpuEntry> matEntries;
             if (gltfLoaded_) {
                 const uint8_t whiteRgba[4] = {255u, 255u, 255u, 255u};
@@ -817,10 +927,15 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
                              gltfTexSlots.size())
                             ? gltfTexSlots[static_cast<size_t>(gm.metallicRoughnessTextureIndex)]
                             : defaultMrSlot;
+                    const uint32_t normSlot =
+                        (gm.normalTextureIndex >= 0 &&
+                         static_cast<size_t>(gm.normalTextureIndex) < gltfTexSlots.size())
+                            ? gltfTexSlots[static_cast<size_t>(gm.normalTextureIndex)]
+                            : defaultFlatNormalSlot;
                     matEntries[m].slotInfo[0] = albSlot;
                     matEntries[m].slotInfo[1] = mrSlot;
                     matEntries[m].slotInfo[2] = bindlessSamplerSlot_;
-                    matEntries[m].slotInfo[3] = m;
+                    matEntries[m].slotInfo[3] = normSlot;
                     for (int c = 0; c < 4; ++c) {
                         matEntries[m].baseTint[c] = gm.baseColorFactor[c];
                     }
@@ -842,21 +957,29 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
 
                 std::vector<uint8_t> albBytes;
                 std::vector<uint8_t> mrBytes;
+                std::vector<uint8_t> normBytes;
                 for (uint32_t m = 0; m < kPbrMaterialCount; ++m) {
                     BuildProceduralPbrMaterialTextures(m, kTexDim, albBytes, mrBytes);
                     uint32_t albSlot = 0;
                     uint32_t mrSlot = 0;
+                    uint32_t normSlot = defaultFlatNormalSlot;
                     r = uploadBindlessTex(kTexDim, kTexDim, albBytes.data(), "BindlessPbrAlbedo",
                                           albSlot);
                     if (!r.ok()) return r;
                     r = uploadBindlessTex(kTexDim, kTexDim, mrBytes.data(), "BindlessPbrMrEmissive",
                                           mrSlot);
                     if (!r.ok()) return r;
+                    if (normalMappingActive_) {
+                        BuildProceduralNormalMap(m, kTexDim, normBytes);
+                        r = uploadBindlessTex(kTexDim, kTexDim, normBytes.data(),
+                                              "BindlessPbrNormalMap", normSlot);
+                        if (!r.ok()) return r;
+                    }
 
                     matEntries[m].slotInfo[0] = albSlot;
                     matEntries[m].slotInfo[1] = mrSlot;
                     matEntries[m].slotInfo[2] = bindlessSamplerSlot_;
-                    matEntries[m].slotInfo[3] = m;
+                    matEntries[m].slotInfo[3] = normSlot;
                     for (int c = 0; c < 4; ++c) {
                         matEntries[m].baseTint[c] = matParamsTable[m][c];
                         matEntries[m].pbrParams[c] = matParamsTable[m][4 + c];
@@ -884,6 +1007,69 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
             r = heap->WriteBuffer(matBufIdx, pbrMaterialBuffer_, 0, matTableBytes);
             if (!r.ok()) return r;
             bindlessMaterialBufSlot_ = matBufIdx.slot;
+
+            // 注册 Compute IBL 3 张预计算纹理至 BindlessHeap
+            if (iblActive_) {
+                auto registerView = [&](rhi::Handle<rhi::TextureView> v,
+                                        uint32_t& outSlot) -> rhi::Result {
+                    rhi::BindlessIndex bi{};
+                    rhi::Result ar = heap->Allocate(rhi::BindlessType::SampledTexture, &bi);
+                    if (!ar.ok()) return ar;
+                    allocatedBindlessIndices_.push_back(bi);
+                    ar = heap->WriteTexture(bi, v);
+                    if (!ar.ok()) return ar;
+                    outSlot = bi.slot;
+                    return rhi::Result::Success();
+                };
+                r = registerView(iblBaker_.GetIrradianceView(), bindlessIblIrrSlot_);
+                if (!r.ok()) return r;
+                r = registerView(iblBaker_.GetPrefilterView(), bindlessIblPrefilterSlot_);
+                if (!r.ok()) return r;
+                r = registerView(iblBaker_.GetBrdfLutView(), bindlessIblBrdfSlot_);
+                if (!r.ok()) return r;
+            }
+
+            // 创建并注册多点光源动态 SSBO（最多 kMaxPointLights 盏）
+            if (pointLightsActive_) {
+                if (!config_.initialPointLights.empty()) {
+                    const size_t n =
+                        std::min<size_t>(config_.initialPointLights.size(), kMaxPointLights);
+                    cpuPointLights_.assign(config_.initialPointLights.begin(),
+                                           config_.initialPointLights.begin() +
+                                               static_cast<std::ptrdiff_t>(n));
+                } else {
+                    cpuPointLights_ = {
+                        {{-3.2f, 2.2f, 2.5f, 12.0f}, {1.0f, 0.45f, 0.15f, 9.0f}},
+                        {{ 3.2f, 2.4f, 2.2f, 12.0f}, {0.20f, 0.65f, 1.0f, 9.0f}},
+                        {{ 0.0f, 1.8f, -3.5f, 12.0f}, {0.35f, 1.0f, 0.55f, 8.0f}},
+                    };
+                }
+
+                std::array<PointLightGpu, kMaxPointLights> initLights{};
+                for (size_t i = 0; i < cpuPointLights_.size(); ++i) {
+                    initLights[i] = cpuPointLights_[i];
+                }
+                const uint64_t plBytes = sizeof(initLights);
+                rhi::BufferDesc plbd{};
+                plbd.size = plBytes;
+                plbd.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::CopyDst;
+                plbd.memory = rhi::MemoryType::GpuOnly;
+                plbd.debugName = "BindlessPointLightsSSBO";
+                r = device_.CreateBuffer(plbd, pointLightBuffer_);
+                if (!r.ok()) return r;
+
+                r = device_.GetUploadManager()->UploadBuffer(
+                    {pointLightBuffer_, 0, plBytes}, std::as_bytes(std::span(initLights)));
+                if (!r.ok()) return r;
+
+                rhi::BindlessIndex plIdx{};
+                r = heap->Allocate(rhi::BindlessType::Buffer, &plIdx);
+                if (!r.ok()) return r;
+                allocatedBindlessIndices_.push_back(plIdx);
+                r = heap->WriteBuffer(plIdx, pointLightBuffer_, 0, plBytes);
+                if (!r.ok()) return r;
+                bindlessPointLightBufSlot_ = plIdx.slot;
+            }
 
             std::array<rhi::BindingLayoutItem, 1> blTableItem{{
                 {0, rhi::BindingType::BindlessTable, 0, rhi::ShaderStageFlags::Fragment, false, {}},
@@ -1033,6 +1219,14 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
             heFrameItems.push_back(
                 {6, rhi::BindingType::ReadOnlyStorageBuffer, 1, rhi::ShaderStageFlags::Task, false,
                  {}});
+            heFrameItems.push_back(
+                {7, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Task, false, {}});
+            heFrameItems.push_back(
+                {8, rhi::BindingType::Sampler, 1, rhi::ShaderStageFlags::Task, false, {}});
+            heFrameItems.push_back(
+                {9, rhi::BindingType::StorageBuffer, 1, rhi::ShaderStageFlags::Task, false, {}});
+            heFrameItems.push_back(
+                {10, rhi::BindingType::StorageBuffer, 1, rhi::ShaderStageFlags::Task, false, {}});
         }
         r = device_.CreateBindingLayout({heFrameItems, "HighEndFrameSet0BL"}, highEndFrameBL_);
         if (!r.ok()) return r;
@@ -1063,10 +1257,17 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         r = device_.CreatePipelineLayout({heOpaqueLayouts, 0, "HighEndOpaquePL"}, highEndOpaquePL_);
         if (!r.ok()) return r;
 
+        std::array<rhi::VertexAttribute, 4> heSceneVas{{
+            {0, 0, rhi::Format::RGB32Float, 0},
+            {1, 0, rhi::Format::RGB32Float, 12},
+            {2, 0, rhi::Format::RG32Float, 24},
+            {3, 0, rhi::Format::RGBA32Float, 32},
+        }};
         rhi::PipelineDesc heOpaquePso = opaquePso;
         heOpaquePso.vertexShader = highEndLitVs_;
         heOpaquePso.fragmentShader = highEndPbrFs_;
         heOpaquePso.layout = highEndOpaquePL_;
+        heOpaquePso.vertexInput = {sceneVbs, heSceneVas};
         heOpaquePso.debugName = "HighEndVertexPbrPSO";
         r = device_.CreatePipeline(heOpaquePso, highEndOpaquePipeline_);
         if (!r.ok()) return r;
@@ -1077,8 +1278,13 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         if (!r.ok()) return r;
     }
 
-    // PostProcess ToneMap 布局与管线
-    r = device_.CreateBindingLayout({fsLayoutItems, "PostProcessBL"}, postProcessBL_);
+    // PostProcess ToneMap 布局与管线（binding 0=HDR, 1=Sampler, 2=Bloom）
+    std::array<rhi::BindingLayoutItem, 3> postLayoutItems{{
+        {0, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Fragment, false, {}},
+        {1, rhi::BindingType::Sampler, 1, rhi::ShaderStageFlags::Fragment, false, {}},
+        {2, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Fragment, false, {}},
+    }};
+    r = device_.CreateBindingLayout({postLayoutItems, "PostProcessBL"}, postProcessBL_);
     if (!r.ok()) return r;
     std::array<rhi::Handle<rhi::BindingLayout>, 1> postLayouts{postProcessBL_};
     r = device_.CreatePipelineLayout({postLayouts, 16, "PostProcessPL"}, postProcessPL_);
@@ -1087,7 +1293,7 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     r = EnsureOutputPipelines(initialOutFmt);
     if (!r.ok()) return r;
 
-    // 6. 初始化期一次性提交静态资产上传、转换屏障与逐图元 BLAS 构建
+    // 6. 初始化期一次性提交静态资产上传、转换屏障、Compute IBL 预烘焙与逐图元 BLAS 构建
     {
         auto& bootCtx = *frameSlots_[0].workerContexts[0];
         r = bootCtx.BeginFrame(0);
@@ -1116,6 +1322,8 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
             preUploadBarriers.push_back(b);
         };
         addPreTexUpload(albedoTexture_);
+        addPreTexUpload(hizPass_.GetFallbackTexture());
+        addPreTexUpload(postPass_.GetFallbackBlackTexture());
         if (config_.enableHudOverlay) {
             addPreTexUpload(hudPass_.GetFontAtlasTexture());
         }
@@ -1131,6 +1339,14 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
 
         r = device_.GetUploadManager()->Flush(*upCl);
         if (!r.ok()) return r;
+
+        if (gpuStatsBuffer_.IsValid()) {
+            upCl->ClearBuffer(gpuStatsBuffer_, 0, sizeof(gpu_driven::GpuCullStats), 0u);
+        }
+        if (meshletVisBuffer_.IsValid()) {
+            upCl->ClearBuffer(meshletVisBuffer_, 0,
+                              std::max<uint64_t>(1, totalClusterCount_) * sizeof(uint32_t), 0u);
+        }
 
         std::vector<rhi::BarrierDesc> initBarriers(4);
         initBarriers[0].buffer = sceneVertexBuffer_;
@@ -1148,47 +1364,46 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         initBarriers[3].before = rhi::ResourceState::CopyDst;
         initBarriers[3].after = rhi::ResourceState::ShaderRead;
 
-        auto addStorageBufBarrier = [&](rhi::Handle<rhi::Buffer> buf) {
+        auto addPostTexRead = [&](rhi::Handle<rhi::Texture> tex) {
+            if (!tex.IsValid()) return;
+            rhi::BarrierDesc b{};
+            b.texture = tex;
+            b.range = {0, 1, 0, 1};
+            b.before = rhi::ResourceState::CopyDst;
+            b.after = rhi::ResourceState::ShaderRead;
+            initBarriers.push_back(b);
+        };
+        addPostTexRead(hizPass_.GetFallbackTexture());
+        addPostTexRead(postPass_.GetFallbackBlackTexture());
+
+        auto addStorageBufBarrier = [&](rhi::Handle<rhi::Buffer> buf,
+                                        rhi::ResourceState dstState =
+                                            rhi::ResourceState::StorageRead) {
             if (!buf.IsValid()) return;
             rhi::BarrierDesc b{};
             b.buffer = buf;
             b.before = rhi::ResourceState::CopyDst;
-            b.after = rhi::ResourceState::StorageRead;
+            b.after = dstState;
             initBarriers.push_back(b);
         };
         addStorageBufBarrier(meshletDescBuffer_);
         addStorageBufBarrier(meshletVertIndexBuffer_);
         addStorageBufBarrier(meshletTriBuffer_);
         addStorageBufBarrier(meshletClusterBuffer_);
+        addStorageBufBarrier(meshletVisBuffer_, rhi::ResourceState::StorageReadWrite);
+        addStorageBufBarrier(gpuStatsBuffer_, rhi::ResourceState::StorageReadWrite);
 
         if (config_.enableHudOverlay && hudPass_.GetFontAtlasTexture().IsValid()) {
-            rhi::BarrierDesc fb{};
-            fb.texture = hudPass_.GetFontAtlasTexture();
-            fb.range = {0, 1, 0, 1};
-            fb.before = rhi::ResourceState::CopyDst;
-            fb.after = rhi::ResourceState::ShaderRead;
-            initBarriers.push_back(fb);
+            addPostTexRead(hudPass_.GetFontAtlasTexture());
             hudPass_.MarkAtlasUploaded();
         }
-        if (defaultShadowAoTex_.IsValid()) {
-            rhi::BarrierDesc sb{};
-            sb.texture = defaultShadowAoTex_;
-            sb.range = {0, 1, 0, 1};
-            sb.before = rhi::ResourceState::CopyDst;
-            sb.after = rhi::ResourceState::ShaderRead;
-            initBarriers.push_back(sb);
-        }
+        addPostTexRead(defaultShadowAoTex_);
         if (bindlessActive_) {
             for (const auto& pt : pbrTextures_) {
-                if (!pt.IsValid()) continue;
-                rhi::BarrierDesc tb{};
-                tb.texture = pt;
-                tb.range = {0, 1, 0, 1};
-                tb.before = rhi::ResourceState::CopyDst;
-                tb.after = rhi::ResourceState::ShaderRead;
-                initBarriers.push_back(tb);
+                addPostTexRead(pt);
             }
             addStorageBufBarrier(pbrMaterialBuffer_);
+            addStorageBufBarrier(pointLightBuffer_);
         }
         if (rayTracedShadowsActive_) {
             rhi::BarrierDesc bvb{};
@@ -1205,6 +1420,12 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         }
 
         upCl->ResourceBarriers(initBarriers);
+
+        if (iblActive_) {
+            const float sunDir[3] = {0.42f, 0.80f, 0.42f};
+            r = iblBaker_.RecordBake(*upCl, *descriptorCache_, sunDir, 2.6f);
+            if (!r.ok()) return r;
+        }
 
         if (rayTracedShadowsActive_ && !primitiveBlases_.empty()) {
             std::vector<rhi::BarrierDesc> blasBarriers;
@@ -1325,7 +1546,25 @@ void SceneRenderer::SetTextOverlayState(const SceneFrameTextState& textState) {
     textState_ = textState;
 }
 
+void SceneRenderer::UpdateInstanceBound(uint32_t instanceIdx, float cx, float cy, float cz,
+                                        float radius) noexcept {
+    if (instanceIdx >= cpuInstances_.size()) return;
+    cpuInstances_[instanceIdx].centerAndRadius[0] = cx;
+    cpuInstances_[instanceIdx].centerAndRadius[1] = cy;
+    cpuInstances_[instanceIdx].centerAndRadius[2] = cz;
+    cpuInstances_[instanceIdx].centerAndRadius[3] = radius;
+    instancesDirty_ = true;
+}
+
+void SceneRenderer::SetPointLights(std::span<const PointLightGpu> lights) {
+    const size_t n = std::min<size_t>(lights.size(), kMaxPointLights);
+    cpuPointLights_.assign(lights.begin(), lights.begin() + static_cast<std::ptrdiff_t>(n));
+    pointLightsDirty_ = true;
+}
+
 void SceneRenderer::OnResize(uint32_t /*width*/, uint32_t /*height*/) {
+    prevHiZValid_ = false;
+    taaHistoryValid_ = false;
     if (resourcePool_) {
         resourcePool_->TrimUnused(0);
     }
@@ -1354,6 +1593,17 @@ rhi::Result SceneRenderer::RenderFrame(uint64_t frameIndex, float dtSeconds) {
         }
     }
     slot.inFlightTokens.clear();
+
+    if (slot.statsReadbackPending) {
+        std::array<std::byte, sizeof(gpu_driven::GpuCullStats)> raw{};
+        rhi::Result rr =
+            device_.GetReadbackManager()->WaitFor(slot.statsReadbackTicket, raw, 2000000000ull);
+        if (rr.ok()) {
+            std::memcpy(&lastGpuCullStats_, raw.data(), sizeof(gpu_driven::GpuCullStats));
+            gpuStatsValid_ = true;
+        }
+        slot.statsReadbackPending = false;
+    }
 
     rhi::AcquireResult acq{};
     rhi::Result r = sc->AcquireNextImage(acq, 1000000000ull);
@@ -1391,6 +1641,17 @@ rhi::Result SceneRenderer::RenderToTexture(uint64_t frameIndex, float dtSeconds,
         }
     }
     slot.inFlightTokens.clear();
+
+    if (slot.statsReadbackPending) {
+        std::array<std::byte, sizeof(gpu_driven::GpuCullStats)> raw{};
+        rhi::Result rr =
+            device_.GetReadbackManager()->WaitFor(slot.statsReadbackTicket, raw, 2000000000ull);
+        if (rr.ok()) {
+            std::memcpy(&lastGpuCullStats_, raw.data(), sizeof(gpu_driven::GpuCullStats));
+            gpuStatsValid_ = true;
+        }
+        slot.statsReadbackPending = false;
+    }
 
     rhi::SubmissionToken finalTok{};
     rhi::Result r =
@@ -1432,9 +1693,61 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     const bool meshletIndirectActive = meshletPass_.IsIndirectMeshActive();
     const uint32_t totalInst = static_cast<uint32_t>(cpuInstances_.size());
 
-    // 1. 计算相机矩阵与视锥裁剪面，并从 ResourcePool 借出本帧动态缓冲与附件
+    // 1. 计算相机矩阵、TAA Halton 抖动与视锥裁剪面，并从 ResourcePool 借出本帧动态缓冲与附件
+    if (hizOcclusionActive_) {
+        bool hizResized = false;
+        r = hizPass_.EnsurePyramids(width, height, hizResized);
+        if (!r.ok()) return r;
+        if (hizResized) {
+            prevHiZValid_ = false;
+        }
+    }
+    if (bloomActive_ || taaActive_) {
+        bool postResized = false;
+        r = postPass_.EnsureTargets(width, height, bloomActive_, taaActive_, postResized);
+        if (!r.ok()) return r;
+        if (postResized) {
+            taaHistoryValid_ = false;
+        }
+    }
+
+    const uint32_t currHiZIdx = currHiZSlot_ & 1u;
+    const uint32_t prevHiZIdx = currHiZIdx ^ 1u;
+    const bool usePrevHiZ =
+        hizOcclusionActive_ && prevHiZValid_ && hizPass_.IsPyramidInitialized(prevHiZIdx);
+    const bool vertexHiZMode =
+        hizOcclusionActive_ && !meshletActive && culler_.IsGpuDrivenActive();
+    const bool useIndirectCount = vertexHiZMode && culler_.IsMultiDrawIndirectCountActive();
+    const bool runTwoPhase =
+        usePrevHiZ && twoPhaseHiZActive_ && (meshletActive || useIndirectCount);
+    const bool useVertexHiZCuller =
+        vertexHiZMode || (!meshletActive && gpuStatsReadbackActive_ && culler_.IsGpuDrivenActive());
+    const bool useGpuStats =
+        gpuStatsBuffer_.IsValid() && (gpuStatsReadbackActive_ || useVertexHiZCuller);
+    const bool hasInstanceUpload = instancesDirty_ && !cpuInstances_.empty();
+    const bool hasPointLightUpload =
+        pointLightsActive_ && pointLightsDirty_ && pointLightBuffer_.IsValid();
+    const uint32_t hizMips = hizOcclusionActive_ ? hizPass_.GetMipCount() : 1u;
+    const uint32_t currTaaIdx = currTaaSlot_ & 1u;
+    const uint32_t prevTaaIdx = currTaaIdx ^ 1u;
+    const bool usePrevTaa =
+        taaActive_ && taaHistoryValid_ && postPass_.IsTaaHistoryInitialized(prevTaaIdx);
+    const uint32_t bloomMips = bloomActive_ ? postPass_.GetBloomMipCount() : 1u;
+
     const float aspect = static_cast<float>(width) / static_cast<float>(std::max(1u, height));
     const gpu_driven::FrustumPlanes frustum = camera_.ExtractFrustumPlanes(aspect);
+    const scene::Mat4 unjitteredViewProj = camera_.GetViewProjMatrix(aspect);
+    float currJitterX = 0.0f;
+    float currJitterY = 0.0f;
+    if (taaActive_) {
+        scene::FpsCamera::ComputeHaltonJitterNdc(frameIndex, width, height, currJitterX,
+                                                 currJitterY);
+    }
+    const scene::Mat4 currViewProj =
+        taaActive_ ? camera_.GetJitteredViewProjMatrix(aspect, currJitterX, currJitterY)
+                   : unjitteredViewProj;
+    const scene::Mat4 prevVp = hasPrevViewProj_ ? prevViewProj_ : unjitteredViewProj;
+    const scene::Vec3 camPos = camera_.GetPosition();
 
     uint32_t cpuVisibleEstimate = 0;
     for (const auto& inst : cpuInstances_) {
@@ -1444,16 +1757,25 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     }
 
     rhi::Handle<rhi::Buffer> pooledCameraUbo{};
+    rhi::Handle<rhi::Buffer> pooledCameraUboPhase2{};
+    rhi::Handle<rhi::Buffer> pooledHiZCullUbo1{};
+    rhi::Handle<rhi::Buffer> pooledHiZCullUbo2{};
+    rhi::Handle<rhi::Buffer> pooledInstanceUploadBuf{};
+    rhi::Handle<rhi::Buffer> pooledPointLightUploadBuf{};
     rhi::Handle<rhi::Buffer> pooledFrustumUbo{};
     rhi::Handle<rhi::Buffer> pooledMeshIndirectArgs{};
     rhi::Handle<rhi::Buffer> pooledTlasInstBuf{};
     rhi::Handle<rhi::Texture> pooledHdrTex{};
     rhi::Handle<rhi::Texture> pooledDepthTex{};
     rhi::Handle<rhi::Texture> pooledShadowAoTex{};
+    rhi::Handle<rhi::Texture> pooledDenoisedShadowTex{};
     rhi::Handle<rhi::Buffer> pooledHudVb{};
 
     auto releaseFramePooled = [&](std::span<const rhi::SubmissionToken> toks) {
         if (pooledHudVb.IsValid()) resourcePool_->ReleaseBuffer(pooledHudVb, toks);
+        if (pooledDenoisedShadowTex.IsValid()) {
+            resourcePool_->ReleaseTexture(pooledDenoisedShadowTex, toks);
+        }
         if (pooledShadowAoTex.IsValid()) resourcePool_->ReleaseTexture(pooledShadowAoTex, toks);
         if (pooledDepthTex.IsValid()) resourcePool_->ReleaseTexture(pooledDepthTex, toks);
         if (pooledHdrTex.IsValid()) resourcePool_->ReleaseTexture(pooledHdrTex, toks);
@@ -1462,6 +1784,17 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             resourcePool_->ReleaseBuffer(pooledMeshIndirectArgs, toks);
         }
         if (pooledFrustumUbo.IsValid()) resourcePool_->ReleaseBuffer(pooledFrustumUbo, toks);
+        if (pooledPointLightUploadBuf.IsValid()) {
+            resourcePool_->ReleaseBuffer(pooledPointLightUploadBuf, toks);
+        }
+        if (pooledInstanceUploadBuf.IsValid()) {
+            resourcePool_->ReleaseBuffer(pooledInstanceUploadBuf, toks);
+        }
+        if (pooledHiZCullUbo2.IsValid()) resourcePool_->ReleaseBuffer(pooledHiZCullUbo2, toks);
+        if (pooledHiZCullUbo1.IsValid()) resourcePool_->ReleaseBuffer(pooledHiZCullUbo1, toks);
+        if (pooledCameraUboPhase2.IsValid()) {
+            resourcePool_->ReleaseBuffer(pooledCameraUboPhase2, toks);
+        }
         if (pooledCameraUbo.IsValid()) resourcePool_->ReleaseBuffer(pooledCameraUbo, toks);
     };
 
@@ -1473,27 +1806,45 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     r = resourcePool_->AcquireBuffer(camUboDesc, pooledCameraUbo);
     if (!r.ok()) return r;
 
+    CameraUniformBlock camUbo{};
     {
-        CameraUniformBlock ubo{};
-        ubo.viewProj = camera_.GetViewProjMatrix(aspect);
-        ubo.invViewProj = camera_.GetInvViewProjMatrix(aspect);
-        const scene::Vec3 cp = camera_.GetPosition();
-        ubo.cameraPosAndTime[0] = cp.x;
-        ubo.cameraPosAndTime[1] = cp.y;
-        ubo.cameraPosAndTime[2] = cp.z;
-        ubo.cameraPosAndTime[3] = static_cast<float>(frameIndex) * dtSeconds;
-        ubo.lightDirAndAmbient[0] = 0.42f;
-        ubo.lightDirAndAmbient[1] = 0.80f;
-        ubo.lightDirAndAmbient[2] = 0.42f;
-        ubo.lightDirAndAmbient[3] = 0.28f;
-        ubo.invViewportAndFlags[0] = 1.0f / static_cast<float>(std::max(1u, width));
-        ubo.invViewportAndFlags[1] = 1.0f / static_cast<float>(std::max(1u, height));
-        ubo.invViewportAndFlags[2] = bindlessActive_ ? 1.0f : 0.0f;
-        ubo.invViewportAndFlags[3] = rayTracedShadowsActive_ ? 1.0f : 0.0f;
-        ubo.bindlessSlots[0] = 0u;
-        ubo.bindlessSlots[1] = bindlessSamplerSlot_;
-        ubo.bindlessSlots[2] = bindlessMaterialBufSlot_;
-        ubo.bindlessSlots[3] = materialCount_;
+        camUbo.viewProj = currViewProj;
+        camUbo.invViewProj = scene::Mat4::Invert(unjitteredViewProj);
+        camUbo.cameraPosAndTime[0] = camPos.x;
+        camUbo.cameraPosAndTime[1] = camPos.y;
+        camUbo.cameraPosAndTime[2] = camPos.z;
+        camUbo.cameraPosAndTime[3] = static_cast<float>(frameIndex) * dtSeconds;
+        camUbo.lightDirAndAmbient[0] = 0.42f;
+        camUbo.lightDirAndAmbient[1] = 0.80f;
+        camUbo.lightDirAndAmbient[2] = 0.42f;
+        camUbo.lightDirAndAmbient[3] = 0.28f;
+        camUbo.invViewportAndFlags[0] = 1.0f / static_cast<float>(std::max(1u, width));
+        camUbo.invViewportAndFlags[1] = 1.0f / static_cast<float>(std::max(1u, height));
+        camUbo.invViewportAndFlags[2] = bindlessActive_ ? 1.0f : 0.0f;
+        camUbo.invViewportAndFlags[3] = rayTracedShadowsActive_ ? 1.0f : 0.0f;
+        camUbo.bindlessSlots[0] = iblActive_ ? bindlessIblIrrSlot_ : 0u;
+        camUbo.bindlessSlots[1] = bindlessSamplerSlot_;
+        camUbo.bindlessSlots[2] = bindlessMaterialBufSlot_;
+        camUbo.bindlessSlots[3] = materialCount_;
+        camUbo.prevViewProj = prevVp;
+        camUbo.hizParams[0] = static_cast<float>(std::max<uint32_t>(1u, hizPass_.GetWidth()));
+        camUbo.hizParams[1] = static_cast<float>(std::max<uint32_t>(1u, hizPass_.GetHeight()));
+        camUbo.hizParams[2] = static_cast<float>(hizMips);
+        camUbo.hizParams[3] = usePrevHiZ ? 1.0f : 0.0f;
+        camUbo.jitterAndPrevJitter[0] = currJitterX;
+        camUbo.jitterAndPrevJitter[1] = currJitterY;
+        camUbo.jitterAndPrevJitter[2] = prevJitterX_;
+        camUbo.jitterAndPrevJitter[3] = prevJitterY_;
+        camUbo.extraSlots[0] = iblActive_ ? bindlessIblPrefilterSlot_ : 0u;
+        camUbo.extraSlots[1] = iblActive_ ? bindlessIblBrdfSlot_ : 0u;
+        camUbo.extraSlots[2] = pointLightsActive_ ? bindlessPointLightBufSlot_ : 0u;
+        camUbo.extraSlots[3] =
+            pointLightsActive_ ? static_cast<uint32_t>(cpuPointLights_.size()) : 0u;
+        camUbo.lightingParams[0] = iblActive_ ? 1.0f : 0.0f;
+        camUbo.lightingParams[1] = normalMappingActive_ ? 1.0f : 0.0f;
+        camUbo.lightingParams[2] =
+            (rayTracedShadowsActive_ && softShadowsActive_) ? config_.softShadowConeAngle : 0.0f;
+        camUbo.lightingParams[3] = config_.iblIntensity;
 
         void* mapped = nullptr;
         r = device_.MapBuffer(pooledCameraUbo, &mapped);
@@ -1501,8 +1852,135 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             releaseFramePooled({});
             return r;
         }
-        std::memcpy(mapped, &ubo, sizeof(ubo));
+        std::memcpy(mapped, &camUbo, sizeof(camUbo));
         device_.UnmapBuffer(pooledCameraUbo);
+    }
+
+    if (runTwoPhase && meshletActive) {
+        camUboDesc.debugName = "PooledSceneCameraUBOPhase2";
+        r = resourcePool_->AcquireBuffer(camUboDesc, pooledCameraUboPhase2);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        CameraUniformBlock camUbo2 = camUbo;
+        camUbo2.hizParams[3] = 1.0f;
+        void* mapped = nullptr;
+        r = device_.MapBuffer(pooledCameraUboPhase2, &mapped);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        std::memcpy(mapped, &camUbo2, sizeof(camUbo2));
+        device_.UnmapBuffer(pooledCameraUboPhase2);
+    }
+
+    if (useVertexHiZCuller) {
+        rhi::BufferDesc hcUboDesc{};
+        hcUboDesc.size = sizeof(gpu_driven::HiZCullUniformBlock);
+        hcUboDesc.usage = rhi::BufferUsage::Uniform;
+        hcUboDesc.memory = rhi::MemoryType::Upload;
+        hcUboDesc.debugName = "PooledHiZCullUBOPhase1";
+        r = resourcePool_->AcquireBuffer(hcUboDesc, pooledHiZCullUbo1);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+
+        gpu_driven::HiZCullUniformBlock hc1{};
+        std::memcpy(hc1.planes, frustum.planes, sizeof(hc1.planes));
+        std::memcpy(hc1.viewProj, unjitteredViewProj.m, sizeof(hc1.viewProj));
+        std::memcpy(hc1.prevViewProj, prevVp.m, sizeof(hc1.prevViewProj));
+        hc1.cameraPosAndNear[0] = camPos.x;
+        hc1.cameraPosAndNear[1] = camPos.y;
+        hc1.cameraPosAndNear[2] = camPos.z;
+        hc1.cameraPosAndNear[3] = 0.1f;
+        hc1.hizParams[0] = static_cast<float>(std::max<uint32_t>(1u, hizPass_.GetWidth()));
+        hc1.hizParams[1] = static_cast<float>(std::max<uint32_t>(1u, hizPass_.GetHeight()));
+        hc1.hizParams[2] = static_cast<float>(hizMips);
+        hc1.hizParams[3] = (vertexHiZMode && usePrevHiZ) ? 1.0f : 0.0f;
+        hc1.countsAndFlags[0] = totalInst;
+        hc1.countsAndFlags[1] = 0u;  // Phase 1
+        hc1.countsAndFlags[2] = useIndirectCount ? 1u : 0u;
+        hc1.countsAndFlags[3] = runTwoPhase ? 1u : 0u;
+
+        void* mapped = nullptr;
+        r = device_.MapBuffer(pooledHiZCullUbo1, &mapped);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        std::memcpy(mapped, &hc1, sizeof(hc1));
+        device_.UnmapBuffer(pooledHiZCullUbo1);
+
+        if (runTwoPhase) {
+            hcUboDesc.debugName = "PooledHiZCullUBOPhase2";
+            r = resourcePool_->AcquireBuffer(hcUboDesc, pooledHiZCullUbo2);
+            if (!r.ok()) {
+                releaseFramePooled({});
+                return r;
+            }
+            gpu_driven::HiZCullUniformBlock hc2 = hc1;
+            hc2.hizParams[3] = 1.0f;
+            hc2.countsAndFlags[1] = 1u;  // Phase 2
+            hc2.countsAndFlags[2] = 1u;
+            hc2.countsAndFlags[3] = 1u;
+
+            mapped = nullptr;
+            r = device_.MapBuffer(pooledHiZCullUbo2, &mapped);
+            if (!r.ok()) {
+                releaseFramePooled({});
+                return r;
+            }
+            std::memcpy(mapped, &hc2, sizeof(hc2));
+            device_.UnmapBuffer(pooledHiZCullUbo2);
+        }
+    }
+
+    if (hasInstanceUpload) {
+        rhi::BufferDesc iuDesc{};
+        iuDesc.size = cpuInstances_.size() * sizeof(gpu_driven::GpuInstanceInput);
+        iuDesc.usage = rhi::BufferUsage::CopySrc;
+        iuDesc.memory = rhi::MemoryType::Upload;
+        iuDesc.debugName = "PooledInstanceUploadBuf";
+        r = resourcePool_->AcquireBuffer(iuDesc, pooledInstanceUploadBuf);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        void* mapped = nullptr;
+        r = device_.MapBuffer(pooledInstanceUploadBuf, &mapped);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        std::memcpy(mapped, cpuInstances_.data(), iuDesc.size);
+        device_.UnmapBuffer(pooledInstanceUploadBuf);
+    }
+
+    if (hasPointLightUpload) {
+        std::array<PointLightGpu, kMaxPointLights> packedLights{};
+        for (size_t i = 0; i < cpuPointLights_.size() && i < kMaxPointLights; ++i) {
+            packedLights[i] = cpuPointLights_[i];
+        }
+        rhi::BufferDesc pluDesc{};
+        pluDesc.size = sizeof(packedLights);
+        pluDesc.usage = rhi::BufferUsage::CopySrc;
+        pluDesc.memory = rhi::MemoryType::Upload;
+        pluDesc.debugName = "PooledPointLightUploadBuf";
+        r = resourcePool_->AcquireBuffer(pluDesc, pooledPointLightUploadBuf);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        void* mapped = nullptr;
+        r = device_.MapBuffer(pooledPointLightUploadBuf, &mapped);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        std::memcpy(mapped, packedLights.data(), sizeof(packedLights));
+        device_.UnmapBuffer(pooledPointLightUploadBuf);
     }
 
     if (meshletActive && meshletIndirectActive) {
@@ -1590,7 +2068,9 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
 
     rhi::Handle<rhi::TextureView> pooledDepthView{};
     rhi::Handle<rhi::TextureView> pooledShadowAoView{};
-    if (rayTracedShadowsActive_) {
+    rhi::Handle<rhi::TextureView> pooledDenoisedShadowView{};
+    const bool needSampledDepth = rayTracedShadowsActive_ || hizOcclusionActive_ || taaActive_;
+    if (needSampledDepth) {
         rhi::TextureDesc dDesc{};
         dDesc.type = rhi::TextureType::Texture2D;
         dDesc.format = depthFormat_;
@@ -1605,7 +2085,13 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         }
         pooledDepthView = GetOrCreatePooledView(pooledDepthViews_, pooledDepthTex, depthFormat_,
                                                 "PooledSceneDepthView");
-
+        if (!pooledDepthView.IsValid()) {
+            releaseFramePooled({});
+            return rhi::Result::Failure(rhi::ErrorCode::InternalError,
+                                        "Failed to create sampled depth view");
+        }
+    }
+    if (rayTracedShadowsActive_) {
         rhi::TextureDesc sDesc{};
         sDesc.type = rhi::TextureType::Texture2D;
         sDesc.format = rhi::Format::RGBA8Unorm;
@@ -1621,10 +2107,27 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         pooledShadowAoView = GetOrCreatePooledView(
             pooledShadowAoViews_, pooledShadowAoTex, rhi::Format::RGBA8Unorm,
             "PooledShadowAoView");
-        if (!pooledDepthView.IsValid() || !pooledShadowAoView.IsValid()) {
+        if (!pooledShadowAoView.IsValid()) {
             releaseFramePooled({});
             return rhi::Result::Failure(rhi::ErrorCode::InternalError,
-                                        "Failed to create RT depth/shadow views");
+                                        "Failed to create RT shadow view");
+        }
+
+        if (softShadowsActive_) {
+            sDesc.debugName = "PooledDenoisedShadowAoMask";
+            r = resourcePool_->AcquireTexture(sDesc, pooledDenoisedShadowTex);
+            if (!r.ok()) {
+                releaseFramePooled({});
+                return r;
+            }
+            pooledDenoisedShadowView = GetOrCreatePooledView(
+                pooledDenoisedShadowViews_, pooledDenoisedShadowTex, rhi::Format::RGBA8Unorm,
+                "PooledDenoisedShadowAoView");
+            if (!pooledDenoisedShadowView.IsValid()) {
+                releaseFramePooled({});
+                return rhi::Result::Failure(rhi::ErrorCode::InternalError,
+                                            "Failed to create denoised shadow view");
+            }
         }
     }
 
@@ -1632,14 +2135,16 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         passes::HudOverlayData hud{};
         hud.frameIndex = frameIndex;
         hud.deltaTimeMs = dtSeconds * 1000.0f;
-        const scene::Vec3 cp = camera_.GetPosition();
-        hud.cameraPos[0] = cp.x;
-        hud.cameraPos[1] = cp.y;
-        hud.cameraPos[2] = cp.z;
+        hud.cameraPos[0] = camPos.x;
+        hud.cameraPos[1] = camPos.y;
+        hud.cameraPos[2] = camPos.z;
         hud.cameraYawDeg = camera_.GetYawDeg();
         hud.cameraPitchDeg = camera_.GetPitchDeg();
         hud.totalInstances = totalInst;
-        hud.visibleInstances = cpuVisibleEstimate;
+        hud.visibleInstances =
+            gpuStatsValid_ ? (meshletActive ? lastGpuCullStats_.visibleMeshlets
+                                            : lastGpuCullStats_.visibleInstances)
+                           : cpuVisibleEstimate;
         hud.livePasses = lastStats_.graph.livePasses;
         hud.culledPasses = lastStats_.graph.culledPasses;
         hud.submissionBatches = lastStats_.graph.submissionBatches;
@@ -1668,52 +2173,98 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
 
     // 2. 预取阶段拆分描述符集（所有句柄均源自常驻资源或池化资源，稳态 100% 缓存命中）
     rhi::Handle<rhi::BindingSet> frameSet0{};
+    rhi::Handle<rhi::BindingSet> frameSet0Phase2{};
     rhi::Handle<rhi::BindingSet> shadingSet1{};
     rhi::Handle<rhi::BindingSet> rtShadowSet{};
     rhi::Handle<rhi::BindingSet> postSet{};
 
     if (useHighEndShading_) {
-        std::vector<rhi::BindingItem> f0Items;
-        f0Items.reserve(meshletDescBuffer_.IsValid() ? 7 : 2);
-        {
-            rhi::BindingItem bi{};
-            bi.binding = 0;
-            bi.buffer = pooledCameraUbo;
-            f0Items.push_back(bi);
-        }
-        {
-            rhi::BindingItem bi{};
-            bi.binding = 1;
-            bi.buffer = instanceBuffer_;
-            f0Items.push_back(bi);
-        }
-        if (meshletDescBuffer_.IsValid()) {
-            const std::array<std::pair<uint32_t, rhi::Handle<rhi::Buffer>>, 5> meshletBindings{{
-                {2u, sceneVertexBuffer_},
-                {3u, meshletDescBuffer_},
-                {4u, meshletVertIndexBuffer_},
-                {5u, meshletTriBuffer_},
-                {6u, meshletClusterBuffer_},
-            }};
-            for (const auto& [slotIdx, buf] : meshletBindings) {
+        auto buildHighEndFrameSet0 = [&](rhi::Handle<rhi::Buffer> camBuf,
+                                         rhi::Handle<rhi::TextureView> hizView,
+                                         const char* debugName,
+                                         rhi::Handle<rhi::BindingSet>& outSet) -> rhi::Result {
+            std::vector<rhi::BindingItem> f0Items;
+            f0Items.reserve(meshletDescBuffer_.IsValid() ? 11 : 2);
+            {
                 rhi::BindingItem bi{};
-                bi.binding = slotIdx;
-                bi.buffer = buf;
+                bi.binding = 0;
+                bi.buffer = camBuf;
                 f0Items.push_back(bi);
             }
-        }
-        r = descriptorCache_->AcquireStageSplitSet(
-            {highEndFrameBL_, f0Items, "HighEndFrameSet0"},
-            {rhi::ShaderStageFlags::AllGraphics, 0, true}, frameSet0);
+            {
+                rhi::BindingItem bi{};
+                bi.binding = 1;
+                bi.buffer = instanceBuffer_;
+                f0Items.push_back(bi);
+            }
+            if (meshletDescBuffer_.IsValid()) {
+                const std::array<std::pair<uint32_t, rhi::Handle<rhi::Buffer>>, 5> meshletBindings{{
+                    {2u, sceneVertexBuffer_},
+                    {3u, meshletDescBuffer_},
+                    {4u, meshletVertIndexBuffer_},
+                    {5u, meshletTriBuffer_},
+                    {6u, meshletClusterBuffer_},
+                }};
+                for (const auto& [slotIdx, buf] : meshletBindings) {
+                    rhi::BindingItem bi{};
+                    bi.binding = slotIdx;
+                    bi.buffer = buf;
+                    f0Items.push_back(bi);
+                }
+                {
+                    rhi::BindingItem bi{};
+                    bi.binding = 7;
+                    bi.textureView = hizView;
+                    f0Items.push_back(bi);
+                }
+                {
+                    rhi::BindingItem bi{};
+                    bi.binding = 8;
+                    bi.sampler = hizPass_.GetClampSampler();
+                    f0Items.push_back(bi);
+                }
+                {
+                    rhi::BindingItem bi{};
+                    bi.binding = 9;
+                    bi.buffer = meshletVisBuffer_;
+                    f0Items.push_back(bi);
+                }
+                {
+                    rhi::BindingItem bi{};
+                    bi.binding = 10;
+                    bi.buffer = gpuStatsBuffer_;
+                    f0Items.push_back(bi);
+                }
+            }
+            return descriptorCache_->AcquireStageSplitSet(
+                {highEndFrameBL_, f0Items, debugName},
+                {rhi::ShaderStageFlags::AllGraphics, 0, true}, outSet);
+        };
+
+        const rhi::Handle<rhi::TextureView> phase1HiZView =
+            usePrevHiZ ? hizPass_.GetPyramidSampledView(prevHiZIdx) : hizPass_.GetFallbackView();
+        r = buildHighEndFrameSet0(pooledCameraUbo, phase1HiZView, "HighEndFrameSet0", frameSet0);
         if (!r.ok()) {
             releaseFramePooled({});
             return r;
         }
+        if (runTwoPhase && meshletActive) {
+            r = buildHighEndFrameSet0(pooledCameraUboPhase2,
+                                      hizPass_.GetPyramidSampledView(currHiZIdx),
+                                      "HighEndFrameSet0Phase2", frameSet0Phase2);
+            if (!r.ok()) {
+                releaseFramePooled({});
+                return r;
+            }
+        }
 
+        const rhi::Handle<rhi::TextureView> activeShadowView =
+            rayTracedShadowsActive_
+                ? (softShadowsActive_ ? pooledDenoisedShadowView : pooledShadowAoView)
+                : defaultShadowAoView_;
         std::array<rhi::BindingItem, 3> s1Items{};
         s1Items[0].binding = 0;
-        s1Items[0].textureView =
-            rayTracedShadowsActive_ ? pooledShadowAoView : defaultShadowAoView_;
+        s1Items[0].textureView = activeShadowView;
         s1Items[1].binding = 1;
         s1Items[1].textureView = albedoView_;
         s1Items[2].binding = 2;
@@ -1774,12 +2325,18 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         }
     }
 
+    const rhi::Handle<rhi::TextureView> finalHdrSampledView =
+        taaActive_ ? postPass_.GetTaaHistoryView(currTaaIdx) : pooledHdrView;
+    const rhi::Handle<rhi::TextureView> activeBloomView =
+        bloomActive_ ? postPass_.GetBloomSampledView() : postPass_.GetFallbackBlackView();
     {
-        std::array<rhi::BindingItem, 2> postItems{};
+        std::array<rhi::BindingItem, 3> postItems{};
         postItems[0].binding = 0;
-        postItems[0].textureView = pooledHdrView;
+        postItems[0].textureView = finalHdrSampledView;
         postItems[1].binding = 1;
         postItems[1].sampler = linearSampler_;
+        postItems[2].binding = 2;
+        postItems[2].textureView = activeBloomView;
         r = descriptorCache_->AcquireStageSplitSet(
             {postProcessBL_, postItems, "PostProcessSet0"},
             {rhi::ShaderStageFlags::Fragment, 0, true}, postSet);
@@ -1795,8 +2352,20 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         renderGraph_.SetBindlessHeap(bindlessHeap_);
     }
 
+    uint32_t vInstanceBuffer = 0;
+    if (hasInstanceUpload) {
+        vInstanceBuffer = renderGraph_.ImportExternalBuffer(
+            instanceBuffer_, rhi::ResourceState::StorageRead, rhi::ResourceState::StorageRead);
+    }
+
+    uint32_t vPointLightBuffer = 0;
+    if (hasPointLightUpload) {
+        vPointLightBuffer = renderGraph_.ImportExternalBuffer(
+            pointLightBuffer_, rhi::ResourceState::StorageRead, rhi::ResourceState::StorageRead);
+    }
+
     uint32_t vSceneDepth = 0;
-    if (rayTracedShadowsActive_) {
+    if (needSampledDepth) {
         vSceneDepth = renderGraph_.ImportExternalTexture(
             pooledDepthTex, rhi::ResourceState::Undefined, rhi::ResourceState::DepthRead);
     } else {
@@ -1809,16 +2378,76 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         vSceneDepth = renderGraph_.CreateTransientTexture(depthDesc);
     }
 
+    uint32_t vCurrHiZ = 0;
+    uint32_t vPrevHiZ = 0;
+    if (hizOcclusionActive_) {
+        const rhi::ResourceState currInitState = hizPass_.IsPyramidInitialized(currHiZIdx)
+                                                     ? rhi::ResourceState::ShaderRead
+                                                     : rhi::ResourceState::Undefined;
+        vCurrHiZ = renderGraph_.ImportExternalTexture(hizPass_.GetPyramidTexture(currHiZIdx),
+                                                      currInitState,
+                                                      rhi::ResourceState::ShaderRead);
+        if (usePrevHiZ) {
+            vPrevHiZ = renderGraph_.ImportExternalTexture(hizPass_.GetPyramidTexture(prevHiZIdx),
+                                                          rhi::ResourceState::ShaderRead,
+                                                          rhi::ResourceState::ShaderRead);
+        }
+    }
+
+    uint32_t vCurrTaa = 0;
+    uint32_t vPrevTaa = 0;
+    if (taaActive_) {
+        const rhi::ResourceState taaInitState = postPass_.IsTaaHistoryInitialized(currTaaIdx)
+                                                    ? rhi::ResourceState::ShaderRead
+                                                    : rhi::ResourceState::Undefined;
+        vCurrTaa = renderGraph_.ImportExternalTexture(postPass_.GetTaaHistoryTexture(currTaaIdx),
+                                                      taaInitState,
+                                                      rhi::ResourceState::ShaderRead);
+        if (usePrevTaa) {
+            vPrevTaa = renderGraph_.ImportExternalTexture(
+                postPass_.GetTaaHistoryTexture(prevTaaIdx), rhi::ResourceState::ShaderRead,
+                rhi::ResourceState::ShaderRead);
+        }
+    }
+
+    uint32_t vBloomTex = 0;
+    if (bloomActive_) {
+        vBloomTex = renderGraph_.ImportExternalTexture(
+            postPass_.GetBloomTexture(), rhi::ResourceState::Undefined,
+            rhi::ResourceState::ShaderRead);
+    }
+
+    uint32_t vClusterVis = 0;
+    if (meshletActive && hizOcclusionActive_ && meshletVisBuffer_.IsValid()) {
+        vClusterVis = renderGraph_.ImportExternalBuffer(meshletVisBuffer_,
+                                                        rhi::ResourceState::StorageReadWrite,
+                                                        rhi::ResourceState::StorageReadWrite);
+    }
+
+    uint32_t vGpuStats = 0;
+    if (useGpuStats) {
+        vGpuStats = renderGraph_.ImportExternalBuffer(gpuStatsBuffer_,
+                                                      rhi::ResourceState::StorageReadWrite,
+                                                      rhi::ResourceState::StorageReadWrite);
+    }
+
+    uint32_t vStatsStaging = 0;
+    if (gpuStatsReadbackActive_ && slot.statsReadbackBuf.IsValid()) {
+        vStatsStaging = renderGraph_.ImportExternalBuffer(
+            slot.statsReadbackBuf, rhi::ResourceState::Common, rhi::ResourceState::CopyDst);
+    }
+
+    const uint64_t drawArgsBytes =
+        std::max<size_t>(1, cpuInstances_.size()) * sizeof(gpu_driven::DrawIndexedIndirectCmd);
+
     uint32_t vIndirectArgs = 0;
     if (meshletActive && meshletIndirectActive) {
         vIndirectArgs = renderGraph_.ImportExternalBuffer(
             pooledMeshIndirectArgs, rhi::ResourceState::Undefined,
             rhi::ResourceState::IndirectArgument);
     } else {
-        const uint64_t argsBytes =
-            std::max<size_t>(1, cpuInstances_.size()) * sizeof(gpu_driven::DrawIndexedIndirectCmd);
         rhi::BufferDesc argsBd{};
-        argsBd.size = argsBytes;
+        argsBd.size = drawArgsBytes;
         argsBd.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::Indirect;
         argsBd.memory = rhi::MemoryType::GpuOnly;
         argsBd.debugName = "TransientIndirectArgs";
@@ -1833,6 +2462,32 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     visCntBd.debugName = "TransientVisibleCount";
     const uint32_t vVisibleCount = renderGraph_.CreateTransientBuffer(visCntBd);
 
+    uint32_t vOccludedList = 0;
+    uint32_t vPhase2Args = 0;
+    uint32_t vPhase2Count = 0;
+    if (useVertexHiZCuller) {
+        rhi::BufferDesc occBd{};
+        occBd.size = (static_cast<uint64_t>(std::max<uint32_t>(1u, totalInst)) + 1ull) *
+                     sizeof(uint32_t);
+        occBd.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::CopyDst;
+        occBd.memory = rhi::MemoryType::GpuOnly;
+        occBd.debugName = "TransientHiZOccludedList";
+        vOccludedList = renderGraph_.CreateTransientBuffer(occBd);
+
+        if (runTwoPhase) {
+            rhi::BufferDesc p2ArgsBd{};
+            p2ArgsBd.size = drawArgsBytes;
+            p2ArgsBd.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::Indirect;
+            p2ArgsBd.memory = rhi::MemoryType::GpuOnly;
+            p2ArgsBd.debugName = "TransientPhase2IndirectArgs";
+            vPhase2Args = renderGraph_.CreateTransientBuffer(p2ArgsBd);
+
+            rhi::BufferDesc p2CntBd = visCntBd;
+            p2CntBd.debugName = "TransientPhase2DrawCount";
+            vPhase2Count = renderGraph_.CreateTransientBuffer(p2CntBd);
+        }
+    }
+
     // 与 vVisibleCount 寿命严格不相交的后处理瞬态缓冲，触发 TransientResourcePool 内存别名复用
     rhi::BufferDesc postScratchBd{};
     postScratchBd.size = 256;
@@ -1843,6 +2498,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
 
     uint32_t vSceneTlas = 0;
     uint32_t vShadowAoMask = 0;
+    uint32_t vDenoisedShadowAo = 0;
     const bool tlasUseUpdate =
         rayTracedShadowsActive_ && tlasBuiltOnce_ && device_.GetCaps().rayTracingUpdate;
     if (rayTracedShadowsActive_) {
@@ -1853,6 +2509,11 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             sceneTlas_, tlasInitState, rhi::ResourceState::AccelerationStructureRead);
         vShadowAoMask = renderGraph_.ImportExternalTexture(
             pooledShadowAoTex, rhi::ResourceState::Undefined, rhi::ResourceState::ShaderRead);
+        if (softShadowsActive_) {
+            vDenoisedShadowAo = renderGraph_.ImportExternalTexture(
+                pooledDenoisedShadowTex, rhi::ResourceState::Undefined,
+                rhi::ResourceState::ShaderRead);
+        }
     }
 
     const uint32_t vSceneHdr = renderGraph_.ImportExternalTexture(
@@ -1867,13 +2528,128 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                                                      targetFinalState);
     }
 
-    // Pass 1: DepthPrepass (Graphics 队列 —— R-03 Meshlet 启用时直接由 Task+Mesh 输出深度，否则传统顶点绘制)
-    std::array<graph::PassResourceUsage, 1> depthUsages{{
+    rhi::Result cullRecordErr = rhi::Result::Success();
+    rhi::Result hizRecordErr = rhi::Result::Success();
+    rhi::Result postRecordErr = rhi::Result::Success();
+    rhi::Result statsEnqueueErr = rhi::Result::Success();
+    rhi::ReadbackTicket pendingStatsTicket{};
+
+    // Pass 0A (可选): 动态实例包围球异步同步到 GPU（零 WaitIdle）
+    if (hasInstanceUpload) {
+        std::array<graph::PassResourceUsage, 1> upUsages{{
+            {vInstanceBuffer, graph::ResourceAccess::CopyDst, {}},
+        }};
+        const uint64_t instBytes = cpuInstances_.size() * sizeof(gpu_driven::GpuInstanceInput);
+        renderGraph_.AddPass(
+            "InstanceUploadSyncPass", rhi::QueueType::Graphics, upUsages,
+            [pooledInstanceUploadBuf, vInstanceBuffer, instBytes](
+                rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
+                cl.CopyBuffer(res.GetBuffer(vInstanceBuffer), 0, pooledInstanceUploadBuf, 0,
+                              instBytes);
+            });
+    }
+
+    // Pass 0A-2 (可选): 动态点光源数组异步同步到 GPU（零 WaitIdle）
+    if (hasPointLightUpload) {
+        std::array<graph::PassResourceUsage, 1> plUpUsages{{
+            {vPointLightBuffer, graph::ResourceAccess::CopyDst, {}},
+        }};
+        const uint64_t plBytes = sizeof(PointLightGpu) * kMaxPointLights;
+        renderGraph_.AddPass(
+            "PointLightUploadSyncPass", rhi::QueueType::Graphics, plUpUsages,
+            [pooledPointLightUploadBuf, vPointLightBuffer, plBytes](
+                rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
+                cl.CopyBuffer(res.GetBuffer(vPointLightBuffer), 0, pooledPointLightUploadBuf, 0,
+                              plBytes);
+            });
+    }
+
+    // Pass 0B (可选): 清零本帧 GPU 剔除统计计数缓冲
+    if (useGpuStats) {
+        std::array<graph::PassResourceUsage, 1> clrUsages{{
+            {vGpuStats, graph::ResourceAccess::CopyDst, {}},
+        }};
+        renderGraph_.AddPass(
+            "ClearGpuStatsPass", rhi::QueueType::Graphics, clrUsages,
+            [vGpuStats](rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
+                cl.ClearBuffer(res.GetBuffer(vGpuStats), 0, sizeof(gpu_driven::GpuCullStats), 0u);
+            });
+    }
+
+    // Pass 0C (Vertex Hi-Z 模式): Phase 1 视锥 + 上帧 Hi-Z 遮挡剔除（在 DepthPrepass 之前产出紧凑绘制列表）
+    if (vertexHiZMode) {
+        std::vector<graph::PassResourceUsage> p1Usages{
+            {vIndirectArgs, graph::ResourceAccess::WriteStorage, {}},
+            {vVisibleCount, graph::ResourceAccess::ReadWriteStorage, {}},
+            {vOccludedList, graph::ResourceAccess::ReadWriteStorage, {}},
+        };
+        if (useGpuStats) {
+            p1Usages.push_back({vGpuStats, graph::ResourceAccess::ReadWriteStorage, {}});
+        }
+        if (usePrevHiZ) {
+            p1Usages.push_back({vPrevHiZ, graph::ResourceAccess::ReadSampled, {0, hizMips, 0, 1}});
+        }
+        if (hasInstanceUpload) {
+            p1Usages.push_back({vInstanceBuffer, graph::ResourceAccess::ReadStorage, {}});
+        }
+        const rhi::Handle<rhi::TextureView> p1HiZView =
+            usePrevHiZ ? hizPass_.GetPyramidSampledView(prevHiZIdx) : hizPass_.GetFallbackView();
+        renderGraph_.AddPass(
+            "GpuHiZCullPhase1", rhi::QueueType::Graphics, p1Usages,
+            [this, pooledHiZCullUbo1, vIndirectArgs, vVisibleCount, vOccludedList, vGpuStats,
+             p1HiZView, totalInst, useGpuStats,
+             &cullRecordErr](rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
+                gpu_driven::GpuHiZCullPassDesc hd{};
+                hd.cullUboBuffer = pooledHiZCullUbo1;
+                hd.instanceDataBuffer = instanceBuffer_;
+                hd.drawArgsOutputBuffer = res.GetBuffer(vIndirectArgs);
+                hd.drawCountBuffer = res.GetBuffer(vVisibleCount);
+                hd.occludedListBuffer = res.GetBuffer(vOccludedList);
+                hd.statsBuffer = useGpuStats ? res.GetBuffer(vGpuStats) : gpuStatsBuffer_;
+                hd.hizTextureView = p1HiZView;
+                hd.hizClampSampler = hizPass_.GetClampSampler();
+                hd.dispatchItemCount = totalInst;
+                hd.clearDrawCount = true;
+                hd.clearOccludedCount = true;
+                hd.clearStats = false;
+                cullRecordErr = culler_.RecordHiZCullPass(cl, *descriptorCache_, hd);
+            });
+    }
+
+    // Pass 1: DepthPrepass (Graphics 队列 —— Meshlet / Vertex Hi-Z / 经典顶点深度预处理)
+    std::vector<graph::PassResourceUsage> depthUsages{
         {vSceneDepth, graph::ResourceAccess::WriteDepthStencil, {0, 1, 0, 1}},
-    }};
+    };
+    if (hasInstanceUpload) {
+        depthUsages.push_back({vInstanceBuffer, graph::ResourceAccess::ReadStorage, {}});
+    }
+    if (meshletActive && hizOcclusionActive_) {
+        depthUsages.push_back({vClusterVis, graph::ResourceAccess::ReadWriteStorage, {}});
+        if (usePrevHiZ) {
+            depthUsages.push_back(
+                {vPrevHiZ, graph::ResourceAccess::ReadSampled, {0, hizMips, 0, 1}});
+        }
+    }
+    if (meshletActive && useGpuStats) {
+        depthUsages.push_back({vGpuStats, graph::ResourceAccess::ReadWriteStorage, {}});
+    }
+    if (vertexHiZMode) {
+        depthUsages.push_back({vIndirectArgs, graph::ResourceAccess::ReadIndirectArgs, {}});
+        if (useIndirectCount) {
+            depthUsages.push_back({vVisibleCount, graph::ResourceAccess::ReadIndirectArgs, {}});
+        }
+    }
+    const uint32_t meshletDepthFlags =
+        (hizOcclusionActive_
+             ? (passes::MeshletPass::kFlagHiZPhase1 |
+                (runTwoPhase ? 0u : passes::MeshletPass::kFlagSinglePhaseHiZ))
+             : 0u) |
+        (useGpuStats ? passes::MeshletPass::kFlagRecordStats : 0u);
+
     renderGraph_.AddPass(
         "DepthPrepass", rhi::QueueType::Graphics, depthUsages,
-        [this, vSceneDepth, pooledDepthView, frameSet0, meshletActive, width, height, totalInst](
+        [this, vSceneDepth, vIndirectArgs, vVisibleCount, pooledDepthView, frameSet0, meshletActive,
+         meshletDepthFlags, vertexHiZMode, useIndirectCount, width, height, totalInst](
             rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
             rhi::RenderPassAttachment depthAtt{};
             depthAtt.view =
@@ -1893,13 +2669,23 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
 
             cl.BeginRenderPass(rp);
             if (meshletActive) {
-                meshletPass_.RecordDepthSlice(cl, frameSet0, 0u, totalClusterCount_, false, false);
+                meshletPass_.RecordDepthSliceWithFlags(cl, frameSet0, 0u, totalClusterCount_,
+                                                       meshletDepthFlags);
             } else {
                 cl.SetPipeline(useHighEndShading_ ? highEndDepthPipeline_ : depthPrepassPipeline_);
                 cl.SetBindingSet(0, frameSet0);
                 cl.SetVertexBuffer(0, sceneVertexBuffer_, 0);
                 cl.SetIndexBuffer(sceneIndexBuffer_, 0, rhi::IndexFormat::UInt32);
-                if (gltfLoaded_) {
+                if (vertexHiZMode) {
+                    if (useIndirectCount) {
+                        cl.DrawIndexedIndirectCount(
+                            res.GetBuffer(vIndirectArgs), 0, res.GetBuffer(vVisibleCount), 0,
+                            totalInst, sizeof(gpu_driven::DrawIndexedIndirectCmd));
+                    } else {
+                        cl.DrawIndexedIndirect(res.GetBuffer(vIndirectArgs), 0, totalInst,
+                                               sizeof(gpu_driven::DrawIndexedIndirectCmd));
+                    }
+                } else if (gltfLoaded_) {
                     for (const auto& inst : cpuInstances_) {
                         cl.DrawIndexed(inst.indexCount, 1, inst.firstIndex, inst.vertexOffset,
                                        inst.firstInstance);
@@ -1910,6 +2696,148 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             }
             cl.EndRenderPass();
         });
+
+    // Pass 1A (方向二): 从当前 DepthPrepass 深度构建保守 max-depth Hi-Z 金字塔
+    if (hizOcclusionActive_) {
+        std::array<graph::PassResourceUsage, 2> hizBuildUsages{{
+            {vSceneDepth, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vCurrHiZ, graph::ResourceAccess::ReadWriteStorage, {0, hizMips, 0, 1}},
+        }};
+        renderGraph_.AddPass(
+            "HiZBuildPass", rhi::QueueType::Graphics, hizBuildUsages,
+            [this, pooledDepthView, currHiZIdx, &hizRecordErr](
+                rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
+                rhi::Result hr =
+                    hizPass_.RecordBuild(cl, *descriptorCache_, pooledDepthView, currHiZIdx);
+                if (!hr.ok() && hizRecordErr.ok()) hizRecordErr = hr;
+            });
+    }
+
+    // Pass 1A-2 (方向二两阶段补绘): 用本帧新 Hi-Z 重检 Phase 1 被遮挡对象，零闪现恢复本帧暴露物体
+    if (runTwoPhase) {
+        if (meshletActive) {
+            std::vector<graph::PassResourceUsage> p2DepthUsages{
+                {vSceneDepth, graph::ResourceAccess::WriteDepthStencil, {0, 1, 0, 1}},
+                {vCurrHiZ, graph::ResourceAccess::ReadSampled, {0, hizMips, 0, 1}},
+                {vClusterVis, graph::ResourceAccess::ReadWriteStorage, {}},
+            };
+            if (useGpuStats) {
+                p2DepthUsages.push_back({vGpuStats, graph::ResourceAccess::ReadWriteStorage, {}});
+            }
+            if (hasInstanceUpload) {
+                p2DepthUsages.push_back({vInstanceBuffer, graph::ResourceAccess::ReadStorage, {}});
+            }
+            const uint32_t p2Flags = passes::MeshletPass::kFlagHiZPhase2 |
+                                     (useGpuStats ? passes::MeshletPass::kFlagRecordStats : 0u);
+            renderGraph_.AddPass(
+                "DepthPrepassPhase2", rhi::QueueType::Graphics, p2DepthUsages,
+                [this, pooledDepthView, frameSet0Phase2, p2Flags, width, height](
+                    rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
+                    rhi::RenderPassAttachment depthAtt{};
+                    depthAtt.view = pooledDepthView;
+                    depthAtt.loadOp = rhi::LoadOp::Load;
+                    depthAtt.storeOp = rhi::StoreOp::Store;
+                    depthAtt.readOnly = false;
+
+                    rhi::RenderPassDesc rp{};
+                    rp.depthStencil = depthAtt;
+                    rp.hasDepthStencil = true;
+                    rp.renderArea = {0, 0, width, height};
+                    rp.debugName = "DepthPrepassPhase2";
+
+                    cl.BeginRenderPass(rp);
+                    meshletPass_.RecordDepthSliceWithFlags(cl, frameSet0Phase2, 0u,
+                                                           totalClusterCount_, p2Flags);
+                    cl.EndRenderPass();
+                });
+        } else {
+            std::vector<graph::PassResourceUsage> p2CullUsages{
+                {vCurrHiZ, graph::ResourceAccess::ReadSampled, {0, hizMips, 0, 1}},
+                {vOccludedList, graph::ResourceAccess::ReadStorage, {}},
+                {vPhase2Args, graph::ResourceAccess::WriteStorage, {}},
+                {vPhase2Count, graph::ResourceAccess::ReadWriteStorage, {}},
+            };
+            if (useGpuStats) {
+                p2CullUsages.push_back({vGpuStats, graph::ResourceAccess::ReadWriteStorage, {}});
+            }
+            if (hasInstanceUpload) {
+                p2CullUsages.push_back({vInstanceBuffer, graph::ResourceAccess::ReadStorage, {}});
+            }
+            const rhi::Handle<rhi::TextureView> currHiZView =
+                hizPass_.GetPyramidSampledView(currHiZIdx);
+            renderGraph_.AddPass(
+                "GpuHiZCullPhase2", rhi::QueueType::Graphics, p2CullUsages,
+                [this, pooledHiZCullUbo2, vPhase2Args, vPhase2Count, vOccludedList, vGpuStats,
+                 currHiZView, totalInst, useGpuStats, &cullRecordErr](
+                    rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
+                    gpu_driven::GpuHiZCullPassDesc hd{};
+                    hd.cullUboBuffer = pooledHiZCullUbo2;
+                    hd.instanceDataBuffer = instanceBuffer_;
+                    hd.drawArgsOutputBuffer = res.GetBuffer(vPhase2Args);
+                    hd.drawCountBuffer = res.GetBuffer(vPhase2Count);
+                    hd.occludedListBuffer = res.GetBuffer(vOccludedList);
+                    hd.statsBuffer = useGpuStats ? res.GetBuffer(vGpuStats) : gpuStatsBuffer_;
+                    hd.hizTextureView = currHiZView;
+                    hd.hizClampSampler = hizPass_.GetClampSampler();
+                    hd.dispatchItemCount = totalInst;
+                    hd.clearDrawCount = true;
+                    hd.clearOccludedCount = false;
+                    hd.clearStats = false;
+                    rhi::Result cr = culler_.RecordHiZCullPass(cl, *descriptorCache_, hd);
+                    if (!cr.ok() && cullRecordErr.ok()) cullRecordErr = cr;
+                });
+
+            std::vector<graph::PassResourceUsage> p2DepthUsages{
+                {vSceneDepth, graph::ResourceAccess::WriteDepthStencil, {0, 1, 0, 1}},
+                {vPhase2Args, graph::ResourceAccess::ReadIndirectArgs, {}},
+                {vPhase2Count, graph::ResourceAccess::ReadIndirectArgs, {}},
+            };
+            if (hasInstanceUpload) {
+                p2DepthUsages.push_back({vInstanceBuffer, graph::ResourceAccess::ReadStorage, {}});
+            }
+            renderGraph_.AddPass(
+                "DepthPrepassPhase2", rhi::QueueType::Graphics, p2DepthUsages,
+                [this, pooledDepthView, frameSet0, vPhase2Args, vPhase2Count, width, height,
+                 totalInst](rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
+                    rhi::RenderPassAttachment depthAtt{};
+                    depthAtt.view = pooledDepthView;
+                    depthAtt.loadOp = rhi::LoadOp::Load;
+                    depthAtt.storeOp = rhi::StoreOp::Store;
+                    depthAtt.readOnly = false;
+
+                    rhi::RenderPassDesc rp{};
+                    rp.depthStencil = depthAtt;
+                    rp.hasDepthStencil = true;
+                    rp.renderArea = {0, 0, width, height};
+                    rp.debugName = "DepthPrepassPhase2";
+
+                    cl.BeginRenderPass(rp);
+                    cl.SetPipeline(useHighEndShading_ ? highEndDepthPipeline_
+                                                      : depthPrepassPipeline_);
+                    cl.SetBindingSet(0, frameSet0);
+                    cl.SetVertexBuffer(0, sceneVertexBuffer_, 0);
+                    cl.SetIndexBuffer(sceneIndexBuffer_, 0, rhi::IndexFormat::UInt32);
+                    cl.DrawIndexedIndirectCount(
+                        res.GetBuffer(vPhase2Args), 0, res.GetBuffer(vPhase2Count), 0, totalInst,
+                        sizeof(gpu_driven::DrawIndexedIndirectCmd));
+                    cl.EndRenderPass();
+                });
+        }
+
+        // Phase 2 补绘完毕后重建最终 Hi-Z 供下一帧 Phase 1 采样
+        std::array<graph::PassResourceUsage, 2> hizFinalUsages{{
+            {vSceneDepth, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vCurrHiZ, graph::ResourceAccess::ReadWriteStorage, {0, hizMips, 0, 1}},
+        }};
+        renderGraph_.AddPass(
+            "HiZBuildFinalPass", rhi::QueueType::Graphics, hizFinalUsages,
+            [this, pooledDepthView, currHiZIdx, &hizRecordErr](
+                rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
+                rhi::Result hr =
+                    hizPass_.RecordBuild(cl, *descriptorCache_, pooledDepthView, currHiZIdx);
+                if (!hr.ok() && hizRecordErr.ok()) hizRecordErr = hr;
+            });
+    }
 
     // Pass 1B (可选): TlasBuildUpdatePass (Graphics 队列 —— 首帧 Build，后续帧动态 Update)
     if (rayTracedShadowsActive_) {
@@ -1932,12 +2860,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             });
     }
 
-    // Pass 2: GpuFrustumCull / MeshletPrepareIndirect (Async Compute 队列 —— 与 Graphics 前置通道零依赖并行重叠)
-    std::array<graph::PassResourceUsage, 2> cullUsages{{
-        {vIndirectArgs, graph::ResourceAccess::WriteStorage, {}},
-        {vVisibleCount, graph::ResourceAccess::WriteStorage, {}},
-    }};
-    rhi::Result cullRecordErr = rhi::Result::Success();
+    // Pass 2: GpuFrustumCull / MeshletPrepareIndirect (Async Compute 队列 —— 与 Graphics 前置通道并行重叠)
     const uint32_t midInst = totalInst / 2u;
     uint32_t slice0Clusters = 0u;
     for (uint32_t i = 0; i < midInst && i < instanceMeshletCounts_.size(); ++i) {
@@ -1945,29 +2868,62 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     }
     const uint32_t slice1Clusters =
         (totalClusterCount_ >= slice0Clusters) ? (totalClusterCount_ - slice0Clusters) : 0u;
-    renderGraph_.AddPass(
-        meshletActive ? "MeshletPrepareIndirect" : "GpuFrustumCull", rhi::QueueType::Compute,
-        cullUsages,
-        [this, vIndirectArgs, vVisibleCount, pooledFrustumUbo, frustum, meshletActive,
-         meshletIndirectActive, midInst, totalInst, slice0Clusters, slice1Clusters, &cullRecordErr](
-            rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
-            if (meshletActive) {
-                cl.ClearBuffer(res.GetBuffer(vVisibleCount), 0, 4, 0u);
-                if (meshletIndirectActive) {
-                    cullRecordErr = meshletPass_.RecordPrepareIndirectPass(
-                        cl, *descriptorCache_, pooledFrustumUbo, instanceBuffer_,
-                        res.GetBuffer(vIndirectArgs), 0u, midInst, midInst, totalInst - midInst,
-                        totalInst, slice0Clusters, slice1Clusters, totalClusterCount_);
-                }
-            } else {
-                gpu_driven::GpuCullDispatchDesc cd{};
-                cd.instanceDataBuffer = instanceBuffer_;
-                cd.drawArgsOutputBuffer = res.GetBuffer(vIndirectArgs);
-                cd.drawCountBuffer = res.GetBuffer(vVisibleCount);
-                cd.maxDrawCount = totalInst;
-                cullRecordErr = culler_.RecordCullPass(cl, cd, frustum, false);
+
+    if (!vertexHiZMode) {
+        std::vector<graph::PassResourceUsage> cullUsages{
+            {vIndirectArgs, graph::ResourceAccess::WriteStorage, {}},
+            {vVisibleCount, graph::ResourceAccess::WriteStorage, {}},
+        };
+        if (hasInstanceUpload) {
+            cullUsages.push_back({vInstanceBuffer, graph::ResourceAccess::ReadStorage, {}});
+        }
+        if (!meshletActive && useVertexHiZCuller) {
+            cullUsages.push_back({vOccludedList, graph::ResourceAccess::ReadWriteStorage, {}});
+            if (useGpuStats) {
+                cullUsages.push_back({vGpuStats, graph::ResourceAccess::ReadWriteStorage, {}});
             }
-        });
+        }
+        renderGraph_.AddPass(
+            meshletActive ? "MeshletPrepareIndirect" : "GpuFrustumCull", rhi::QueueType::Compute,
+            cullUsages,
+            [this, vIndirectArgs, vVisibleCount, vOccludedList, vGpuStats, pooledFrustumUbo,
+             pooledHiZCullUbo1, frustum, meshletActive, meshletIndirectActive, useVertexHiZCuller,
+             useGpuStats, midInst, totalInst, slice0Clusters, slice1Clusters, &cullRecordErr](
+                rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
+                if (meshletActive) {
+                    cl.ClearBuffer(res.GetBuffer(vVisibleCount), 0, 4, 0u);
+                    if (meshletIndirectActive) {
+                        cullRecordErr = meshletPass_.RecordPrepareIndirectPass(
+                            cl, *descriptorCache_, pooledFrustumUbo, instanceBuffer_,
+                            res.GetBuffer(vIndirectArgs), 0u, midInst, midInst,
+                            totalInst - midInst, totalInst, slice0Clusters, slice1Clusters,
+                            totalClusterCount_);
+                    }
+                } else if (useVertexHiZCuller) {
+                    gpu_driven::GpuHiZCullPassDesc hd{};
+                    hd.cullUboBuffer = pooledHiZCullUbo1;
+                    hd.instanceDataBuffer = instanceBuffer_;
+                    hd.drawArgsOutputBuffer = res.GetBuffer(vIndirectArgs);
+                    hd.drawCountBuffer = res.GetBuffer(vVisibleCount);
+                    hd.occludedListBuffer = res.GetBuffer(vOccludedList);
+                    hd.statsBuffer = useGpuStats ? res.GetBuffer(vGpuStats) : gpuStatsBuffer_;
+                    hd.hizTextureView = hizPass_.GetFallbackView();
+                    hd.hizClampSampler = hizPass_.GetClampSampler();
+                    hd.dispatchItemCount = totalInst;
+                    hd.clearDrawCount = true;
+                    hd.clearOccludedCount = true;
+                    hd.clearStats = false;
+                    cullRecordErr = culler_.RecordHiZCullPass(cl, *descriptorCache_, hd);
+                } else {
+                    gpu_driven::GpuCullDispatchDesc cd{};
+                    cd.instanceDataBuffer = instanceBuffer_;
+                    cd.drawArgsOutputBuffer = res.GetBuffer(vIndirectArgs);
+                    cd.drawCountBuffer = res.GetBuffer(vVisibleCount);
+                    cd.maxDrawCount = totalInst;
+                    cullRecordErr = culler_.RecordCullPass(cl, cd, frustum, false);
+                }
+            });
+    }
 
     // Pass 2B (可选): RayQueryShadowPass (Graphics 队列 —— 读取 DepthPrepass 深度与动态 TLAS，写出屏幕空间阴影与 AO 掩码)
     if (rayTracedShadowsActive_) {
@@ -1984,6 +2940,25 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                 cl.SetBindingSet(0, rtShadowSet);
                 cl.Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
             });
+
+        // Pass 2C (方向一软阴影双边降噪): 3x3 深度感知空间双边滤波平滑 4-tap 半影
+        if (softShadowsActive_) {
+            std::array<graph::PassResourceUsage, 3> denoiseUsages{{
+                {vShadowAoMask, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+                {vSceneDepth, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+                {vDenoisedShadowAo, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
+            }};
+            renderGraph_.AddPass(
+                "ShadowDenoisePass", rhi::QueueType::Graphics, denoiseUsages,
+                [this, pooledShadowAoView, pooledDepthView, pooledDenoisedShadowView, width,
+                 height, &postRecordErr](rhi::CommandList& cl,
+                                         const graph::RenderGraphPassResources&) {
+                    rhi::Result pr = postPass_.RecordShadowDenoise(
+                        cl, *descriptorCache_, pooledShadowAoView, pooledDepthView,
+                        pooledDenoisedShadowView, width, height);
+                    if (!pr.ok() && postRecordErr.ok()) postRecordErr = pr;
+                });
+        }
     }
 
     // 可选诊断死通道：仅写未被任何外部目标引用的瞬态纹理，验证真实管线中的 Dead-Pass 自动剔除
@@ -2003,14 +2978,32 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                              [](rhi::CommandList&, const graph::RenderGraphPassResources&) {});
     }
 
-    // Pass 3: OpaqueScenePass (Graphics 队列，汇合 DepthPrepass、RayQueryShadowPass 与 Async Compute 剔除结果)
+    // Pass 3: OpaqueScenePass (Graphics 队列，汇合 DepthPrepass、Hi-Z、RayQueryShadowPass 与剔除结果)
     std::vector<graph::PassResourceUsage> opaqueUsages{
         {vSceneDepth, graph::ResourceAccess::ReadDepthStencil, {0, 1, 0, 1}},
         {vIndirectArgs, graph::ResourceAccess::ReadIndirectArgs, {}},
         {vSceneHdr, graph::ResourceAccess::WriteRenderTarget, {0, 1, 0, 1}},
     };
+    if (hasInstanceUpload) {
+        opaqueUsages.push_back({vInstanceBuffer, graph::ResourceAccess::ReadStorage, {}});
+    }
+    if (hasPointLightUpload) {
+        opaqueUsages.push_back({vPointLightBuffer, graph::ResourceAccess::ReadStorage, {}});
+    }
+    if (meshletActive && hizOcclusionActive_) {
+        opaqueUsages.push_back({vClusterVis, graph::ResourceAccess::ReadStorage, {}});
+    }
+    if (vertexHiZMode && useIndirectCount) {
+        opaqueUsages.push_back({vVisibleCount, graph::ResourceAccess::ReadIndirectArgs, {}});
+    }
+    if (vertexHiZMode && runTwoPhase) {
+        opaqueUsages.push_back({vPhase2Args, graph::ResourceAccess::ReadIndirectArgs, {}});
+        opaqueUsages.push_back({vPhase2Count, graph::ResourceAccess::ReadIndirectArgs, {}});
+    }
     if (rayTracedShadowsActive_) {
-        opaqueUsages.push_back({vShadowAoMask, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+        const uint32_t activeShadowRes = softShadowsActive_ ? vDenoisedShadowAo : vShadowAoMask;
+        opaqueUsages.push_back(
+            {activeShadowRes, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
     }
 
     std::array<rhi::Handle<rhi::CommandList>, 2> trackedSecondaries{};
@@ -2018,9 +3011,10 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
 
     renderGraph_.AddPass(
         "OpaqueScenePass", rhi::QueueType::Graphics, opaqueUsages,
-        [this, &slot, vSceneDepth, vIndirectArgs, pooledDepthView, pooledHdrView, frameSet0,
-         shadingSet1, frustum, meshletActive, width, height, totalInst, midInst, slice0Clusters,
-         slice1Clusters, &trackedSecondaries,
+        [this, &slot, vSceneDepth, vIndirectArgs, vVisibleCount, vPhase2Args, vPhase2Count,
+         pooledDepthView, pooledHdrView, frameSet0, shadingSet1, frustum, meshletActive,
+         vertexHiZMode, useIndirectCount, runTwoPhase, width, height, totalInst, midInst,
+         slice0Clusters, slice1Clusters, &trackedSecondaries,
          &secRecordErr](rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
             rhi::RenderPassAttachment colorAtt{};
             colorAtt.view = pooledHdrView;
@@ -2052,9 +3046,16 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                                    uint64_t meshIndirectSlotIdx) {
                 if (meshletActive) {
                     if (clusterCount == 0) return;
-                    meshletPass_.RecordOpaqueSlice(drawCl, frameSet0, shadingSet1, rgHeap,
-                                                   firstCluster, clusterCount, indirectArgsBuf,
-                                                   meshIndirectSlotIdx * 16ull, false);
+                    if (hizOcclusionActive_) {
+                        meshletPass_.RecordOpaqueSliceWithFlags(
+                            drawCl, frameSet0, shadingSet1, rgHeap, firstCluster, clusterCount,
+                            passes::MeshletPass::kFlagUsePrecomputedVis, indirectArgsBuf,
+                            meshIndirectSlotIdx * 16ull);
+                    } else {
+                        meshletPass_.RecordOpaqueSlice(drawCl, frameSet0, shadingSet1, rgHeap,
+                                                       firstCluster, clusterCount, indirectArgsBuf,
+                                                       meshIndirectSlotIdx * 16ull, false);
+                    }
                     return;
                 }
                 if (count == 0) return;
@@ -2068,7 +3069,16 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                 }
                 drawCl.SetVertexBuffer(0, sceneVertexBuffer_, 0);
                 drawCl.SetIndexBuffer(sceneIndexBuffer_, 0, rhi::IndexFormat::UInt32);
-                if (culler_.IsGpuDrivenActive()) {
+                if (vertexHiZMode && useIndirectCount) {
+                    drawCl.DrawIndexedIndirectCount(
+                        indirectArgsBuf, 0, res.GetBuffer(vVisibleCount), 0, totalInst,
+                        sizeof(gpu_driven::DrawIndexedIndirectCmd));
+                    if (runTwoPhase) {
+                        drawCl.DrawIndexedIndirectCount(
+                            res.GetBuffer(vPhase2Args), 0, res.GetBuffer(vPhase2Count), 0,
+                            totalInst, sizeof(gpu_driven::DrawIndexedIndirectCmd));
+                    }
+                } else if (culler_.IsGpuDrivenActive()) {
                     const uint64_t byteOff =
                         static_cast<uint64_t>(firstIdx) *
                         sizeof(gpu_driven::DrawIndexedIndirectCmd);
@@ -2088,8 +3098,8 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             };
 
             cl.BeginRenderPass(rp);
-            if (config_.useSecondaryInOpaquePass && slot.secondaryContexts.size() >= 2 &&
-                totalInst >= 2) {
+            if (!useIndirectCount && config_.useSecondaryInOpaquePass &&
+                slot.secondaryContexts.size() >= 2 && totalInst >= 2) {
                 std::array<rhi::Format, 1> inhColors{hdrFormat_};
                 rhi::RenderPassInheritanceDesc inh{};
                 inh.colorFormats = inhColors;
@@ -2148,12 +3158,78 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             cl.EndRenderPass();
         });
 
-    // Pass 4: PostProcessToneMap (Graphics 队列，采样 HDR 场景缓冲并输出 ACES 色调映射图像)
-    std::array<graph::PassResourceUsage, 3> postUsages{{
-        {vSceneHdr, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+    // Pass 3B (可选): 非阻塞异步回读真实 GPU 剔除统计计数（零帧内 WaitIdle）
+    if (gpuStatsReadbackActive_ && useGpuStats && slot.statsReadbackBuf.IsValid()) {
+        std::array<graph::PassResourceUsage, 2> rbUsages{{
+            {vGpuStats, graph::ResourceAccess::CopySrc, {}},
+            {vStatsStaging, graph::ResourceAccess::CopyDst, {}},
+        }};
+        renderGraph_.AddPass(
+            "GpuStatsReadbackPass", rhi::QueueType::Graphics, rbUsages,
+            [this, vGpuStats, vStatsStaging, &pendingStatsTicket, &statsEnqueueErr](
+                rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
+                rhi::ReadbackDesc rbd{};
+                rbd.stagingBuffer = res.GetBuffer(vStatsStaging);
+                rbd.bufferOffset = 0;
+                rbd.srcBuffer = res.GetBuffer(vGpuStats);
+                rbd.srcOffset = 0;
+                rbd.srcSize = sizeof(gpu_driven::GpuCullStats);
+                statsEnqueueErr =
+                    device_.GetReadbackManager()->Enqueue(cl, rbd, &pendingStatsTicket);
+            },
+            true);
+    }
+
+    // Pass 3C (方向一 TAA): 深度重投影 + 3x3 邻域 AABB 色彩钳位时域抗锯齿解析
+    if (taaActive_) {
+        std::vector<graph::PassResourceUsage> taaUsages{
+            {vSceneHdr, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vSceneDepth, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vCurrTaa, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
+        };
+        if (usePrevTaa) {
+            taaUsages.push_back({vPrevTaa, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+        }
+        renderGraph_.AddPass(
+            "TaaResolvePass", rhi::QueueType::Graphics, taaUsages,
+            [this, pooledCameraUbo, pooledHdrView, pooledDepthView, prevTaaIdx, currTaaIdx,
+             usePrevTaa, &postRecordErr](rhi::CommandList& cl,
+                                         const graph::RenderGraphPassResources&) {
+                rhi::Result pr = postPass_.RecordTaaResolve(
+                    cl, *descriptorCache_, pooledCameraUbo, pooledHdrView, pooledDepthView,
+                    prevTaaIdx, currTaaIdx, usePrevTaa, 0.14f);
+                if (!pr.ok() && postRecordErr.ok()) postRecordErr = pr;
+            });
+    }
+
+    const uint32_t vFinalHdr = taaActive_ ? vCurrTaa : vSceneHdr;
+
+    // Pass 3D (方向一 Bloom): 5 级半分辨率 Karis 亮部提取 + 降采样 + Tent 升采样泛光
+    if (bloomActive_) {
+        std::array<graph::PassResourceUsage, 2> bloomUsages{{
+            {vFinalHdr, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vBloomTex, graph::ResourceAccess::ReadWriteStorage, {0, bloomMips, 0, 1}},
+        }};
+        renderGraph_.AddPass(
+            "BloomMipChainPass", rhi::QueueType::Graphics, bloomUsages,
+            [this, finalHdrSampledView, width, height, &postRecordErr](
+                rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
+                rhi::Result pr = postPass_.RecordBloom(
+                    cl, *descriptorCache_, finalHdrSampledView, width, height,
+                    config_.bloomThreshold, 0.5f);
+                if (!pr.ok() && postRecordErr.ok()) postRecordErr = pr;
+            });
+    }
+
+    // Pass 4: PostProcessToneMap (Graphics 队列，合成 Bloom 并输出 ACES Filmic 色调映射图像)
+    std::vector<graph::PassResourceUsage> postUsages{
+        {vFinalHdr, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
         {vPostScratch, graph::ResourceAccess::CopyDst, {}},
         {vOutput, graph::ResourceAccess::WriteRenderTarget, {0, 1, 0, 1}},
-    }};
+    };
+    if (bloomActive_) {
+        postUsages.push_back({vBloomTex, graph::ResourceAccess::ReadSampled, {0, bloomMips, 0, 1}});
+    }
     renderGraph_.AddPass(
         "PostProcessToneMap", rhi::QueueType::Graphics, postUsages,
         [this, vPostScratch, vOutput, postSet, width, height](
@@ -2173,7 +3249,8 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             rp.renderArea = {0, 0, width, height};
             rp.debugName = "PostProcessToneMap";
 
-            const float pc[4] = {1.15f, 0.55f, 1.0f / 2.2f, 0.0f};
+            const float pc[4] = {1.15f, 0.55f, 1.0f / 2.2f,
+                                 bloomActive_ ? config_.bloomIntensity : 0.0f};
             cl.BeginRenderPass(rp);
             cl.SetPipeline(postProcessPipeline_);
             cl.SetBindingSet(0, postSet);
@@ -2224,8 +3301,41 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
 
     if (!r.ok()) return r;
     if (!cullRecordErr.ok()) return cullRecordErr;
+    if (!hizRecordErr.ok()) return hizRecordErr;
+    if (!postRecordErr.ok()) return postRecordErr;
+    if (!statsEnqueueErr.ok()) return statsEnqueueErr;
     if (!secRecordErr.ok()) return secRecordErr;
     if (!hudRecordErr.ok()) return hudRecordErr;
+
+    if (gpuStatsReadbackActive_ && pendingStatsTicket.size > 0 && finalTok.IsValid()) {
+        rhi::Result regRes = device_.GetReadbackManager()->Register(finalTok, pendingStatsTicket);
+        if (regRes.ok()) {
+            slot.statsReadbackTicket = pendingStatsTicket;
+            slot.statsReadbackPending = true;
+        }
+    }
+
+    if (hasInstanceUpload) {
+        instancesDirty_ = false;
+    }
+    if (hasPointLightUpload) {
+        pointLightsDirty_ = false;
+    }
+
+    prevViewProj_ = unjitteredViewProj;
+    hasPrevViewProj_ = true;
+    prevJitterX_ = currJitterX;
+    prevJitterY_ = currJitterY;
+    if (hizOcclusionActive_) {
+        hizPass_.MarkPyramidInitialized(currHiZIdx);
+        prevHiZValid_ = true;
+        currHiZSlot_ ^= 1u;
+    }
+    if (taaActive_) {
+        postPass_.MarkTaaHistoryInitialized(currTaaIdx);
+        taaHistoryValid_ = true;
+        currTaaSlot_ ^= 1u;
+    }
 
     if (rayTracedShadowsActive_) {
         if (tlasUseUpdate) {
@@ -2273,6 +3383,22 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     lastStats_.rayTracedShadowsActive = rayTracedShadowsActive_;
     lastStats_.meshletActive = meshletActive;
     lastStats_.meshletIndirectActive = meshletIndirectActive;
+    lastStats_.hizOcclusionActive = hizOcclusionActive_;
+    lastStats_.twoPhaseHiZActive = twoPhaseHiZActive_ && (meshletActive || useIndirectCount);
+    lastStats_.multiDrawIndirectCountActive = culler_.IsMultiDrawIndirectCountActive();
+    lastStats_.gpuStatsValid = gpuStatsValid_;
+    lastStats_.gpuVisibleInstances = lastGpuCullStats_.visibleInstances;
+    lastStats_.gpuFrustumCulled = lastGpuCullStats_.frustumCulled;
+    lastStats_.gpuHiZCulled = lastGpuCullStats_.hizCulled;
+    lastStats_.gpuVisibleMeshlets = lastGpuCullStats_.visibleMeshlets;
+    lastStats_.iblActive = iblActive_;
+    lastStats_.normalMappingActive = normalMappingActive_;
+    lastStats_.pointLightsActive = pointLightsActive_;
+    lastStats_.activePointLightCount =
+        pointLightsActive_ ? static_cast<uint32_t>(cpuPointLights_.size()) : 0u;
+    lastStats_.softShadowsActive = softShadowsActive_;
+    lastStats_.bloomActive = bloomActive_;
+    lastStats_.taaActive = taaActive_;
     lastStats_.tlasBuildCount = tlasBuildCount_;
     lastStats_.tlasUpdateCount = tlasUpdateCount_;
 
@@ -2288,6 +3414,12 @@ void SceneRenderer::ShutdownResources() {
             }
         }
         slot.inFlightTokens.clear();
+        slot.statsReadbackPending = false;
+        slot.statsReadbackTicket = {};
+        if (slot.statsReadbackBuf.IsValid()) {
+            (void)device_.Destroy(slot.statsReadbackBuf);
+            slot.statsReadbackBuf = {};
+        }
         for (auto& sc : slot.secondaryContexts) {
             if (sc) sc->Shutdown();
         }
@@ -2301,6 +3433,9 @@ void SceneRenderer::ShutdownResources() {
 
     renderGraph_.Shutdown(device_);
     hudPass_.Shutdown();
+    postPass_.Shutdown();
+    iblBaker_.Shutdown();
+    hizPass_.Shutdown();
     meshletPass_.Shutdown();
     culler_.Shutdown();
 
@@ -2320,6 +3455,7 @@ void SceneRenderer::ShutdownResources() {
     destroyCachedViews(pooledHdrViews_);
     destroyCachedViews(pooledDepthViews_);
     destroyCachedViews(pooledShadowAoViews_);
+    destroyCachedViews(pooledDenoisedShadowViews_);
 
     if (resourcePool_) {
         resourcePool_->Shutdown();
@@ -2391,10 +3527,13 @@ void SceneRenderer::ShutdownResources() {
     pbrTextureViews_.clear();
     for (auto& pt : pbrTextures_) destroyHandle(pt);
     pbrTextures_.clear();
+    destroyHandle(pointLightBuffer_);
     destroyHandle(pbrMaterialBuffer_);
 
     destroyHandle(albedoView_);
     destroyHandle(albedoTexture_);
+    destroyHandle(gpuStatsBuffer_);
+    destroyHandle(meshletVisBuffer_);
     destroyHandle(meshletClusterBuffer_);
     destroyHandle(meshletTriBuffer_);
     destroyHandle(meshletVertIndexBuffer_);
@@ -2404,6 +3543,7 @@ void SceneRenderer::ShutdownResources() {
     destroyHandle(sceneVertexBuffer_);
 
     cpuInstances_.clear();
+    cpuPointLights_.clear();
     instanceMeshletCounts_.clear();
     instanceBlasIndices_.clear();
     gltfLoaded_ = false;
@@ -2414,11 +3554,35 @@ void SceneRenderer::ShutdownResources() {
     useHighEndShading_ = false;
     bindlessActive_ = false;
     rayTracedShadowsActive_ = false;
+    hizOcclusionActive_ = false;
+    twoPhaseHiZActive_ = false;
+    gpuStatsReadbackActive_ = false;
+    iblActive_ = false;
+    normalMappingActive_ = false;
+    pointLightsActive_ = false;
+    softShadowsActive_ = false;
+    bloomActive_ = false;
+    taaActive_ = false;
+    prevHiZValid_ = false;
+    currHiZSlot_ = 0;
+    taaHistoryValid_ = false;
+    currTaaSlot_ = 0;
+    prevJitterX_ = 0.0f;
+    prevJitterY_ = 0.0f;
+    hasPrevViewProj_ = false;
+    instancesDirty_ = false;
+    pointLightsDirty_ = false;
+    gpuStatsValid_ = false;
+    lastGpuCullStats_ = {};
     tlasBuiltOnce_ = false;
     tlasBuildCount_ = 0;
     tlasUpdateCount_ = 0;
     bindlessSamplerSlot_ = 0;
     bindlessMaterialBufSlot_ = 0;
+    bindlessIblIrrSlot_ = 0;
+    bindlessIblPrefilterSlot_ = 0;
+    bindlessIblBrdfSlot_ = 0;
+    bindlessPointLightBufSlot_ = 0;
     currentOutputFormat_ = rhi::Format::Undefined;
     initialized_ = false;
 }

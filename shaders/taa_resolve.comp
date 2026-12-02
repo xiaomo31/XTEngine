@@ -1,0 +1,86 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform CameraUBO {
+    mat4 viewProj;
+    vec4 cameraPosAndTime;
+    vec4 lightDirAndAmbient;
+    mat4 invViewProj;
+    vec4 invViewportAndFlags;
+    uvec4 bindlessSlots;
+    mat4 prevViewProj;
+    vec4 hizParams;
+    vec4 jitterAndPrevJitter;
+    uvec4 extraSlots;
+    vec4 lightingParams;
+    vec4 reserved[4];
+} uCam;
+
+layout(set = 0, binding = 1) uniform texture2D tCurrHdr;
+layout(set = 0, binding = 2) uniform texture2D tHistoryHdr;
+layout(set = 0, binding = 3) uniform texture2D tDepth;
+layout(set = 0, binding = 4) uniform sampler sLinear;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D uOutResolved;
+
+layout(push_constant) uniform TaaPC {
+    float blendAlpha;
+    float historyValid;
+    float varianceGamma;
+    float pad;
+} pc;
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dims = imageSize(uOutResolved);
+    if (gid.x >= dims.x || gid.y >= dims.y) {
+        return;
+    }
+
+    vec2 invDims = 1.0 / vec2(dims);
+    vec2 uv = (vec2(gid) + vec2(0.5)) * invDims;
+    vec3 curr = texture(sampler2D(tCurrHdr, sLinear), uv).rgb;
+
+    if (pc.historyValid < 0.5) {
+        imageStore(uOutResolved, gid, vec4(curr, 1.0));
+        return;
+    }
+
+    // Reconstruct world position from current depth & unjittered invViewProj, then reproject to previous frame
+    float depth = texture(sampler2D(tDepth, sLinear), uv).r;
+    vec4 ndc = vec4(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, depth, 1.0);
+    vec4 worldH = uCam.invViewProj * ndc;
+    vec3 worldPos = worldH.xyz / max(worldH.w, 1e-6);
+
+    vec4 prevClip = uCam.prevViewProj * vec4(worldPos, 1.0);
+    vec2 prevUv = uv;
+    bool validReproj = (prevClip.w > 1e-5);
+    if (validReproj) {
+        prevUv = (prevClip.xy / prevClip.w) * 0.5 + vec2(0.5);
+        validReproj = all(greaterThanEqual(prevUv, vec2(0.0))) &&
+                      all(lessThanEqual(prevUv, vec2(1.0)));
+    }
+
+    if (!validReproj) {
+        imageStore(uOutResolved, gid, vec4(curr, 1.0));
+        return;
+    }
+
+    // 3x3 neighborhood AABB clamping to prevent temporal ghosting
+    vec3 minC = curr;
+    vec3 maxC = curr;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            vec2 sUv = clamp(uv + vec2(float(dx), float(dy)) * invDims, vec2(0.0), vec2(1.0));
+            vec3 s = texture(sampler2D(tCurrHdr, sLinear), sUv).rgb;
+            minC = min(minC, s);
+            maxC = max(maxC, s);
+        }
+    }
+
+    vec3 history = texture(sampler2D(tHistoryHdr, sLinear), prevUv).rgb;
+    vec3 clampedHistory = clamp(history, minC, maxC);
+    vec3 resolved = mix(clampedHistory, curr, clamp(pc.blendAlpha, 0.02, 1.0));
+    imageStore(uOutResolved, gid, vec4(max(resolved, vec3(0.0)), 1.0));
+}

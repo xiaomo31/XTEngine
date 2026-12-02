@@ -1,7 +1,9 @@
 #include "renderer/passes/gpu_driven_culler.h"
+#include "renderer/generated/compiled_shaders.h"
 
 #include <algorithm>
 #include <array>
+#include <vector>
 
 namespace renderer::gpu_driven {
 namespace {
@@ -316,6 +318,7 @@ rhi::Result IndirectDrawDispatcher::Initialize(rhi::Device& device, rhi::Format 
 
     const rhi::Caps& caps = device.GetCaps();
     gpuDrivenActive_ = !forceCpuFallback && caps.computeShader && caps.indirectDraw;
+    multiDrawIndirectCountActive_ = gpuDrivenActive_ && caps.multiDrawIndirectCount;
 
     // 1. 创建实例绘制图形管线（GPU-Driven 与 CPU 回退共用完全一致的着色器与输入布局）
     std::span<const std::byte> vsBytes(reinterpret_cast<const std::byte*>(kInstVertSpv),
@@ -358,7 +361,7 @@ rhi::Result IndirectDrawDispatcher::Initialize(rhi::Device& device, rhi::Format 
     r = device.CreatePipeline(gpDesc, gfxPipeline_);
     if (!r.ok()) return r;
 
-    // 2. 若硬件支持 Compute + IndirectDraw 且未强制回退，创建 Compute 剔除管线
+    // 2. 若硬件支持 Compute + IndirectDraw 且未强制回退，创建 Compute 剔除管线与两阶段 Hi-Z 剔除管线
     if (gpuDrivenActive_) {
         std::span<const std::byte> csBytes(reinterpret_cast<const std::byte*>(kCullCompSpv),
                                            sizeof(kCullCompSpv));
@@ -406,6 +409,40 @@ rhi::Result IndirectDrawDispatcher::Initialize(rhi::Device& device, rhi::Format 
         cntDesc.debugName = "GpuDrivenInternalCountBuf";
         r = device.CreateBuffer(cntDesc, internalCountBuffer_);
         if (!r.ok()) return r;
+
+        // 2.2 两阶段 Frustum + Hi-Z Compute 剔除管线（输出紧凑 DrawIndexedIndirectCount 参数与 GPU 统计）
+        r = device.CreateShader(
+            {rhi::ShaderStage::Compute, caps.shaderLanguage,
+             compiled_shaders::SpvBytes(compiled_shaders::kGpuCullHiZCompSpv), "main",
+             "GpuCullHiZCS"},
+            hizCullCs_);
+        if (!r.ok()) return r;
+
+        std::array<rhi::BindingLayoutItem, 8> hizItems{{
+            {0, rhi::BindingType::UniformBuffer, 1, rhi::ShaderStageFlags::Compute, false, {}},
+            {1, rhi::BindingType::ReadOnlyStorageBuffer, 1, rhi::ShaderStageFlags::Compute, false,
+             {}},
+            {2, rhi::BindingType::StorageBuffer, 1, rhi::ShaderStageFlags::Compute, false, {}},
+            {3, rhi::BindingType::StorageBuffer, 1, rhi::ShaderStageFlags::Compute, false, {}},
+            {4, rhi::BindingType::StorageBuffer, 1, rhi::ShaderStageFlags::Compute, false, {}},
+            {5, rhi::BindingType::StorageBuffer, 1, rhi::ShaderStageFlags::Compute, false, {}},
+            {6, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Compute, false, {}},
+            {7, rhi::BindingType::Sampler, 1, rhi::ShaderStageFlags::Compute, false, {}},
+        }};
+        r = device.CreateBindingLayout({hizItems, "GpuCullHiZBL"}, hizCullBL_);
+        if (!r.ok()) return r;
+
+        std::array<rhi::Handle<rhi::BindingLayout>, 1> hizLayouts{hizCullBL_};
+        r = device.CreatePipelineLayout({hizLayouts, 0, "GpuCullHiZPL"}, hizCullPL_);
+        if (!r.ok()) return r;
+
+        rhi::PipelineDesc hizPd{};
+        hizPd.type = rhi::PipelineType::Compute;
+        hizPd.computeShader = hizCullCs_;
+        hizPd.layout = hizCullPL_;
+        hizPd.debugName = "GpuCullHiZPSO";
+        r = device.CreatePipeline(hizPd, hizCullPipeline_);
+        if (!r.ok()) return r;
     }
 
     initialized_ = true;
@@ -417,6 +454,22 @@ void IndirectDrawDispatcher::Shutdown() {
     if (descriptorCache_) {
         descriptorCache_->Shutdown();
         descriptorCache_.reset();
+    }
+    if (hizCullPipeline_.IsValid()) {
+        (void)device_->Destroy(hizCullPipeline_);
+        hizCullPipeline_ = {};
+    }
+    if (hizCullPL_.IsValid()) {
+        (void)device_->Destroy(hizCullPL_);
+        hizCullPL_ = {};
+    }
+    if (hizCullBL_.IsValid()) {
+        (void)device_->Destroy(hizCullBL_);
+        hizCullBL_ = {};
+    }
+    if (hizCullCs_.IsValid()) {
+        (void)device_->Destroy(hizCullCs_);
+        hizCullCs_ = {};
     }
     if (internalCountBuffer_.IsValid()) {
         (void)device_->Destroy(internalCountBuffer_);
@@ -464,6 +517,7 @@ void IndirectDrawDispatcher::Shutdown() {
     }
     initialized_ = false;
     gpuDrivenActive_ = false;
+    multiDrawIndirectCountActive_ = false;
     device_ = nullptr;
 }
 
@@ -550,6 +604,82 @@ rhi::Result IndirectDrawDispatcher::RecordCullPass(rhi::CommandList& cmd,
     return rhi::Result::Success();
 }
 
+rhi::Result IndirectDrawDispatcher::RecordHiZCullPass(rhi::CommandList& cmd,
+                                                      rhi::DescriptorCache& descriptorCache,
+                                                      const GpuHiZCullPassDesc& desc) const {
+    if (!initialized_ || !device_) {
+        return rhi::Result::Failure(rhi::ErrorCode::InvalidState,
+                                    "IndirectDrawDispatcher not initialized");
+    }
+    if (!gpuDrivenActive_ || !hizCullPipeline_.IsValid() || desc.dispatchItemCount == 0u) {
+        return rhi::Result::Success();
+    }
+    if (!desc.cullUboBuffer.IsValid() || !desc.instanceDataBuffer.IsValid() ||
+        !desc.drawArgsOutputBuffer.IsValid() || !desc.drawCountBuffer.IsValid() ||
+        !desc.occludedListBuffer.IsValid() || !desc.statsBuffer.IsValid() ||
+        !desc.hizTextureView.IsValid() || !desc.hizClampSampler.IsValid()) {
+        return rhi::Result::Failure(rhi::ErrorCode::InvalidArgument,
+                                    "GpuHiZCullPassDesc missing required resource handles");
+    }
+
+    std::vector<rhi::BarrierDesc> preBarriers;
+    if (desc.clearDrawCount) {
+        cmd.ClearBuffer(desc.drawCountBuffer, 0, 4, 0u);
+        rhi::BarrierDesc b{};
+        b.buffer = desc.drawCountBuffer;
+        b.before = rhi::ResourceState::CopyDst;
+        b.after = rhi::ResourceState::StorageReadWrite;
+        preBarriers.push_back(b);
+    }
+    if (desc.clearOccludedCount) {
+        cmd.ClearBuffer(desc.occludedListBuffer, 0, 4, 0u);
+        rhi::BarrierDesc b{};
+        b.buffer = desc.occludedListBuffer;
+        b.before = rhi::ResourceState::CopyDst;
+        b.after = rhi::ResourceState::StorageReadWrite;
+        preBarriers.push_back(b);
+    }
+    if (desc.clearStats) {
+        cmd.ClearBuffer(desc.statsBuffer, 0, sizeof(GpuCullStats), 0u);
+        rhi::BarrierDesc b{};
+        b.buffer = desc.statsBuffer;
+        b.before = rhi::ResourceState::CopyDst;
+        b.after = rhi::ResourceState::StorageReadWrite;
+        preBarriers.push_back(b);
+    }
+    if (!preBarriers.empty()) {
+        cmd.ResourceBarriers(preBarriers);
+    }
+
+    std::array<rhi::BindingItem, 8> items{};
+    items[0].binding = 0;
+    items[0].buffer = desc.cullUboBuffer;
+    items[1].binding = 1;
+    items[1].buffer = desc.instanceDataBuffer;
+    items[2].binding = 2;
+    items[2].buffer = desc.drawArgsOutputBuffer;
+    items[3].binding = 3;
+    items[3].buffer = desc.drawCountBuffer;
+    items[4].binding = 4;
+    items[4].buffer = desc.occludedListBuffer;
+    items[5].binding = 5;
+    items[5].buffer = desc.statsBuffer;
+    items[6].binding = 6;
+    items[6].textureView = desc.hizTextureView;
+    items[7].binding = 7;
+    items[7].sampler = desc.hizClampSampler;
+
+    rhi::Handle<rhi::BindingSet> set{};
+    rhi::Result r = descriptorCache.AcquireStageSplitSet(
+        {hizCullBL_, items, "GpuCullHiZSet"}, {rhi::ShaderStageFlags::Compute, 0, true}, set);
+    if (!r.ok()) return r;
+
+    cmd.SetPipeline(hizCullPipeline_);
+    cmd.SetBindingSet(0, set);
+    cmd.Dispatch((desc.dispatchItemCount + 63u) / 64u, 1u, 1u);
+    return rhi::Result::Success();
+}
+
 rhi::Result IndirectDrawDispatcher::RecordDrawBatch(
     rhi::CommandList& cmd, rhi::Handle<rhi::Buffer> vertexBuffer,
     rhi::Handle<rhi::Buffer> indexBuffer, const GpuCullDispatchDesc& desc,
@@ -580,8 +710,14 @@ rhi::Result IndirectDrawDispatcher::RecordDrawBatch(
     cmd.SetIndexBuffer(indexBuffer, 0, rhi::IndexFormat::UInt32);
 
     if (gpuDrivenActive_) {
-        cmd.DrawIndexedIndirect(desc.drawArgsOutputBuffer, 0, desc.maxDrawCount,
-                                sizeof(DrawIndexedIndirectCmd));
+        if (multiDrawIndirectCountActive_ && desc.useMultiDrawIndirectCount &&
+            desc.drawCountBuffer.IsValid()) {
+            cmd.DrawIndexedIndirectCount(desc.drawArgsOutputBuffer, 0, desc.drawCountBuffer, 0,
+                                         desc.maxDrawCount, sizeof(DrawIndexedIndirectCmd));
+        } else {
+            cmd.DrawIndexedIndirect(desc.drawArgsOutputBuffer, 0, desc.maxDrawCount,
+                                    sizeof(DrawIndexedIndirectCmd));
+        }
     } else {
         const size_t limit =
             std::min<size_t>(cpuInstancesForFallback.size(), desc.maxDrawCount);

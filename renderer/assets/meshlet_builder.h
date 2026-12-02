@@ -13,8 +13,9 @@ struct SceneVertex {
     float px = 0.0f, py = 0.0f, pz = 0.0f;
     float nx = 0.0f, ny = 1.0f, nz = 0.0f;
     float u = 0.0f, v = 0.0f;
+    float tx = 1.0f, ty = 0.0f, tz = 0.0f, tw = 1.0f;  // 切线 xyz 与副切线手性 w (+1/-1)
 };
-static_assert(sizeof(SceneVertex) == 32, "SceneVertex must match 32-byte GPU layout");
+static_assert(sizeof(SceneVertex) == 48, "SceneVertex must match 48-byte GPU layout");
 
 struct alignas(16) MeshletGpuDesc {
     uint32_t vertexOffset = 0;
@@ -46,6 +47,9 @@ struct MeshletBuildOutput {
 
 // 计算点集精确保守包围球（AABB 中心 + 最大距离）
 BoundingSphere ComputeBoundingSphere(std::span<const SceneVertex> vertices);
+
+// 根据三角网格位置/法线/UV 导数自动生成正交化切线与手性（Mikkt-style Gram-Schmidt）
+void ComputeVertexTangents(std::span<SceneVertex> vertices, std::span<const uint32_t> indices);
 
 // 将任意三角网格切分为满足顶点/图元上限的 Meshlet 簇，并计算每簇局部包围球与法线锥背面剔除参数
 MeshletBuildOutput BuildMeshlets(std::span<const SceneVertex> vertices,

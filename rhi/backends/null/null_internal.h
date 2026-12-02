@@ -467,6 +467,7 @@ struct IrCommand {
         DrawIndexed,
         DrawIndirect,
         DrawIndexedIndirect,
+        DrawIndexedIndirectCount,
         Dispatch,
         DispatchIndirect,
         DispatchMesh,
@@ -557,6 +558,9 @@ public:
                       uint32_t stride) override;
     void DrawIndexedIndirect(Handle<Buffer> args, uint64_t offset, uint32_t drawCount,
                              uint32_t stride) override;
+    void DrawIndexedIndirectCount(Handle<Buffer> args, uint64_t argsOffset,
+                                  Handle<Buffer> countBuffer, uint64_t countOffset,
+                                  uint32_t maxDrawCount, uint32_t stride) override;
     void Dispatch(uint32_t x, uint32_t y, uint32_t z) override;
     void DispatchIndirect(Handle<Buffer> args, uint64_t offset) override;
     void DispatchMesh(uint32_t x, uint32_t y, uint32_t z) override;

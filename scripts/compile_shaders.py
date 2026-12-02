@@ -29,6 +29,16 @@ SHADER_SPECS = [
     ("meshlet_cull.task", "kMeshletTaskSpv", "Task", "vulkan1.3"),
     ("meshlet_depth.mesh", "kMeshletDepthMeshSpv", "Mesh", "vulkan1.3"),
     ("meshlet_lit.mesh", "kMeshletLitMeshSpv", "Mesh", "vulkan1.3"),
+    ("hiz_downsample.comp", "kHiZDownsampleCompSpv", "Compute", "vulkan1.2"),
+    ("gpu_cull_hiz.comp", "kGpuCullHiZCompSpv", "Compute", "vulkan1.2"),
+    ("ibl_sky_env.comp", "kIblSkyEnvCompSpv", "Compute", "vulkan1.2"),
+    ("ibl_irradiance.comp", "kIblIrradianceCompSpv", "Compute", "vulkan1.2"),
+    ("ibl_prefilter.comp", "kIblPrefilterCompSpv", "Compute", "vulkan1.2"),
+    ("ibl_brdf_lut.comp", "kIblBrdfLutCompSpv", "Compute", "vulkan1.2"),
+    ("shadow_denoise.comp", "kShadowDenoiseCompSpv", "Compute", "vulkan1.2"),
+    ("bloom_downsample.comp", "kBloomDownsampleCompSpv", "Compute", "vulkan1.2"),
+    ("bloom_upsample.comp", "kBloomUpsampleCompSpv", "Compute", "vulkan1.2"),
+    ("taa_resolve.comp", "kTaaResolveCompSpv", "Compute", "vulkan1.2"),
 ]
 
 

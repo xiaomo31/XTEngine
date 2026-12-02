@@ -2,19 +2,25 @@
 
 layout(set = 0, binding = 0) uniform texture2D tHdrScene;
 layout(set = 0, binding = 1) uniform sampler sLinear;
+layout(set = 0, binding = 2) uniform texture2D tBloom;
 
 layout(push_constant) uniform PostPC {
     float exposure;
     float vignette;
     float gammaInv;
-    float pad;
+    float bloomIntensity;
 } pc;
 
 layout(location = 0) in vec2 inUv;
 layout(location = 0) out vec4 outColor;
 
 void main() {
-    vec3 hdr = texture(sampler2D(tHdrScene, sLinear), inUv).rgb * pc.exposure;
+    vec3 sceneHdr = texture(sampler2D(tHdrScene, sLinear), inUv).rgb;
+    if (pc.bloomIntensity > 0.0) {
+        vec3 bloomHdr = texture(sampler2D(tBloom, sLinear), inUv).rgb;
+        sceneHdr += bloomHdr * pc.bloomIntensity;
+    }
+    vec3 hdr = sceneHdr * pc.exposure;
     // ACES Filmic tone mapping curve (Narkowicz 2015)
     vec3 a = hdr * (2.51 * hdr + 0.03);
     vec3 b = hdr * (2.43 * hdr + 0.59) + 0.14;

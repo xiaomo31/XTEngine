@@ -892,6 +892,36 @@ void NullCommandList::DrawIndexedIndirect(Handle<Buffer> args, uint64_t offset, 
     commands_.push_back(std::move(cmd));
 }
 
+void NullCommandList::DrawIndexedIndirectCount(Handle<Buffer> args, uint64_t argsOffset,
+                                               Handle<Buffer> countBuffer, uint64_t countOffset,
+                                               uint32_t maxDrawCount, uint32_t stride) {
+    if (!EnsureRecording("DrawIndexedIndirectCount")) return;
+    if (!device_->GetCaps().multiDrawIndirectCount || !inRenderPass_ || !hasIndexBuffer_) {
+        ReportValidation("validation", "DrawIndexedIndirectCount precondition failed");
+        return;
+    }
+    auto* b = device_->buffers_.Get(args, device_->GetId());
+    auto* cb = device_->buffers_.Get(countBuffer, device_->GetId());
+    if (!b || !Has(b->info.usage, BufferUsage::Indirect) || (argsOffset % 4) != 0 ||
+        !cb || !Has(cb->info.usage, BufferUsage::Indirect) || (countOffset % 4) != 0 ||
+        countOffset + 4 > cb->info.size || stride < 20 || (stride % 4) != 0 ||
+        maxDrawCount > device_->GetCaps().maxDrawIndirectCount) {
+        ReportValidation("validation", "Invalid DrawIndexedIndirectCount parameters");
+        return;
+    }
+    ++recordedDraws_;
+    IrCommand cmd{};
+    cmd.type = IrCommand::Type::DrawIndexedIndirectCount;
+    cmd.ordinal = ++nextOrdinal_;
+    cmd.bufA = args;
+    cmd.offsetA = argsOffset;
+    cmd.bufB = countBuffer;
+    cmd.offsetB = countOffset;
+    cmd.u32A = maxDrawCount;
+    cmd.u32B = stride;
+    commands_.push_back(std::move(cmd));
+}
+
 void NullCommandList::Dispatch(uint32_t x, uint32_t y, uint32_t z) {
     if (!EnsureRecording("Dispatch")) return;
     if (queueType_ == QueueType::Copy || inRenderPass_) {
