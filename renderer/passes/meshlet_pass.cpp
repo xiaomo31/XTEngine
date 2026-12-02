@@ -259,13 +259,13 @@ rhi::Result MeshletPass::RecordPrepareIndirectPass(
     return rhi::Result::Success();
 }
 
-void MeshletPass::RecordDepthSlice(rhi::CommandList& cmd, rhi::Handle<rhi::BindingSet> set0,
-                                   uint32_t firstCluster, uint32_t clusterCount,
-                                   bool disableTaskFrustumCull, bool disableConeCull) const {
+void MeshletPass::RecordDepthSliceWithFlags(rhi::CommandList& cmd,
+                                            rhi::Handle<rhi::BindingSet> set0,
+                                            uint32_t firstCluster, uint32_t clusterCount,
+                                            uint32_t cullFlags) const {
     if (!meshletActive_ || clusterCount == 0u) return;
 
-    const uint32_t flags = (disableTaskFrustumCull ? 1u : 0u) | (disableConeCull ? 2u : 0u);
-    const uint32_t pc[4] = {firstCluster, clusterCount, flags, 0u};
+    const uint32_t pc[4] = {firstCluster, clusterCount, cullFlags, 0u};
     const uint32_t groupsX = (clusterCount + kTaskGroupSize - 1u) / kTaskGroupSize;
 
     cmd.SetPipeline(depthPipeline_);
@@ -274,16 +274,25 @@ void MeshletPass::RecordDepthSlice(rhi::CommandList& cmd, rhi::Handle<rhi::Bindi
     cmd.DispatchMesh(groupsX, 1u, 1u);
 }
 
-void MeshletPass::RecordOpaqueSlice(rhi::CommandList& cmd, rhi::Handle<rhi::BindingSet> set0,
-                                    rhi::Handle<rhi::BindingSet> set1,
-                                    rhi::Handle<rhi::BindlessHeap> bindlessHeap,
-                                    uint32_t firstCluster, uint32_t clusterCount,
-                                    rhi::Handle<rhi::Buffer> indirectArgsBuffer,
-                                    uint64_t indirectByteOffset, bool disableConeCull) const {
+void MeshletPass::RecordDepthSlice(rhi::CommandList& cmd, rhi::Handle<rhi::BindingSet> set0,
+                                   uint32_t firstCluster, uint32_t clusterCount,
+                                   bool disableTaskFrustumCull, bool disableConeCull) const {
+    const uint32_t flags = (disableTaskFrustumCull ? kFlagDisableFrustum : 0u) |
+                           (disableConeCull ? kFlagDisableCone : 0u);
+    RecordDepthSliceWithFlags(cmd, set0, firstCluster, clusterCount, flags);
+}
+
+void MeshletPass::RecordOpaqueSliceWithFlags(rhi::CommandList& cmd,
+                                             rhi::Handle<rhi::BindingSet> set0,
+                                             rhi::Handle<rhi::BindingSet> set1,
+                                             rhi::Handle<rhi::BindlessHeap> bindlessHeap,
+                                             uint32_t firstCluster, uint32_t clusterCount,
+                                             uint32_t cullFlags,
+                                             rhi::Handle<rhi::Buffer> indirectArgsBuffer,
+                                             uint64_t indirectByteOffset) const {
     if (!meshletActive_ || clusterCount == 0u) return;
 
-    const uint32_t flags = disableConeCull ? 2u : 0u;
-    const uint32_t pc[4] = {firstCluster, clusterCount, flags, 0u};
+    const uint32_t pc[4] = {firstCluster, clusterCount, cullFlags, 0u};
 
     cmd.SetPipeline(opaquePipeline_);
     cmd.SetBindingSet(0, set0);
@@ -299,6 +308,17 @@ void MeshletPass::RecordOpaqueSlice(rhi::CommandList& cmd, rhi::Handle<rhi::Bind
         const uint32_t groupsX = (clusterCount + kTaskGroupSize - 1u) / kTaskGroupSize;
         cmd.DispatchMesh(groupsX, 1u, 1u);
     }
+}
+
+void MeshletPass::RecordOpaqueSlice(rhi::CommandList& cmd, rhi::Handle<rhi::BindingSet> set0,
+                                    rhi::Handle<rhi::BindingSet> set1,
+                                    rhi::Handle<rhi::BindlessHeap> bindlessHeap,
+                                    uint32_t firstCluster, uint32_t clusterCount,
+                                    rhi::Handle<rhi::Buffer> indirectArgsBuffer,
+                                    uint64_t indirectByteOffset, bool disableConeCull) const {
+    RecordOpaqueSliceWithFlags(cmd, set0, set1, bindlessHeap, firstCluster, clusterCount,
+                               disableConeCull ? kFlagDisableCone : 0u, indirectArgsBuffer,
+                               indirectByteOffset);
 }
 
 }  // namespace renderer::passes

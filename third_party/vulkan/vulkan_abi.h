@@ -2011,6 +2011,7 @@ using PFN_vkCmdDraw = void (*)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, ui
 using PFN_vkCmdDrawIndexed = void (*)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, int32_t, uint32_t);
 using PFN_vkCmdDrawIndirect = void (*)(VkCommandBuffer, VkBuffer, VkDeviceSize, uint32_t, uint32_t);
 using PFN_vkCmdDrawIndexedIndirect = void (*)(VkCommandBuffer, VkBuffer, VkDeviceSize, uint32_t, uint32_t);
+using PFN_vkCmdDrawIndexedIndirectCount = void (*)(VkCommandBuffer, VkBuffer, VkDeviceSize, VkBuffer, VkDeviceSize, uint32_t, uint32_t);
 using PFN_vkCmdDispatch = void (*)(VkCommandBuffer, uint32_t, uint32_t, uint32_t);
 using PFN_vkCmdDispatchIndirect = void (*)(VkCommandBuffer, VkBuffer, VkDeviceSize);
 using PFN_vkCmdDrawMeshTasksEXT = void (*)(VkCommandBuffer, uint32_t, uint32_t, uint32_t);

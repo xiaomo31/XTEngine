@@ -10,6 +10,12 @@ layout(set = 0, binding = 0) uniform CameraUBO {
     mat4 invViewProj;
     vec4 invViewportAndFlags;
     uvec4 bindlessSlots;
+    mat4 prevViewProj;
+    vec4 hizParams;             // x = hizW, y = hizH, z = mipCount, w = hizEnabled
+    vec4 jitterAndPrevJitter;
+    uvec4 extraSlots;
+    vec4 lightingParams;
+    vec4 reserved[4];
 } uCam;
 
 struct InstanceData {
@@ -43,10 +49,30 @@ layout(std430, set = 0, binding = 6) readonly buffer ClusterItemBuf {
     uvec2 items[];  // x = instanceIndex, y = meshletIndex
 } bClusters;
 
+layout(set = 0, binding = 7) uniform texture2D tHiZ;
+layout(set = 0, binding = 8) uniform sampler sHiZClamp;
+
+layout(std430, set = 0, binding = 9) buffer ClusterVisBuf {
+    uint visFlags[];  // 0=culled, 1=phase1 visible, 2=phase1 hiz-occluded, 3=phase2 recovered
+} bClusterVis;
+
+layout(std430, set = 0, binding = 10) buffer GpuStatsBuf {
+    uint visibleInstances;
+    uint frustumCulled;
+    uint hizCulled;
+    uint visibleMeshlets;
+} bStats;
+
 layout(push_constant) uniform Push {
     uint firstCluster;
     uint clusterCount;
-    uint flags;        // bit 0: disableFrustumCull, bit 1: disableConeCull
+    // bit 0: disableFrustumCull
+    // bit 1: disableConeCull
+    // bit 2: hizPhase1 (test prevHiZ with prevViewProj, mark occluded=2)
+    // bit 3: hizPhase2 (re-test vis==2 against currHiZ with viewProj, mark 3 or 0)
+    // bit 4: usePrecomputedVis (emit clusters where vis==1 || vis==3)
+    // bit 5: recordStats (update bStats atomics)
+    uint flags;
     uint pad;
 } pc;
 
@@ -85,6 +111,61 @@ bool SphereInFrustum(vec3 center, float radius) {
     return true;
 }
 
+bool IsSphereOccludedByHiZ(vec3 center, float radius, mat4 vp) {
+    if (uCam.hizParams.w < 0.5) {
+        return false;
+    }
+    float distToCam = length(center - uCam.cameraPosAndTime.xyz);
+    if (distToCam <= radius + 0.25) {
+        return false;
+    }
+
+    vec3 mn = center - vec3(radius);
+    vec3 mx = center + vec3(radius);
+    vec2 uvMin = vec2(1.0);
+    vec2 uvMax = vec2(0.0);
+    float minZ = 1.0;
+
+    for (int corner = 0; corner < 8; ++corner) {
+        vec3 p = vec3(
+            ((corner & 1) != 0) ? mx.x : mn.x,
+            ((corner & 2) != 0) ? mx.y : mn.y,
+            ((corner & 4) != 0) ? mx.z : mn.z
+        );
+        vec4 clip = vp * vec4(p, 1.0);
+        if (clip.w <= 0.001) {
+            return false;
+        }
+        vec3 ndc = clip.xyz / clip.w;
+        vec2 uv = ndc.xy * 0.5 + vec2(0.5);
+        uvMin = min(uvMin, uv);
+        uvMax = max(uvMax, uv);
+        minZ = min(minZ, ndc.z);
+    }
+
+    if (minZ <= 0.0) {
+        return false;
+    }
+    uvMin = clamp(uvMin, vec2(0.0), vec2(1.0));
+    uvMax = clamp(uvMax, vec2(0.0), vec2(1.0));
+    if (uvMin.x >= uvMax.x || uvMin.y >= uvMax.y) {
+        return false;
+    }
+
+    float spanX = (uvMax.x - uvMin.x) * uCam.hizParams.x;
+    float spanY = (uvMax.y - uvMin.y) * uCam.hizParams.y;
+    float maxSpan = max(spanX, spanY);
+    float mip = clamp(ceil(log2(max(maxSpan, 1.0))), 0.0, max(uCam.hizParams.z - 1.0, 0.0));
+
+    float d00 = textureLod(sampler2D(tHiZ, sHiZClamp), vec2(uvMin.x, uvMin.y), mip).r;
+    float d10 = textureLod(sampler2D(tHiZ, sHiZClamp), vec2(uvMax.x, uvMin.y), mip).r;
+    float d01 = textureLod(sampler2D(tHiZ, sHiZClamp), vec2(uvMin.x, uvMax.y), mip).r;
+    float d11 = textureLod(sampler2D(tHiZ, sHiZClamp), vec2(uvMax.x, uvMax.y), mip).r;
+    float occDepth = max(max(d00, d10), max(d01, d11));
+
+    return (minZ > occDepth + 0.0005);
+}
+
 void main() {
     uint lid = gl_LocalInvocationID.x;
     if (lid == 0u) {
@@ -96,32 +177,88 @@ void main() {
     if (localIdx < pc.clusterCount) {
         uint clusterIdx = pc.firstCluster + localIdx;
         uvec2 item = bClusters.items[clusterIdx];
-        InstanceData inst = bInst.instances[item.x];
-        MeshletGpuDesc m = bMeshlets.meshlets[item.y];
 
-        bool visible = (m.vertexCount > 0u && m.triangleCount > 0u);
         bool disableFrustum = (pc.flags & 1u) != 0u;
         bool disableCone = (pc.flags & 2u) != 0u;
+        bool hizPhase1 = (pc.flags & 4u) != 0u;
+        bool hizPhase2 = (pc.flags & 8u) != 0u;
+        bool usePrecompVis = (pc.flags & 16u) != 0u;
+        bool recordStats = (pc.flags & 32u) != 0u;
 
-        if (visible && !disableFrustum) {
-            // 1. Instance-level sphere frustum check
-            visible = SphereInFrustum(inst.centerAndRadius.xyz, inst.centerAndRadius.w);
-            // 2. Meshlet-level local sphere transformed to world space
-            if (visible) {
+        bool visible = false;
+
+        if (usePrecompVis) {
+            uint vf = bClusterVis.visFlags[clusterIdx];
+            visible = (vf == 1u || vf == 3u);
+        } else if (hizPhase2) {
+            // Two-Phase recovery: re-test only clusters occluded in Phase 1 against current Hi-Z
+            uint vf = bClusterVis.visFlags[clusterIdx];
+            if (vf == 2u) {
+                InstanceData inst = bInst.instances[item.x];
+                MeshletGpuDesc m = bMeshlets.meshlets[item.y];
                 vec3 mWorldCenter = m.boundSphere.xyz * inst.centerAndRadius.w + inst.centerAndRadius.xyz;
                 float mWorldRadius = m.boundSphere.w * inst.centerAndRadius.w;
-                visible = SphereInFrustum(mWorldCenter, mWorldRadius);
+                bool stillOcc = IsSphereOccludedByHiZ(mWorldCenter, mWorldRadius, uCam.viewProj);
+                if (stillOcc) {
+                    bClusterVis.visFlags[clusterIdx] = 0u;
+                    if (recordStats) {
+                        atomicAdd(bStats.hizCulled, 1u);
+                    }
+                } else {
+                    bClusterVis.visFlags[clusterIdx] = 3u;
+                    visible = true;
+                    if (recordStats) {
+                        atomicAdd(bStats.visibleMeshlets, 1u);
+                    }
+                }
             }
-        }
+        } else {
+            InstanceData inst = bInst.instances[item.x];
+            MeshletGpuDesc m = bMeshlets.meshlets[item.y];
+            visible = (m.vertexCount > 0u && m.triangleCount > 0u);
 
-        // 3. Meshlet normal-cone backface culling (exact apex test)
-        if (visible && !disableCone && m.coneApexAndCutoff.w < 0.999) {
-            vec3 apexWorld = m.coneApexAndCutoff.xyz * inst.centerAndRadius.w + inst.centerAndRadius.xyz;
-            vec3 toApex = apexWorld - uCam.cameraPosAndTime.xyz;
-            float dist = length(toApex);
-            if (dist > 1e-5) {
-                if (dot(toApex / dist, m.coneAxisAndPad.xyz) >= m.coneApexAndCutoff.w) {
+            vec3 mWorldCenter = m.boundSphere.xyz * inst.centerAndRadius.w + inst.centerAndRadius.xyz;
+            float mWorldRadius = m.boundSphere.w * inst.centerAndRadius.w;
+
+            if (visible && !disableFrustum) {
+                visible = SphereInFrustum(inst.centerAndRadius.xyz, inst.centerAndRadius.w);
+                if (visible) {
+                    visible = SphereInFrustum(mWorldCenter, mWorldRadius);
+                }
+                if (!visible && recordStats) {
+                    atomicAdd(bStats.frustumCulled, 1u);
+                }
+            }
+
+            if (visible && !disableCone && m.coneApexAndCutoff.w < 0.999) {
+                vec3 apexWorld = m.coneApexAndCutoff.xyz * inst.centerAndRadius.w + inst.centerAndRadius.xyz;
+                vec3 toApex = apexWorld - uCam.cameraPosAndTime.xyz;
+                float dist = length(toApex);
+                if (dist > 1e-5) {
+                    if (dot(toApex / dist, m.coneAxisAndPad.xyz) >= m.coneApexAndCutoff.w) {
+                        visible = false;
+                    }
+                }
+            }
+
+            if (hizPhase1) {
+                if (!visible) {
+                    bClusterVis.visFlags[clusterIdx] = 0u;
+                } else if (IsSphereOccludedByHiZ(mWorldCenter, mWorldRadius, uCam.prevViewProj)) {
+                    bClusterVis.visFlags[clusterIdx] = 2u;
                     visible = false;
+                    if (recordStats && (pc.flags & 64u) != 0u) {
+                        atomicAdd(bStats.hizCulled, 1u);
+                    }
+                } else {
+                    bClusterVis.visFlags[clusterIdx] = 1u;
+                    if (recordStats) {
+                        atomicAdd(bStats.visibleMeshlets, 1u);
+                    }
+                }
+            } else {
+                if (visible && recordStats) {
+                    atomicAdd(bStats.visibleMeshlets, 1u);
                 }
             }
         }

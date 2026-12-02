@@ -275,6 +275,9 @@ VkProbedDeviceInfo ProbePhysicalDevice(const VkInstanceProcs& ip, VkPhysicalDevi
     }
 
     c.indirectDraw = (info.f2.features.multiDrawIndirect == VK_TRUE);
+    c.multiDrawIndirectCount =
+        c.indirectDraw && (info.props.apiVersion >= VK_API_VERSION_1_2) &&
+        (info.f12.drawIndirectCount == VK_TRUE);
     c.indirectDispatch = hasCompute;
     c.timestampQuery = (lim.timestampComputeAndGraphics == VK_TRUE && lim.timestampPeriod > 0.0f);
     c.occlusionQuery = true;
@@ -662,6 +665,7 @@ Result CreateVulkanDevice(const DeviceDesc& desc, std::unique_ptr<Device>& out) 
     VkPhysicalDeviceVulkan12Features enable12{};
     enable12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
     enable12.timelineSemaphore = VK_TRUE;
+    enable12.drawIndirectCount = caps.multiDrawIndirectCount ? VK_TRUE : VK_FALSE;
     enable12.bufferDeviceAddress = caps.bufferDeviceAddress ? VK_TRUE : VK_FALSE;
     enable12.hostQueryReset = probed.f12.hostQueryReset ? VK_TRUE : VK_FALSE;
     enable12.scalarBlockLayout = probed.f12.scalarBlockLayout ? VK_TRUE : VK_FALSE;

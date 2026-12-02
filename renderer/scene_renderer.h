@@ -10,6 +10,7 @@
 #include "renderer/graph/render_graph.h"
 #include "renderer/passes/debug_hud_pass.h"
 #include "renderer/passes/gpu_driven_culler.h"
+#include "renderer/passes/hiz_pyramid_pass.h"
 #include "renderer/passes/meshlet_pass.h"
 #include "renderer/scene/fps_camera.h"
 #include "rhi/core/rhi.h"
@@ -29,8 +30,16 @@ struct SceneRendererConfig {
     bool enableRayTracedShadows = false;  // M9 动态 BLAS/TLAS + RayQuery 阴影与环境光遮蔽
     bool enableMeshletPipeline = false;   // R-03 Task + Mesh Shader 两级 GPU-Driven 剔除与渲染
 
+    // 方向二：两阶段 Hi-Z 遮挡剔除 + RA-R-02 DrawIndexedIndirectCount + 异步 GPU 真实统计回读
+    bool enableHiZOcclusionCulling = false; // 构建 Hi-Z 深度金字塔并在 Compute/Task 中执行遮挡剔除
+    bool enableTwoPhaseHiZ = true;          // 启用两阶段补绘（当上一帧遮挡体移开时本帧零闪现恢复）
+    bool enableGpuStatsReadback = false;    // 非阻塞 ReadbackManager 异步回读真实 GPU 可见数/剔除数
+
     // 可选 glTF 2.0 / GLB 场景路径（为空时使用内置程序化立方体场景）
     std::string gltfModelPath;
+
+    // 可选自定义程序化立方体实例列表（非空且 gltfModelPath 为空时覆盖内置环形布局，便于遮挡/压力测试）
+    std::vector<gpu_driven::GpuInstanceInput> customProceduralInstances;
 
     static SceneRendererConfig HighEnd() noexcept {
         SceneRendererConfig cfg{};
@@ -69,6 +78,14 @@ struct SceneRendererStats {
     bool rayTracedShadowsActive = false;
     bool meshletActive = false;
     bool meshletIndirectActive = false;
+    bool hizOcclusionActive = false;
+    bool twoPhaseHiZActive = false;
+    bool multiDrawIndirectCountActive = false;
+    bool gpuStatsValid = false;
+    uint32_t gpuVisibleInstances = 0;
+    uint32_t gpuFrustumCulled = 0;
+    uint32_t gpuHiZCulled = 0;
+    uint32_t gpuVisibleMeshlets = 0;
     uint32_t tlasBuildCount = 0;
     uint32_t tlasUpdateCount = 0;
 };
@@ -77,6 +94,7 @@ struct SceneRendererStats {
 // 串联 RenderGraph（含 R-01 Async Compute 重叠与 AccelerationStructure 依赖调度）、
 // CommandContext、阶段拆分 DescriptorCache、ResourcePool、Bindless 多材质 GGX PBR、
 // 动态 BLAS/TLAS + RayQuery 混合光追阴影/AO、R-03 数据驱动 Task+Mesh GPU-Driven 管线、
+// 两阶段 Hi-Z 遮挡剔除、RA-R-02 DrawIndexedIndirectCount、异步 GPU 统计回读、
 // glTF 2.0 / GLB 资产加载与自绘 HUD/IME 叠加层。
 // 严格仅依赖 rhi/core 与标准库，零原生 API 类型，帧内零全局阻塞。
 class SceneRenderer {
@@ -93,6 +111,10 @@ public:
     // 推进相机漫游输入与自绘文本/IME 状态
     void UpdateCamera(const scene::CameraInputState& input, float dtSeconds) noexcept;
     void SetTextOverlayState(const SceneFrameTextState& textState);
+
+    // 动态更新单个实例的世界包围球（帧内经池化 Upload 缓冲异步同步到 GPU，零 WaitIdle）
+    void UpdateInstanceBound(uint32_t instanceIdx, float cx, float cy, float cz,
+                             float radius) noexcept;
 
     scene::FpsCamera& GetCamera() noexcept { return camera_; }
     const scene::FpsCamera& GetCamera() const noexcept { return camera_; }
@@ -117,6 +139,10 @@ public:
     bool IsBindlessActive() const noexcept { return bindlessActive_; }
     bool IsRayTracedShadowsActive() const noexcept { return rayTracedShadowsActive_; }
     bool IsMeshletActive() const noexcept { return meshletPass_.IsMeshletActive(); }
+    bool IsHiZOcclusionActive() const noexcept { return hizOcclusionActive_; }
+    bool IsMultiDrawIndirectCountActive() const noexcept {
+        return culler_.IsMultiDrawIndirectCountActive();
+    }
     bool IsGltfLoaded() const noexcept { return gltfLoaded_; }
     uint32_t GetTotalMeshletCount() const noexcept { return totalClusterCount_; }
 
@@ -146,9 +172,21 @@ private:
     bool useHighEndShading_ = false;
     bool bindlessActive_ = false;
     bool rayTracedShadowsActive_ = false;
+    bool hizOcclusionActive_ = false;
+    bool twoPhaseHiZActive_ = false;
+    bool gpuStatsReadbackActive_ = false;
     bool tlasBuiltOnce_ = false;
     uint32_t tlasBuildCount_ = 0;
     uint32_t tlasUpdateCount_ = 0;
+
+    bool prevHiZValid_ = false;
+    uint32_t currHiZSlot_ = 0;
+    scene::Mat4 prevViewProj_{};
+    bool hasPrevViewProj_ = false;
+    bool instancesDirty_ = false;
+
+    bool gpuStatsValid_ = false;
+    gpu_driven::GpuCullStats lastGpuCullStats_{};
 
     rhi::Format hdrFormat_ = rhi::Format::RGBA16Float;
     rhi::Format depthFormat_ = rhi::Format::D32Float;
@@ -163,12 +201,16 @@ private:
     graph::RenderGraph renderGraph_;
     gpu_driven::IndirectDrawDispatcher culler_;
     passes::MeshletPass meshletPass_;
+    passes::HiZPyramidPass hizPass_;
     passes::DebugHudPass hudPass_;
 
     struct FrameSlot {
         std::vector<std::unique_ptr<rhi::CommandContext>> workerContexts;
         std::vector<std::unique_ptr<rhi::CommandContext>> secondaryContexts;
         std::vector<rhi::SubmissionToken> inFlightTokens;
+        rhi::Handle<rhi::Buffer> statsReadbackBuf{};
+        rhi::ReadbackTicket statsReadbackTicket{};
+        bool statsReadbackPending = false;
     };
     std::vector<FrameSlot> frameSlots_;
 
@@ -186,6 +228,8 @@ private:
     rhi::Handle<rhi::Buffer> meshletVertIndexBuffer_{};
     rhi::Handle<rhi::Buffer> meshletTriBuffer_{};
     rhi::Handle<rhi::Buffer> meshletClusterBuffer_{};
+    rhi::Handle<rhi::Buffer> meshletVisBuffer_{};
+    rhi::Handle<rhi::Buffer> gpuStatsBuffer_{};
     rhi::Handle<rhi::Texture> albedoTexture_{};
     rhi::Handle<rhi::TextureView> albedoView_{};
     rhi::Handle<rhi::Sampler> linearSampler_{};
@@ -228,7 +272,7 @@ private:
     // 高阶 PBR / Meshlet 共用绑定布局与管线
     rhi::Handle<rhi::Shader> highEndLitVs_{};
     rhi::Handle<rhi::Shader> highEndPbrFs_{};
-    rhi::Handle<rhi::BindingLayout> highEndFrameBL_{};    // Set 0: Camera UBO + Instance SSBO (VS/FS/Task/Mesh)
+    rhi::Handle<rhi::BindingLayout> highEndFrameBL_{};    // Set 0: Camera UBO + Instance SSBO + Meshlet/HiZ SSBOs
     rhi::Handle<rhi::BindingLayout> highEndShadingBL_{};  // Set 1: ShadowAo + FallbackAlbedo + Sampler
     rhi::Handle<rhi::BindingLayout> bindlessTableBL_{};   // Set 2: Dedicated BindlessTable
     rhi::Handle<rhi::PipelineLayout> highEndDepthPL_{};

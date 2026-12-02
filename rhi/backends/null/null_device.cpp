@@ -61,6 +61,7 @@ Caps MakeDefaultNullCaps() {
     c.taskShader = true;
     c.timelineFence = true;
     c.indirectDraw = true;
+    c.multiDrawIndirectCount = true;
     c.indirectDispatch = true;
     c.timestampQuery = true;
     c.occlusionQuery = true;

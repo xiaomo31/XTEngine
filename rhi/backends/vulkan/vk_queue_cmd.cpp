@@ -833,6 +833,9 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                                    sub.type == VkIrCommand::Type::DrawIndexedIndirect ||
                                    sub.type == VkIrCommand::Type::DispatchMeshIndirect) {
                             queueBufferTransition(sub.bufA, ResourceState::IndirectArgument, false);
+                        } else if (sub.type == VkIrCommand::Type::DrawIndexedIndirectCount) {
+                            queueBufferTransition(sub.bufA, ResourceState::IndirectArgument, false);
+                            queueBufferTransition(sub.bufB, ResourceState::IndirectArgument, false);
                         } else if (sub.type == VkIrCommand::Type::SetBindingSet) {
                             queueBindingSetTransitions(sub.bindingSet);
                         } else if (sub.type == VkIrCommand::Type::SetBindlessHeap) {
@@ -987,6 +990,21 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                     }
                     if (auto* b = device_->buffers_.Get(cmd.bufA, device_->GetId())) {
                         dp.vkCmdDrawIndexedIndirect(cb, b->buffer, cmd.offsetA, cmd.u32A, cmd.u32B);
+                        ++drawCount;
+                    }
+                    break;
+                }
+                case VkIrCommand::Type::DrawIndexedIndirectCount: {
+                    if (!insideRendering) {
+                        emitBufferTransition(cmd.bufA, ResourceState::IndirectArgument, false);
+                        emitBufferTransition(cmd.bufB, ResourceState::IndirectArgument, false);
+                    }
+                    auto* bArgs = device_->buffers_.Get(cmd.bufA, device_->GetId());
+                    auto* bCnt = device_->buffers_.Get(cmd.bufB, device_->GetId());
+                    if (bArgs && bCnt && dp.vkCmdDrawIndexedIndirectCount) {
+                        dp.vkCmdDrawIndexedIndirectCount(cb, bArgs->buffer, cmd.offsetA,
+                                                         bCnt->buffer, cmd.offsetB, cmd.u32A,
+                                                         cmd.u32B);
                         ++drawCount;
                     }
                     break;
@@ -2226,6 +2244,29 @@ void VulkanCommandList::DrawIndexedIndirect(Handle<Buffer> args, uint64_t off, u
     commands_.push_back(std::move(c));
 }
 
+void VulkanCommandList::DrawIndexedIndirectCount(Handle<Buffer> args, uint64_t argsOffset,
+                                                 Handle<Buffer> countBuffer, uint64_t countOffset,
+                                                 uint32_t maxDrawCount, uint32_t stride) {
+    if (!EnsureRecording("DrawIndexedIndirectCount")) return;
+    if (!device_->GetCaps().multiDrawIndirectCount) {
+        ReportError("validation", "DrawIndexedIndirectCount unsupported by Caps");
+        return;
+    }
+    if (!inRenderPass_) {
+        ReportError("validation", "DrawIndexedIndirectCount must be called inside RenderPass");
+        return;
+    }
+    VkIrCommand c{};
+    c.type = VkIrCommand::Type::DrawIndexedIndirectCount;
+    c.bufA = args;
+    c.offsetA = argsOffset;
+    c.bufB = countBuffer;
+    c.offsetB = countOffset;
+    c.u32A = maxDrawCount;
+    c.u32B = stride;
+    commands_.push_back(std::move(c));
+}
+
 void VulkanCommandList::Dispatch(uint32_t x, uint32_t y, uint32_t z) {
     if (!EnsureRecording("Dispatch")) return;
     if (inRenderPass_) {
@@ -2897,9 +2938,33 @@ Result VulkanReadbackManager::Enqueue(CommandList& list, const ReadbackDesc& des
         return Result::Failure(ErrorCode::InvalidState);
     }
     auto* buf = device_->buffers_.Get(desc.stagingBuffer, device_->GetId());
+    if (!buf || buf->info.memory != MemoryType::Readback ||
+        !Has(buf->info.usage, BufferUsage::CopyDst)) {
+        return Result::Failure(ErrorCode::InvalidArgument, "Invalid Readback stagingBuffer");
+    }
+
+    if (desc.srcBuffer.IsValid()) {
+        auto* src = device_->buffers_.Get(desc.srcBuffer, device_->GetId());
+        if (!src || !Has(src->info.usage, BufferUsage::CopySrc) || desc.srcSize == 0 ||
+            desc.srcOffset + desc.srcSize > src->info.size ||
+            desc.bufferOffset + desc.srcSize > buf->info.size) {
+            return Result::Failure(ErrorCode::InvalidArgument, "Invalid buffer ReadbackDesc");
+        }
+        list.CopyBuffer(desc.stagingBuffer, desc.bufferOffset, desc.srcBuffer, desc.srcOffset,
+                        desc.srcSize);
+        out->stagingBuffer = desc.stagingBuffer;
+        out->bufferOffset = desc.bufferOffset;
+        out->size = desc.srcSize;
+        out->stagingSize = desc.srcSize;
+        out->rowPitch = 0;
+        out->tightRowBytes = 0;
+        out->rowCount = 1;
+        out->extent = {1, 1, 1};
+        return Result::Success();
+    }
+
     auto* tex = device_->textures_.Get(desc.texture, device_->GetId());
-    if (!buf || !tex || buf->info.memory != MemoryType::Readback ||
-        !Has(tex->info.usage, TextureUsage::CopySrc)) {
+    if (!tex || !Has(tex->info.usage, TextureUsage::CopySrc)) {
         return Result::Failure(ErrorCode::InvalidArgument, "Invalid ReadbackDesc");
     }
     FormatInfo fi = GetStaticFormatInfo(tex->info.format, desc.aspect);

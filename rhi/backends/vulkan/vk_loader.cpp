@@ -164,6 +164,11 @@ bool LoadVulkanDeviceProcs(const VkInstanceProcs& ip, VkDevice device, VkDeviceP
     LOAD_DP(vkCmdDrawIndexed);
     LOAD_DP(vkCmdDrawIndirect);
     LOAD_DP(vkCmdDrawIndexedIndirect);
+    LOAD_DP(vkCmdDrawIndexedIndirectCount);
+    if (!out.vkCmdDrawIndexedIndirectCount) {
+        out.vkCmdDrawIndexedIndirectCount = reinterpret_cast<PFN_vkCmdDrawIndexedIndirectCount>(
+            ip.vkGetDeviceProcAddr(device, "vkCmdDrawIndexedIndirectCountKHR"));
+    }
     LOAD_DP(vkCmdDispatch);
     LOAD_DP(vkCmdDispatchIndirect);
     LOAD_DP(vkCmdDrawMeshTasksEXT);

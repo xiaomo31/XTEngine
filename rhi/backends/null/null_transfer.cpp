@@ -235,16 +235,38 @@ Result NullReadbackManager::Enqueue(CommandList& list, const ReadbackDesc& desc,
 
     ErrorCode bec = device_->buffers_.Validate(desc.stagingBuffer, device_->GetId());
     if (bec != ErrorCode::Ok) return Result::Failure(bec);
-    ErrorCode tec = device_->textures_.Validate(desc.texture, device_->GetId());
-    if (tec != ErrorCode::Ok) return Result::Failure(tec);
-
     NullBufferObj* buf = device_->buffers_.Get(desc.stagingBuffer, device_->GetId());
-    NullTextureObj* tex = device_->textures_.Get(desc.texture, device_->GetId());
-
     if (buf->info.memory != MemoryType::Readback || !Has(buf->info.usage, BufferUsage::CopyDst)) {
         return Result::Failure(ErrorCode::InvalidArgument,
                                "Readback stagingBuffer must be MemoryType::Readback with CopyDst");
     }
+
+    if (desc.srcBuffer.IsValid()) {
+        ErrorCode sec = device_->buffers_.Validate(desc.srcBuffer, device_->GetId());
+        if (sec != ErrorCode::Ok) return Result::Failure(sec);
+        NullBufferObj* src = device_->buffers_.Get(desc.srcBuffer, device_->GetId());
+        if (!src || !Has(src->info.usage, BufferUsage::CopySrc) || desc.srcSize == 0 ||
+            desc.srcOffset + desc.srcSize > src->info.size ||
+            desc.bufferOffset + desc.srcSize > buf->info.size) {
+            return Result::Failure(ErrorCode::InvalidArgument, "Invalid buffer ReadbackDesc");
+        }
+        list.CopyBuffer(desc.stagingBuffer, desc.bufferOffset, desc.srcBuffer, desc.srcOffset,
+                        desc.srcSize);
+        out->stagingBuffer = desc.stagingBuffer;
+        out->bufferOffset = desc.bufferOffset;
+        out->size = desc.srcSize;
+        out->stagingSize = desc.srcSize;
+        out->rowPitch = 0;
+        out->tightRowBytes = 0;
+        out->rowCount = 1;
+        out->extent = {1, 1, 1};
+        return Result::Success();
+    }
+
+    ErrorCode tec = device_->textures_.Validate(desc.texture, device_->GetId());
+    if (tec != ErrorCode::Ok) return Result::Failure(tec);
+
+    NullTextureObj* tex = device_->textures_.Get(desc.texture, device_->GetId());
     if (!Has(tex->info.usage, TextureUsage::CopySrc) || tex->info.sampleCount != 1) {
         return Result::Failure(ErrorCode::ValidationFailed,
                                "Readback texture must have CopySrc usage and sampleCount==1");

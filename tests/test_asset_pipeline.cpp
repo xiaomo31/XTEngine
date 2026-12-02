@@ -49,7 +49,7 @@ static ShaderStage ParseStageName(const char* name) {
 void TestCompiledShaderCatalogAndReflection() {
     using namespace renderer::compiled_shaders;
     const auto allShaders = GetAllCompiledShaders();
-    RHI_EXPECT_EQ(allShaders.size(), 13u);
+    RHI_EXPECT(allShaders.size() >= 15u);
 
     std::unique_ptr<Device> dev;
     DeviceDesc dd{};

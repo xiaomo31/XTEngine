@@ -29,6 +29,7 @@ struct Caps {
     bool taskShader = false;
     bool timelineFence = false;
     bool indirectDraw = false;
+    bool multiDrawIndirectCount = false;
     bool indirectDispatch = false;
     bool timestampQuery = false;
     bool occlusionQuery = false;

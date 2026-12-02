@@ -29,6 +29,8 @@ SHADER_SPECS = [
     ("meshlet_cull.task", "kMeshletTaskSpv", "Task", "vulkan1.3"),
     ("meshlet_depth.mesh", "kMeshletDepthMeshSpv", "Mesh", "vulkan1.3"),
     ("meshlet_lit.mesh", "kMeshletLitMeshSpv", "Mesh", "vulkan1.3"),
+    ("hiz_downsample.comp", "kHiZDownsampleCompSpv", "Compute", "vulkan1.2"),
+    ("gpu_cull_hiz.comp", "kGpuCullHiZCompSpv", "Compute", "vulkan1.2"),
 ]
 
 
