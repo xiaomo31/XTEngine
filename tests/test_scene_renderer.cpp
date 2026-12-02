@@ -1019,9 +1019,16 @@ void TestSceneRendererVulkanHighEndBindlessRtMeshlet() {
         RHI_EXPECT_EQ(steady.descriptorCacheMisses, convergedBase.descriptorCacheMisses);
         RHI_EXPECT_EQ(steady.resourcePoolBufferMisses, convergedBase.resourcePoolBufferMisses);
         RHI_EXPECT_EQ(steady.resourcePoolTextureMisses, convergedBase.resourcePoolTextureMisses);
-        RHI_EXPECT_EQ(steady.tlasBuildCount, 1u);
-        if (caps.rayTracingUpdate) {
-            RHI_EXPECT_EQ(steady.tlasUpdateCount, 29u);
+        if (caps.rayTracing && caps.rayQuery) {
+            RHI_EXPECT(steady.rayTracedShadowsActive);
+            RHI_EXPECT_EQ(steady.tlasBuildCount, 1u);
+            if (caps.rayTracingUpdate) {
+                RHI_EXPECT_EQ(steady.tlasUpdateCount, 29u);
+            }
+        } else {
+            RHI_EXPECT(!steady.rayTracedShadowsActive);
+            RHI_EXPECT_EQ(steady.tlasBuildCount, 0u);
+            RHI_EXPECT_EQ(steady.tlasUpdateCount, 0u);
         }
 
         sr.ShutdownResources();
