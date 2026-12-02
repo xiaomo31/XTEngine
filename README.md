@@ -1,6 +1,6 @@
 # RHI v1.4 与渲染/窗口平台参考实现（Null / Vulkan 1.4 / RenderGraph / 两阶段 Hi-Z / Bindless PBR+IBL / RayQuery 软阴影 / Meshlet / Bloom+TAA / WSI 平台层）
 
-依据 [docs/README.md](docs/README.md) 索引下的 [RHI设计文档.md](docs/RHI设计文档.md)（v1.4）、[渲染架构设计文档.md](docs/渲染架构设计文档.md)（v1.8）与 [平台与窗口设计文档.md](docs/平台与窗口设计文档.md)（v1.2）实现的现代 C++20 跨平台渲染硬件接口（RHI）、高层声明式帧图（`RenderGraph`）、GPU 驱动两阶段 Hi-Z / Meshlet 渲染、实时 PBR 光照与后处理链及游戏引擎窗口/输入/显示/电源平台层套件。
+依据 [docs/README.md](docs/README.md) 索引下的 [RHI设计文档.md](docs/RHI设计文档.md)（v1.4）、[渲染架构设计文档.md](docs/渲染架构设计文档.md)（v1.9）与 [平台与窗口设计文档.md](docs/平台与窗口设计文档.md)（v1.3）实现的现代 C++20 跨平台渲染硬件接口（RHI）、高层声明式帧图（`RenderGraph`）、GPU 驱动两阶段 Hi-Z / Meshlet 渲染、实时 PBR 光照与后处理链及游戏引擎窗口/输入/显示/电源平台层套件。
 
 ## 目录结构
 
@@ -25,7 +25,7 @@
   - `renderer/passes/meshlet_pass.{h,cpp}`：`R-03` 数据驱动 Task + Mesh Shader 两级 GPU-Driven 剔除与渲染一体化通道（Async Compute 粗粒度分片剔除产出 `DispatchMeshIndirect` + Task 32 线程逐实例/逐 Meshlet 视锥/法线锥/两阶段 Hi-Z 遮挡剔除 + Mesh 64 线程从 SSBO 读取 48B 顶点含切线输出几何）
   - `renderer/passes/debug_hud_pass.{h,cpp}`：程序化 5x7 ASCII/CJK 标记字库与 Alpha 混合自绘调试统计 / 高阶特性指示（`BL` / `RT-SHD` / `MESH`）/ IME 预编辑文本框叠加通道
   - `renderer/scene/fps_camera.{h,cpp}`：平台无关 3D FPS 漫游相机、`[0, 1]` 深度透视/逆透视矩阵、TAA Halton(2,3) 抖动投影与 Gribb-Hartmann 世界视锥平面提取
-- `examples/window_app/main.cpp`：端到端高阶场景窗口主循环示例（默认启用 `SceneRendererConfig::HighEnd()`，支持 `--gltf <path>`、`--hiz`、`--ibl`、`--normal-map`、`--point-lights`、`--soft-shadows`、`--bloom`、`--taa`、`--ultra` 参数与运行时 `1`/`2`/`3` 热键切换）
+- `examples/window_app/main.cpp`：端到端高阶场景窗口主循环示例（默认启用 `SceneRendererConfig::HighEnd()`，支持 `--gltf <path>`、`--width <w>`、`--height <h>`、`--orbit` / `--no-orbit`、`--hiz`、`--ibl`、`--normal-map`、`--point-lights`、`--soft-shadows`、`--bloom`、`--taa`、`--ultra` 参数；真窗口模式默认开启自动环绕，支持左键/触屏拖拽旋转视角、`WASD`/`QE`/滚轮漫游、`O`/`Space` 开关自动环绕、`1`/`2`/`3` 特性热键切换与 `Esc` 退出）
 - `scripts/ci_check.py`：`T-01` 原生类型与 `WaitIdle` CI 静态契约扫描脚本
 - `tests/`：
   - `test_m1_core_device` / `test_m2_m3_barriers_transfer` / `test_m4_m7_pipeline_query_lost` / `test_m8_m9_bindless_transient_rt`：RHI 核心契约套件
@@ -55,8 +55,9 @@ make shaders
 
 ```bash
 ./build/window_app --gltf assets/models/pbr_showcase.glb --ultra
-# 或开启桌面窗口：
-make USE_GLFW=1 all && ./build/window_app --gltf assets/models/pbr_showcase.glb --ultra
+# 开启桌面 / Termux:X11 原生窗口（真窗口默认开启自动环绕，可拖拽/按键接管或加 --no-orbit 关闭）：
+make USE_GLFW=1 build/window_app
+DISPLAY=:0 ./build/window_app --gltf assets/models/pbr_showcase.glb --ultra
 ```
 
 使用 CMake（自动探测本机 GLFW / SDL2）：

@@ -96,7 +96,7 @@ bool IsOccludedByHiZ(vec3 center, float radius, mat4 vp) {
             return false;
         }
         vec3 ndc = clip.xyz / clip.w;
-        vec2 uv = ndc.xy * 0.5 + vec2(0.5);
+        vec2 uv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
         uvMin = min(uvMin, uv);
         uvMax = max(uvMax, uv);
         minZ = min(minZ, ndc.z);

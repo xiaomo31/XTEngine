@@ -57,6 +57,15 @@ struct WindowDesc {
     float initialDpiScale = 1.0f;    // Headless 或测试初始 DPI 倍率
 };
 
+struct WindowInputCallbacks {
+    std::function<void(uint32_t keyCode, uint32_t modifiers, bool pressed, bool isRepeat)> onKey;
+    std::function<void(uint32_t button, uint32_t modifiers, bool pressed, float x, float y)>
+        onMouseButton;
+    std::function<void(float x, float y)> onCursorPos;
+    std::function<void(float rawDx, float rawDy)> onRawMouseDelta;
+    std::function<void(float dx, float dy)> onMouseWheel;
+};
+
 // 受控平台层窗口宿主抽象：隔离 GLFW / SDL2 / 原生后端 / Headless，禁止在 renderer/ 中包含
 class WindowHost {
 public:
@@ -88,6 +97,7 @@ public:
     // 平台子系统协同回调与无头/自动化测试状态注入接口
     virtual void RegisterPollCallback(std::function<void()> cb) = 0;
     virtual void RegisterFocusLostCallback(std::function<void()> cb) = 0;
+    virtual void RegisterInputCallbacks(WindowInputCallbacks callbacks) = 0;
     virtual void SetPointerLockState(bool locked) = 0;
     virtual void SetRawMouseState(bool active) = 0;
     virtual void SetHdrActiveState(bool active) = 0;

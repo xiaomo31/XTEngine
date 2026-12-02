@@ -131,6 +131,11 @@ public:
         if (cb) focusLostCallbacks_.push_back(std::move(cb));
     }
 
+    void RegisterInputCallbacks(WindowInputCallbacks callbacks) override {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        inputCallbacks_ = std::move(callbacks);
+    }
+
     void SetPointerLockState(bool locked) override {
         std::lock_guard<std::mutex> lock(stateMutex_);
         flags_.pointerLocked = locked;
@@ -203,6 +208,51 @@ protected:
         for (auto& cb : pollCallbacks_) cb();
     }
 
+    void NotifyKey(uint32_t keyCode, uint32_t modifiers, bool pressed, bool isRepeat) {
+        std::function<void(uint32_t, uint32_t, bool, bool)> cb;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            cb = inputCallbacks_.onKey;
+        }
+        if (cb) cb(keyCode, modifiers, pressed, isRepeat);
+    }
+
+    void NotifyMouseButton(uint32_t button, uint32_t modifiers, bool pressed, float x, float y) {
+        std::function<void(uint32_t, uint32_t, bool, float, float)> cb;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            cb = inputCallbacks_.onMouseButton;
+        }
+        if (cb) cb(button, modifiers, pressed, x, y);
+    }
+
+    void NotifyCursorPos(float x, float y) {
+        std::function<void(float, float)> cb;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            cb = inputCallbacks_.onCursorPos;
+        }
+        if (cb) cb(x, y);
+    }
+
+    void NotifyRawMouseDelta(float rawDx, float rawDy) {
+        std::function<void(float, float)> cb;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            cb = inputCallbacks_.onRawMouseDelta;
+        }
+        if (cb) cb(rawDx, rawDy);
+    }
+
+    void NotifyMouseWheel(float dx, float dy) {
+        std::function<void(float, float)> cb;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            cb = inputCallbacks_.onMouseWheel;
+        }
+        if (cb) cb(dx, dy);
+    }
+
     Result ApplyModeCommon(WindowMode requested, uint32_t dispIdx) {
         WindowMode target = requested;
         // C-11: 请求 ExclusiveFullscreen 被合成器/平台拒绝时自动安全降级为 BorderlessFullscreen
@@ -249,6 +299,7 @@ protected:
     WindowStateFlags flags_{};
     std::vector<std::function<void()>> pollCallbacks_;
     std::vector<std::function<void()>> focusLostCallbacks_;
+    WindowInputCallbacks inputCallbacks_{};
 };
 
 // ============================================================================
@@ -299,7 +350,66 @@ public:
         });
         glfwSetWindowFocusCallback(window_, [](GLFWwindow* w, int focused) {
             if (auto* self = static_cast<GlfwWindowHost*>(glfwGetWindowUserPointer(w))) {
+                if (!focused) {
+                    self->leftButtonDown_ = false;
+                    self->hasLastCursor_ = false;
+                }
                 self->SimulateFocus(focused != 0);
+            }
+        });
+        glfwSetKeyCallback(window_, [](GLFWwindow* w, int key, int /*scancode*/, int action,
+                                       int mods) {
+            if (auto* self = static_cast<GlfwWindowHost*>(glfwGetWindowUserPointer(w))) {
+                if (key < 0) return;
+                const bool pressed = (action == GLFW_PRESS || action == GLFW_REPEAT);
+                const bool isRepeat = (action == GLFW_REPEAT);
+                uint32_t mappedMods = 0;
+                if (mods & GLFW_MOD_SHIFT) mappedMods |= 1u << 0;
+                if (mods & GLFW_MOD_CONTROL) mappedMods |= 1u << 1;
+                if (mods & GLFW_MOD_ALT) mappedMods |= 1u << 2;
+                if (mods & GLFW_MOD_SUPER) mappedMods |= 1u << 3;
+                self->NotifyKey(static_cast<uint32_t>(key), mappedMods, pressed, isRepeat);
+            }
+        });
+        glfwSetMouseButtonCallback(window_, [](GLFWwindow* w, int button, int action, int mods) {
+            if (auto* self = static_cast<GlfwWindowHost*>(glfwGetWindowUserPointer(w))) {
+                const bool pressed = (action == GLFW_PRESS);
+                double cx = 0.0, cy = 0.0;
+                glfwGetCursorPos(w, &cx, &cy);
+                if (button == GLFW_MOUSE_BUTTON_LEFT) {
+                    self->leftButtonDown_ = pressed;
+                    self->lastCursorX_ = cx;
+                    self->lastCursorY_ = cy;
+                    self->hasLastCursor_ = true;
+                }
+                uint32_t mappedMods = 0;
+                if (mods & GLFW_MOD_SHIFT) mappedMods |= 1u << 0;
+                if (mods & GLFW_MOD_CONTROL) mappedMods |= 1u << 1;
+                if (mods & GLFW_MOD_ALT) mappedMods |= 1u << 2;
+                if (mods & GLFW_MOD_SUPER) mappedMods |= 1u << 3;
+                self->NotifyMouseButton(static_cast<uint32_t>(button), mappedMods, pressed,
+                                        static_cast<float>(cx), static_cast<float>(cy));
+            }
+        });
+        glfwSetCursorPosCallback(window_, [](GLFWwindow* w, double xpos, double ypos) {
+            if (auto* self = static_cast<GlfwWindowHost*>(glfwGetWindowUserPointer(w))) {
+                const bool hadLast = self->hasLastCursor_;
+                const double dx = hadLast ? (xpos - self->lastCursorX_) : 0.0;
+                const double dy = hadLast ? (ypos - self->lastCursorY_) : 0.0;
+                self->lastCursorX_ = xpos;
+                self->lastCursorY_ = ypos;
+                self->hasLastCursor_ = true;
+                self->NotifyCursorPos(static_cast<float>(xpos), static_cast<float>(ypos));
+                const WindowStateFlags st = self->GetStateFlags();
+                if (hadLast && (st.pointerLocked || self->leftButtonDown_) &&
+                    (dx != 0.0 || dy != 0.0)) {
+                    self->NotifyRawMouseDelta(static_cast<float>(dx), static_cast<float>(dy));
+                }
+            }
+        });
+        glfwSetScrollCallback(window_, [](GLFWwindow* w, double xoffset, double yoffset) {
+            if (auto* self = static_cast<GlfwWindowHost*>(glfwGetWindowUserPointer(w))) {
+                self->NotifyMouseWheel(static_cast<float>(xoffset), static_cast<float>(yoffset));
             }
         });
         float xscale = 1.0f, yscale = 1.0f;
@@ -316,8 +426,28 @@ public:
 
     WindowBackend GetBackend() const override { return WindowBackend::Glfw; }
     void PollEvents() override {
-        NotifyPollCallbacks();
         glfwPollEvents();
+        NotifyPollCallbacks();
+    }
+    void SetPointerLockState(bool locked) override {
+        WindowHostCommon::SetPointerLockState(locked);
+        hasLastCursor_ = false;
+        if (window_) {
+            glfwSetInputMode(window_, GLFW_CURSOR,
+                             locked ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
+            if (glfwRawMouseMotionSupported()) {
+                glfwSetInputMode(window_, GLFW_RAW_MOUSE_MOTION,
+                                 (locked && GetStateFlags().rawMouseActive) ? GLFW_TRUE
+                                                                            : GLFW_FALSE);
+            }
+        }
+    }
+    void SetRawMouseState(bool active) override {
+        WindowHostCommon::SetRawMouseState(active);
+        if (window_ && glfwRawMouseMotionSupported()) {
+            glfwSetInputMode(window_, GLFW_RAW_MOUSE_MOTION,
+                             (active && GetStateFlags().pointerLocked) ? GLFW_TRUE : GLFW_FALSE);
+        }
     }
     bool ShouldClose() const override { return !window_ || glfwWindowShouldClose(window_) != 0; }
     Extent2D GetFramebufferSize() const override {
@@ -358,6 +488,10 @@ public:
 private:
     bool initialized_ = false;
     GLFWwindow* window_ = nullptr;
+    bool hasLastCursor_ = false;
+    bool leftButtonDown_ = false;
+    double lastCursorX_ = 0.0;
+    double lastCursorY_ = 0.0;
     std::vector<const char*> extensions_;
 };
 #endif
@@ -406,7 +540,22 @@ public:
 
     WindowBackend GetBackend() const override { return WindowBackend::Sdl2; }
     void PollEvents() override {
-        NotifyPollCallbacks();
+        auto mapSdlKey = [](SDL_Keycode k) -> uint32_t {
+            if (k >= 'a' && k <= 'z') return static_cast<uint32_t>(k - 'a' + 'A');
+            if (k == SDLK_ESCAPE) return 256u;
+            if (k == SDLK_RETURN || k == SDLK_KP_ENTER) return 257u;
+            if (k == SDLK_LSHIFT) return 340u;
+            if (k == SDLK_RSHIFT) return 344u;
+            return static_cast<uint32_t>(k);
+        };
+        auto mapSdlMods = [](Uint16 m) -> uint32_t {
+            uint32_t out = 0;
+            if (m & KMOD_SHIFT) out |= 1u << 0;
+            if (m & KMOD_CTRL) out |= 1u << 1;
+            if (m & KMOD_ALT) out |= 1u << 2;
+            if (m & KMOD_GUI) out |= 1u << 3;
+            return out;
+        };
         SDL_Event ev{};
         while (SDL_PollEvent(&ev)) {
             if (ev.type == SDL_QUIT) {
@@ -420,12 +569,32 @@ public:
                     SimulateResize(static_cast<uint32_t>(std::max(1, ev.window.data1)),
                                    static_cast<uint32_t>(std::max(1, ev.window.data2)));
                 } else if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+                    leftButtonDown_ = false;
                     SimulateFocus(false);
                 } else if (ev.window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
                     SimulateFocus(true);
                 }
+            } else if (ev.type == SDL_KEYDOWN || ev.type == SDL_KEYUP) {
+                NotifyKey(mapSdlKey(ev.key.keysym.sym), mapSdlMods(ev.key.keysym.mod),
+                          ev.type == SDL_KEYDOWN, ev.key.repeat != 0);
+            } else if (ev.type == SDL_MOUSEBUTTONDOWN || ev.type == SDL_MOUSEBUTTONUP) {
+                const bool pressed = (ev.type == SDL_MOUSEBUTTONDOWN);
+                if (ev.button.button == SDL_BUTTON_LEFT) leftButtonDown_ = pressed;
+                const uint32_t btn = (ev.button.button > 0) ? (ev.button.button - 1u) : 0u;
+                NotifyMouseButton(btn, mapSdlMods(SDL_GetModState()), pressed,
+                                  static_cast<float>(ev.button.x), static_cast<float>(ev.button.y));
+            } else if (ev.type == SDL_MOUSEMOTION) {
+                NotifyCursorPos(static_cast<float>(ev.motion.x), static_cast<float>(ev.motion.y));
+                if ((GetStateFlags().pointerLocked || leftButtonDown_) &&
+                    (ev.motion.xrel != 0 || ev.motion.yrel != 0)) {
+                    NotifyRawMouseDelta(static_cast<float>(ev.motion.xrel),
+                                        static_cast<float>(ev.motion.yrel));
+                }
+            } else if (ev.type == SDL_MOUSEWHEEL) {
+                NotifyMouseWheel(static_cast<float>(ev.wheel.x), static_cast<float>(ev.wheel.y));
             }
         }
+        NotifyPollCallbacks();
     }
     bool ShouldClose() const override { return shouldClose_; }
     Extent2D GetFramebufferSize() const override {
@@ -463,6 +632,7 @@ private:
     bool initialized_ = false;
     SDL_Window* window_ = nullptr;
     bool shouldClose_ = false;
+    bool leftButtonDown_ = false;
     std::vector<const char*> extensions_;
 };
 #endif

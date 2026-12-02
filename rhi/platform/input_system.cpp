@@ -27,6 +27,7 @@ public:
             pointerLocked_ = false;
             rawMouseActive_ = false;
             cursorVisible_ = true;
+            attachedWindow_->RegisterInputCallbacks({});
             attachedWindow_->SetPointerLockState(false);
             attachedWindow_->SetRawMouseState(false);
         }
@@ -52,6 +53,54 @@ public:
                 stagedEvents_.push_back(ev);
             }
         });
+        WindowInputCallbacks cbs{};
+        cbs.onKey = [this](uint32_t keyCode, uint32_t modifiers, bool pressed, bool isRepeat) {
+            if (!attachedWindow_) return;
+            InputEvent ev{};
+            ev.type = pressed ? InputEventType::KeyDown : InputEventType::KeyUp;
+            ev.keyCode = keyCode;
+            ev.modifiers = modifiers;
+            ev.isRepeat = isRepeat;
+            InjectEvent(*attachedWindow_, ev);
+        };
+        cbs.onMouseButton = [this](uint32_t button, uint32_t modifiers, bool pressed, float x,
+                                   float y) {
+            if (!attachedWindow_) return;
+            InputEvent ev{};
+            ev.type = pressed ? InputEventType::MouseButtonDown : InputEventType::MouseButtonUp;
+            ev.keyCode = button;
+            ev.modifiers = modifiers;
+            ev.x = x;
+            ev.y = y;
+            InjectEvent(*attachedWindow_, ev);
+        };
+        cbs.onCursorPos = [this](float x, float y) {
+            if (!attachedWindow_ || pointerLocked_) return;
+            cursorX_ = x;
+            cursorY_ = y;
+            InputEvent ev{};
+            ev.type = InputEventType::MouseMove;
+            ev.x = x;
+            ev.y = y;
+            InjectEvent(*attachedWindow_, ev);
+        };
+        cbs.onRawMouseDelta = [this](float rawDx, float rawDy) {
+            if (!attachedWindow_ || !rawMouseActive_) return;
+            InputEvent ev{};
+            ev.type = InputEventType::MouseRawDelta;
+            ev.x = rawDx;
+            ev.y = rawDy;
+            InjectEvent(*attachedWindow_, ev);
+        };
+        cbs.onMouseWheel = [this](float dx, float dy) {
+            if (!attachedWindow_) return;
+            InputEvent ev{};
+            ev.type = InputEventType::MouseWheel;
+            ev.x = dx;
+            ev.y = dy;
+            InjectEvent(*attachedWindow_, ev);
+        };
+        window.RegisterInputCallbacks(std::move(cbs));
     }
 
     Result SetRawMouseInput(WindowHost& window, bool enabled) override {
