@@ -11,9 +11,9 @@
                     |                                   |
                     v                                   v
 +---------------------------------------+   +---------------------------+
-| renderer/ (上层渲染架构)                |   | rhi/platform/ (平台与窗口) |
-| RenderGraph / GPU-Driven / Meshlet /  |   | Window / WSI / Display /  |
-| SceneRenderer / HUD / Camera          |   | Input / IME / Power       |
+| renderer/ + shaders/ (上层渲染架构)     |   | rhi/platform/ (平台与窗口) |
+| RenderGraph / Hi-Z / Meshlet / Assets |   | Window / WSI / Display /  |
+| SceneRenderer (IBL/Bloom/TAA/HUD)     |   | Input / IME / Power       |
 | 规范: 渲染架构设计文档.md (RA-)         |   | 规范: 平台与窗口设计文档.md (WIN-) |
 +-------------------+-------------------+   +-------------+-------------+
                     | 仅依赖 rhi/core（零原生类型）          | 受控 WSI 桥接
@@ -39,8 +39,8 @@
 三篇文档各自维护独立的 `C-*`（契约）、`T-*`（验收测试）、`Q-*`（决策）、`R-*`（遗留项）、`M*`（里程碑）编号序列，互不冲突：
 
 - **文档内部引用**：使用裸编号（如 `C-09`、`R-03`）。
-- **跨文档引用**：必须加前缀——`RHI-`、`RA-`、`WIN-`（如 `RHI-C-48`、`RA-R-03`、`WIN-C-05`）。
-- **代码与测试注释**：默认指向所在模块对应的文档（`rhi/core`、`rhi/backends`、`tests/test_m*`、`tests/test_vulkan_backend.cpp` → `RHI-`；`renderer/`、`tests/test_graphics_architecture.cpp`、`tests/test_scene_renderer.cpp` → `RA-`；`rhi/platform/`、`tests/test_window_platform.cpp` → `WIN-`）；跨模块引用须加前缀。
+- **跨文档引用**：必须加前缀——`RHI-`、`RA-`、`WIN-`（如 `RHI-C-48`、`RA-R-02`、`RA-R-03`、`WIN-C-05`）。
+- **代码与测试注释**：默认指向所在模块对应的文档（`rhi/core`、`rhi/backends`、`tests/test_m*`、`tests/test_vulkan_backend.cpp` → `RHI-`；`renderer/`、`shaders/`、`tests/test_graphics_architecture.cpp`、`tests/test_scene_renderer.cpp`、`tests/test_asset_pipeline.cpp`、`tests/test_hiz_occlusion_culling.cpp`、`tests/test_lighting_postprocess.cpp` → `RA-`；`rhi/platform/`、`tests/test_window_platform.cpp` → `WIN-`）；跨模块引用须加前缀。
 
 ## 4. 文档维护原则
 

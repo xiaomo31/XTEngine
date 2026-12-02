@@ -1045,6 +1045,7 @@ void TestGpuDrivenCullingAndFallback_T07_T08() {
     {
         Caps restricted = null_backend::MakeDefaultNullCaps();
         restricted.indirectDraw = false;
+        restricted.multiDrawIndirectCount = false;
         restricted.maxDrawIndirectCount = 1;
         restricted.computeShader = false;
         restricted.bindless = false;

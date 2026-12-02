@@ -158,6 +158,14 @@ void TestDrawIndexedIndirectCountAndBufferReadback() {
         CHECK(rhi::CreateDevice(dd, dev).ok());
         CHECK(dev->GetCaps().multiDrawIndirectCount);
 
+        // RHI-C-45: multiDrawIndirectCount=true 要求 indirectDraw=true
+        {
+            rhi::Caps badCaps = dev->GetCaps();
+            badCaps.indirectDraw = false;
+            badCaps.multiDrawIndirectCount = true;
+            CHECK(rhi::ValidateCapsCompleteness(badCaps).code == rhi::ErrorCode::InvalidState);
+        }
+
         rhi::BufferDesc argsBd{};
         argsBd.size = 64;
         argsBd.usage = rhi::BufferUsage::Indirect | rhi::BufferUsage::Storage;

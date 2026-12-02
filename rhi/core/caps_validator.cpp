@@ -44,6 +44,10 @@ Result ValidateCapsCompleteness(const Caps& c) {
         return Result::Failure(ErrorCode::InvalidState,
                                "Caps.maxSamplerAnisotropy and maxDrawIndirectCount must be >= 1");
     }
+    if (c.multiDrawIndirectCount && !c.indirectDraw) {
+        return Result::Failure(ErrorCode::InvalidState,
+                               "multiDrawIndirectCount=true requires indirectDraw=true");
+    }
 
     // Compute 能力一致性
     if (c.computeShader) {
