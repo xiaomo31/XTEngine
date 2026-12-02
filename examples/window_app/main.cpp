@@ -1,5 +1,8 @@
+#include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -17,7 +20,10 @@ constexpr uint32_t kKeyA = 'A';
 constexpr uint32_t kKeyD = 'D';
 constexpr uint32_t kKeyE = 'E';
 constexpr uint32_t kKeyQ = 'Q';
+constexpr uint32_t kKeyO = 'O';
+constexpr uint32_t kKeySpace = 32u;
 constexpr uint32_t kKeyShift = 340u;
+constexpr uint32_t kKeyRShift = 344u;
 constexpr uint32_t kKeyEnter = 257u;
 constexpr uint32_t kKeyEscape = 256u;
 constexpr uint32_t kKey1 = '1';
@@ -36,15 +42,21 @@ struct AppInputTracker {
     bool toggleBindlessRequested = false;
     bool toggleRtShadowRequested = false;
     bool toggleMeshletRequested = false;
+    bool toggleOrbitRequested = false;
+    bool quitRequested = false;
+    bool hadManualCameraInput = false;
 
     renderer::scene::CameraInputState ConsumeFrameInput(
         rhi::platform::WindowHost& window, rhi::platform::InputController& input,
         rhi::platform::TextAndClipboardService& textSvc,
-        const rhi::platform::GamepadSubsystem& gamepad) {
+        const rhi::platform::GamepadSubsystem& gamepad, bool hasRealWindow) {
         renderer::scene::CameraInputState state{};
         toggleBindlessRequested = false;
         toggleRtShadowRequested = false;
         toggleMeshletRequested = false;
+        toggleOrbitRequested = false;
+        quitRequested = false;
+        hadManualCameraInput = false;
 
         for (const auto& ev : input.GetEvents()) {
             switch (ev.type) {
@@ -69,20 +81,30 @@ struct AppInputTracker {
                     else if (ev.keyCode == kKeyD || ev.keyCode == 'd') keyD = down;
                     else if (ev.keyCode == kKeyE || ev.keyCode == 'e') keyE = down;
                     else if (ev.keyCode == kKeyQ || ev.keyCode == 'q') keyQ = down;
-                    else if (ev.keyCode == kKeyShift) keyShift = down;
-                    else if (down && ev.keyCode == kKey1) toggleBindlessRequested = true;
-                    else if (down && ev.keyCode == kKey2) toggleRtShadowRequested = true;
-                    else if (down && ev.keyCode == kKey3) toggleMeshletRequested = true;
-                    else if (down && ev.keyCode == kKeyEnter) {
+                    else if (ev.keyCode == kKeyShift || ev.keyCode == kKeyRShift) keyShift = down;
+                    else if (down && !ev.isRepeat && ev.keyCode == kKey1) toggleBindlessRequested = true;
+                    else if (down && !ev.isRepeat && ev.keyCode == kKey2) toggleRtShadowRequested = true;
+                    else if (down && !ev.isRepeat && ev.keyCode == kKey3) toggleMeshletRequested = true;
+                    else if (down && !ev.isRepeat &&
+                             (ev.keyCode == kKeyO || ev.keyCode == 'o' ||
+                              ev.keyCode == kKeySpace)) {
+                        toggleOrbitRequested = true;
+                    } else if (down && !ev.isRepeat && ev.keyCode == kKeyEnter) {
                         if (textSvc.IsTextInputActive()) {
                             textSvc.EndTextInput(window);
-                            (void)input.SetPointerLock(window, true);
+                            if (!hasRealWindow) {
+                                (void)input.SetPointerLock(window, true);
+                            }
                         } else {
                             (void)input.SetPointerLock(window, false);
                             textSvc.BeginTextInput(window, {16, 170, 360, 28});
                         }
-                    } else if (down && ev.keyCode == kKeyEscape && textSvc.IsTextInputActive()) {
-                        textSvc.EndTextInput(window);
+                    } else if (down && !ev.isRepeat && ev.keyCode == kKeyEscape) {
+                        if (textSvc.IsTextInputActive()) {
+                            textSvc.EndTextInput(window);
+                        } else if (hasRealWindow) {
+                            quitRequested = true;
+                        }
                     }
                     break;
                 }
@@ -90,6 +112,15 @@ struct AppInputTracker {
                     if (!textSvc.IsTextInputActive()) {
                         state.rawMouseDx += ev.x;
                         state.rawMouseDy += ev.y;
+                        if (ev.x != 0.0f || ev.y != 0.0f) {
+                            hadManualCameraInput = true;
+                        }
+                    }
+                    break;
+                case rhi::platform::InputEventType::MouseWheel:
+                    if (!textSvc.IsTextInputActive() && ev.y != 0.0f) {
+                        state.moveForward += ev.y * 2.5f;
+                        hadManualCameraInput = true;
                     }
                     break;
                 default:
@@ -104,6 +135,9 @@ struct AppInputTracker {
         if (keyE) state.moveUp += 1.0f;
         if (keyQ) state.moveUp -= 1.0f;
         state.sprint = keyShift;
+        if (keyW || keyS || keyA || keyD || keyE || keyQ) {
+            hadManualCameraInput = true;
+        }
 
         rhi::platform::GamepadState gp{};
         if (!textSvc.IsTextInputActive() && gamepad.PollGamepad(0, windowFocused, gp) &&
@@ -113,6 +147,10 @@ struct AppInputTracker {
             state.rawMouseDx += gp.rightStickX * 18.0f;
             state.rawMouseDy += gp.rightStickY * 18.0f;
             state.moveUp += (gp.rightTrigger - gp.leftTrigger);
+            if (std::abs(gp.leftStickX) > 0.05f || std::abs(gp.leftStickY) > 0.05f ||
+                std::abs(gp.rightStickX) > 0.05f || std::abs(gp.rightStickY) > 0.05f) {
+                hadManualCameraInput = true;
+            }
         }
         return state;
     }
@@ -187,10 +225,23 @@ int main(int argc, char** argv) {
     bool cliSoftShadows = false;
     bool cliBloom = false;
     bool cliTaa = false;
+    int cliOrbitOverride = 0;  // 0 = auto (ON for real window, OFF for headless), 1 = ON, -1 = OFF
+    uint32_t cliWidth = 1280;
+    uint32_t cliHeight = 720;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--gltf" && i + 1 < argc) {
             gltfModelPath = argv[++i];
+        } else if (arg == "--width" && i + 1 < argc) {
+            const int v = std::atoi(argv[++i]);
+            if (v >= 160 && v <= 7680) cliWidth = static_cast<uint32_t>(v);
+        } else if (arg == "--height" && i + 1 < argc) {
+            const int v = std::atoi(argv[++i]);
+            if (v >= 120 && v <= 4320) cliHeight = static_cast<uint32_t>(v);
+        } else if (arg == "--orbit") {
+            cliOrbitOverride = 1;
+        } else if (arg == "--no-orbit") {
+            cliOrbitOverride = -1;
         } else if (arg == "--hiz") {
             cliHiZ = true;
         } else if (arg == "--ibl") {
@@ -209,16 +260,19 @@ int main(int argc, char** argv) {
             cliHiZ = cliIbl = cliNormalMap = cliPointLights = cliSoftShadows = cliBloom = cliTaa =
                 true;
         } else if (arg == "--help" || arg == "-h") {
-            std::cout << "Usage: window_app [--gltf <path>] [--hiz] [--ibl] [--normal-map] "
-                         "[--point-lights] [--soft-shadows] [--bloom] [--taa] [--ultra]\n";
+            std::cout << "Usage: window_app [--gltf <path>] [--width <w>] [--height <h>] "
+                         "[--orbit|--no-orbit] [--hiz] [--ibl] [--normal-map] "
+                         "[--point-lights] [--soft-shadows] [--bloom] [--taa] [--ultra]\n"
+                         "Controls (real window): Drag/Touch=Look, WASD/QE=Move, Wheel=Zoom, "
+                         "O/Space=Toggle Auto-Orbit, 1/2/3=Toggle BL/RT/MESH, Esc=Quit\n";
             return 0;
         }
     }
 
     // 1. 创建平台窗口宿主与配套显示/输入/文本/电源子系统
     rhi::platform::WindowDesc winDesc{};
-    winDesc.width = 1280;
-    winDesc.height = 720;
+    winDesc.width = cliWidth;
+    winDesc.height = cliHeight;
     winDesc.title = "RHI SceneRenderer End-to-End Demo";
     winDesc.headlessMaxFrames = 8;
 
@@ -244,10 +298,14 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    const bool hasRealWindow = (host->GetBackend() != rhi::platform::WindowBackend::Headless);
     inputCtrl->AttachWindow(*host);
     textSvc->AttachWindow(*host, inputCtrl.get());
     (void)inputCtrl->SetRawMouseInput(*host, true);
-    (void)inputCtrl->SetPointerLock(*host, true);
+    // 真窗口（含手机 Termux:X11 触屏拖拽）默认不强锁光标，避免触控失效；Headless 保持原演示状态
+    if (!hasRealWindow) {
+        (void)inputCtrl->SetPointerLock(*host, true);
+    }
 
     rhi::platform::PowerAndDisplayPolicy powerPolicy{};
     powerPolicy.preventScreensaver = true;
@@ -255,7 +313,6 @@ int main(int argc, char** argv) {
     powerPolicy.pauseOnFocusLost = true;
     (void)powerSvc->ApplyPowerPolicy(powerPolicy);
 
-    const bool hasRealWindow = (host->GetBackend() != rhi::platform::WindowBackend::Headless);
     const char* winName = (host->GetBackend() == rhi::platform::WindowBackend::Glfw)
                               ? "GLFW"
                               : (host->GetBackend() == rhi::platform::WindowBackend::Sdl2
@@ -369,8 +426,18 @@ int main(int argc, char** argv) {
                   << " | MeshletClusters=" << sceneRenderer->GetTotalMeshletCount() << "\n";
     }
 
-    // 5. 端到端主循环（输入采样 -> 1/2/3 高阶开关切换 -> FPS 相机推进 -> IME 叠加 -> RenderGraph 渲染）
+    // 5. 端到端主循环（输入采样 -> 1/2/3 高阶开关切换 -> 自动环绕/FPS 相机推进 -> IME 叠加 -> RenderGraph 渲染）
     AppInputTracker inputTracker{};
+    bool orbitEnabled = (cliOrbitOverride != 0) ? (cliOrbitOverride > 0) : hasRealWindow;
+    float orbitAngleRad = 0.0f;
+    float orbitRadius = 10.5f;
+    constexpr float kOrbitTargetY = 0.75f;
+    constexpr float kOrbitSpeedRadPerSec = 0.35f;
+    if (hasRealWindow) {
+        std::cout << "[WindowApp] Auto-Orbit: " << (orbitEnabled ? "ON" : "OFF")
+                  << " (Drag/Touch or WASD to take manual control, O/Space to toggle orbit, Esc to quit)\n";
+    }
+
     uint64_t frameIndex = 0;
     auto prevTime = std::chrono::steady_clock::now();
 
@@ -399,8 +466,23 @@ int main(int argc, char** argv) {
             continue;
         }
 
-        const auto camInput =
-            inputTracker.ConsumeFrameInput(*host, *inputCtrl, *textSvc, *gamepadSub);
+        const auto camInput = inputTracker.ConsumeFrameInput(*host, *inputCtrl, *textSvc,
+                                                             *gamepadSub, hasRealWindow);
+        if (inputTracker.quitRequested) {
+            break;
+        }
+        if (inputTracker.toggleOrbitRequested) {
+            orbitEnabled = !orbitEnabled;
+            if (orbitEnabled) {
+                const auto p = sceneRenderer->GetCamera().GetPosition();
+                orbitRadius = std::clamp(std::sqrt(p.x * p.x + p.z * p.z), 4.0f, 24.0f);
+                orbitAngleRad = std::atan2(p.x, p.z);
+            }
+            std::cout << "[WindowApp] Auto-Orbit: " << (orbitEnabled ? "ON" : "OFF") << "\n";
+        } else if (orbitEnabled && inputTracker.hadManualCameraInput) {
+            orbitEnabled = false;
+            std::cout << "[WindowApp] Auto-Orbit: OFF (manual control active; press O/Space to resume)\n";
+        }
         if (inputTracker.toggleBindlessRequested || inputTracker.toggleRtShadowRequested ||
             inputTracker.toggleMeshletRequested) {
             const auto savedPos = sceneRenderer->GetCamera().GetPosition();
@@ -421,7 +503,21 @@ int main(int argc, char** argv) {
             sceneRenderer->GetCamera().SetPosition(savedPos.x, savedPos.y, savedPos.z);
             sceneRenderer->GetCamera().SetAngles(savedYaw, savedPitch);
         }
-        sceneRenderer->UpdateCamera(camInput, dtSeconds);
+        if (orbitEnabled) {
+            orbitAngleRad += kOrbitSpeedRadPerSec * dtSeconds;
+            const float cx = std::sin(orbitAngleRad) * orbitRadius;
+            const float cz = std::cos(orbitAngleRad) * orbitRadius;
+            const float cy = 3.2f + 0.55f * std::sin(orbitAngleRad * 0.5f);
+            const float dx = -cx;
+            const float dy = kOrbitTargetY - cy;
+            const float dz = -cz;
+            const float yaw = std::atan2(dx, -dz);
+            const float pitch = std::atan2(dy, std::max(0.001f, orbitRadius));
+            sceneRenderer->GetCamera().SetPosition(cx, cy, cz);
+            sceneRenderer->GetCamera().SetAngles(yaw, pitch);
+        } else {
+            sceneRenderer->UpdateCamera(camInput, dtSeconds);
+        }
 
         renderer::SceneFrameTextState textOverlay{};
         textOverlay.imeActive = textSvc->IsTextInputActive();

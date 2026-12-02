@@ -24,7 +24,7 @@ layout(set = 0, binding = 3) uniform accelerationStructureEXT uSceneTlas;
 layout(set = 0, binding = 4, rgba8) uniform writeonly image2D uOutShadowAo;
 
 vec3 ReconstructWorldPos(vec2 uv, float depth) {
-    vec4 ndc = vec4(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, depth, 1.0);
+    vec4 ndc = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
     vec4 wp = uCam.invViewProj * ndc;
     return wp.xyz / max(wp.w, 1e-6);
 }

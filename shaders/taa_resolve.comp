@@ -48,7 +48,7 @@ void main() {
 
     // Reconstruct world position from current depth & unjittered invViewProj, then reproject to previous frame
     float depth = texture(sampler2D(tDepth, sLinear), uv).r;
-    vec4 ndc = vec4(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, depth, 1.0);
+    vec4 ndc = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
     vec4 worldH = uCam.invViewProj * ndc;
     vec3 worldPos = worldH.xyz / max(worldH.w, 1e-6);
 
@@ -56,7 +56,8 @@ void main() {
     vec2 prevUv = uv;
     bool validReproj = (prevClip.w > 1e-5);
     if (validReproj) {
-        prevUv = (prevClip.xy / prevClip.w) * 0.5 + vec2(0.5);
+        vec2 prevNdc = prevClip.xy / prevClip.w;
+        prevUv = vec2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
         validReproj = all(greaterThanEqual(prevUv, vec2(0.0))) &&
                       all(lessThanEqual(prevUv, vec2(1.0)));
     }
