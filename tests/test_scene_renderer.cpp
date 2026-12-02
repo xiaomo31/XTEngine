@@ -425,6 +425,7 @@ void TestSceneRendererSteadyStatePoolHitAndCapsFallback() {
         lowEnd.computeQueue = false;
         lowEnd.computeShader = false;
         lowEnd.indirectDraw = false;
+        lowEnd.multiDrawIndirectCount = false;
         lowEnd.indirectDispatch = false;
         lowEnd.maxDrawIndirectCount = 1;
         lowEnd.bindless = false;

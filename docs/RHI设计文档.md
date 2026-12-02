@@ -3097,7 +3097,7 @@ public:
 | C-42 | `DispatchRays` 必须绑定匹配的 RT 管线与已 `Build` 的 SBT，区域索引不得越界 | 强制 | 绑定校验 + 负例测试 |
 | C-43 | 网格着色管线必须声明 Mesh 阶段，workgroup 与输出上限不得超过 Caps | 强制 | 管线校验 + 负例测试 |
 | C-44 | AS/SBT 的销毁与压缩必须遵循 token 水位，飞行中不得改写或复用 | 强制 | 多队列水位测试 + 注入滞后 |
-| C-45 | Caps 完整性：关键容量（含默认值为 0 的 `maxBindingsPerSet`/`maxColorAttachments`）与对齐字段必须 `> 0`（`computeShader=false` 时 `maxComputeWorkgroupSize` 可为 0）、`supportedSampleCounts` 必须含 1x、`maxSamplerAnisotropy >= 1`、`maxDrawIndirectCount >= 1`；能力位与关联容量及前置能力必须一致（`bindless` 时 `maxBindingsPerSet >= 4`、`maxBindlessDescriptors > 0` 且四个分项容量至少一项 `> 0`，各 Bindless 上限均报告扣除保留 `slot=0` 后的最大可用容量，`bindlessUpdateAfterBind/PartiallyBound` 要求 `bindless=true`；`rayTracing` 时 `bufferDeviceAddress=true` 且 `maxRayRecursionDepth>=1`；`rayTracingUpdate/Compaction/Indirect/rayQuery` 要求 `rayTracing=true`；`meshShader` 时 `maxMeshOutputVertices>=1`、`maxMeshOutputPrimitives>=1` 且 `maxMeshWorkgroupSize[0..2]>0`；`taskShader/meshShaderIndirect` 要求 `meshShader=true`；查询类能力与各自容量，`timestampAtBlit` 要求 `timestampQuery=true && copyQueue=true`）；`shaderLanguage != Unknown`；容量字段 `0` 表示不支持、`kUnlimited` 表示无限制（`maxTexture3DDimension == 0` 表示不支持 3D 纹理）；各上限字段（含 `maxBindlessDescriptors` 总和上限）必须在对应创建/录制校验中生效；不满足时 `CreateDevice` 返回 `InvalidState` | 强制 | Null 后端漏填负例 + 上限字段生效负例 + 逐后端 Caps 快照测试 |
+| C-45 | Caps 完整性：关键容量（含默认值为 0 的 `maxBindingsPerSet`/`maxColorAttachments`）与对齐字段必须 `> 0`（`computeShader=false` 时 `maxComputeWorkgroupSize` 可为 0）、`supportedSampleCounts` 必须含 1x、`maxSamplerAnisotropy >= 1`、`maxDrawIndirectCount >= 1`；能力位与关联容量及前置能力必须一致（`multiDrawIndirectCount` 要求 `indirectDraw=true`；`bindless` 时 `maxBindingsPerSet >= 4`、`maxBindlessDescriptors > 0` 且四个分项容量至少一项 `> 0`，各 Bindless 上限均报告扣除保留 `slot=0` 后的最大可用容量，`bindlessUpdateAfterBind/PartiallyBound` 要求 `bindless=true`；`rayTracing` 时 `bufferDeviceAddress=true` 且 `maxRayRecursionDepth>=1`；`rayTracingUpdate/Compaction/Indirect/rayQuery` 要求 `rayTracing=true`；`meshShader` 时 `maxMeshOutputVertices>=1`、`maxMeshOutputPrimitives>=1` 且 `maxMeshWorkgroupSize[0..2]>0`；`taskShader/meshShaderIndirect` 要求 `meshShader=true`；查询类能力与各自容量，`timestampAtBlit` 要求 `timestampQuery=true && copyQueue=true`）；`shaderLanguage != Unknown`；容量字段 `0` 表示不支持、`kUnlimited` 表示无限制（`maxTexture3DDimension == 0` 表示不支持 3D 纹理）；各上限字段（含 `maxBindlessDescriptors` 总和上限）必须在对应创建/录制校验中生效；不满足时 `CreateDevice` 返回 `InvalidState` | 强制 | Null 后端漏填负例 + 上限字段生效负例 + 逐后端 Caps 快照测试 |
 | C-46 | `SubmissionToken` 为值语义，不持有裸指针；Device 记录已签发值，手工构造/未签发 token 被拒；`Submit` 不接受外部 `Fence*` 且不提供独立 `CreateFence`/`Destroy(Handle<Fence>)`，CPU 等待经 `Device::WaitForToken`；`Shutdown`/设备丢失后 `IsTokenComplete` 返回 false | 强制 | token 生命周期单测 + 悬垂注入 |
 | C-47 | 录制/提交边界：`End` 只产出 IR，`Submit` 负责屏障插入与 finalize；提交期校验失败不得留下半更新全局状态表 | 强制 | Null IR 快照测试 + 注入提交失败 |
 | C-48 | 同状态写后写/跨 Pass 写-读（`StorageWrite`、`StorageReadWrite`、加速结构写、`CopyDst`、`ResolveDst` 及 Pass 外清屏与后续 RenderPass）必须发射执行/内存/UAV 屏障，不得以状态相等为由省略；RenderPass 内附件连续写不得插入屏障 | 强制 | D3D12/Vulkan 屏障序列断言 + 负例 |
@@ -3149,6 +3149,7 @@ public:
 - Upload 缓冲映射：`Device::MapBuffer`/`UnmapBuffer` 仅接受 `MemoryType::Upload` 缓冲，拒绝 `GpuOnly`/`Readback` 与重复映射，写入数据在提交后 GPU 可见。
 - 只读深度/模板：`readOnly=true` 的深度/模板附件在 Pass 内按 `DepthRead` 处理，`loadOp != LoadOp::Load`、`storeOp != StoreOp::Store`、带 `resolveView`、`depthWrite=true` 或启用的模板写入均被拒绝；颜色附件设置 `readOnly` 被拒绝。
 - 深度/模板上传、回读、拷贝、解析与采样：`aspect` 选择正确平面；非深度模板格式设置非 `All` 被拒绝；组合深度/模板格式以 `All` 做采样视图、上传、回读或缓冲↔纹理拷贝被拒绝。
+- 间接计数绘制与异步缓冲回读（v1.4）：`DrawIndexedIndirectCount` 在 `Caps.multiDrawIndirectCount=true` 时按 `countBuffer` 精确执行紧凑间接绘制并在非 4B 对齐/缺 `Indirect` 用途/无索引缓冲时被拒绝；`ReadbackDesc::srcBuffer` 异步缓冲回读经 `Enqueue → Submit → Register → WaitFor` 返回准确字节且未完成前返回 `NotReady`。
 
 ### 7.2 契约与 CI 验收
 
@@ -3225,7 +3226,7 @@ public:
 | 状态机与参数校验 | 必测 | 抽测 | 抽测 | 抽测 | 负例优先 |
 | 自动屏障 | 必测 | 必测 | 必测 | 必测 | 验证层无错误 |
 | 手动屏障 | 必测 | 必测 | 必测 | 必测 | 专家路径 |
-| 上传/回读 | 必测 | 必测 | 必测 | 必测 | 数据一致性比对 |
+| 上传/回读 | 必测 | 必测 | 必测 | 必测 | 纹理与缓冲（`ReadbackDesc::srcBuffer`）数据一致性比对 |
 | 多线程录制 | 必测 | 必测 | 必测 | 必测 | TSan/ASan |
 | 多队列 | 必测 | 必测 | 必测 | 抽测 | Metal 单队列模型按 Caps 降级 |
 | SwapChain | 桩实现 | 必测 | 必测 | 必测 | 平台相关 |
@@ -3242,6 +3243,7 @@ public:
 | 加速结构 | 必测（模拟） | 必测（支持时） | 必测（支持时） | 不适用 | 本版本不实现 Metal 光追，`Caps.rayTracing=false` |
 | 光追 dispatch | 必测（模拟） | 必测（支持时） | 必测（支持时） | 不适用 | 同上 |
 | 网格着色 | 必测（模拟） | 必测（支持时） | 必测（支持时） | 不适用 | 本版本不接入 Metal 网格着色；其他后端 `Caps.meshShader` 为真时含 Task 阶段 |
+| 间接计数绘制（v1.4） | 必测（负例与契约） | 必测（支持时） | 必测（支持时） | 抽测 | `Caps.multiDrawIndirectCount` 为真时验证 `DrawIndexedIndirectCount`（Core/`*KHR` 回退）与 `countBuffer` 校验 |
 
 > Metal 为可选后端：按 `Caps` 抽测；光追与网格着色在本版本均不实现（`Caps.rayTracing=false`、`Caps.meshShader=false`），**不作为 M9 的退出条件**，其存在用于验证接口的后端中立性。
 
@@ -3317,7 +3319,7 @@ public:
 
 ## 10. 决策记录与遗留问题
 
-### 10.1 架构与接口决策记录（Q-01～Q-162）
+### 10.1 架构与接口决策记录（Q-01～Q-164）
 
 | 编号 | 问题 | 决策 | 落地 |
 | --- | --- | --- | --- |
@@ -3483,6 +3485,8 @@ public:
 | Q-160 | 两阶段 IR 模型下 `UploadManager::Flush` 若在录制期释放暂存缓冲，会导致 `Submit` 录制 `vkCmdCopyBuffer` 访问已销毁缓冲 | 明确 `Flush` 暂存缓冲必须延迟至 `Queue::Submit` 完成后再按队列时间线水位挂入 4.1 延迟销毁队列 | v1.1（4.4、4.5） |
 | Q-161 | Vulkan 1.1/1.2 驱动或旧版 Loader 不识别 `Vulkan13Features` 导致无 RenderPass 管线创建失败，且笼统报错不利于真机排障 | 优先走 Vulkan 1.2/1.3/1.4 Core，低于 1.3 时自动回退启用 `VK_KHR_dynamic_rendering` / `VK_KHR_synchronization2` / `VK_KHR_timeline_semaphore` 及 `*KHR` 入口；管线创建报错附带 `VkResult`/`apiVersion`/`dynamicRendering`/格式诊断 | v1.1（4.7、附录 A） |
 | Q-162 | 异步管线编译任务闭包按值捕获缓存条目 `std::shared_ptr` 与 `future` 形成强引用环导致关闭期泄漏 | 规定异步管线后台任务仅通过 `std::weak_ptr` 引用缓存条目，消除引用环 | v1.1（4.13） |
+| Q-163 | GPU-Driven 剔除后固定 `maxDrawCount` 的 `DrawIndexedIndirect` 会对大量 `instanceCount=0` 空槽做冗余遍历，且 Vulkan 1.1/1.2 入口差异需统一封装 | 新增 `Caps.multiDrawIndirectCount`（`C-45` 强制要求 `indirectDraw=true`）与 `CommandList::DrawIndexedIndirectCount`，Vulkan 优先走 1.2 Core `vkCmdDrawIndexedIndirectCount` 并自动回退 `VK_KHR_draw_indirect_count`，不支持时由上层无缝回退至 `DrawIndexedIndirect`（闭合 `RA-R-02`） | v1.4（5.1、5.3、6、附录 A） |
+| Q-164 | 上层需以零阻塞方式回读 GPU 统计缓冲（如可见/剔除计数），若另设一套新回读接口会破坏统一 `ReadbackTicket` 水位语义 | 直接扩展 `ReadbackDesc` 新增 `srcBuffer`/`srcOffset`/`srcSize` 字段复用 `ReadbackManager::Enqueue → Submit → Register → WaitFor` 契约，支持每帧槽以 `timeoutNs == 0` 零停顿收割 | v1.4（4.5、5.6） |
 
 ### 10.2 遗留问题（v1.0 以后）
 
