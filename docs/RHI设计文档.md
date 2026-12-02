@@ -1,11 +1,11 @@
 # RHI 设计文档
 
-版本：v1.3（Vulkan M1～M9 高阶特性全量对齐 + `rhi/core` 工具层规范收口版）
-状态：接口冻结，已通过 Null 与真实 Vulkan 后端（Mesa Lavapipe + `VK_LAYER_KHRONOS_validation` + Adreno 840）M1～M9 全量验证
+版本：v1.4（Vulkan M1～M9 高阶特性全量对齐 + `rhi/core` 工具层收口 + `DrawIndexedIndirectCount` 与异步 Buffer 回读）
+状态：接口冻结，已通过 Null 与真实 Vulkan 后端（Mesa Lavapipe + `VK_LAYER_KHRONOS_validation` + Adreno 840）M1～M9 及 v1.4 扩展全量验证
 适用范围：渲染器与图形后端（Vulkan / D3D12 / Metal / 其他）之间的抽象层
 核心约束：渲染器仅依赖 RHI 契约；RHI 集中管控后端差异；允许受控泄漏，不允许原生类型随意渗透。
 
-> 版本说明：v1.2 在保持 v1.0/v1.1 全部公共接口与核心契约（C-01～C-55、T-01～T-40）完全兼容的基础上，补齐了 `rhi/backends/vulkan/` 的全部 M8/M9 与高阶扩展落地（`VulkanBindlessHeap` + `VK_EXT_robustness2` `nullDescriptor`、`VK_KHR_acceleration_structure` 构建/更新/压缩、`VK_KHR_ray_tracing_pipeline` + SBT + `VK_KHR_ray_query`、`VK_EXT_mesh_shader`、SPIR-V 二进制反射、真异步 PSO 编译、自定义边界色、顶点属性除数、MSAA 深度解析、多计数器管线统计与 Khronos 验证层集成）。v1.3 将 `rhi/core` 的主/次级命令列表、`CommandContext`、`DescriptorCache`、`ResourcePool` 与跨 API 屏障映射的规范正文统一收口到本文（5.3、5.19、4.2）。历史演进与逐项决策见第 10 章与附录 C。
+> 版本说明：v1.2 在保持 v1.0/v1.1 全部公共接口与核心契约（C-01～C-55、T-01～T-40）完全兼容的基础上，补齐了 `rhi/backends/vulkan/` 的全部 M8/M9 与高阶扩展落地（`VulkanBindlessHeap` + `VK_EXT_robustness2` `nullDescriptor`、`VK_KHR_acceleration_structure` 构建/更新/压缩、`VK_KHR_ray_tracing_pipeline` + SBT + `VK_KHR_ray_query`、`VK_EXT_mesh_shader`、SPIR-V 二进制反射、真异步 PSO 编译、自定义边界色、顶点属性除数、MSAA 深度解析、多计数器管线统计与 Khronos 验证层集成）。v1.3 将 `rhi/core` 的主/次级命令列表、`CommandContext`、`DescriptorCache`、`ResourcePool` 与跨 API 屏障映射的规范正文统一收口到本文（5.3、5.19、4.2）。v1.4 新增 `Caps.multiDrawIndirectCount`、`CommandList::DrawIndexedIndirectCount`（闭合 `RA-R-02`）与 `ReadbackDesc` 异步 Buffer-to-Buffer 回读。历史演进与逐项决策见第 10 章与附录 C。
 > 阅读方式：第 2、3 章定义边界与不变量；第 4 章为关键机制实现约束；第 5 章为接口契约与数据结构；第 6、7 章是评审与验收依据。伪代码不约束具体编码风格，但其中的语义、校验顺序与错误码具备约束力。
 > 文档体系：总览与边界规则见 [docs/README.md](./README.md)。本文（编号前缀 `RHI-`）是 `rhi/core` + `rhi/backends` 的唯一权威规范；其上层的 Render Graph、GPU-Driven 与 `SceneRenderer` 见 [渲染架构设计文档.md](./渲染架构设计文档.md)（`RA-`），平台窗口/输入/显示见 [平台与窗口设计文档.md](./平台与窗口设计文档.md)（`WIN-`）。跨文档编号引用规则见文末“文档维护约定”。
 
@@ -494,8 +494,8 @@ CPU                       UploadManager             GPU
 1. `Upload*` 返回只代表"数据已进入 RHI 暂存"，不代表 GPU 可见。
 2. `Flush` 必须在 `BeginRenderPass` 之前或独立 Copy 段落中调用；禁止在 RenderPass 内部调用 `ResourceBarrier`/`ResourceBarriers`。
 3. 同一资源若在同一提交中先 Flush 后使用，RHI 在提交期插入 `CopyDst → 使用状态` 的屏障。
-4. 回读路径相反：`CopyTextureToBuffer` → 提交 → `ReadbackTicket` 完成 → `WaitFor` 拷贝到用户内存；在 ticket 完成前读取是数据竞争。
-5. 回读延迟以帧计（通常 N-2 帧），避免 `Device::WaitForToken` 阻塞渲染线程。
+4. 回读路径相反：纹理回读走 `CopyTextureToBuffer`（或 `ReadbackManager::Enqueue` 指定 `texture`），缓冲回读走 `CopyBuffer`（或 `ReadbackManager::Enqueue` 指定 `srcBuffer`/`srcOffset`/`srcSize`）→ 提交 → `Register(token, ticket)` → `ticket` 完成后 `WaitFor` 拷贝到用户内存；在 ticket 完成前读取是数据竞争。
+5. 回读延迟以帧计（通常 N-2 帧，例如在 `framesInFlight` 帧槽复用时以 `timeoutNs == 0` 非阻塞收割），避免 `Device::WaitForToken` 阻塞渲染线程。
 
 ### 4.6 管线与绑定集缓存
 
@@ -1298,6 +1298,7 @@ struct Caps {
     bool taskShader = false;              // 支持 Task（amplification）阶段；要求 meshShader
     bool timelineFence = false;           // 信息性标志：标识底层是否原生支持时间线同步；false 时由 RHI 内部模拟，不影响接口语义
     bool indirectDraw = false;
+    bool multiDrawIndirectCount = false;  // 支持 DrawIndexedIndirectCount（Vulkan 1.2 Core / VK_KHR_draw_indirect_count，闭合 RA-R-02）
     bool indirectDispatch = false;
     bool timestampQuery = false;
     bool occlusionQuery = false;
@@ -1645,6 +1646,10 @@ public:
                               uint32_t drawCount, uint32_t stride) = 0;
     virtual void DrawIndexedIndirect(Handle<Buffer> args, uint64_t offset,
                                      uint32_t drawCount, uint32_t stride) = 0;
+    // GPU 计数间接索引绘制：实际绘制次数由 countBuffer[countOffset] (uint32) 给出并受 maxDrawCount 钳位（需 Caps.multiDrawIndirectCount）
+    virtual void DrawIndexedIndirectCount(Handle<Buffer> args, uint64_t argsOffset,
+                                          Handle<Buffer> countBuffer, uint64_t countOffset,
+                                          uint32_t maxDrawCount, uint32_t stride) = 0;
     virtual void Dispatch(uint32_t x, uint32_t y, uint32_t z) = 0;
     virtual void DispatchIndirect(Handle<Buffer> args, uint64_t offset) = 0;
     // 网格着色（仅 Mesh/Task 管线）
@@ -1743,9 +1748,9 @@ public:
 - `RenderPassAttachment.readOnly=true` 仅允许用于深度/模板附件：其 `loadOp` 必须为 `LoadOp::Load`（禁止 `LoadOp::Clear`/`LoadOp::DontCare`）、`storeOp` 必须为 `StoreOp::Store`（禁止 `StoreOp::DontCare`，Vulkan 后端在内部映射为 `VK_ATTACHMENT_STORE_OP_NONE` 以避免只读布局下的写访问冲突）且 `resolveView` 必须为空（否则 `InvalidArgument`）；Pass 内该附件按 `DepthRead` 处理，此时 `PipelineDesc.depthStencil.depthWrite` 必须为 `false`，且若 `stencilEnable=true` 则 `front`/`back` 亦不得写入模板（`writeMask == 0` 或全部 `StencilOp::Keep`），否则 `ValidationFailed`；颜色附件设置 `readOnly` 返回 `InvalidArgument`。`readOnly=false` 的深度/模板附件在 Pass 入口统一按 `DepthReadWrite` 处理（手动模式下入口前置状态为 `DepthWrite` 或 `DepthReadWrite` 均合法兼容）。
 - `RenderPassAttachment.resolveView` 有效时，`EndRenderPass` 隐式执行解析；`Caps.msaaResolve=false` 时带 `resolveView` 的 Pass 返回 `Unsupported`，调用者需改用 `ResolveTexture`。`resolveView` 在 `BeginRenderPass` 入口统一按 `RenderTarget`（颜色）或 `DepthWrite`/`DepthReadWrite`（深度/模板）状态处理（自动模式据此插入转换，手动模式由调用者显式转换），而不使用专用于 Pass 外显式 `ResolveTexture` 的 `ResolveDst`（避免与 Vulkan 隐式解析要求 `COLOR_ATTACHMENT_OPTIMAL`/`DEPTH_STENCIL_ATTACHMENT_OPTIMAL` 冲突；D3D12 后端在 `EndRenderPass` 执行 `resolveView` 解析时，允许在内部完成 `RenderTarget`/`DepthReadWrite` ↔ `ResolveSrc`/`ResolveDst` 或深度着色器模拟所需的临时状态适配并在 `EndRenderPass` 结束前恢复，不改变调用者视角状态）。
 - 动态状态默认值固定为：每次 `BeginRenderPass` 自动将视口/裁剪重置为当前 `RenderPassDesc.renderArea`（仅当 `x == 0 && y == 0 && width == 0 && height == 0` 时表示取附件统一尺寸，其余单维为 0 或 `x/y != 0` 而宽高为 0 的组合均返回 `InvalidArgument`，确保跨 Pass 与 Metal 行为一致）；`stencilReference=0`、`blendConstants={0,0,0,0}` 在 `CommandList::Reset` 后恢复默认值，禁止跨 `Reset` 残留。`SetViewport` 要求 `width > 0 && height > 0` 且 `0.0f <= minDepth <= maxDepth <= 1.0f`；`SetScissor` 与 `RenderPassDesc.renderArea` 的 `Rect` 要求 `x >= 0 && y >= 0`；不满足均返回 `InvalidArgument`。
-- `SetVertexBuffer`/`SetVertexBuffers` 要求缓冲声明 `BufferUsage::Vertex`、`offset < buffer.size` 且槽位 `< Caps.maxVertexBuffers`，`SetVertexBuffers` 的 `buffers` 与 `offsets` 长度必须一致，同一槽位重复设置以最后一次为准；`SetIndexBuffer` 要求缓冲声明 `BufferUsage::Index`、`offset` 按 `IndexFormat`（`UInt16` 2 字节、`UInt32` 4 字节）对齐且 `< buffer.size`；`DrawIndexed`/`DrawIndexedIndirect` 前必须已绑定有效索引缓冲，不满足返回 `ValidationFailed`/`InvalidArgument`。
-- 间接绘制/分发参数缓冲必须声明 `BufferUsage::Indirect` 且处于 `IndirectArgument` 状态，`offset` 须为 4 字节倍数且不越过缓冲末尾：`DrawIndirect` 参数布局为 `4×uint32`（`vertexCount, instanceCount, firstVertex, firstInstance`），`stride >= 16` 且为 4 的倍数；`DrawIndexedIndirect` 参数布局为 `5×uint32`（`indexCount, instanceCount, firstIndex, int32 vertexOffset, firstInstance`），`stride >= 20` 且为 4 的倍数；`DispatchIndirect` 参数布局为 `3×uint32`（`groupCountX/Y/Z`）。`drawCount == 0` 为合法 no-op（仍校验句柄与状态）；`drawCount > Caps.maxDrawIndirectCount` 返回 `Unsupported`，`stride`/对齐/越界不满足返回 `InvalidArgument`。
-- `Caps.indirectDraw=false` 时 `DrawIndirect`/`DrawIndexedIndirect` 返回 `Unsupported`；`Caps.indirectDispatch=false` 时 `DispatchIndirect` 返回 `Unsupported`。
+- `SetVertexBuffer`/`SetVertexBuffers` 要求缓冲声明 `BufferUsage::Vertex`、`offset < buffer.size` 且槽位 `< Caps.maxVertexBuffers`，`SetVertexBuffers` 的 `buffers` 与 `offsets` 长度必须一致，同一槽位重复设置以最后一次为准；`SetIndexBuffer` 要求缓冲声明 `BufferUsage::Index`、`offset` 按 `IndexFormat`（`UInt16` 2 字节、`UInt32` 4 字节）对齐且 `< buffer.size`；`DrawIndexed`/`DrawIndexedIndirect`/`DrawIndexedIndirectCount` 前必须已绑定有效索引缓冲，不满足返回 `ValidationFailed`/`InvalidArgument`。
+- 间接绘制/分发参数缓冲必须声明 `BufferUsage::Indirect` 且处于 `IndirectArgument` 状态，`offset` 须为 4 字节倍数且不越过缓冲末尾：`DrawIndirect` 参数布局为 `4×uint32`（`vertexCount, instanceCount, firstVertex, firstInstance`），`stride >= 16` 且为 4 的倍数；`DrawIndexedIndirect` / `DrawIndexedIndirectCount` 参数布局为 `5×uint32`（`indexCount, instanceCount, firstIndex, int32 vertexOffset, firstInstance`），`stride >= 20` 且为 4 的倍数；`DrawIndexedIndirectCount` 额外要求 `countBuffer` 有效、声明 `BufferUsage::Indirect` 且处于 `IndirectArgument` 状态、`countOffset` 为 4 字节倍数且 `countOffset + 4 <= countBuffer.size`；`DispatchIndirect` 参数布局为 `3×uint32`（`groupCountX/Y/Z`）。`drawCount == 0` / `maxDrawCount == 0` 为合法 no-op（仍校验句柄、对齐与状态）；`drawCount > Caps.maxDrawIndirectCount` 或 `maxDrawCount > Caps.maxDrawIndirectCount` 返回 `Unsupported`，`stride`/对齐/越界不满足返回 `InvalidArgument`。
+- `Caps.indirectDraw=false` 时 `DrawIndirect`/`DrawIndexedIndirect` 返回 `Unsupported`；`Caps.multiDrawIndirectCount=false` 时 `DrawIndexedIndirectCount` 返回 `Unsupported`；`Caps.indirectDispatch=false` 时 `DispatchIndirect` 返回 `Unsupported`。
 - `Caps.timestampAtBlit=false` 时，在 Copy 队列的 CommandList 上调用 `WriteTimestamp` 返回 `Unsupported`。
 - `BeginRenderPass` 的 `colorAttachments.size()` 不得超过 `Caps.maxColorAttachments`，否则返回 `Unsupported`。
 - `BeginRenderPass` 的附件尺寸与 `renderArea` 不得超过 `Caps.maxFramebufferWidth/maxFramebufferHeight`（`kUnlimited` 表示不限制），超出返回 `Unsupported`；`renderArea` 必须落在附件尺寸范围内，否则返回 `InvalidArgument`。
@@ -1758,7 +1763,7 @@ public:
 - 队列命令权限矩阵：`QueueType::Graphics` 支持全部图形、计算、拷贝、查询、光追与网格命令；`QueueType::Compute` 仅支持计算管线绑定与 `Dispatch`/`DispatchIndirect`、绑定集/`SetBindlessHeap`/PushConstant、拷贝命令、`ClearBuffer`、时间戳查询（`WriteTimestamp`/`ResetQueryPool`）、屏障与调试标签，禁止 RenderPass、`Draw*`、动态图形状态、`ResolveTexture`、`ClearRenderTarget`/`ClearDepthStencil`、`PrepareForPresent`、`Occlusion`/`PipelineStatistics` 查询（`BeginQuery`/`EndQuery`）及光追/网格命令；`QueueType::Copy` 仅支持拷贝命令、`ClearBuffer`、屏障、调试标签及（`Caps.timestampAtBlit=true` 时的）`WriteTimestamp`/`ResetQueryPool`，禁止所有管线/绘制/分发/RenderPass/Resolve/ClearRenderTarget/ClearDepthStencil/PrepareForPresent/光追/网格命令。违反队列权限返回 `Unsupported`。
 - `DispatchRays`/`DispatchRaysIndirect` 前必须 `SetRayTracingPipeline` 且绑定已 `Build` 的 SBT；缺失或 SBT 未构建返回 `ValidationFailed`。dispatch 的四个区域索引必须合法：`rayGenIndex < rayGenRecords`；对于 `Miss`/`Hit`/`Callable` 区域，记录数为 0 时对应索引必须为 0（表示不使用该区域，非 0 返回 `InvalidArgument`），记录数 `> 0` 时须满足 `index < recordCount`，越界返回 `InvalidArgument`。
 - `DispatchRays` 的 `width*height*depth` 不得超过 `Caps.maxRayDispatchInvocations`（`kUnlimited` 表示 RHI 不额外限制总调用数，仍受后端单维最大尺寸约束）；任一维为 0 返回 `InvalidArgument`。
-- `Draw`/`DrawIndexed`/`DrawIndirect`/`DrawIndexedIndirect` 必须在 RenderPass 内录制且已绑定 `PipelineType::Graphics` 管线；`DispatchMesh`/`DispatchMeshIndirect` 必须在 RenderPass 内录制且已绑定 `PipelineType::Mesh` 管线；`Dispatch`/`DispatchIndirect` 与 `DispatchRays`/`DispatchRaysIndirect` 必须在 RenderPass 外录制（分别要求已绑定 `PipelineType::Compute` 管线与 `RayTracingPipeline` + 已 `Build` 的 SBT）；违反返回 `ValidationFailed`。`Draw`/`DrawIndexed` 的 `vertexCount`/`indexCount`/`instanceCount` 或 `Dispatch`/`DispatchMesh` 的任一维度为 0 时为合法 no-op（仍执行上述管线、绑定与 RenderPass 状态校验）。
+- `Draw`/`DrawIndexed`/`DrawIndirect`/`DrawIndexedIndirect`/`DrawIndexedIndirectCount` 必须在 RenderPass 内录制且已绑定 `PipelineType::Graphics` 管线；`DispatchMesh`/`DispatchMeshIndirect` 必须在 RenderPass 内录制且已绑定 `PipelineType::Mesh` 管线；`Dispatch`/`DispatchIndirect` 与 `DispatchRays`/`DispatchRaysIndirect` 必须在 RenderPass 外录制（分别要求已绑定 `PipelineType::Compute` 管线与 `RayTracingPipeline` + 已 `Build` 的 SBT）；违反返回 `ValidationFailed`。`Draw`/`DrawIndexed` 的 `vertexCount`/`indexCount`/`instanceCount` 或 `Dispatch`/`DispatchMesh` 的任一维度为 0 时为合法 no-op（仍执行上述管线、绑定与 RenderPass 状态校验）。
 - `BuildAccelerationStructure`/`CopyAccelerationStructure` 不得在 RenderPass 内录制；同一 AS 的连续构建/更新按命令顺序执行，后一次读取必须位于构建之后（同队列由命令顺序与自动/手动屏障保证，跨队列须经 `waitTokens` 等待构建 token）。
 - `DispatchRaysIndirect` 的 `args` 缓冲必须声明 `BufferUsage::Indirect | BufferUsage::Storage`（兼容 D3D12 通过前置 Compute 着色器将 3×uint32 与 SBT 拼装为 104 字节 `D3D12_DISPATCH_RAYS_DESC` 的约束；D3D12 后端在拼装时须保存并恢复当前 Compute 绑定点状态，并在手动模式下于命令结束前恢复 `args` 的 `IndirectArgument` 状态）且处于 `IndirectArgument` 状态，布局为 3×uint32（width/height/depth）；`DispatchMeshIndirect` 要求 `Caps.meshShaderIndirect=true`，参数缓冲声明 `BufferUsage::Indirect` 且处于 `IndirectArgument` 状态，布局为 3×uint32（groupCountX/Y/Z），当前仅支持单条间接网格分发。两者偏移均须满足 4 字节对齐且不越界，不满足返回 `InvalidArgument`。
 - 网格 dispatch 的组数乘积溢出返回 `InvalidArgument`（单组 `workgroupSize` 与输出顶点/图元上限在 5.8 `CreatePipeline` 期校验）。
@@ -1890,13 +1895,16 @@ public:
 ```cpp
 struct ReadbackDesc {
     Handle<Buffer> stagingBuffer;      // 必须由 MemoryType::Readback 创建，且 usage 含 CopyDst
-    Handle<Texture> texture;           // 目标纹理；缓冲回读可直接 CopyBuffer 后 Register
+    Handle<Texture> texture;           // 目标纹理（与 srcBuffer 二选一）
     uint32_t mip = 0;
     uint32_t arrayLayer = 0;
     TextureAspect aspect = TextureAspect::All; // 深度/模板回读平面
     Extent3D extent;                   // 回读区域（起始偏移固定为 (0, 0, 0)）；width == 0 && height == 0 && depth == 1（即默认 Extent3D{}）表示整层（含 3D 纹理完整深度），其余含 0 组合或 depth == 0 返回 InvalidArgument
     uint64_t bufferOffset = 0;
     uint64_t rowPitch = 0;             // 0 表示由 RHI 按后端对齐要求自动推导并写入 ticket.rowPitch
+    Handle<Buffer> srcBuffer{};        // 非空时执行 Buffer -> ReadbackBuffer 异步回读（v1.4，如 GPU 统计计数回读）
+    uint64_t srcOffset = 0;            // 源缓冲偏移（须 4 字节对齐）
+    uint64_t srcSize = 0;              // 回读字节数（须 > 0 且 4 字节对齐）
 };
 
 struct ReadbackTicket {
@@ -1929,12 +1937,12 @@ public:
 
 契约：
 
-1. 回读目标 `stagingBuffer` 必须是 `MemoryType::Readback` 缓冲且声明 `BufferUsage::CopyDst`；源纹理 `ReadbackDesc::texture` 必须声明 `TextureUsage::CopySrc`、满足 `sampleCount == 1`（多采样纹理须先 `ResolveTexture`）且 `mip < mipLevels`、`arrayLayer < arrayLayers`、`extent` 不越界（否则返回 `InvalidArgument`/`ValidationFailed`）。
-2. `Enqueue` 仅允许在 `Recording` 状态的 `CommandList` 上且在 RenderPass 外调用（`out == nullptr` 返回 `InvalidArgument`，状态不合法或 RenderPass 内返回 `InvalidState`/`ValidationFailed`；手动屏障模式下由调用者显式确保源纹理处于 `CopySrc`、目标缓冲处于 `CopyDst`）；`Enqueue` 只录制命令，不保证数据可用；其返回的 ticket 在 `Register` 之前 `ready` 无效，且 `stagingBuffer/bufferOffset/size/stagingSize/rowPitch/tightRowBytes/rowCount/extent` 已按 `GetFormatInfo` 填好。必须 `Submit` 后 `Register`（只写 `ready`，不得覆写其余字段），再 `WaitFor`。
+1. 回读目标 `stagingBuffer` 必须是 `MemoryType::Readback` 缓冲且声明 `BufferUsage::CopyDst`。当 `srcBuffer` 为空（纹理回读路径）时，源纹理 `ReadbackDesc::texture` 必须声明 `TextureUsage::CopySrc`、满足 `sampleCount == 1`（多采样纹理须先 `ResolveTexture`）且 `mip < mipLevels`、`arrayLayer < arrayLayers`、`extent` 不越界；当 `srcBuffer` 非空（v1.4 缓冲回读路径）时，`srcBuffer` 必须有效且声明 `BufferUsage::CopySrc`、`srcBuffer != stagingBuffer`、`srcSize > 0`、`srcOffset`/`bufferOffset`/`srcSize` 均为 4 字节倍数且不越过源/目标缓冲末尾（否则返回 `InvalidArgument`/`ValidationFailed`）。
+2. `Enqueue` 仅允许在 `Recording` 状态的 `CommandList` 上且在 RenderPass 外调用（`out == nullptr` 返回 `InvalidArgument`，状态不合法或 RenderPass 内返回 `InvalidState`/`ValidationFailed`；手动屏障模式下由调用者显式确保源纹理/源缓冲处于 `CopySrc`、目标缓冲处于 `CopyDst`）；`Enqueue` 只录制命令，不保证数据可用；其返回的 ticket 在 `Register` 之前 `ready` 无效，纹理路径按 `GetFormatInfo` 填写跨距字段，缓冲路径填写 `size = stagingSize = srcSize`、`rowPitch = 0`、`extent = {0, 0, 1}`。必须 `Submit` 后 `Register`（只写 `ready`，不得覆写其余字段），再 `WaitFor`。
 3. `WaitFor` 在 `Device::IsTokenComplete(ticket.ready)` 为 false 时不得读取内存：`timeoutNs == 0` 返回 `NotReady`，`timeoutNs > 0` 等待至完成或超时（超时返回 `Timeout`）；`ticket.ready` 无效返回 `InvalidArgument`。
 4. 回读不得阻塞渲染主线程；上层应使用帧延迟（N 帧前的回读结果）避免 stall。
 5. 同一 staging buffer 在 ticket 完成前不得复用或销毁；Debug 层校验重叠使用。
-6. 缓冲回读：先用 `CommandList::CopyBuffer` 拷入 Readback 缓冲，调用者填写 `ticket.stagingBuffer`（该 Readback 缓冲）、`ticket.bufferOffset` 与 `ticket.size`（紧密布局时 `rowPitch=0`、`stagingSize=size`、`extent={0,0,1}`，避免大缓冲回读时 `uint64_t` 截断为 `uint32_t`），提交后用 `Register` 登记该提交的 token；纹理回读：`Enqueue` 后提交，再用同一提交的 token `Register`。`Register` 不等待、不隐式提交；令实际占用字节数 `actualStagingBytes = (ticket.rowPitch == 0 ? ticket.size : ticket.stagingSize)`，若 `ready` 无效或非 `Queue::Submit` 签发的队列提交 token（如 SwapChain `imageReady` 凭据）、`ticket.size == 0`、`ticket.stagingBuffer` 无效、`ticket.bufferOffset + actualStagingBytes` 越过缓冲末尾、`ticket.ready` 已有效，或 `rowPitch > 0` 时 `tightRowBytes`/`rowCount`/`extent.depth` 缺失、`rowPitch < tightRowBytes`、`ticket.size != uint64_t(tightRowBytes) * rowCount * extent.depth`，或 `stagingSize` 不足以覆盖全部带跨距行（`(uint64_t(rowCount) * extent.depth - 1) * rowPitch + tightRowBytes`），均返回 `InvalidArgument`。
+6. 缓冲回读支持两种方式：（a）通过 `ReadbackManager::Enqueue` 传入 `srcBuffer`/`srcOffset`/`srcSize` 自动录制 `CopyBuffer` 并填充 `ticket`（推荐）；（b）手动调用 `CommandList::CopyBuffer` 拷入 Readback 缓冲并由调用者填写 `ticket.stagingBuffer`、`ticket.bufferOffset` 与 `ticket.size`（紧密布局时 `rowPitch=0`、`stagingSize=size`、`extent={0,0,1}`，避免大缓冲回读时 `uint64_t` 截断为 `uint32_t`），提交后均用 `Register` 登记该提交的 token。纹理回读：`Enqueue` 后提交，再用同一提交的 token `Register`。`Register` 不等待、不隐式提交；令实际占用字节数 `actualStagingBytes = (ticket.rowPitch == 0 ? ticket.size : ticket.stagingSize)`，若 `ready` 无效或非 `Queue::Submit` 签发的队列提交 token（如 SwapChain `imageReady` 凭据）、`ticket.size == 0`、`ticket.stagingBuffer` 无效、`ticket.bufferOffset + actualStagingBytes` 越过缓冲末尾、`ticket.ready` 已有效，或 `rowPitch > 0` 时 `tightRowBytes`/`rowCount`/`extent.depth` 缺失、`rowPitch < tightRowBytes`、`ticket.size != uint64_t(tightRowBytes) * rowCount * extent.depth`，或 `stagingSize` 不足以覆盖全部带跨距行（`(uint64_t(rowCount) * extent.depth - 1) * rowPitch + tightRowBytes`），均返回 `InvalidArgument`。
 7. `WaitFor` 必须从 `ticket.stagingBuffer` 的 `ticket.bufferOffset` 起读取实际跨距字节数（`rowPitch == 0` 时为 `ticket.size`，否则为 `ticket.stagingSize`），并按 `rowPitch`、`tightRowBytes`、`rowCount` 与 `extent.depth` 逐行去跨距拷贝，输出到 `out` 的字节数为 `ReadbackTicket.size`；`out.size() < size` 返回 `InvalidArgument`，不得部分写入。
 8. `ReadbackDesc.bufferOffset` 须同时满足 `GetFormatInfo(format, aspect).bytesPerBlock` 与 `Caps.minBufferCopyOffsetAlignment` 对齐（深度/模板格式同时须满足 4 字节对齐）；`ReadbackDesc.rowPitch != 0` 时须覆盖单行且同时满足 `bytesPerBlock` 与 `Caps.minBufferCopyRowPitchAlignment` 对齐（不满足返回 `InvalidArgument`），且其值必须与 `ReadbackTicket.rowPitch` 一致；`ReadbackDesc.rowPitch == 0` 时由 `Enqueue` 按 `Caps.minBufferCopyRowPitchAlignment` 与 `bytesPerBlock` 自动计算实际跨距写入 `ticket.rowPitch`（若两者均允许紧密排列则为 0），`WaitFor` 始终按 `ticket.rowPitch` 去跨距读取；若出现字段不一致属内部错误，`WaitFor` 返回 `InvalidArgument` 而非读出错行。
 9. `aspect == DepthOnly/StencilOnly` 时源格式必须包含对应平面；非深度模板格式只能为 `All`；组合深度/模板格式（`depth && stencil`）禁止使用 `All`（必须拆分为 `DepthOnly`/`StencilOnly` 分别回读），单平面深度格式（`D16Unorm`/`D32Float`）的 `All` 等价于 `DepthOnly`；违反均返回 `InvalidArgument`。回读深度模板时单纹素字节数与 `rowPitch` 硬性对齐要求由 `GetFormatInfo(format, aspect)` 推导。
@@ -3523,6 +3531,7 @@ public:
 | 光追间接分发 | `vkCmdTraceRaysIndirectKHR`（原生支持 3×uint32 间接缓冲） | `ExecuteIndirect`（要求 104B `D3D12_DISPATCH_RAYS_DESC`；后端须以前置 Compute 着色器将 3×uint32 与 SBT 地址拼装至内部缓冲并保存/恢复 Compute 绑定点状态） | 本版本不接入；回退 CPU/顶点管线 | `DispatchRaysIndirect`；`Caps.rayTracingIndirect` 为前置，`args` 须声明 `Indirect | Storage` |
 | 网格着色 | `VK_EXT_mesh_shader`（Mesh/Task 阶段） | `DispatchMesh` + MS/AS 阶段 | 本版本不接入（Metal 3 已支持 mesh shader，后续按 Caps 评估）；回退顶点管线 | `PipelineType::Mesh`；`Caps.meshShader/taskShader` 为前置 |
 | 网格间接分发 | `vkCmdDrawMeshTasksIndirectEXT` | `ExecuteIndirect` + `DispatchMesh` | 本版本不接入；回退顶点管线 | `DispatchMeshIndirect`；`Caps.meshShaderIndirect` 为前置 |
+| 间接计数绘制 | Vulkan 1.2+ Core `vkCmdDrawIndexedIndirectCount`（<1.2 自动回退 `VK_KHR_draw_indirect_count` + `*KHR` 入口） | `ExecuteIndirect`（传入 `pCountBuffer`） | `MTLIndirectCommandBuffer`（ICB） | `DrawIndexedIndirectCount`；`Caps.multiDrawIndirectCount` 为前置，不支持时上层回退 `DrawIndexedIndirect` |
 
 ---
 
