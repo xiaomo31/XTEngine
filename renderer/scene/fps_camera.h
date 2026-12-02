@@ -62,8 +62,15 @@ public:
 
     Mat4 GetViewMatrix() const noexcept;
     Mat4 GetProjMatrix(float aspect) const noexcept;
+    Mat4 GetJitteredProjMatrix(float aspect, float jitterNdcX, float jitterNdcY) const noexcept;
     Mat4 GetViewProjMatrix(float aspect) const noexcept;
+    Mat4 GetJitteredViewProjMatrix(float aspect, float jitterNdcX,
+                                   float jitterNdcY) const noexcept;
     Mat4 GetInvViewProjMatrix(float aspect) const noexcept;
+
+    // 计算 TAA Halton(2, 3) 子像素抖动（返回 NDC 偏移 [-1/w, +1/w]）
+    static void ComputeHaltonJitterNdc(uint64_t frameIndex, uint32_t width, uint32_t height,
+                                       float& outJitterNdcX, float& outJitterNdcY) noexcept;
 
     // 从当前 ViewProj 矩阵提取世界空间归一化 6 视锥平面（供 GPU Compute 剔除与 CPU 回退共用）
     gpu_driven::FrustumPlanes ExtractFrustumPlanes(float aspect) const noexcept;

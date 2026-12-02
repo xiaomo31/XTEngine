@@ -7,7 +7,13 @@ layout(set = 0, binding = 0) uniform CameraUBO {
     vec4 lightDirAndAmbient;
     mat4 invViewProj;
     vec4 invViewportAndFlags;
-    uvec4 bindlessSlots;
+    uvec4 bindlessSlots;        // [iblIrradianceSlot, linearSamplerSlot, matBufSlot, matCount]
+    mat4 prevViewProj;
+    vec4 hizParams;
+    vec4 jitterAndPrevJitter;
+    uvec4 extraSlots;           // [iblPrefilterSlot, iblBrdfLutSlot, pointLightBufSlot, pointLightCount]
+    vec4 lightingParams;        // [iblEnabled, normalMapEnabled, softShadowConeRad, iblIntensity]
+    vec4 reserved[4];
 } uCam;
 
 layout(set = 1, binding = 0) uniform texture2D tShadowAo;
@@ -15,9 +21,14 @@ layout(set = 1, binding = 1) uniform texture2D tFallbackAlbedo;
 layout(set = 1, binding = 2) uniform sampler sLinear;
 
 struct PbrMaterialGpu {
-    uvec4 slotInfo;   // [albedoSlot, mrSlot, samplerSlot, matType]
+    uvec4 slotInfo;   // [albedoSlot, mrSlot, samplerSlot, normalSlot]
     vec4 baseTint;
     vec4 pbrParams;   // [roughnessScale, metallicScale, emissiveStrength, instTintMix]
+};
+
+struct PointLightGpu {
+    vec4 posAndRadius;       // xyz = world pos, w = range radius
+    vec4 colorAndIntensity;  // rgb = linear color, w = intensity
 };
 
 layout(set = 2, binding = 0) uniform texture2D uBindlessTex[];
@@ -25,12 +36,16 @@ layout(set = 2, binding = 2) uniform sampler uBindlessSamplers[];
 layout(std430, set = 2, binding = 3) readonly buffer MaterialTableBuf {
     PbrMaterialGpu materials[];
 } uBindlessMatBuf[];
+layout(std430, set = 2, binding = 3) readonly buffer PointLightTableBuf {
+    PointLightGpu lights[];
+} uBindlessLightBuf[];
 
 layout(location = 0) in vec3 inWorldPos;
 layout(location = 1) in vec3 inNormal;
 layout(location = 2) in vec2 inUv;
 layout(location = 3) in vec4 inColor;
 layout(location = 4) flat in uint inMaterialId;
+layout(location = 5) in vec4 inTangent;
 
 layout(location = 0) out vec4 outHdrColor;
 
@@ -61,6 +76,30 @@ vec3 FresnelSchlick(float cosTheta, vec3 F0) {
     return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
 }
 
+vec3 FresnelSchlickRoughness(float cosTheta, vec3 F0, float roughness) {
+    return F0 + (max(vec3(1.0 - roughness), F0) - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+vec2 DirToEquirectUv(vec3 d) {
+    float phi = atan(d.z, d.x);
+    float theta = acos(clamp(d.y, -1.0, 1.0));
+    return vec2(phi / (2.0 * kPi) + 0.5, theta / kPi);
+}
+
+vec3 EvaluateGGXLight(vec3 N, vec3 V, vec3 L, vec3 radiance, vec3 baseColor, float roughness,
+                      float metallic, vec3 F0) {
+    float NdotL = max(dot(N, L), 0.0);
+    if (NdotL <= 0.0) return vec3(0.0);
+    float NdotV = max(dot(N, V), 0.001);
+    vec3 H = normalize(V + L);
+    float NDF = DistributionGGX(N, H, roughness);
+    float G = GeometrySmith(N, V, L, roughness);
+    vec3 F = FresnelSchlick(max(dot(H, V), 0.0), F0);
+    vec3 spec = (NDF * G * F) / max(4.0 * NdotV * NdotL, 0.001);
+    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+    return (kD * baseColor / kPi + spec) * radiance * NdotL;
+}
+
 void main() {
     uint matBufSlot = uCam.bindlessSlots.z;
     uint matCount = max(1u, uCam.bindlessSlots.w);
@@ -70,6 +109,7 @@ void main() {
     uint albSlot = mat.slotInfo.x;
     uint mrSlot = mat.slotInfo.y;
     uint sampSlot = mat.slotInfo.z;
+    uint normalSlot = mat.slotInfo.w;
 
     vec4 albSample = texture(
         sampler2D(uBindlessTex[nonuniformEXT(albSlot)],
@@ -92,30 +132,88 @@ void main() {
     float ao = (uCam.invViewportAndFlags.w > 0.5) ? shadowAo.g : 1.0;
 
     vec3 N = normalize(inNormal);
+    // Tangent-space normal mapping (TBN perturbation) when enabled
+    if (uCam.lightingParams.y > 0.5 && normalSlot != 0u) {
+        vec3 mapN = texture(
+            sampler2D(uBindlessTex[nonuniformEXT(normalSlot)],
+                      uBindlessSamplers[nonuniformEXT(sampSlot)]),
+            inUv).xyz * 2.0 - vec3(1.0);
+        vec3 T = inTangent.xyz - N * dot(N, inTangent.xyz);
+        float tLen = length(T);
+        if (tLen > 1e-5) {
+            T /= tLen;
+            vec3 B = cross(N, T) * ((inTangent.w < 0.0) ? -1.0 : 1.0);
+            N = normalize(T * mapN.x + B * mapN.y + N * mapN.z);
+        }
+    }
+
     vec3 V = normalize(uCam.cameraPosAndTime.xyz - inWorldPos);
     vec3 L = normalize(uCam.lightDirAndAmbient.xyz);
-    vec3 H = normalize(V + L);
+    vec3 F0 = mix(vec3(0.04), baseColor, metallic);
 
-    float NdotL = max(dot(N, L), 0.0);
+    // 1. Directional sun GGX direct lighting
+    vec3 sunRadiance = vec3(2.85, 2.75, 2.55);
+    vec3 direct = EvaluateGGXLight(N, V, L, sunRadiance, baseColor, roughness, metallic, F0) * sunVis;
+
+    // 2. Dynamic multi-point-light GGX direct lighting (up to 16 lights via Bindless SSBO)
+    uint lightBufSlot = uCam.extraSlots.z;
+    uint lightCount = min(uCam.extraSlots.w, 16u);
+    if (lightBufSlot != 0u && lightCount > 0u) {
+        for (uint li = 0u; li < lightCount; ++li) {
+            PointLightGpu pl = uBindlessLightBuf[nonuniformEXT(lightBufSlot)].lights[li];
+            vec3 toLight = pl.posAndRadius.xyz - inWorldPos;
+            float distSq = dot(toLight, toLight);
+            float radius = max(pl.posAndRadius.w, 0.01);
+            if (distSq < radius * radius) {
+                float dist = sqrt(max(distSq, 1e-4));
+                vec3 pL = toLight / dist;
+                float ratio = dist / radius;
+                float r2 = ratio * ratio;
+                float smoothWin = clamp(1.0 - r2 * r2, 0.0, 1.0);
+                float atten = (smoothWin * smoothWin) / (distSq + 0.25);
+                vec3 pRad = pl.colorAndIntensity.rgb * pl.colorAndIntensity.w * atten;
+                direct += EvaluateGGXLight(N, V, pL, pRad, baseColor, roughness, metallic, F0);
+            }
+        }
+    }
+
+    // 3. Ambient / Split-Sum Compute IBL
+    vec3 ambient = vec3(0.0);
+    vec3 envSpec = vec3(0.0);
+    vec3 R = reflect(-V, N);
     float NdotV = max(dot(N, V), 0.001);
 
-    vec3 F0 = mix(vec3(0.04), baseColor, metallic);
-    float NDF = DistributionGGX(N, H, roughness);
-    float G = GeometrySmith(N, V, L, roughness);
-    vec3 F = FresnelSchlick(max(dot(H, V), 0.0), F0);
+    if (uCam.lightingParams.x > 0.5 && uCam.bindlessSlots.x != 0u &&
+        uCam.extraSlots.x != 0u && uCam.extraSlots.y != 0u) {
+        uint irrSlot = uCam.bindlessSlots.x;
+        uint preSlot = uCam.extraSlots.x;
+        uint brdfSlot = uCam.extraSlots.y;
+        float iblGain = max(uCam.lightingParams.w, 0.1);
 
-    vec3 spec = (NDF * G * F) / max(4.0 * NdotV * NdotL, 0.001);
-    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
-    vec3 sunRadiance = vec3(2.85, 2.75, 2.55);
-    vec3 direct = (kD * baseColor / kPi + spec) * sunRadiance * NdotL * sunVis;
+        vec3 F_ibl = FresnelSchlickRoughness(NdotV, F0, roughness);
+        vec3 kD_ibl = (vec3(1.0) - F_ibl) * (1.0 - metallic);
+        vec3 irradiance = texture(
+            sampler2D(uBindlessTex[nonuniformEXT(irrSlot)], sLinear),
+            DirToEquirectUv(N)).rgb;
+        ambient = kD_ibl * baseColor * irradiance * iblGain * ao;
 
-    vec3 skyColor = vec3(0.32, 0.44, 0.65);
-    vec3 groundColor = vec3(0.14, 0.12, 0.10);
-    vec3 hemi = mix(groundColor, skyColor, N.y * 0.5 + 0.5);
-    vec3 ambient = baseColor * hemi * (uCam.lightDirAndAmbient.w * 1.65) * ao;
-    // Metallic environment bounce approximation
-    vec3 R = reflect(-V, N);
-    vec3 envSpec = mix(groundColor, skyColor * 1.4, R.y * 0.5 + 0.5) * F * (1.0 - roughness * 0.7) * ao;
+        float mipLevel = roughness * 4.0;
+        vec3 prefiltered = textureLod(
+            sampler2D(uBindlessTex[nonuniformEXT(preSlot)], sLinear),
+            DirToEquirectUv(R), mipLevel).rgb;
+        vec2 brdf = texture(
+            sampler2D(uBindlessTex[nonuniformEXT(brdfSlot)], sLinear),
+            vec2(clamp(NdotV, 0.01, 0.99), clamp(roughness, 0.02, 0.99))).rg;
+        envSpec = prefiltered * (F_ibl * brdf.x + vec3(brdf.y)) * iblGain * ao;
+    } else {
+        vec3 H = normalize(V + L);
+        vec3 F = FresnelSchlick(max(dot(H, V), 0.0), F0);
+        vec3 skyColor = vec3(0.32, 0.44, 0.65);
+        vec3 groundColor = vec3(0.14, 0.12, 0.10);
+        vec3 hemi = mix(groundColor, skyColor, N.y * 0.5 + 0.5);
+        ambient = baseColor * hemi * (uCam.lightDirAndAmbient.w * 1.65) * ao;
+        envSpec = mix(groundColor, skyColor * 1.4, R.y * 0.5 + 0.5) * F * (1.0 - roughness * 0.7) * ao;
+    }
 
     vec3 emissive = baseColor * emissiveMask * 1.8;
     outHdrColor = vec4(direct + ambient + envSpec + emissive, 1.0);

@@ -10,6 +10,12 @@ layout(set = 0, binding = 0) uniform CameraUBO {
     mat4 invViewProj;
     vec4 invViewportAndFlags;
     uvec4 bindlessSlots;
+    mat4 prevViewProj;
+    vec4 hizParams;
+    vec4 jitterAndPrevJitter;
+    uvec4 extraSlots;
+    vec4 lightingParams;        // z = softShadowConeRad (>0 enables 4-tap IGN rotated Poisson disk)
+    vec4 reserved[4];
 } uCam;
 
 layout(set = 0, binding = 1) uniform texture2D tDepth;
@@ -21,6 +27,11 @@ vec3 ReconstructWorldPos(vec2 uv, float depth) {
     vec4 ndc = vec4(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, depth, 1.0);
     vec4 wp = uCam.invViewProj * ndc;
     return wp.xyz / max(wp.w, 1e-6);
+}
+
+// Interleaved Gradient Noise (Jimenez 2014) for per-pixel Poisson rotation
+float InterleavedGradientNoise(vec2 pixel) {
+    return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))));
 }
 
 void main() {
@@ -54,17 +65,53 @@ void main() {
     vec3 L = normalize(uCam.lightDirAndAmbient.xyz);
     vec3 rayOrigin = worldPos + N * 0.025 + L * 0.015;
 
-    // 1. Directional sun shadow ray
-    rayQueryEXT rqShadow;
-    rayQueryInitializeEXT(
-        rqShadow, uSceneTlas,
-        gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
-        0xFFu, rayOrigin, 0.01, L, 64.0);
-    while (rayQueryProceedEXT(rqShadow)) {}
-    float shadow = (rayQueryGetIntersectionTypeEXT(rqShadow, true) ==
-                    gl_RayQueryCommittedIntersectionNoneEXT)
-                       ? 1.0
-                       : 0.08;
+    // 1. Directional sun shadow ray: 1-tap crisp (default) or 4-tap IGN rotated Poisson disk soft shadow
+    float shadow = 1.0;
+    float coneRad = uCam.lightingParams.z;
+    if (coneRad > 1e-4) {
+        vec3 sunUp = (abs(L.y) < 0.95) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+        vec3 sunT = normalize(cross(sunUp, L));
+        vec3 sunB = cross(L, sunT);
+
+        float angle = InterleavedGradientNoise(vec2(gid)) * 6.2831853;
+        float ca = cos(angle);
+        float sa = sin(angle);
+        const vec2 kPoisson4[4] = vec2[4](
+            vec2(-0.613,  0.295),
+            vec2( 0.451,  0.642),
+            vec2( 0.588, -0.493),
+            vec2(-0.342, -0.761)
+        );
+
+        float visSum = 0.0;
+        for (int s = 0; s < 4; ++s) {
+            vec2 rot = vec2(kPoisson4[s].x * ca - kPoisson4[s].y * sa,
+                            kPoisson4[s].x * sa + kPoisson4[s].y * ca) * coneRad;
+            vec3 sampleDir = normalize(L + sunT * rot.x + sunB * rot.y);
+            rayQueryEXT rqSoft;
+            rayQueryInitializeEXT(
+                rqSoft, uSceneTlas,
+                gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+                0xFFu, rayOrigin, 0.01, sampleDir, 64.0);
+            while (rayQueryProceedEXT(rqSoft)) {}
+            visSum += (rayQueryGetIntersectionTypeEXT(rqSoft, true) ==
+                       gl_RayQueryCommittedIntersectionNoneEXT)
+                          ? 1.0
+                          : 0.08;
+        }
+        shadow = visSum * 0.25;
+    } else {
+        rayQueryEXT rqShadow;
+        rayQueryInitializeEXT(
+            rqShadow, uSceneTlas,
+            gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+            0xFFu, rayOrigin, 0.01, L, 64.0);
+        while (rayQueryProceedEXT(rqShadow)) {}
+        shadow = (rayQueryGetIntersectionTypeEXT(rqShadow, true) ==
+                  gl_RayQueryCommittedIntersectionNoneEXT)
+                     ? 1.0
+                     : 0.08;
+    }
 
     // 2. 4-tap hemisphere contact ambient occlusion
     vec3 up = (abs(N.y) < 0.95) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);

@@ -180,12 +180,37 @@ void InjectHeadlessDemoScenario(uint64_t frameIndex, rhi::platform::WindowHost& 
 
 int main(int argc, char** argv) {
     std::string gltfModelPath;
+    bool cliHiZ = false;
+    bool cliIbl = false;
+    bool cliNormalMap = false;
+    bool cliPointLights = false;
+    bool cliSoftShadows = false;
+    bool cliBloom = false;
+    bool cliTaa = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--gltf" && i + 1 < argc) {
             gltfModelPath = argv[++i];
+        } else if (arg == "--hiz") {
+            cliHiZ = true;
+        } else if (arg == "--ibl") {
+            cliIbl = true;
+        } else if (arg == "--normal-map") {
+            cliNormalMap = true;
+        } else if (arg == "--point-lights") {
+            cliPointLights = true;
+        } else if (arg == "--soft-shadows") {
+            cliSoftShadows = true;
+        } else if (arg == "--bloom") {
+            cliBloom = true;
+        } else if (arg == "--taa") {
+            cliTaa = true;
+        } else if (arg == "--ultra") {
+            cliHiZ = cliIbl = cliNormalMap = cliPointLights = cliSoftShadows = cliBloom = cliTaa =
+                true;
         } else if (arg == "--help" || arg == "-h") {
-            std::cout << "Usage: window_app [--gltf <path/to/model.glb|model.gltf>]\n";
+            std::cout << "Usage: window_app [--gltf <path>] [--hiz] [--ibl] [--normal-map] "
+                         "[--point-lights] [--soft-shadows] [--bloom] [--taa] [--ultra]\n";
             return 0;
         }
     }
@@ -322,6 +347,15 @@ int main(int argc, char** argv) {
     sceneCfg.enableHudOverlay = true;
     sceneCfg.enableCulledDiagnosticPass = true;
     sceneCfg.gltfModelPath = gltfModelPath;
+    sceneCfg.enableHiZOcclusionCulling = cliHiZ;
+    sceneCfg.enableTwoPhaseHiZ = cliHiZ;
+    sceneCfg.enableGpuStatsReadback = cliHiZ;
+    sceneCfg.enableIbl = cliIbl;
+    sceneCfg.enableNormalMapping = cliNormalMap;
+    sceneCfg.enablePointLights = cliPointLights;
+    sceneCfg.enableSoftShadows = cliSoftShadows;
+    sceneCfg.enableBloom = cliBloom;
+    sceneCfg.enableTaa = cliTaa;
 
     auto sceneRenderer = std::make_unique<renderer::SceneRenderer>(*device, swapChain, sceneCfg);
     r = sceneRenderer->Initialize();

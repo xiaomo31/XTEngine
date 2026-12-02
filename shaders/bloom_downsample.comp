@@ -1,0 +1,71 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D tHdrInput;
+layout(set = 0, binding = 1) uniform sampler sLinear;
+layout(set = 0, binding = 2, rgba16f) uniform readonly image2D uSrcMip;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D uDstMip;
+
+layout(push_constant) uniform BloomDownPC {
+    uint srcW;
+    uint srcH;
+    uint dstW;
+    uint dstH;
+    float threshold;
+    float knee;
+    uint mode;  // 0 = bright-pass + Karis downsample from tHdrInput, 1 = box downsample from uSrcMip
+    uint pad;
+} pc;
+
+float Luma(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+vec3 SoftThreshold(vec3 c, float threshold, float knee) {
+    float br = max(max(c.r, c.g), c.b);
+    float rq = clamp(br - threshold + knee, 0.0, 2.0 * knee);
+    rq = (rq * rq) / max(4.0 * knee, 1e-5);
+    float contrib = max(rq, br - threshold) / max(br, 1e-5);
+    return c * max(contrib, 0.0);
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.dstW || gid.y >= pc.dstH) {
+        return;
+    }
+
+    vec3 outColor = vec3(0.0);
+    if (pc.mode == 0u) {
+        vec2 uv = (vec2(gid) + vec2(0.5)) / vec2(float(pc.dstW), float(pc.dstH));
+        vec2 texel = 1.0 / vec2(float(pc.srcW), float(pc.srcH));
+
+        vec3 c0 = texture(sampler2D(tHdrInput, sLinear), uv).rgb;
+        vec3 c1 = texture(sampler2D(tHdrInput, sLinear), uv + vec2(-texel.x, -texel.y)).rgb;
+        vec3 c2 = texture(sampler2D(tHdrInput, sLinear), uv + vec2( texel.x, -texel.y)).rgb;
+        vec3 c3 = texture(sampler2D(tHdrInput, sLinear), uv + vec2(-texel.x,  texel.y)).rgb;
+        vec3 c4 = texture(sampler2D(tHdrInput, sLinear), uv + vec2( texel.x,  texel.y)).rgb;
+
+        // Karis average weighting to prevent firefly flickering
+        float w0 = 1.0 / (1.0 + Luma(c0));
+        float w1 = 1.0 / (1.0 + Luma(c1));
+        float w2 = 1.0 / (1.0 + Luma(c2));
+        float w3 = 1.0 / (1.0 + Luma(c3));
+        float w4 = 1.0 / (1.0 + Luma(c4));
+
+        vec3 avg = (c0 * w0 * 2.0 + (c1 * w1 + c2 * w2 + c3 * w3 + c4 * w4)) /
+                   max(2.0 * w0 + w1 + w2 + w3 + w4, 1e-5);
+        outColor = SoftThreshold(max(avg, vec3(0.0)), pc.threshold, max(pc.knee, 0.05));
+    } else {
+        ivec2 maxSrc = ivec2(int(pc.srcW) - 1, int(pc.srcH) - 1);
+        ivec2 base = ivec2(gid) * 2;
+        vec3 s00 = imageLoad(uSrcMip, clamp(base + ivec2(0, 0), ivec2(0), maxSrc)).rgb;
+        vec3 s10 = imageLoad(uSrcMip, clamp(base + ivec2(1, 0), ivec2(0), maxSrc)).rgb;
+        vec3 s01 = imageLoad(uSrcMip, clamp(base + ivec2(0, 1), ivec2(0), maxSrc)).rgb;
+        vec3 s11 = imageLoad(uSrcMip, clamp(base + ivec2(1, 1), ivec2(0), maxSrc)).rgb;
+        outColor = (s00 + s10 + s01 + s11) * 0.25;
+    }
+
+    imageStore(uDstMip, ivec2(gid), vec4(max(outColor, vec3(0.0)), 1.0));
+}

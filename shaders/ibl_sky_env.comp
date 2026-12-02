@@ -1,0 +1,48 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform writeonly image2D uOutSkyEnv;
+
+layout(push_constant) uniform SkyPC {
+    vec4 sunDirAndIntensity;  // xyz = normalized sun dir, w = intensity
+} pc;
+
+const float kPi = 3.14159265359;
+
+vec3 EquirectUvToDir(vec2 uv) {
+    float phi = (uv.x - 0.5) * (2.0 * kPi);
+    float theta = uv.y * kPi;
+    float sinT = sin(theta);
+    return vec3(sinT * cos(phi), cos(theta), sinT * sin(phi));
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dims = imageSize(uOutSkyEnv);
+    if (gid.x >= dims.x || gid.y >= dims.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + vec2(0.5)) / vec2(dims);
+    vec3 dir = normalize(EquirectUvToDir(uv));
+    vec3 sunDir = normalize(pc.sunDirAndIntensity.xyz);
+    float sunPower = max(pc.sunDirAndIntensity.w, 1.0);
+
+    // Physical-inspired atmospheric sky gradient + ground bounce + solar disc/corona
+    vec3 zenithColor = vec3(0.18, 0.42, 0.85);
+    vec3 horizonColor = vec3(0.72, 0.82, 0.94);
+    vec3 groundColor = vec3(0.16, 0.14, 0.12);
+
+    float upFactor = clamp(dir.y, 0.0, 1.0);
+    float downFactor = clamp(-dir.y, 0.0, 1.0);
+    vec3 sky = mix(horizonColor, zenithColor, pow(upFactor, 0.55));
+    vec3 env = (dir.y >= 0.0) ? sky : mix(horizonColor * 0.55, groundColor, pow(downFactor, 0.45));
+
+    float sunCos = max(dot(dir, sunDir), 0.0);
+    vec3 sunHalo = vec3(1.0, 0.86, 0.65) * pow(sunCos, 24.0) * 0.85;
+    vec3 sunDisc = vec3(1.0, 0.95, 0.85) * smoothstep(0.9965, 0.9992, sunCos) * (sunPower * 3.5);
+
+    vec3 finalColor = env + sunHalo + sunDisc;
+    imageStore(uOutSkyEnv, gid, vec4(finalColor, 1.0));
+}

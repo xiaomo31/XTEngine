@@ -1,0 +1,132 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <vector>
+
+#include "rhi/core/rhi.h"
+
+namespace renderer::passes {
+
+// 方向一后处理与降噪通道集合：
+//   1. ShadowDenoise：3x3 深度感知双边滤波（平滑 4-tap 软阴影半影且保持几何轮廓锐利）
+//   2. Mip-Chain Bloom：5 级半分辨率 Karis 亮部提取 + 降采样 + 3x3 Tent 累加升采样
+//   3. TAA Resolve：深度重投影 + 3x3 邻域 AABB 色彩钳位 + 乒乓历史帧累积抗锯齿
+class PostProcessPass {
+public:
+    static constexpr uint32_t kMaxBloomMips = 5;
+
+    PostProcessPass() = default;
+    ~PostProcessPass();
+
+    [[nodiscard]] rhi::Result Initialize(rhi::Device& device);
+    void Shutdown();
+
+    bool IsShadowDenoiseSupported() const noexcept { return shadowDenoiseSupported_; }
+    bool IsBloomSupported() const noexcept { return bloomSupported_; }
+    bool IsTaaSupported() const noexcept { return taaSupported_; }
+
+    // 确保指定分辨率的 Bloom 金字塔与 TAA 双份乒乓历史纹理就绪；分辨率变更时自动重建
+    [[nodiscard]] rhi::Result EnsureTargets(uint32_t width, uint32_t height, bool needBloom,
+                                            bool needTaa, bool& outResized);
+
+    // 录制 3x3 深度感知双边阴影降噪
+    [[nodiscard]] rhi::Result RecordShadowDenoise(rhi::CommandList& cmd,
+                                                  rhi::DescriptorCache& descriptorCache,
+                                                  rhi::Handle<rhi::TextureView> rawShadowView,
+                                                  rhi::Handle<rhi::TextureView> depthView,
+                                                  rhi::Handle<rhi::TextureView> outDenoisedView,
+                                                  uint32_t width, uint32_t height) const;
+
+    // 录制 5 级 Mip-Chain Bloom（要求 bloomTex_ 全部 mip 处于 StorageReadWrite/GENERAL）
+    [[nodiscard]] rhi::Result RecordBloom(rhi::CommandList& cmd,
+                                          rhi::DescriptorCache& descriptorCache,
+                                          rhi::Handle<rhi::TextureView> hdrInputView,
+                                          uint32_t srcWidth, uint32_t srcHeight, float threshold,
+                                          float knee = 0.5f) const;
+
+    // 录制 TAA 时域解析（从 currHdr + prevHistory + depth 输出到 currHistory）
+    [[nodiscard]] rhi::Result RecordTaaResolve(rhi::CommandList& cmd,
+                                               rhi::DescriptorCache& descriptorCache,
+                                               rhi::Handle<rhi::Buffer> cameraUbo,
+                                               rhi::Handle<rhi::TextureView> currHdrView,
+                                               rhi::Handle<rhi::TextureView> depthView,
+                                               uint32_t prevHistoryIdx, uint32_t currHistoryIdx,
+                                               bool historyValid, float blendAlpha = 0.14f) const;
+
+    rhi::Handle<rhi::Texture> GetBloomTexture() const noexcept { return bloomTex_; }
+    rhi::Handle<rhi::TextureView> GetBloomSampledView() const noexcept { return bloomMip0View_; }
+    uint32_t GetBloomMipCount() const noexcept { return bloomMipCount_; }
+
+    rhi::Handle<rhi::Texture> GetTaaHistoryTexture(uint32_t idx) const noexcept {
+        return taaHistory_[idx & 1u].texture;
+    }
+    rhi::Handle<rhi::TextureView> GetTaaHistoryView(uint32_t idx) const noexcept {
+        return taaHistory_[idx & 1u].view;
+    }
+    bool IsTaaHistoryInitialized(uint32_t idx) const noexcept {
+        return taaHistory_[idx & 1u].initializedOnce;
+    }
+    void MarkTaaHistoryInitialized(uint32_t idx) noexcept {
+        taaHistory_[idx & 1u].initializedOnce = true;
+    }
+
+    // 1x1 恒定纯黑纹理，供 Bloom 禁用时绑定至 PostProcessToneMap Set 0 Binding 2
+    rhi::Handle<rhi::Texture> GetFallbackBlackTexture() const noexcept { return fallbackBlackTex_; }
+    rhi::Handle<rhi::TextureView> GetFallbackBlackView() const noexcept {
+        return fallbackBlackView_;
+    }
+
+private:
+    struct TaaSlot {
+        rhi::Handle<rhi::Texture> texture{};
+        rhi::Handle<rhi::TextureView> view{};
+        bool initializedOnce = false;
+    };
+
+    void DestroyBloomTargets();
+    void DestroyTaaTargets();
+
+    rhi::Device* device_ = nullptr;
+    bool shadowDenoiseSupported_ = false;
+    bool bloomSupported_ = false;
+    bool taaSupported_ = false;
+
+    uint32_t bloomBaseW_ = 0;
+    uint32_t bloomBaseH_ = 0;
+    uint32_t bloomMipCount_ = 1;
+    uint32_t taaW_ = 0;
+    uint32_t taaH_ = 0;
+
+    rhi::Handle<rhi::Sampler> clampLinearSampler_{};
+    rhi::Handle<rhi::Texture> fallbackBlackTex_{};
+    rhi::Handle<rhi::TextureView> fallbackBlackView_{};
+
+    // Shadow Denoise
+    rhi::Handle<rhi::Shader> shadowDenoiseCs_{};
+    rhi::Handle<rhi::BindingLayout> shadowDenoiseBL_{};
+    rhi::Handle<rhi::PipelineLayout> shadowDenoisePL_{};
+    rhi::Handle<rhi::Pipeline> shadowDenoisePipeline_{};
+
+    // Bloom Mip-Chain
+    rhi::Handle<rhi::Shader> bloomDownCs_{};
+    rhi::Handle<rhi::Shader> bloomUpCs_{};
+    rhi::Handle<rhi::BindingLayout> bloomDownBL_{};
+    rhi::Handle<rhi::BindingLayout> bloomUpBL_{};
+    rhi::Handle<rhi::PipelineLayout> bloomDownPL_{};
+    rhi::Handle<rhi::PipelineLayout> bloomUpPL_{};
+    rhi::Handle<rhi::Pipeline> bloomDownPipeline_{};
+    rhi::Handle<rhi::Pipeline> bloomUpPipeline_{};
+    rhi::Handle<rhi::Texture> bloomTex_{};
+    rhi::Handle<rhi::TextureView> bloomMip0View_{};
+    std::vector<rhi::Handle<rhi::TextureView>> bloomMipViews_;
+
+    // TAA Resolve
+    rhi::Handle<rhi::Shader> taaCs_{};
+    rhi::Handle<rhi::BindingLayout> taaBL_{};
+    rhi::Handle<rhi::PipelineLayout> taaPL_{};
+    rhi::Handle<rhi::Pipeline> taaPipeline_{};
+    std::array<TaaSlot, 2> taaHistory_{};
+};
+
+}  // namespace renderer::passes

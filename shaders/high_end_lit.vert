@@ -25,12 +25,14 @@ layout(std430, set = 0, binding = 1) readonly buffer InstanceBuf {
 layout(location = 0) in vec3 inPos;
 layout(location = 1) in vec3 inNormal;
 layout(location = 2) in vec2 inUv;
+layout(location = 3) in vec4 inTangent;
 
 layout(location = 0) out vec3 outWorldPos;
 layout(location = 1) out vec3 outNormal;
 layout(location = 2) out vec2 outUv;
 layout(location = 3) out vec4 outColor;
 layout(location = 4) flat out uint outMaterialId;
+layout(location = 5) out vec4 outTangent;
 
 void main() {
     InstanceData inst = bInst.instances[gl_InstanceIndex];
@@ -45,4 +47,7 @@ void main() {
                      ? (uint(inst.color.a - 2.0 + 0.5) % matCount)
                      : (inst.firstInstance % matCount);
     outMaterialId = matId;
+    float tLen = length(inTangent.xyz);
+    outTangent = vec4((tLen > 1e-5) ? (inTangent.xyz / tLen) : vec3(1.0, 0.0, 0.0),
+                      (inTangent.w < 0.0) ? -1.0 : 1.0);
 }

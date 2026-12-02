@@ -214,12 +214,44 @@ Mat4 FpsCamera::GetProjMatrix(float aspect) const noexcept {
     return Mat4::PerspectiveZeroToOne(fovYDeg_ * kDegToRad, aspect, nearZ_, farZ_);
 }
 
+Mat4 FpsCamera::GetJitteredProjMatrix(float aspect, float jitterNdcX,
+                                      float jitterNdcY) const noexcept {
+    Mat4 p = GetProjMatrix(aspect);
+    // 在列主序投影矩阵第 2 列（对应 z_view 乘项，经透视除法后偏移 NDC x/y）施加子像素抖动
+    p.m[2 * 4 + 0] += jitterNdcX;
+    p.m[2 * 4 + 1] += jitterNdcY;
+    return p;
+}
+
 Mat4 FpsCamera::GetViewProjMatrix(float aspect) const noexcept {
     return Mat4::Multiply(GetProjMatrix(aspect), GetViewMatrix());
 }
 
+Mat4 FpsCamera::GetJitteredViewProjMatrix(float aspect, float jitterNdcX,
+                                          float jitterNdcY) const noexcept {
+    return Mat4::Multiply(GetJitteredProjMatrix(aspect, jitterNdcX, jitterNdcY), GetViewMatrix());
+}
+
 Mat4 FpsCamera::GetInvViewProjMatrix(float aspect) const noexcept {
     return Mat4::Invert(GetViewProjMatrix(aspect));
+}
+
+void FpsCamera::ComputeHaltonJitterNdc(uint64_t frameIndex, uint32_t width, uint32_t height,
+                                       float& outJitterNdcX, float& outJitterNdcY) noexcept {
+    // 8 样本周期 Halton(2, 3) 序列，值域 [-0.5, +0.5] 像素 -> 转换为 NDC [-1/W, +1/W]
+    static constexpr float kHaltonX[8] = {
+        0.5f - 0.5f,   0.25f - 0.5f,  0.75f - 0.5f,  0.125f - 0.5f,
+        0.625f - 0.5f, 0.375f - 0.5f, 0.875f - 0.5f, 0.0625f - 0.5f,
+    };
+    static constexpr float kHaltonY[8] = {
+        0.33333334f - 0.5f, 0.66666667f - 0.5f, 0.11111111f - 0.5f, 0.44444445f - 0.5f,
+        0.77777779f - 0.5f, 0.22222222f - 0.5f, 0.55555556f - 0.5f, 0.88888889f - 0.5f,
+    };
+    const uint32_t idx = static_cast<uint32_t>(frameIndex & 7ull);
+    const float w = static_cast<float>(std::max<uint32_t>(1u, width));
+    const float h = static_cast<float>(std::max<uint32_t>(1u, height));
+    outJitterNdcX = (kHaltonX[idx] * 2.0f) / w;
+    outJitterNdcY = (kHaltonY[idx] * 2.0f) / h;
 }
 
 gpu_driven::FrustumPlanes FpsCamera::ExtractFrustumPlanes(float aspect) const noexcept {
