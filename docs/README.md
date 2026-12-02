@@ -30,8 +30,8 @@
 
 | 文档 | 编号前缀 | 覆盖目录 | 核心职责 | 明确不管什么 |
 | --- | --- | --- | --- | --- |
-| [RHI设计文档.md](./RHI设计文档.md) | `RHI-` | `rhi/core/`、`rhi/backends/` | 底层 RHI 接口与句柄/错误码契约、`CommandList` 主次级状态机、两阶段屏障与跨 API 映射、`rhi/core` 工具层（`CommandContext` / `DescriptorCache` / `ResourcePool`）、Null / Vulkan / D3D12 / Metal 后端约束、M1～M9 验收与决策档案 | 场景图、材质、帧图调度、窗口/输入事件 |
-| [渲染架构设计文档.md](./渲染架构设计文档.md) | `RA-` | `renderer/` | 声明式 `RenderGraph`（DAG 拓扑、`R-01` 异步计算重叠、AS 调度、瞬态别名）、GPU-Driven / `R-03` `MeshletPass`、多通道 `SceneRenderer`（Bindless PBR + 动态 TLAS `RayQuery` 阴影/AO）、自绘 HUD 与能力回退策略 | RHI 底层接口签名、原生 API 映射、系统窗口与输入 |
+| [RHI设计文档.md](./RHI设计文档.md) | `RHI-` | `rhi/core/`、`rhi/backends/` | 底层 RHI 接口与句柄/错误码契约、`CommandList` 主次级状态机与 `DrawIndexedIndirectCount`、两阶段屏障与跨 API 映射、异步纹理/缓冲回读、`rhi/core` 工具层（`CommandContext` / `DescriptorCache` / `ResourcePool`）、Null / Vulkan / D3D12 / Metal 后端约束、M1～M9 验收与决策档案 | 场景图、材质、帧图调度、窗口/输入事件 |
+| [渲染架构设计文档.md](./渲染架构设计文档.md) | `RA-` | `renderer/`、`shaders/` | 声明式 `RenderGraph`（DAG 拓扑、`R-01` 异步计算重叠、AS 调度、瞬态别名）、GPU-Driven / 两阶段 Hi-Z 遮挡剔除（`R-02`）/ `R-03` `MeshletPass`、glTF 2.0 + Meshlet 资产与着色器管线、多通道 `SceneRenderer`（Bindless PBR + Compute IBL + TBN 法线 + 多点光源 + 动态 TLAS `RayQuery` 软阴影/降噪 + 5 级 Bloom + TAA）、自绘 HUD 与能力回退策略 | RHI 底层接口签名、原生 API 映射、系统窗口与输入 |
 | [平台与窗口设计文档.md](./平台与窗口设计文档.md) | `WIN-` | `rhi/platform/` | 窗口模式与 HiDPI、WSI 表面桥接、多显示器与 HDR/毫赫兹刷新率枚举、单调时间戳输入/Raw Mouse/指针锁定/独立手柄、UTF-8 剪贴板/CJK IME 隔离/拖放、RAII 电源抑制与 DRM-KMS 直出 | 渲染管线逻辑、RHI 资源/命令抽象、原生系统 UI 控件 |
 
 ## 3. 跨文档编号命名空间
