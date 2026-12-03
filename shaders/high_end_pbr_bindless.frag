@@ -21,9 +21,12 @@ layout(set = 1, binding = 1) uniform texture2D tFallbackAlbedo;
 layout(set = 1, binding = 2) uniform sampler sLinear;
 
 struct PbrMaterialGpu {
-    uvec4 slotInfo;   // [albedoSlot, mrSlot, samplerSlot, normalSlot]
-    vec4 baseTint;
-    vec4 pbrParams;   // [roughnessScale, metallicScale, emissiveStrength, instTintMix]
+    uvec4 slotInfo;             // [albedoSlot, mrSlot, samplerSlot, normalSlot]
+    uvec4 extraSlots;           // [occlusionSlot, emissiveSlot, flags, alphaMode]
+    vec4 baseTint;              // rgba = baseColorFactor
+    vec4 pbrParams;             // [roughnessScale, metallicScale, legacyEmissiveScale, instTintMix]
+    vec4 emissiveAndScales;     // rgb = emissiveFactor * emissiveStrength, w = normalScale
+    vec4 occlusionAndAlpha;     // x = occlusionStrength, y = alphaCutoff, z = reserved, w = reserved
 };
 
 struct PointLightGpu {
@@ -50,6 +53,9 @@ layout(location = 5) in vec4 inTangent;
 layout(location = 0) out vec4 outHdrColor;
 
 const float kPi = 3.14159265359;
+const uint kMatFlagLegacyMrEmissive = 1u;
+const uint kMatFlagDoubleSided = 2u;
+const uint kMatFlagUnlit = 4u;
 
 float DistributionGGX(vec3 N, vec3 H, float roughness) {
     float a = roughness * roughness;
@@ -110,34 +116,62 @@ void main() {
     uint mrSlot = mat.slotInfo.y;
     uint sampSlot = mat.slotInfo.z;
     uint normalSlot = mat.slotInfo.w;
+    uint occSlot = mat.extraSlots.x;
+    uint emissiveSlot = mat.extraSlots.y;
+    uint matFlags = mat.extraSlots.z;
+    uint alphaMode = mat.extraSlots.w;
 
     vec4 albSample = texture(
         sampler2D(uBindlessTex[nonuniformEXT(albSlot)],
                   uBindlessSamplers[nonuniformEXT(sampSlot)]),
         inUv);
+
+    float alpha = clamp(albSample.a * mat.baseTint.a, 0.0, 1.0);
+    if (alphaMode == 1u && alpha < mat.occlusionAndAlpha.y) {
+        discard;
+    }
+    float outAlpha = (alphaMode == 2u) ? alpha : 1.0;
+
+    vec3 baseColor = albSample.rgb * mat.baseTint.rgb;
+    baseColor = mix(baseColor, baseColor * inColor.rgb, clamp(mat.pbrParams.w, 0.0, 1.0));
+
+    // KHR_materials_unlit: direct albedo output without lighting
+    if ((matFlags & kMatFlagUnlit) != 0u) {
+        outHdrColor = vec4(baseColor, outAlpha);
+        return;
+    }
+
     vec4 mrSample = texture(
         sampler2D(uBindlessTex[nonuniformEXT(mrSlot)],
                   uBindlessSamplers[nonuniformEXT(sampSlot)]),
         inUv);
 
-    vec3 baseColor = albSample.rgb * mat.baseTint.rgb;
-    baseColor = mix(baseColor, baseColor * inColor.rgb, clamp(mat.pbrParams.w, 0.0, 1.0));
     float roughness = clamp(mrSample.g * mat.pbrParams.x, 0.08, 1.0);
     float metallic = clamp(mrSample.b * mat.pbrParams.y, 0.0, 1.0);
-    float emissiveMask = mrSample.r * mat.pbrParams.z;
 
     vec2 screenUv = gl_FragCoord.xy * uCam.invViewportAndFlags.xy;
     vec2 shadowAo = texture(sampler2D(tShadowAo, sLinear), screenUv).rg;
     float sunVis = (uCam.invViewportAndFlags.w > 0.5) ? shadowAo.r : 1.0;
     float ao = (uCam.invViewportAndFlags.w > 0.5) ? shadowAo.g : 1.0;
 
+    // glTF 2.0 occlusionTexture (R channel) modulated by occlusionStrength
+    if (occSlot != 0u) {
+        float occR = texture(
+            sampler2D(uBindlessTex[nonuniformEXT(occSlot)],
+                      uBindlessSamplers[nonuniformEXT(sampSlot)]),
+            inUv).r;
+        float occFactor = mix(1.0, occR, clamp(mat.occlusionAndAlpha.x, 0.0, 1.0));
+        ao *= occFactor;
+    }
+
     vec3 N = normalize(inNormal);
-    // Tangent-space normal mapping (TBN perturbation) when enabled
+    // Tangent-space normal mapping (TBN perturbation) with glTF normalTexture.scale
     if (uCam.lightingParams.y > 0.5 && normalSlot != 0u) {
         vec3 mapN = texture(
             sampler2D(uBindlessTex[nonuniformEXT(normalSlot)],
                       uBindlessSamplers[nonuniformEXT(sampSlot)]),
             inUv).xyz * 2.0 - vec3(1.0);
+        mapN.xy *= mat.emissiveAndScales.w;
         vec3 T = inTangent.xyz - N * dot(N, inTangent.xyz);
         float tLen = length(T);
         if (tLen > 1e-5) {
@@ -145,6 +179,10 @@ void main() {
             vec3 B = cross(N, T) * ((inTangent.w < 0.0) ? -1.0 : 1.0);
             N = normalize(T * mapN.x + B * mapN.y + N * mapN.z);
         }
+    }
+    // glTF 2.0 doubleSided: negate perturbed shading normal on back-facing fragments
+    if ((matFlags & kMatFlagDoubleSided) != 0u && !gl_FrontFacing) {
+        N = -N;
     }
 
     vec3 V = normalize(uCam.cameraPosAndTime.xyz - inWorldPos);
@@ -215,6 +253,19 @@ void main() {
         envSpec = mix(groundColor, skyColor * 1.4, R.y * 0.5 + 0.5) * F * (1.0 - roughness * 0.7) * ao;
     }
 
-    vec3 emissive = baseColor * emissiveMask * 1.8;
-    outHdrColor = vec4(direct + ambient + envSpec + emissive, 1.0);
+    // 4. Emissive (glTF 2.0 emissiveTexture * emissiveFactor * strength, or legacy procedural mr.r mask)
+    vec3 emissive = vec3(0.0);
+    if ((matFlags & kMatFlagLegacyMrEmissive) != 0u) {
+        emissive = baseColor * (mrSample.r * mat.pbrParams.z) * 1.8;
+    } else if (emissiveSlot != 0u) {
+        vec3 emSample = texture(
+            sampler2D(uBindlessTex[nonuniformEXT(emissiveSlot)],
+                      uBindlessSamplers[nonuniformEXT(sampSlot)]),
+            inUv).rgb;
+        emissive = emSample * mat.emissiveAndScales.rgb;
+    } else {
+        emissive = mat.emissiveAndScales.rgb;
+    }
+
+    outHdrColor = vec4(direct + ambient + envSpec + emissive, outAlpha);
 }

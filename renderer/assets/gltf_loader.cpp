@@ -30,6 +30,7 @@ struct JsonValue {
     bool IsArray() const { return std::holds_alternative<JsonArray>(data); }
     bool IsObject() const { return std::holds_alternative<JsonObject>(data); }
 
+    bool AsBool(bool def = false) const { return IsBool() ? std::get<bool>(data) : def; }
     double AsNumber(double def = 0.0) const { return IsNumber() ? std::get<double>(data) : def; }
     int64_t AsInt(int64_t def = 0) const {
         return IsNumber() ? static_cast<int64_t>(std::llround(std::get<double>(data))) : def;
@@ -1113,10 +1114,14 @@ rhi::Result LoadGltfFromMemory(std::span<const uint8_t> bytes, const std::string
         }
     }
 
-    // 5. 解析 materials
+    // 5. 解析 materials（完整 glTF 2.0 PBR Metallic-Roughness + normalScale / occlusion / emissive /
+    //    alphaMode / alphaCutoff / doubleSided / KHR_materials_emissive_strength / KHR_materials_unlit）
     if (const JsonValue* matsVal = root.Find("materials"); matsVal && matsVal->IsArray()) {
         for (const auto& m : matsVal->AsArray()) {
             LoadedMaterial mat{};
+            // glTF 2.0 规范：显式声明材质但省略因子时，metallicFactor 与 roughnessFactor 默认为 1.0
+            mat.metallicFactor = 1.0f;
+            mat.roughnessFactor = 1.0f;
             if (const JsonValue* n = m.Find("name"); n && n->IsString()) mat.name = n->AsString();
             if (const JsonValue* pbr = m.Find("pbrMetallicRoughness"); pbr && pbr->IsObject()) {
                 if (const JsonValue* bcf = pbr->Find("baseColorFactor");
@@ -1146,11 +1151,55 @@ rhi::Result LoadGltfFromMemory(std::span<const uint8_t> bytes, const std::string
                 if (const JsonValue* idx = nt->Find("index")) {
                     mat.normalTextureIndex = static_cast<int32_t>(idx->AsInt(-1));
                 }
+                if (const JsonValue* sc = nt->Find("scale")) {
+                    mat.normalScale = static_cast<float>(sc->AsNumber(1.0));
+                }
+            }
+            if (const JsonValue* ot = m.Find("occlusionTexture"); ot && ot->IsObject()) {
+                if (const JsonValue* idx = ot->Find("index")) {
+                    mat.occlusionTextureIndex = static_cast<int32_t>(idx->AsInt(-1));
+                }
+                if (const JsonValue* str = ot->Find("strength")) {
+                    mat.occlusionStrength =
+                        std::clamp(static_cast<float>(str->AsNumber(1.0)), 0.0f, 1.0f);
+                }
+            }
+            if (const JsonValue* et = m.Find("emissiveTexture"); et && et->IsObject()) {
+                if (const JsonValue* idx = et->Find("index")) {
+                    mat.emissiveTextureIndex = static_cast<int32_t>(idx->AsInt(-1));
+                }
             }
             if (const JsonValue* ef = m.Find("emissiveFactor");
                 ef && ef->IsArray() && ef->AsArray().size() >= 3) {
                 for (int k = 0; k < 3; ++k) {
                     mat.emissiveFactor[k] = static_cast<float>(ef->AsArray()[k].AsNumber(0.0));
+                }
+            }
+            if (const JsonValue* am = m.Find("alphaMode"); am && am->IsString()) {
+                const std::string& modeStr = am->AsString();
+                if (modeStr == "MASK") {
+                    mat.alphaMode = AlphaMode::Mask;
+                } else if (modeStr == "BLEND") {
+                    mat.alphaMode = AlphaMode::Blend;
+                } else {
+                    mat.alphaMode = AlphaMode::Opaque;
+                }
+            }
+            if (const JsonValue* ac = m.Find("alphaCutoff")) {
+                mat.alphaCutoff = std::clamp(static_cast<float>(ac->AsNumber(0.5)), 0.0f, 1.0f);
+            }
+            if (const JsonValue* ds = m.Find("doubleSided")) {
+                mat.doubleSided = ds->AsBool(false);
+            }
+            if (const JsonValue* exts = m.Find("extensions"); exts && exts->IsObject()) {
+                if (const JsonValue* es = exts->Find("KHR_materials_emissive_strength");
+                    es && es->IsObject()) {
+                    if (const JsonValue* val = es->Find("emissiveStrength")) {
+                        mat.emissiveStrength = std::max(0.0f, static_cast<float>(val->AsNumber(1.0)));
+                    }
+                }
+                if (exts->Find("KHR_materials_unlit") != nullptr) {
+                    mat.unlit = true;
                 }
             }
             outAsset.materials.push_back(std::move(mat));

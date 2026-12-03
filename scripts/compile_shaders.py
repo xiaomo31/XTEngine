@@ -39,6 +39,9 @@ SHADER_SPECS = [
     ("bloom_downsample.comp", "kBloomDownsampleCompSpv", "Compute", "vulkan1.2"),
     ("bloom_upsample.comp", "kBloomUpsampleCompSpv", "Compute", "vulkan1.2"),
     ("taa_resolve.comp", "kTaaResolveCompSpv", "Compute", "vulkan1.2"),
+    ("skybox.vert", "kSkyboxVertSpv", "Vertex", "vulkan1.2"),
+    ("skybox.frag", "kSkyboxFragSpv", "Fragment", "vulkan1.2"),
+    ("high_end_alpha_mask_depth.frag", "kHighEndAlphaMaskDepthFragSpv", "Fragment", "vulkan1.2"),
 ]
 
 

@@ -220,6 +220,7 @@ int main(int argc, char** argv) {
     std::string gltfModelPath;
     bool cliHiZ = false;
     bool cliIbl = false;
+    bool cliSkybox = false;
     bool cliNormalMap = false;
     bool cliPointLights = false;
     bool cliSoftShadows = false;
@@ -246,6 +247,8 @@ int main(int argc, char** argv) {
             cliHiZ = true;
         } else if (arg == "--ibl") {
             cliIbl = true;
+        } else if (arg == "--skybox") {
+            cliSkybox = true;
         } else if (arg == "--normal-map") {
             cliNormalMap = true;
         } else if (arg == "--point-lights") {
@@ -257,11 +260,11 @@ int main(int argc, char** argv) {
         } else if (arg == "--taa") {
             cliTaa = true;
         } else if (arg == "--ultra") {
-            cliHiZ = cliIbl = cliNormalMap = cliPointLights = cliSoftShadows = cliBloom = cliTaa =
-                true;
+            cliHiZ = cliIbl = cliSkybox = cliNormalMap = cliPointLights = cliSoftShadows =
+                cliBloom = cliTaa = true;
         } else if (arg == "--help" || arg == "-h") {
             std::cout << "Usage: window_app [--gltf <path>] [--width <w>] [--height <h>] "
-                         "[--orbit|--no-orbit] [--hiz] [--ibl] [--normal-map] "
+                         "[--orbit|--no-orbit] [--hiz] [--ibl] [--skybox] [--normal-map] "
                          "[--point-lights] [--soft-shadows] [--bloom] [--taa] [--ultra]\n"
                          "Controls (real window): Drag/Touch=Look, WASD/QE=Move, Wheel=Zoom, "
                          "O/Space=Toggle Auto-Orbit, 1/2/3=Toggle BL/RT/MESH, Esc=Quit\n";
@@ -408,6 +411,7 @@ int main(int argc, char** argv) {
     sceneCfg.enableTwoPhaseHiZ = cliHiZ;
     sceneCfg.enableGpuStatsReadback = cliHiZ;
     sceneCfg.enableIbl = cliIbl;
+    sceneCfg.enableSkybox = cliSkybox;
     sceneCfg.enableNormalMapping = cliNormalMap;
     sceneCfg.enablePointLights = cliPointLights;
     sceneCfg.enableSoftShadows = cliSoftShadows;
@@ -560,9 +564,13 @@ int main(int argc, char** argv) {
               << ", Features=[BL:" << (st.bindlessActive ? "ON" : "OFF")
               << ",RT:" << (st.rayTracedShadowsActive ? "ON" : "OFF")
               << ",MESH:" << (st.meshletActive ? "ON" : "OFF")
+              << ",SKY:" << (st.skyboxActive ? "ON" : "OFF")
               << ",GLTF:" << (st.gltfLoaded ? "ON" : "OFF") << "]"
               << ", TLAS(Build=" << st.tlasBuildCount << ",Update=" << st.tlasUpdateCount << ")"
               << ", Visible=" << st.visibleInstances << "/" << st.totalInstances
+              << " (Mask=" << st.alphaMaskedInstanceCount
+              << ",DS=" << st.doubleSidedInstanceCount
+              << ",Blend=" << st.transparentInstanceCount << ")"
               << ", Meshlets=" << st.totalMeshlets
               << ", CamPos=(" << camPos.x << "," << camPos.y << "," << camPos.z << ")"
               << ", CommittedText=\"" << textSvc->GetLastCommittedText() << "\"\n";

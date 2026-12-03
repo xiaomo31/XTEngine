@@ -31,6 +31,8 @@ public:
                                          rhi::DescriptorCache& descriptorCache,
                                          const float sunDir[3], float sunIntensity = 2.6f);
 
+    rhi::Handle<rhi::TextureView> GetSkyEnvView() const noexcept { return skyEnvView_; }
+    rhi::Handle<rhi::Sampler> GetEnvSampler() const noexcept { return envSampler_; }
     rhi::Handle<rhi::TextureView> GetIrradianceView() const noexcept { return irradianceView_; }
     rhi::Handle<rhi::TextureView> GetPrefilterView() const noexcept { return prefilterFullView_; }
     rhi::Handle<rhi::TextureView> GetBrdfLutView() const noexcept { return brdfLutView_; }

@@ -16,15 +16,30 @@ struct LoadedTexture {
     std::vector<uint8_t> rgba8;
 };
 
+enum class AlphaMode : uint32_t {
+    Opaque = 0,
+    Mask = 1,
+    Blend = 2,
+};
+
 struct LoadedMaterial {
     std::string name;
     float baseColorFactor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     float metallicFactor = 0.0f;
     float roughnessFactor = 0.6f;
     float emissiveFactor[3] = {0.0f, 0.0f, 0.0f};
+    float emissiveStrength = 1.0f;
+    float normalScale = 1.0f;
+    float occlusionStrength = 1.0f;
+    float alphaCutoff = 0.5f;
+    AlphaMode alphaMode = AlphaMode::Opaque;
+    bool doubleSided = false;
+    bool unlit = false;
     int32_t baseColorTextureIndex = -1;
     int32_t metallicRoughnessTextureIndex = -1;
     int32_t normalTextureIndex = -1;
+    int32_t occlusionTextureIndex = -1;
+    int32_t emissiveTextureIndex = -1;
 };
 
 struct LoadedPrimitiveInstance {

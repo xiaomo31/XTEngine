@@ -31,12 +31,19 @@ struct alignas(16) CameraUniformBlock {
 };
 static_assert(sizeof(CameraUniformBlock) == 384, "CameraUniformBlock fits in 384B UBO");
 
+constexpr uint32_t kMatFlagLegacyMrEmissive = 1u;
+constexpr uint32_t kMatFlagDoubleSided = 2u;
+constexpr uint32_t kMatFlagUnlit = 4u;
+
 struct alignas(16) PbrMaterialGpuEntry {
-    uint32_t slotInfo[4] = {0u, 0u, 0u, 0u};        // [albedoSlot, mrSlot, samplerSlot, matType]
-    float baseTint[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-    float pbrParams[4] = {0.3f, 0.1f, 0.0f, 0.2f};  // [roughness, metallic, emissive, instTintMix]
+    uint32_t slotInfo[4] = {0u, 0u, 0u, 0u};              // [albedoSlot, mrSlot, samplerSlot, normalSlot]
+    uint32_t extraSlots[4] = {0u, 0u, 0u, 0u};            // [occlusionSlot, emissiveSlot, flags, alphaMode]
+    float baseTint[4] = {1.0f, 1.0f, 1.0f, 1.0f};         // rgba = baseColorFactor
+    float pbrParams[4] = {0.3f, 0.1f, 0.0f, 0.2f};        // [roughness, metallic, legacyEmissive, instTintMix]
+    float emissiveAndScales[4] = {0.0f, 0.0f, 0.0f, 1.0f};// rgb = emissiveFactor * strength, w = normalScale
+    float occlusionAndAlpha[4] = {1.0f, 0.5f, 0.0f, 0.0f};// x = occlusionStrength, y = alphaCutoff
 };
-static_assert(sizeof(PbrMaterialGpuEntry) == 48, "PbrMaterialGpuEntry must match std430 layout");
+static_assert(sizeof(PbrMaterialGpuEntry) == 96, "PbrMaterialGpuEntry must match std430 layout");
 
 constexpr uint32_t kCubeIndexCount = 36;
 
@@ -275,6 +282,7 @@ void BuildProceduralNormalMap(uint32_t matIdx, uint32_t dim, std::vector<uint8_t
 void FillTlasInstancesFromScene(const std::vector<gpu_driven::GpuInstanceInput>& sceneInstances,
                                 const std::vector<uint64_t>& blasAddrs,
                                 const std::vector<uint32_t>& instanceBlasIndices,
+                                const std::vector<uint8_t>& instanceIsTransparent,
                                 std::vector<rhi::AccelerationStructureInstance>& outTlasInstances) {
     outTlasInstances.assign(sceneInstances.size(), rhi::AccelerationStructureInstance{});
     const uint32_t flags = static_cast<uint32_t>(
@@ -291,8 +299,11 @@ void FillTlasInstancesFromScene(const std::vector<gpu_driven::GpuInstanceInput>&
         dst.transform[1][3] = src.centerAndRadius[1];
         dst.transform[2][2] = s;
         dst.transform[2][3] = src.centerAndRadius[2];
+        // BLEND 透明图元置 mask=0x00 避免在 RayQuery 阴影通道中投射纯黑不透明阴影，同时保持 TLAS 实例数不变以支持 Update
+        const uint32_t mask =
+            (i < instanceIsTransparent.size() && instanceIsTransparent[i] != 0u) ? 0x00u : 0xFFu;
         dst.instanceCustomIndexAndMask =
-            (static_cast<uint32_t>(i) & 0x00FFFFFFu) | (0xFFu << 24u);
+            (static_cast<uint32_t>(i) & 0x00FFFFFFu) | (mask << 24u);
         dst.sbtRecordOffsetAndFlags = (flags << 24u);
         const uint32_t blasIdx = (i < instanceBlasIndices.size()) ? instanceBlasIndices[i] : 0u;
         dst.accelerationStructureAddress =
@@ -375,8 +386,13 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     r = postPass_.Initialize(device_);
     if (!r.ok()) return r;
 
-    if (config_.enableIbl && bindlessActive_) {
+    if ((config_.enableIbl && bindlessActive_) || config_.enableSkybox) {
         r = iblBaker_.Initialize(device_);
+        if (!r.ok()) return r;
+    }
+
+    if (config_.enableSkybox) {
+        r = skyboxPass_.Initialize(device_, hdrFormat_, depthFormat_);
         if (!r.ok()) return r;
     }
 
@@ -392,6 +408,7 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         config_.enableGpuStatsReadback && (culler_.IsGpuDrivenActive() || canActivateMeshlet);
 
     iblActive_ = config_.enableIbl && bindlessActive_ && iblBaker_.IsSupported();
+    skyboxActive_ = config_.enableSkybox && skyboxPass_.IsInitialized();
     normalMappingActive_ = config_.enableNormalMapping && bindlessActive_;
     pointLightsActive_ = config_.enablePointLights && bindlessActive_;
     softShadowsActive_ =
@@ -472,12 +489,61 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         materialCount_ = std::max<uint32_t>(1u, static_cast<uint32_t>(gltfAsset.materials.size()));
 
         const uint32_t primCount = static_cast<uint32_t>(gltfAsset.primitives.size());
+        // 按材质渲染桶分区重排图元：单面 OPAQUE 连续排在 [0, standardOpaqueCount_) 供 GPU-Driven / Hi-Z / Meshlet 满速处理，
+        // 随后依次排入 DoubleSided OPAQUE、AlphaMask 与 BLEND 透明图元
+        std::vector<uint32_t> orderStandardOpaque;
+        std::vector<uint32_t> orderDoubleOpaque;
+        std::vector<uint32_t> orderMaskSingle;
+        std::vector<uint32_t> orderMaskDouble;
+        std::vector<uint32_t> orderBlend;
+        bool anyGltfNormalMap = false;
+        for (const auto& gm : gltfAsset.materials) {
+            if (gm.normalTextureIndex >= 0) anyGltfNormalMap = true;
+        }
+        if (anyGltfNormalMap && bindlessActive_) {
+            normalMappingActive_ = true;
+        }
+
+        for (uint32_t origP = 0; origP < primCount; ++origP) {
+            const auto& prim = gltfAsset.primitives[origP];
+            const auto& mat = (prim.materialIndex < gltfAsset.materials.size())
+                                  ? gltfAsset.materials[prim.materialIndex]
+                                  : assets::LoadedMaterial{};
+            if (mat.alphaMode == assets::AlphaMode::Blend) {
+                orderBlend.push_back(origP);
+            } else if (mat.alphaMode == assets::AlphaMode::Mask) {
+                if (mat.doubleSided) {
+                    orderMaskDouble.push_back(origP);
+                } else {
+                    orderMaskSingle.push_back(origP);
+                }
+            } else if (mat.doubleSided) {
+                orderDoubleOpaque.push_back(origP);
+            } else {
+                orderStandardOpaque.push_back(origP);
+            }
+        }
+
+        std::vector<uint32_t> orderedPrims;
+        orderedPrims.reserve(primCount);
+        orderedPrims.insert(orderedPrims.end(), orderStandardOpaque.begin(),
+                            orderStandardOpaque.end());
+        orderedPrims.insert(orderedPrims.end(), orderDoubleOpaque.begin(), orderDoubleOpaque.end());
+        orderedPrims.insert(orderedPrims.end(), orderMaskSingle.begin(), orderMaskSingle.end());
+        orderedPrims.insert(orderedPrims.end(), orderMaskDouble.begin(), orderMaskDouble.end());
+        orderedPrims.insert(orderedPrims.end(), orderBlend.begin(), orderBlend.end());
+
+        standardOpaqueCount_ = static_cast<uint32_t>(orderStandardOpaque.size());
+        hasSpecialMaterials_ = !orderDoubleOpaque.empty() || !orderMaskSingle.empty() ||
+                               !orderMaskDouble.empty() || !orderBlend.empty();
+
         cpuInstances_.resize(primCount);
-        instanceMeshletCounts_.resize(primCount);
+        instanceMeshletCounts_.resize(primCount, 0u);
         instanceBlasIndices_.resize(primCount);
+        instanceIsTransparent_.assign(primCount, 0u);
         blasRanges.resize(primCount);
         for (uint32_t p = 0; p < primCount; ++p) {
-            const auto& prim = gltfAsset.primitives[p];
+            const auto& prim = gltfAsset.primitives[orderedPrims[p]];
             auto& inst = cpuInstances_[p];
             inst.centerAndRadius[0] = prim.worldBound.cx;
             inst.centerAndRadius[1] = prim.worldBound.cy;
@@ -495,15 +561,30 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
             inst.vertexOffset = static_cast<int32_t>(prim.firstVertex);
             inst.firstInstance = p;
 
-            instanceMeshletCounts_[p] = prim.meshletCount;
             instanceBlasIndices_[p] = p;
             blasRanges[p] = {prim.firstVertex, prim.vertexCount, prim.firstIndex, prim.indexCount};
-            for (uint32_t m = 0; m < prim.meshletCount; ++m) {
-                clusterItems.push_back({p, prim.firstMeshlet + m});
+
+            if (p < standardOpaqueCount_) {
+                instanceMeshletCounts_[p] = prim.meshletCount;
+                for (uint32_t m = 0; m < prim.meshletCount; ++m) {
+                    clusterItems.push_back({p, prim.firstMeshlet + m});
+                }
+            } else if (mat.alphaMode == assets::AlphaMode::Blend) {
+                instanceIsTransparent_[p] = 1u;
+                transparentInstances_.push_back({p, mat.doubleSided});
+            } else if (mat.alphaMode == assets::AlphaMode::Mask) {
+                if (mat.doubleSided) {
+                    alphaMaskDoubleIndices_.push_back(p);
+                } else {
+                    alphaMaskSingleIndices_.push_back(p);
+                }
+            } else {
+                doubleSidedOpaqueIndices_.push_back(p);
             }
         }
     } else {
         gltfLoaded_ = false;
+        hasSpecialMaterials_ = false;
         materialCount_ = kPbrMaterialCount;
         std::array<SceneVertex, 24> cubeVerts{};
         std::array<uint32_t, kCubeIndexCount> cubeIndices{};
@@ -525,9 +606,11 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         }
 
         const uint32_t instCount = static_cast<uint32_t>(cpuInstances_.size());
+        standardOpaqueCount_ = instCount;
         const uint32_t cubeMeshletCount = static_cast<uint32_t>(meshletData.meshlets.size());
         instanceMeshletCounts_.assign(instCount, cubeMeshletCount);
         instanceBlasIndices_.assign(instCount, 0u);
+        instanceIsTransparent_.assign(instCount, 0u);
         blasRanges.push_back({0u, static_cast<uint32_t>(sceneVerts.size()), 0u,
                               static_cast<uint32_t>(sceneIndices.size())});
         clusterItems.reserve(static_cast<size_t>(instCount) * cubeMeshletCount);
@@ -932,18 +1015,43 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
                          static_cast<size_t>(gm.normalTextureIndex) < gltfTexSlots.size())
                             ? gltfTexSlots[static_cast<size_t>(gm.normalTextureIndex)]
                             : defaultFlatNormalSlot;
+                    const uint32_t occSlot =
+                        (gm.occlusionTextureIndex >= 0 &&
+                         static_cast<size_t>(gm.occlusionTextureIndex) < gltfTexSlots.size())
+                            ? gltfTexSlots[static_cast<size_t>(gm.occlusionTextureIndex)]
+                            : 0u;
+                    const uint32_t emSlot =
+                        (gm.emissiveTextureIndex >= 0 &&
+                         static_cast<size_t>(gm.emissiveTextureIndex) < gltfTexSlots.size())
+                            ? gltfTexSlots[static_cast<size_t>(gm.emissiveTextureIndex)]
+                            : 0u;
+                    uint32_t matFlags = 0u;
+                    if (gm.doubleSided) matFlags |= kMatFlagDoubleSided;
+                    if (gm.unlit) matFlags |= kMatFlagUnlit;
+
                     matEntries[m].slotInfo[0] = albSlot;
                     matEntries[m].slotInfo[1] = mrSlot;
                     matEntries[m].slotInfo[2] = bindlessSamplerSlot_;
                     matEntries[m].slotInfo[3] = normSlot;
+                    matEntries[m].extraSlots[0] = occSlot;
+                    matEntries[m].extraSlots[1] = emSlot;
+                    matEntries[m].extraSlots[2] = matFlags;
+                    matEntries[m].extraSlots[3] = static_cast<uint32_t>(gm.alphaMode);
                     for (int c = 0; c < 4; ++c) {
                         matEntries[m].baseTint[c] = gm.baseColorFactor[c];
                     }
                     matEntries[m].pbrParams[0] = gm.roughnessFactor;
                     matEntries[m].pbrParams[1] = gm.metallicFactor;
-                    matEntries[m].pbrParams[2] = std::max(
-                        {gm.emissiveFactor[0], gm.emissiveFactor[1], gm.emissiveFactor[2]});
+                    matEntries[m].pbrParams[2] = 0.0f;
                     matEntries[m].pbrParams[3] = 0.0f;
+                    matEntries[m].emissiveAndScales[0] = gm.emissiveFactor[0] * gm.emissiveStrength;
+                    matEntries[m].emissiveAndScales[1] = gm.emissiveFactor[1] * gm.emissiveStrength;
+                    matEntries[m].emissiveAndScales[2] = gm.emissiveFactor[2] * gm.emissiveStrength;
+                    matEntries[m].emissiveAndScales[3] = gm.normalScale;
+                    matEntries[m].occlusionAndAlpha[0] = gm.occlusionStrength;
+                    matEntries[m].occlusionAndAlpha[1] = gm.alphaCutoff;
+                    matEntries[m].occlusionAndAlpha[2] = 0.0f;
+                    matEntries[m].occlusionAndAlpha[3] = 0.0f;
                 }
             } else {
                 matEntries.resize(kPbrMaterialCount);
@@ -980,10 +1088,22 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
                     matEntries[m].slotInfo[1] = mrSlot;
                     matEntries[m].slotInfo[2] = bindlessSamplerSlot_;
                     matEntries[m].slotInfo[3] = normSlot;
+                    matEntries[m].extraSlots[0] = 0u;
+                    matEntries[m].extraSlots[1] = 0u;
+                    matEntries[m].extraSlots[2] = kMatFlagLegacyMrEmissive;
+                    matEntries[m].extraSlots[3] = 0u;
                     for (int c = 0; c < 4; ++c) {
                         matEntries[m].baseTint[c] = matParamsTable[m][c];
                         matEntries[m].pbrParams[c] = matParamsTable[m][4 + c];
                     }
+                    matEntries[m].emissiveAndScales[0] = 0.0f;
+                    matEntries[m].emissiveAndScales[1] = 0.0f;
+                    matEntries[m].emissiveAndScales[2] = 0.0f;
+                    matEntries[m].emissiveAndScales[3] = 1.0f;
+                    matEntries[m].occlusionAndAlpha[0] = 1.0f;
+                    matEntries[m].occlusionAndAlpha[1] = 0.5f;
+                    matEntries[m].occlusionAndAlpha[2] = 0.0f;
+                    matEntries[m].occlusionAndAlpha[3] = 0.0f;
                 }
             }
 
@@ -1249,12 +1369,10 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         r = device_.CreatePipeline(heDepthPso, highEndDepthPipeline_);
         if (!r.ok()) return r;
 
-        std::vector<rhi::Handle<rhi::BindingLayout>> heOpaqueLayouts{highEndFrameBL_,
-                                                                     highEndShadingBL_};
-        if (bindlessActive_) {
-            heOpaqueLayouts.push_back(bindlessTableBL_);
-        }
-        r = device_.CreatePipelineLayout({heOpaqueLayouts, 0, "HighEndOpaquePL"}, highEndOpaquePL_);
+        rhi::PipelineDesc heDepthDsPso = heDepthPso;
+        heDepthDsPso.rasterizer.cullMode = rhi::CullMode::None;
+        heDepthDsPso.debugName = "HighEndDepthPrepassDoubleSidedPSO";
+        r = device_.CreatePipeline(heDepthDsPso, highEndDepthDoubleSidedPipeline_);
         if (!r.ok()) return r;
 
         std::array<rhi::VertexAttribute, 4> heSceneVas{{
@@ -1263,6 +1381,46 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
             {2, 0, rhi::Format::RG32Float, 24},
             {3, 0, rhi::Format::RGBA32Float, 32},
         }};
+
+        if (bindlessActive_) {
+            r = device_.CreateShader(
+                {rhi::ShaderStage::Fragment, lang,
+                 compiled_shaders::SpvBytes(compiled_shaders::kHighEndAlphaMaskDepthFragSpv),
+                 "main", "HighEndAlphaMaskDepthFS"},
+                highEndAlphaMaskDepthFs_);
+            if (!r.ok()) return r;
+
+            std::array<rhi::Handle<rhi::BindingLayout>, 2> heAlphaDepthLayouts{highEndFrameBL_,
+                                                                               bindlessTableBL_};
+            r = device_.CreatePipelineLayout({heAlphaDepthLayouts, 0, "HighEndAlphaDepthPL"},
+                                             highEndAlphaDepthPL_);
+            if (!r.ok()) return r;
+
+            rhi::PipelineDesc heAlphaDepthPso = heDepthPso;
+            heAlphaDepthPso.vertexShader = highEndLitVs_;
+            heAlphaDepthPso.fragmentShader = highEndAlphaMaskDepthFs_;
+            heAlphaDepthPso.layout = highEndAlphaDepthPL_;
+            heAlphaDepthPso.vertexInput = {sceneVbs, heSceneVas};
+            heAlphaDepthPso.debugName = "HighEndAlphaMaskDepthPSO";
+            r = device_.CreatePipeline(heAlphaDepthPso, highEndAlphaMaskDepthPipeline_);
+            if (!r.ok()) return r;
+
+            rhi::PipelineDesc heAlphaDepthDsPso = heAlphaDepthPso;
+            heAlphaDepthDsPso.rasterizer.cullMode = rhi::CullMode::None;
+            heAlphaDepthDsPso.debugName = "HighEndAlphaMaskDepthDoubleSidedPSO";
+            r = device_.CreatePipeline(heAlphaDepthDsPso,
+                                       highEndAlphaMaskDepthDoubleSidedPipeline_);
+            if (!r.ok()) return r;
+        }
+
+        std::vector<rhi::Handle<rhi::BindingLayout>> heOpaqueLayouts{highEndFrameBL_,
+                                                                     highEndShadingBL_};
+        if (bindlessActive_) {
+            heOpaqueLayouts.push_back(bindlessTableBL_);
+        }
+        r = device_.CreatePipelineLayout({heOpaqueLayouts, 0, "HighEndOpaquePL"}, highEndOpaquePL_);
+        if (!r.ok()) return r;
+
         rhi::PipelineDesc heOpaquePso = opaquePso;
         heOpaquePso.vertexShader = highEndLitVs_;
         heOpaquePso.fragmentShader = highEndPbrFs_;
@@ -1270,6 +1428,38 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         heOpaquePso.vertexInput = {sceneVbs, heSceneVas};
         heOpaquePso.debugName = "HighEndVertexPbrPSO";
         r = device_.CreatePipeline(heOpaquePso, highEndOpaquePipeline_);
+        if (!r.ok()) return r;
+
+        rhi::PipelineDesc heOpaqueDsPso = heOpaquePso;
+        heOpaqueDsPso.rasterizer.cullMode = rhi::CullMode::None;
+        heOpaqueDsPso.debugName = "HighEndVertexPbrDoubleSidedPSO";
+        r = device_.CreatePipeline(heOpaqueDsPso, highEndOpaqueDoubleSidedPipeline_);
+        if (!r.ok()) return r;
+
+        rhi::BlendTargetState alphaBlendTarget{};
+        alphaBlendTarget.blendEnable = true;
+        alphaBlendTarget.srcColor = rhi::BlendFactor::SrcAlpha;
+        alphaBlendTarget.dstColor = rhi::BlendFactor::OneMinusSrcAlpha;
+        alphaBlendTarget.colorOp = rhi::BlendOp::Add;
+        alphaBlendTarget.srcAlpha = rhi::BlendFactor::One;
+        alphaBlendTarget.dstAlpha = rhi::BlendFactor::OneMinusSrcAlpha;
+        alphaBlendTarget.alphaOp = rhi::BlendOp::Add;
+        alphaBlendTarget.writeMask = 0x0Fu;
+        std::array<rhi::BlendTargetState, 1> alphaBlendTargets{alphaBlendTarget};
+
+        rhi::PipelineDesc heTransPso = heOpaquePso;
+        heTransPso.blend.targets = alphaBlendTargets;
+        heTransPso.depthStencil.depthTest = true;
+        heTransPso.depthStencil.depthWrite = false;
+        heTransPso.depthStencil.depthCompare = rhi::CompareOp::LessEqual;
+        heTransPso.debugName = "HighEndTransparentPbrPSO";
+        r = device_.CreatePipeline(heTransPso, highEndTransparentPipeline_);
+        if (!r.ok()) return r;
+
+        rhi::PipelineDesc heTransDsPso = heTransPso;
+        heTransDsPso.rasterizer.cullMode = rhi::CullMode::None;
+        heTransDsPso.debugName = "HighEndTransparentPbrDoubleSidedPSO";
+        r = device_.CreatePipeline(heTransDsPso, highEndTransparentDoubleSidedPipeline_);
         if (!r.ok()) return r;
 
         r = meshletPass_.Initialize(device_, hdrFormat_, depthFormat_, highEndFrameBL_,
@@ -1351,8 +1541,12 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         std::vector<rhi::BarrierDesc> initBarriers(4);
         initBarriers[0].buffer = sceneVertexBuffer_;
         initBarriers[0].before = rhi::ResourceState::CopyDst;
-        initBarriers[0].after = meshletPass_.IsMeshletActive() ? rhi::ResourceState::StorageRead
-                                                               : rhi::ResourceState::VertexBuffer;
+        // 若 Meshlet 与特殊材质顶点路径并存，须转至 Common 同时对 Mesh StorageRead 与 VertexInput 可见
+        initBarriers[0].after =
+            (meshletPass_.IsMeshletActive() && hasSpecialMaterials_)
+                ? rhi::ResourceState::Common
+                : (meshletPass_.IsMeshletActive() ? rhi::ResourceState::StorageRead
+                                                  : rhi::ResourceState::VertexBuffer);
         initBarriers[1].buffer = sceneIndexBuffer_;
         initBarriers[1].before = rhi::ResourceState::CopyDst;
         initBarriers[1].after = rhi::ResourceState::IndexBuffer;
@@ -1421,7 +1615,7 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
 
         upCl->ResourceBarriers(initBarriers);
 
-        if (iblActive_) {
+        if ((iblActive_ || skyboxActive_) && iblBaker_.IsSupported()) {
             const float sunDir[3] = {0.42f, 0.80f, 0.42f};
             r = iblBaker_.RecordBake(*upCl, *descriptorCache_, sunDir, 2.6f);
             if (!r.ok()) return r;
@@ -1689,9 +1883,10 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     resourcePool_->AdvanceFrame();
     resourcePool_->TrimUnused(16);
 
-    const bool meshletActive = meshletPass_.IsMeshletActive();
-    const bool meshletIndirectActive = meshletPass_.IsIndirectMeshActive();
     const uint32_t totalInst = static_cast<uint32_t>(cpuInstances_.size());
+    const uint32_t opaqueCount = standardOpaqueCount_;
+    const bool meshletActive = meshletPass_.IsMeshletActive() && totalClusterCount_ > 0u;
+    const bool meshletIndirectActive = meshletActive && meshletPass_.IsIndirectMeshActive();
 
     // 1. 计算相机矩阵、TAA Halton 抖动与视锥裁剪面，并从 ResourcePool 借出本帧动态缓冲与附件
     if (hizOcclusionActive_) {
@@ -1716,12 +1911,14 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     const bool usePrevHiZ =
         hizOcclusionActive_ && prevHiZValid_ && hizPass_.IsPyramidInitialized(prevHiZIdx);
     const bool vertexHiZMode =
-        hizOcclusionActive_ && !meshletActive && culler_.IsGpuDrivenActive();
+        hizOcclusionActive_ && !meshletActive && culler_.IsGpuDrivenActive() && opaqueCount > 0u;
     const bool useIndirectCount = vertexHiZMode && culler_.IsMultiDrawIndirectCountActive();
     const bool runTwoPhase =
         usePrevHiZ && twoPhaseHiZActive_ && (meshletActive || useIndirectCount);
     const bool useVertexHiZCuller =
-        vertexHiZMode || (!meshletActive && gpuStatsReadbackActive_ && culler_.IsGpuDrivenActive());
+        vertexHiZMode ||
+        (!meshletActive && gpuStatsReadbackActive_ && culler_.IsGpuDrivenActive() &&
+         opaqueCount > 0u);
     const bool useGpuStats =
         gpuStatsBuffer_.IsValid() && (gpuStatsReadbackActive_ || useVertexHiZCuller);
     const bool hasInstanceUpload = instancesDirty_ && !cpuInstances_.empty();
@@ -1899,7 +2096,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         hc1.hizParams[1] = static_cast<float>(std::max<uint32_t>(1u, hizPass_.GetHeight()));
         hc1.hizParams[2] = static_cast<float>(hizMips);
         hc1.hizParams[3] = (vertexHiZMode && usePrevHiZ) ? 1.0f : 0.0f;
-        hc1.countsAndFlags[0] = totalInst;
+        hc1.countsAndFlags[0] = opaqueCount;
         hc1.countsAndFlags[1] = 0u;  // Phase 1
         hc1.countsAndFlags[2] = useIndirectCount ? 1u : 0u;
         hc1.countsAndFlags[3] = runTwoPhase ? 1u : 0u;
@@ -2034,7 +2231,8 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             blasAddrs.push_back(device_.GetAccelerationStructure(bh)->GetDeviceAddress());
         }
         std::vector<rhi::AccelerationStructureInstance> tlasInstances;
-        FillTlasInstancesFromScene(cpuInstances_, blasAddrs, instanceBlasIndices_, tlasInstances);
+        FillTlasInstancesFromScene(cpuInstances_, blasAddrs, instanceBlasIndices_,
+                                   instanceIsTransparent_, tlasInstances);
 
         void* mapped = nullptr;
         r = device_.MapBuffer(pooledTlasInstBuf, &mapped);
@@ -2530,6 +2728,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
 
     rhi::Result cullRecordErr = rhi::Result::Success();
     rhi::Result hizRecordErr = rhi::Result::Success();
+    rhi::Result skyboxRecordErr = rhi::Result::Success();
     rhi::Result postRecordErr = rhi::Result::Success();
     rhi::Result statsEnqueueErr = rhi::Result::Success();
     rhi::ReadbackTicket pendingStatsTicket{};
@@ -2554,13 +2753,12 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         std::array<graph::PassResourceUsage, 1> plUpUsages{{
             {vPointLightBuffer, graph::ResourceAccess::CopyDst, {}},
         }};
-        const uint64_t plBytes = sizeof(PointLightGpu) * kMaxPointLights;
         renderGraph_.AddPass(
             "PointLightUploadSyncPass", rhi::QueueType::Graphics, plUpUsages,
-            [pooledPointLightUploadBuf, vPointLightBuffer, plBytes](
+            [pooledPointLightUploadBuf, vPointLightBuffer](
                 rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
                 cl.CopyBuffer(res.GetBuffer(vPointLightBuffer), 0, pooledPointLightUploadBuf, 0,
-                              plBytes);
+                              sizeof(PointLightGpu) * kMaxPointLights);
             });
     }
 
@@ -2597,7 +2795,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         renderGraph_.AddPass(
             "GpuHiZCullPhase1", rhi::QueueType::Graphics, p1Usages,
             [this, pooledHiZCullUbo1, vIndirectArgs, vVisibleCount, vOccludedList, vGpuStats,
-             p1HiZView, totalInst, useGpuStats,
+             p1HiZView, opaqueCount, useGpuStats,
              &cullRecordErr](rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
                 gpu_driven::GpuHiZCullPassDesc hd{};
                 hd.cullUboBuffer = pooledHiZCullUbo1;
@@ -2608,7 +2806,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                 hd.statsBuffer = useGpuStats ? res.GetBuffer(vGpuStats) : gpuStatsBuffer_;
                 hd.hizTextureView = p1HiZView;
                 hd.hizClampSampler = hizPass_.GetClampSampler();
-                hd.dispatchItemCount = totalInst;
+                hd.dispatchItemCount = opaqueCount;
                 hd.clearDrawCount = true;
                 hd.clearOccludedCount = true;
                 hd.clearStats = false;
@@ -2616,7 +2814,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             });
     }
 
-    // Pass 1: DepthPrepass (Graphics 队列 —— Meshlet / Vertex Hi-Z / 经典顶点深度预处理)
+    // Pass 1: DepthPrepass (Graphics 队列 —— Meshlet / Vertex Hi-Z / 经典顶点 + DoubleSided / AlphaMask 深度预处理)
     std::vector<graph::PassResourceUsage> depthUsages{
         {vSceneDepth, graph::ResourceAccess::WriteDepthStencil, {0, 1, 0, 1}},
     };
@@ -2649,7 +2847,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     renderGraph_.AddPass(
         "DepthPrepass", rhi::QueueType::Graphics, depthUsages,
         [this, vSceneDepth, vIndirectArgs, vVisibleCount, pooledDepthView, frameSet0, meshletActive,
-         meshletDepthFlags, vertexHiZMode, useIndirectCount, width, height, totalInst](
+         meshletDepthFlags, vertexHiZMode, useIndirectCount, width, height, opaqueCount](
             rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
             rhi::RenderPassAttachment depthAtt{};
             depthAtt.view =
@@ -2668,32 +2866,77 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             rp.debugName = "DepthPrepass";
 
             cl.BeginRenderPass(rp);
-            if (meshletActive) {
-                meshletPass_.RecordDepthSliceWithFlags(cl, frameSet0, 0u, totalClusterCount_,
-                                                       meshletDepthFlags);
-            } else {
-                cl.SetPipeline(useHighEndShading_ ? highEndDepthPipeline_ : depthPrepassPipeline_);
+            if (opaqueCount > 0u) {
+                if (meshletActive) {
+                    meshletPass_.RecordDepthSliceWithFlags(cl, frameSet0, 0u, totalClusterCount_,
+                                                           meshletDepthFlags);
+                } else {
+                    cl.SetPipeline(useHighEndShading_ ? highEndDepthPipeline_
+                                                      : depthPrepassPipeline_);
+                    cl.SetBindingSet(0, frameSet0);
+                    cl.SetVertexBuffer(0, sceneVertexBuffer_, 0);
+                    cl.SetIndexBuffer(sceneIndexBuffer_, 0, rhi::IndexFormat::UInt32);
+                    if (vertexHiZMode) {
+                        if (useIndirectCount) {
+                            cl.DrawIndexedIndirectCount(
+                                res.GetBuffer(vIndirectArgs), 0, res.GetBuffer(vVisibleCount), 0,
+                                opaqueCount, sizeof(gpu_driven::DrawIndexedIndirectCmd));
+                        } else {
+                            cl.DrawIndexedIndirect(res.GetBuffer(vIndirectArgs), 0, opaqueCount,
+                                                   sizeof(gpu_driven::DrawIndexedIndirectCmd));
+                        }
+                    } else if (gltfLoaded_) {
+                        for (uint32_t i = 0; i < opaqueCount; ++i) {
+                            const auto& inst = cpuInstances_[i];
+                            cl.DrawIndexed(inst.indexCount, 1, inst.firstIndex, inst.vertexOffset,
+                                           inst.firstInstance);
+                        }
+                    } else {
+                        cl.DrawIndexed(kCubeIndexCount, opaqueCount, 0, 0, 0);
+                    }
+                }
+            }
+
+            // glTF 完整材质：双面不透明与 AlphaMask（含 discard）深度预处理
+            if (!doubleSidedOpaqueIndices_.empty()) {
+                cl.SetPipeline(useHighEndShading_ ? highEndDepthDoubleSidedPipeline_
+                                                  : depthPrepassPipeline_);
                 cl.SetBindingSet(0, frameSet0);
                 cl.SetVertexBuffer(0, sceneVertexBuffer_, 0);
                 cl.SetIndexBuffer(sceneIndexBuffer_, 0, rhi::IndexFormat::UInt32);
-                if (vertexHiZMode) {
-                    if (useIndirectCount) {
-                        cl.DrawIndexedIndirectCount(
-                            res.GetBuffer(vIndirectArgs), 0, res.GetBuffer(vVisibleCount), 0,
-                            totalInst, sizeof(gpu_driven::DrawIndexedIndirectCmd));
-                    } else {
-                        cl.DrawIndexedIndirect(res.GetBuffer(vIndirectArgs), 0, totalInst,
-                                               sizeof(gpu_driven::DrawIndexedIndirectCmd));
-                    }
-                } else if (gltfLoaded_) {
-                    for (const auto& inst : cpuInstances_) {
-                        cl.DrawIndexed(inst.indexCount, 1, inst.firstIndex, inst.vertexOffset,
-                                       inst.firstInstance);
-                    }
-                } else {
-                    cl.DrawIndexed(kCubeIndexCount, totalInst, 0, 0, 0);
+                for (uint32_t idx : doubleSidedOpaqueIndices_) {
+                    const auto& inst = cpuInstances_[idx];
+                    cl.DrawIndexed(inst.indexCount, 1, inst.firstIndex, inst.vertexOffset,
+                                   inst.firstInstance);
                 }
             }
+
+            const rhi::Handle<rhi::BindlessHeap> rgHeap = res.GetBindlessHeap();
+            auto drawAlphaMaskDepth = [&](const std::vector<uint32_t>& indices, bool doubleSided) {
+                if (indices.empty()) return;
+                if (useHighEndShading_ && bindlessActive_ && rgHeap.IsValid() &&
+                    highEndAlphaMaskDepthPipeline_.IsValid()) {
+                    cl.SetPipeline(doubleSided ? highEndAlphaMaskDepthDoubleSidedPipeline_
+                                               : highEndAlphaMaskDepthPipeline_);
+                    cl.SetBindingSet(0, frameSet0);
+                    cl.SetBindlessHeap(1, 0, rgHeap);
+                } else {
+                    cl.SetPipeline(useHighEndShading_
+                                       ? (doubleSided ? highEndDepthDoubleSidedPipeline_
+                                                      : highEndDepthPipeline_)
+                                       : depthPrepassPipeline_);
+                    cl.SetBindingSet(0, frameSet0);
+                }
+                cl.SetVertexBuffer(0, sceneVertexBuffer_, 0);
+                cl.SetIndexBuffer(sceneIndexBuffer_, 0, rhi::IndexFormat::UInt32);
+                for (uint32_t idx : indices) {
+                    const auto& inst = cpuInstances_[idx];
+                    cl.DrawIndexed(inst.indexCount, 1, inst.firstIndex, inst.vertexOffset,
+                                   inst.firstInstance);
+                }
+            };
+            drawAlphaMaskDepth(alphaMaskSingleIndices_, false);
+            drawAlphaMaskDepth(alphaMaskDoubleIndices_, true);
             cl.EndRenderPass();
         });
 
@@ -2768,7 +3011,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             renderGraph_.AddPass(
                 "GpuHiZCullPhase2", rhi::QueueType::Graphics, p2CullUsages,
                 [this, pooledHiZCullUbo2, vPhase2Args, vPhase2Count, vOccludedList, vGpuStats,
-                 currHiZView, totalInst, useGpuStats, &cullRecordErr](
+                 currHiZView, opaqueCount, useGpuStats, &cullRecordErr](
                     rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
                     gpu_driven::GpuHiZCullPassDesc hd{};
                     hd.cullUboBuffer = pooledHiZCullUbo2;
@@ -2779,7 +3022,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                     hd.statsBuffer = useGpuStats ? res.GetBuffer(vGpuStats) : gpuStatsBuffer_;
                     hd.hizTextureView = currHiZView;
                     hd.hizClampSampler = hizPass_.GetClampSampler();
-                    hd.dispatchItemCount = totalInst;
+                    hd.dispatchItemCount = opaqueCount;
                     hd.clearDrawCount = true;
                     hd.clearOccludedCount = false;
                     hd.clearStats = false;
@@ -2798,7 +3041,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             renderGraph_.AddPass(
                 "DepthPrepassPhase2", rhi::QueueType::Graphics, p2DepthUsages,
                 [this, pooledDepthView, frameSet0, vPhase2Args, vPhase2Count, width, height,
-                 totalInst](rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
+                 opaqueCount](rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
                     rhi::RenderPassAttachment depthAtt{};
                     depthAtt.view = pooledDepthView;
                     depthAtt.loadOp = rhi::LoadOp::Load;
@@ -2818,7 +3061,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                     cl.SetVertexBuffer(0, sceneVertexBuffer_, 0);
                     cl.SetIndexBuffer(sceneIndexBuffer_, 0, rhi::IndexFormat::UInt32);
                     cl.DrawIndexedIndirectCount(
-                        res.GetBuffer(vPhase2Args), 0, res.GetBuffer(vPhase2Count), 0, totalInst,
+                        res.GetBuffer(vPhase2Args), 0, res.GetBuffer(vPhase2Count), 0, opaqueCount,
                         sizeof(gpu_driven::DrawIndexedIndirectCmd));
                     cl.EndRenderPass();
                 });
@@ -2861,7 +3104,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     }
 
     // Pass 2: GpuFrustumCull / MeshletPrepareIndirect (Async Compute 队列 —— 与 Graphics 前置通道并行重叠)
-    const uint32_t midInst = totalInst / 2u;
+    const uint32_t midInst = opaqueCount / 2u;
     uint32_t slice0Clusters = 0u;
     for (uint32_t i = 0; i < midInst && i < instanceMeshletCounts_.size(); ++i) {
         slice0Clusters += instanceMeshletCounts_[i];
@@ -2869,7 +3112,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     const uint32_t slice1Clusters =
         (totalClusterCount_ >= slice0Clusters) ? (totalClusterCount_ - slice0Clusters) : 0u;
 
-    if (!vertexHiZMode) {
+    if (!vertexHiZMode && opaqueCount > 0u) {
         std::vector<graph::PassResourceUsage> cullUsages{
             {vIndirectArgs, graph::ResourceAccess::WriteStorage, {}},
             {vVisibleCount, graph::ResourceAccess::WriteStorage, {}},
@@ -2888,7 +3131,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             cullUsages,
             [this, vIndirectArgs, vVisibleCount, vOccludedList, vGpuStats, pooledFrustumUbo,
              pooledHiZCullUbo1, frustum, meshletActive, meshletIndirectActive, useVertexHiZCuller,
-             useGpuStats, midInst, totalInst, slice0Clusters, slice1Clusters, &cullRecordErr](
+             useGpuStats, midInst, opaqueCount, slice0Clusters, slice1Clusters, &cullRecordErr](
                 rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
                 if (meshletActive) {
                     cl.ClearBuffer(res.GetBuffer(vVisibleCount), 0, 4, 0u);
@@ -2896,7 +3139,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                         cullRecordErr = meshletPass_.RecordPrepareIndirectPass(
                             cl, *descriptorCache_, pooledFrustumUbo, instanceBuffer_,
                             res.GetBuffer(vIndirectArgs), 0u, midInst, midInst,
-                            totalInst - midInst, totalInst, slice0Clusters, slice1Clusters,
+                            opaqueCount - midInst, opaqueCount, slice0Clusters, slice1Clusters,
                             totalClusterCount_);
                     }
                 } else if (useVertexHiZCuller) {
@@ -2909,7 +3152,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                     hd.statsBuffer = useGpuStats ? res.GetBuffer(vGpuStats) : gpuStatsBuffer_;
                     hd.hizTextureView = hizPass_.GetFallbackView();
                     hd.hizClampSampler = hizPass_.GetClampSampler();
-                    hd.dispatchItemCount = totalInst;
+                    hd.dispatchItemCount = opaqueCount;
                     hd.clearDrawCount = true;
                     hd.clearOccludedCount = true;
                     hd.clearStats = false;
@@ -2919,7 +3162,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                     cd.instanceDataBuffer = instanceBuffer_;
                     cd.drawArgsOutputBuffer = res.GetBuffer(vIndirectArgs);
                     cd.drawCountBuffer = res.GetBuffer(vVisibleCount);
-                    cd.maxDrawCount = totalInst;
+                    cd.maxDrawCount = opaqueCount;
                     cullRecordErr = culler_.RecordCullPass(cl, cd, frustum, false);
                 }
             });
@@ -2981,9 +3224,11 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     // Pass 3: OpaqueScenePass (Graphics 队列，汇合 DepthPrepass、Hi-Z、RayQueryShadowPass 与剔除结果)
     std::vector<graph::PassResourceUsage> opaqueUsages{
         {vSceneDepth, graph::ResourceAccess::ReadDepthStencil, {0, 1, 0, 1}},
-        {vIndirectArgs, graph::ResourceAccess::ReadIndirectArgs, {}},
         {vSceneHdr, graph::ResourceAccess::WriteRenderTarget, {0, 1, 0, 1}},
     };
+    if (opaqueCount > 0u) {
+        opaqueUsages.push_back({vIndirectArgs, graph::ResourceAccess::ReadIndirectArgs, {}});
+    }
     if (hasInstanceUpload) {
         opaqueUsages.push_back({vInstanceBuffer, graph::ResourceAccess::ReadStorage, {}});
     }
@@ -3013,7 +3258,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         "OpaqueScenePass", rhi::QueueType::Graphics, opaqueUsages,
         [this, &slot, vSceneDepth, vIndirectArgs, vVisibleCount, vPhase2Args, vPhase2Count,
          pooledDepthView, pooledHdrView, frameSet0, shadingSet1, frustum, meshletActive,
-         vertexHiZMode, useIndirectCount, runTwoPhase, width, height, totalInst, midInst,
+         vertexHiZMode, useIndirectCount, runTwoPhase, width, height, opaqueCount, midInst,
          slice0Clusters, slice1Clusters, &trackedSecondaries,
          &secRecordErr](rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
             rhi::RenderPassAttachment colorAtt{};
@@ -3038,7 +3283,8 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             rp.renderArea = {0, 0, width, height};
             rp.debugName = "OpaqueScenePass";
 
-            const rhi::Handle<rhi::Buffer> indirectArgsBuf = res.GetBuffer(vIndirectArgs);
+            const rhi::Handle<rhi::Buffer> indirectArgsBuf =
+                (opaqueCount > 0u) ? res.GetBuffer(vIndirectArgs) : rhi::Handle<rhi::Buffer>{};
             const rhi::Handle<rhi::BindlessHeap> rgHeap = res.GetBindlessHeap();
 
             auto recordSlice = [&](rhi::CommandList& drawCl, uint32_t firstIdx, uint32_t count,
@@ -3071,12 +3317,12 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                 drawCl.SetIndexBuffer(sceneIndexBuffer_, 0, rhi::IndexFormat::UInt32);
                 if (vertexHiZMode && useIndirectCount) {
                     drawCl.DrawIndexedIndirectCount(
-                        indirectArgsBuf, 0, res.GetBuffer(vVisibleCount), 0, totalInst,
+                        indirectArgsBuf, 0, res.GetBuffer(vVisibleCount), 0, opaqueCount,
                         sizeof(gpu_driven::DrawIndexedIndirectCmd));
                     if (runTwoPhase) {
                         drawCl.DrawIndexedIndirectCount(
                             res.GetBuffer(vPhase2Args), 0, res.GetBuffer(vPhase2Count), 0,
-                            totalInst, sizeof(gpu_driven::DrawIndexedIndirectCmd));
+                            opaqueCount, sizeof(gpu_driven::DrawIndexedIndirectCmd));
                     }
                 } else if (culler_.IsGpuDrivenActive()) {
                     const uint64_t byteOff =
@@ -3098,65 +3344,224 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             };
 
             cl.BeginRenderPass(rp);
-            if (!useIndirectCount && config_.useSecondaryInOpaquePass &&
-                slot.secondaryContexts.size() >= 2 && totalInst >= 2) {
-                std::array<rhi::Format, 1> inhColors{hdrFormat_};
-                rhi::RenderPassInheritanceDesc inh{};
-                inh.colorFormats = inhColors;
-                inh.depthStencilFormat = depthFormat_;
-                inh.sampleCount = 1;
-                inh.depthReadOnly = true;
-                inh.renderArea = {0, 0, width, height};
+            if (opaqueCount > 0u) {
+                if (!useIndirectCount && config_.useSecondaryInOpaquePass &&
+                    slot.secondaryContexts.size() >= 2 && opaqueCount >= 2u) {
+                    std::array<rhi::Format, 1> inhColors{hdrFormat_};
+                    rhi::RenderPassInheritanceDesc inh{};
+                    inh.colorFormats = inhColors;
+                    inh.depthStencilFormat = depthFormat_;
+                    inh.sampleCount = 1;
+                    inh.depthReadOnly = true;
+                    inh.renderArea = {0, 0, width, height};
 
-                const uint32_t ranges[2][2] = {{0u, midInst}, {midInst, totalInst - midInst}};
-                const uint32_t clusterRanges[2][2] = {{0u, slice0Clusters},
-                                                      {slice0Clusters, slice1Clusters}};
-                std::array<rhi::CommandList*, 2> secPtrs{nullptr, nullptr};
-                std::array<rhi::Result, 2> secRes{rhi::Result::Success(), rhi::Result::Success()};
+                    const uint32_t ranges[2][2] = {{0u, midInst}, {midInst, opaqueCount - midInst}};
+                    const uint32_t clusterRanges[2][2] = {{0u, slice0Clusters},
+                                                          {slice0Clusters, slice1Clusters}};
+                    std::array<rhi::CommandList*, 2> secPtrs{nullptr, nullptr};
+                    std::array<rhi::Result, 2> secRes{rhi::Result::Success(),
+                                                      rhi::Result::Success()};
 
-                std::thread t0([&, this]() {
-                    rhi::Result ar = slot.secondaryContexts[0]->AcquireSecondaryCommandList(
-                        inh, trackedSecondaries[0]);
-                    if (!ar.ok()) {
-                        secRes[0] = ar;
-                        return;
+                    std::thread t0([&, this]() {
+                        rhi::Result ar = slot.secondaryContexts[0]->AcquireSecondaryCommandList(
+                            inh, trackedSecondaries[0]);
+                        if (!ar.ok()) {
+                            secRes[0] = ar;
+                            return;
+                        }
+                        secPtrs[0] = device_.GetCommandList(trackedSecondaries[0]);
+                        secRes[0] = secPtrs[0]->Begin();
+                        if (!secRes[0].ok()) return;
+                        recordSlice(*secPtrs[0], ranges[0][0], ranges[0][1], clusterRanges[0][0],
+                                    clusterRanges[0][1], 0ull);
+                        secRes[0] = secPtrs[0]->End();
+                    });
+                    std::thread t1([&, this]() {
+                        rhi::Result ar = slot.secondaryContexts[1]->AcquireSecondaryCommandList(
+                            inh, trackedSecondaries[1]);
+                        if (!ar.ok()) {
+                            secRes[1] = ar;
+                            return;
+                        }
+                        secPtrs[1] = device_.GetCommandList(trackedSecondaries[1]);
+                        secRes[1] = secPtrs[1]->Begin();
+                        if (!secRes[1].ok()) return;
+                        recordSlice(*secPtrs[1], ranges[1][0], ranges[1][1], clusterRanges[1][0],
+                                    clusterRanges[1][1], 1ull);
+                        secRes[1] = secPtrs[1]->End();
+                    });
+                    t0.join();
+                    t1.join();
+
+                    if (!secRes[0].ok()) {
+                        secRecordErr = secRes[0];
+                    } else if (!secRes[1].ok()) {
+                        secRecordErr = secRes[1];
+                    } else {
+                        cl.ExecuteSecondary(secPtrs);
                     }
-                    secPtrs[0] = device_.GetCommandList(trackedSecondaries[0]);
-                    secRes[0] = secPtrs[0]->Begin();
-                    if (!secRes[0].ok()) return;
-                    recordSlice(*secPtrs[0], ranges[0][0], ranges[0][1], clusterRanges[0][0],
-                                clusterRanges[0][1], 0ull);
-                    secRes[0] = secPtrs[0]->End();
-                });
-                std::thread t1([&, this]() {
-                    rhi::Result ar = slot.secondaryContexts[1]->AcquireSecondaryCommandList(
-                        inh, trackedSecondaries[1]);
-                    if (!ar.ok()) {
-                        secRes[1] = ar;
-                        return;
-                    }
-                    secPtrs[1] = device_.GetCommandList(trackedSecondaries[1]);
-                    secRes[1] = secPtrs[1]->Begin();
-                    if (!secRes[1].ok()) return;
-                    recordSlice(*secPtrs[1], ranges[1][0], ranges[1][1], clusterRanges[1][0],
-                                clusterRanges[1][1], 1ull);
-                    secRes[1] = secPtrs[1]->End();
-                });
-                t0.join();
-                t1.join();
-
-                if (!secRes[0].ok()) {
-                    secRecordErr = secRes[0];
-                } else if (!secRes[1].ok()) {
-                    secRecordErr = secRes[1];
                 } else {
-                    cl.ExecuteSecondary(secPtrs);
+                    recordSlice(cl, 0u, opaqueCount, 0u, totalClusterCount_, 2ull);
                 }
-            } else {
-                recordSlice(cl, 0u, totalInst, 0u, totalClusterCount_, 2ull);
             }
+
+            // glTF 完整材质：单面 AlphaMask 与双面 OPAQUE/AlphaMask 图元（共享同帧深度缓冲与光追阴影）
+            auto drawSpecialOpaqueList = [&](const std::vector<uint32_t>& list, bool doubleSided) {
+                if (list.empty()) return;
+                cl.SetPipeline(useHighEndShading_
+                                   ? (doubleSided ? highEndOpaqueDoubleSidedPipeline_
+                                                  : highEndOpaquePipeline_)
+                                   : opaqueScenePipeline_);
+                cl.SetBindingSet(0, frameSet0);
+                cl.SetBindingSet(1, shadingSet1);
+                if (useHighEndShading_ && bindlessActive_ && rgHeap.IsValid()) {
+                    cl.SetBindlessHeap(2, 0, rgHeap);
+                }
+                cl.SetVertexBuffer(0, sceneVertexBuffer_, 0);
+                cl.SetIndexBuffer(sceneIndexBuffer_, 0, rhi::IndexFormat::UInt32);
+                for (uint32_t idx : list) {
+                    const auto& inst = cpuInstances_[idx];
+                    cl.DrawIndexed(inst.indexCount, 1, inst.firstIndex, inst.vertexOffset,
+                                   inst.firstInstance);
+                }
+            };
+            drawSpecialOpaqueList(alphaMaskSingleIndices_, false);
+            drawSpecialOpaqueList(doubleSidedOpaqueIndices_, true);
+            drawSpecialOpaqueList(alphaMaskDoubleIndices_, true);
             cl.EndRenderPass();
         });
+
+    // Pass 3A (可选): SkyboxPass —— 全屏远平面 z=1.0 只读深度 Early-Z 背景天空盒渲染
+    if (skyboxActive_) {
+        std::array<graph::PassResourceUsage, 2> skyUsages{{
+            {vSceneDepth, graph::ResourceAccess::ReadDepthStencil, {0, 1, 0, 1}},
+            {vSceneHdr, graph::ResourceAccess::WriteRenderTarget, {0, 1, 0, 1}},
+        }};
+        const bool useSkyEnvTex = iblBaker_.IsSupported() && iblBaker_.GetSkyEnvView().IsValid();
+        const rhi::Handle<rhi::TextureView> skyEnvView =
+            useSkyEnvTex ? iblBaker_.GetSkyEnvView() : albedoView_;
+        const rhi::Handle<rhi::Sampler> skySampler =
+            useSkyEnvTex ? iblBaker_.GetEnvSampler() : linearSampler_;
+        renderGraph_.AddPass(
+            "SkyboxPass", rhi::QueueType::Graphics, skyUsages,
+            [this, vSceneDepth, pooledHdrView, pooledDepthView, pooledCameraUbo, skyEnvView,
+             skySampler, useSkyEnvTex, width, height,
+             &skyboxRecordErr](rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
+                rhi::RenderPassAttachment colorAtt{};
+                colorAtt.view = pooledHdrView;
+                colorAtt.loadOp = rhi::LoadOp::Load;
+                colorAtt.storeOp = rhi::StoreOp::Store;
+                std::array<rhi::RenderPassAttachment, 1> colors{colorAtt};
+
+                rhi::RenderPassAttachment depthAtt{};
+                depthAtt.view =
+                    pooledDepthView.IsValid() ? pooledDepthView : res.GetTextureView(vSceneDepth);
+                depthAtt.loadOp = rhi::LoadOp::Load;
+                depthAtt.storeOp = rhi::StoreOp::Store;
+                depthAtt.readOnly = true;
+
+                rhi::RenderPassDesc rp{};
+                rp.colorAttachments = colors;
+                rp.depthStencil = depthAtt;
+                rp.hasDepthStencil = true;
+                rp.renderArea = {0, 0, width, height};
+                rp.debugName = "SkyboxPass";
+
+                cl.BeginRenderPass(rp);
+                rhi::Result sr = skyboxPass_.Record(cl, *descriptorCache_, pooledCameraUbo,
+                                                    skyEnvView, skySampler, useSkyEnvTex,
+                                                    config_.skyboxExposure, 2.6f);
+                if (!sr.ok() && skyboxRecordErr.ok()) skyboxRecordErr = sr;
+                cl.EndRenderPass();
+            });
+    }
+
+    // Pass 3A-2 (可选): TransparentPass —— glTF BLEND 半透明材质按相机距离由远及近排序并 Alpha 混合
+    if (!transparentInstances_.empty() && useHighEndShading_) {
+        std::vector<TransparentInstanceRef> sortedTrans = transparentInstances_;
+        std::sort(sortedTrans.begin(), sortedTrans.end(),
+                  [this, camPos](const TransparentInstanceRef& a,
+                                 const TransparentInstanceRef& b) {
+                      const auto& ia = cpuInstances_[a.instanceIndex];
+                      const auto& ib = cpuInstances_[b.instanceIndex];
+                      const float dax = ia.centerAndRadius[0] - camPos.x;
+                      const float day = ia.centerAndRadius[1] - camPos.y;
+                      const float daz = ia.centerAndRadius[2] - camPos.z;
+                      const float dbx = ib.centerAndRadius[0] - camPos.x;
+                      const float dby = ib.centerAndRadius[1] - camPos.y;
+                      const float dbz = ib.centerAndRadius[2] - camPos.z;
+                      const float daSq = dax * dax + day * day + daz * daz;
+                      const float dbSq = dbx * dbx + dby * dby + dbz * dbz;
+                      if (daSq != dbSq) return daSq > dbSq;  // 由远及近（Back-to-Front）
+                      return a.instanceIndex < b.instanceIndex;
+                  });
+
+        std::vector<graph::PassResourceUsage> transUsages{
+            {vSceneDepth, graph::ResourceAccess::ReadDepthStencil, {0, 1, 0, 1}},
+            {vSceneHdr, graph::ResourceAccess::WriteRenderTarget, {0, 1, 0, 1}},
+        };
+        if (hasInstanceUpload) {
+            transUsages.push_back({vInstanceBuffer, graph::ResourceAccess::ReadStorage, {}});
+        }
+        if (hasPointLightUpload) {
+            transUsages.push_back({vPointLightBuffer, graph::ResourceAccess::ReadStorage, {}});
+        }
+        if (rayTracedShadowsActive_) {
+            const uint32_t activeShadowRes = softShadowsActive_ ? vDenoisedShadowAo : vShadowAoMask;
+            transUsages.push_back(
+                {activeShadowRes, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+        }
+
+        renderGraph_.AddPass(
+            "TransparentPass", rhi::QueueType::Graphics, transUsages,
+            [this, vSceneDepth, pooledHdrView, pooledDepthView, frameSet0, shadingSet1, width,
+             height, sortedTrans = std::move(sortedTrans)](
+                rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
+                rhi::RenderPassAttachment colorAtt{};
+                colorAtt.view = pooledHdrView;
+                colorAtt.loadOp = rhi::LoadOp::Load;
+                colorAtt.storeOp = rhi::StoreOp::Store;
+                std::array<rhi::RenderPassAttachment, 1> colors{colorAtt};
+
+                rhi::RenderPassAttachment depthAtt{};
+                depthAtt.view =
+                    pooledDepthView.IsValid() ? pooledDepthView : res.GetTextureView(vSceneDepth);
+                depthAtt.loadOp = rhi::LoadOp::Load;
+                depthAtt.storeOp = rhi::StoreOp::Store;
+                depthAtt.readOnly = true;
+
+                rhi::RenderPassDesc rp{};
+                rp.colorAttachments = colors;
+                rp.depthStencil = depthAtt;
+                rp.hasDepthStencil = true;
+                rp.renderArea = {0, 0, width, height};
+                rp.debugName = "TransparentPass";
+
+                const rhi::Handle<rhi::BindlessHeap> rgHeap = res.GetBindlessHeap();
+                cl.BeginRenderPass(rp);
+                cl.SetVertexBuffer(0, sceneVertexBuffer_, 0);
+                cl.SetIndexBuffer(sceneIndexBuffer_, 0, rhi::IndexFormat::UInt32);
+
+                int currentMode = -1;
+                for (const auto& tref : sortedTrans) {
+                    const int mode = tref.doubleSided ? 1 : 0;
+                    if (mode != currentMode) {
+                        currentMode = mode;
+                        cl.SetPipeline(tref.doubleSided ? highEndTransparentDoubleSidedPipeline_
+                                                        : highEndTransparentPipeline_);
+                        cl.SetBindingSet(0, frameSet0);
+                        cl.SetBindingSet(1, shadingSet1);
+                        if (bindlessActive_ && rgHeap.IsValid()) {
+                            cl.SetBindlessHeap(2, 0, rgHeap);
+                        }
+                    }
+                    const auto& inst = cpuInstances_[tref.instanceIndex];
+                    cl.DrawIndexed(inst.indexCount, 1, inst.firstIndex, inst.vertexOffset,
+                                   inst.firstInstance);
+                }
+                cl.EndRenderPass();
+            });
+    }
 
     // Pass 3B (可选): 非阻塞异步回读真实 GPU 剔除统计计数（零帧内 WaitIdle）
     if (gpuStatsReadbackActive_ && useGpuStats && slot.statsReadbackBuf.IsValid()) {
@@ -3302,6 +3707,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     if (!r.ok()) return r;
     if (!cullRecordErr.ok()) return cullRecordErr;
     if (!hizRecordErr.ok()) return hizRecordErr;
+    if (!skyboxRecordErr.ok()) return skyboxRecordErr;
     if (!postRecordErr.ok()) return postRecordErr;
     if (!statsEnqueueErr.ok()) return statsEnqueueErr;
     if (!secRecordErr.ok()) return secRecordErr;
@@ -3392,6 +3798,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     lastStats_.gpuHiZCulled = lastGpuCullStats_.hizCulled;
     lastStats_.gpuVisibleMeshlets = lastGpuCullStats_.visibleMeshlets;
     lastStats_.iblActive = iblActive_;
+    lastStats_.skyboxActive = skyboxActive_;
     lastStats_.normalMappingActive = normalMappingActive_;
     lastStats_.pointLightsActive = pointLightsActive_;
     lastStats_.activePointLightCount =
@@ -3399,6 +3806,17 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     lastStats_.softShadowsActive = softShadowsActive_;
     lastStats_.bloomActive = bloomActive_;
     lastStats_.taaActive = taaActive_;
+    lastStats_.opaqueInstanceCount =
+        standardOpaqueCount_ + static_cast<uint32_t>(doubleSidedOpaqueIndices_.size());
+    lastStats_.alphaMaskedInstanceCount =
+        static_cast<uint32_t>(alphaMaskSingleIndices_.size() + alphaMaskDoubleIndices_.size());
+    uint32_t dsCount =
+        static_cast<uint32_t>(doubleSidedOpaqueIndices_.size() + alphaMaskDoubleIndices_.size());
+    for (const auto& t : transparentInstances_) {
+        if (t.doubleSided) ++dsCount;
+    }
+    lastStats_.doubleSidedInstanceCount = dsCount;
+    lastStats_.transparentInstanceCount = static_cast<uint32_t>(transparentInstances_.size());
     lastStats_.tlasBuildCount = tlasBuildCount_;
     lastStats_.tlasUpdateCount = tlasUpdateCount_;
 
@@ -3434,6 +3852,7 @@ void SceneRenderer::ShutdownResources() {
     renderGraph_.Shutdown(device_);
     hudPass_.Shutdown();
     postPass_.Shutdown();
+    skyboxPass_.Shutdown();
     iblBaker_.Shutdown();
     hizPass_.Shutdown();
     meshletPass_.Shutdown();
@@ -3482,7 +3901,13 @@ void SceneRenderer::ShutdownResources() {
     };
 
     destroyHandle(postProcessPipeline_);
+    destroyHandle(highEndTransparentDoubleSidedPipeline_);
+    destroyHandle(highEndTransparentPipeline_);
+    destroyHandle(highEndOpaqueDoubleSidedPipeline_);
     destroyHandle(highEndOpaquePipeline_);
+    destroyHandle(highEndAlphaMaskDepthDoubleSidedPipeline_);
+    destroyHandle(highEndAlphaMaskDepthPipeline_);
+    destroyHandle(highEndDepthDoubleSidedPipeline_);
     destroyHandle(highEndDepthPipeline_);
     destroyHandle(rtShadowPipeline_);
     destroyHandle(opaqueScenePipeline_);
@@ -3490,6 +3915,7 @@ void SceneRenderer::ShutdownResources() {
 
     destroyHandle(postProcessPL_);
     destroyHandle(highEndOpaquePL_);
+    destroyHandle(highEndAlphaDepthPL_);
     destroyHandle(highEndDepthPL_);
     destroyHandle(rtShadowPL_);
     destroyHandle(opaqueScenePL_);
@@ -3505,6 +3931,7 @@ void SceneRenderer::ShutdownResources() {
 
     destroyHandle(postFs_);
     destroyHandle(postVs_);
+    destroyHandle(highEndAlphaMaskDepthFs_);
     destroyHandle(highEndPbrFs_);
     destroyHandle(highEndLitVs_);
     destroyHandle(rtShadowCs_);
@@ -3546,8 +3973,15 @@ void SceneRenderer::ShutdownResources() {
     cpuPointLights_.clear();
     instanceMeshletCounts_.clear();
     instanceBlasIndices_.clear();
+    instanceIsTransparent_.clear();
+    doubleSidedOpaqueIndices_.clear();
+    alphaMaskSingleIndices_.clear();
+    alphaMaskDoubleIndices_.clear();
+    transparentInstances_.clear();
     gltfLoaded_ = false;
+    hasSpecialMaterials_ = false;
     materialCount_ = kPbrMaterialCount;
+    standardOpaqueCount_ = 0;
     totalClusterCount_ = 0;
 
     anyHighEndRequested_ = false;
@@ -3558,6 +3992,7 @@ void SceneRenderer::ShutdownResources() {
     twoPhaseHiZActive_ = false;
     gpuStatsReadbackActive_ = false;
     iblActive_ = false;
+    skyboxActive_ = false;
     normalMappingActive_ = false;
     pointLightsActive_ = false;
     softShadowsActive_ = false;

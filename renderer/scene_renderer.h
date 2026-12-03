@@ -14,6 +14,7 @@
 #include "renderer/passes/ibl_baker.h"
 #include "renderer/passes/meshlet_pass.h"
 #include "renderer/passes/post_process_pass.h"
+#include "renderer/passes/skybox_pass.h"
 #include "renderer/scene/fps_camera.h"
 #include "rhi/core/rhi.h"
 
@@ -43,9 +44,11 @@ struct SceneRendererConfig {
     bool enableTwoPhaseHiZ = true;          // 启用两阶段补绘（当上一帧遮挡体移开时本帧零闪现恢复）
     bool enableGpuStatsReadback = false;    // 非阻塞 ReadbackManager 异步回读真实 GPU 可见数/剔除数
 
-    // 方向一：实时光照与画质进阶（Compute IBL + TBN 法线贴图 + 多点光源 + 软阴影降噪 + Bloom + TAA）
+    // 方向一：实时光照与画质进阶（Compute IBL + Skybox + TBN 法线贴图 + 多点光源 + 软阴影降噪 + Bloom + TAA）
     bool enableIbl = false;                 // 启动期一次性 Compute 烘焙 Split-Sum IBL（天空/辐照度/预滤波/BRDF LUT）
     float iblIntensity = 1.0f;              // IBL 环境光增益
+    bool enableSkybox = false;              // 渲染程序化大气 / Compute SkyEnv 天空盒背景（远平面 Early-Z 零过绘）
+    float skyboxExposure = 1.0f;            // 天空盒背景亮度倍率
     bool enableNormalMapping = false;       // 切线空间法线贴图 TBN 扰动
     bool enablePointLights = false;         // 多点光源动态 SSBO（最多 16 盏）
     bool enableSoftShadows = false;         // 4-tap IGN 旋转泊松盘软阴影 + 3x3 深度感知双边降噪
@@ -110,12 +113,17 @@ struct SceneRendererStats {
     uint32_t gpuHiZCulled = 0;
     uint32_t gpuVisibleMeshlets = 0;
     bool iblActive = false;
+    bool skyboxActive = false;
     bool normalMappingActive = false;
     bool pointLightsActive = false;
     uint32_t activePointLightCount = 0;
     bool softShadowsActive = false;
     bool bloomActive = false;
     bool taaActive = false;
+    uint32_t opaqueInstanceCount = 0;
+    uint32_t alphaMaskedInstanceCount = 0;
+    uint32_t doubleSidedInstanceCount = 0;
+    uint32_t transparentInstanceCount = 0;
     uint32_t tlasBuildCount = 0;
     uint32_t tlasUpdateCount = 0;
 };
@@ -178,6 +186,7 @@ public:
         return culler_.IsMultiDrawIndirectCountActive();
     }
     bool IsIblActive() const noexcept { return iblActive_; }
+    bool IsSkyboxActive() const noexcept { return skyboxActive_; }
     bool IsNormalMappingActive() const noexcept { return normalMappingActive_; }
     bool IsPointLightsActive() const noexcept { return pointLightsActive_; }
     bool IsSoftShadowsActive() const noexcept { return softShadowsActive_; }
@@ -185,6 +194,9 @@ public:
     bool IsTaaActive() const noexcept { return taaActive_; }
     bool IsGltfLoaded() const noexcept { return gltfLoaded_; }
     uint32_t GetTotalMeshletCount() const noexcept { return totalClusterCount_; }
+    uint32_t GetTransparentInstanceCount() const noexcept {
+        return static_cast<uint32_t>(transparentInstances_.size());
+    }
 
 private:
     struct CachedViewEntry {
@@ -216,6 +228,7 @@ private:
     bool twoPhaseHiZActive_ = false;
     bool gpuStatsReadbackActive_ = false;
     bool iblActive_ = false;
+    bool skyboxActive_ = false;
     bool normalMappingActive_ = false;
     bool pointLightsActive_ = false;
     bool softShadowsActive_ = false;
@@ -254,6 +267,7 @@ private:
     passes::MeshletPass meshletPass_;
     passes::HiZPyramidPass hizPass_;
     passes::IblBaker iblBaker_;
+    passes::SkyboxPass skyboxPass_;
     passes::PostProcessPass postPass_;
     passes::DebugHudPass hudPass_;
 
@@ -268,12 +282,23 @@ private:
     std::vector<FrameSlot> frameSlots_;
 
     // 静态常驻场景几何、实例、Meshlet 簇数据与基础纹理
+    struct TransparentInstanceRef {
+        uint32_t instanceIndex = 0;
+        bool doubleSided = false;
+    };
     bool gltfLoaded_ = false;
+    bool hasSpecialMaterials_ = false;
     uint32_t materialCount_ = kPbrMaterialCount;
+    uint32_t standardOpaqueCount_ = 0;
     uint32_t totalClusterCount_ = 0;
     std::vector<gpu_driven::GpuInstanceInput> cpuInstances_;
     std::vector<uint32_t> instanceMeshletCounts_;
     std::vector<uint32_t> instanceBlasIndices_;
+    std::vector<uint8_t> instanceIsTransparent_;
+    std::vector<uint32_t> doubleSidedOpaqueIndices_;
+    std::vector<uint32_t> alphaMaskSingleIndices_;
+    std::vector<uint32_t> alphaMaskDoubleIndices_;
+    std::vector<TransparentInstanceRef> transparentInstances_;
     std::vector<PointLightGpu> cpuPointLights_;
     rhi::Handle<rhi::Buffer> sceneVertexBuffer_{};
     rhi::Handle<rhi::Buffer> sceneIndexBuffer_{};
@@ -328,16 +353,24 @@ private:
     rhi::Handle<rhi::PipelineLayout> opaqueScenePL_{};
     rhi::Handle<rhi::Pipeline> opaqueScenePipeline_{};
 
-    // 高阶 PBR / Meshlet 共用绑定布局与管线
+    // 高阶 PBR / Meshlet 共用绑定布局与管线（含 DoubleSided / AlphaMask / Transparent）
     rhi::Handle<rhi::Shader> highEndLitVs_{};
     rhi::Handle<rhi::Shader> highEndPbrFs_{};
+    rhi::Handle<rhi::Shader> highEndAlphaMaskDepthFs_{};
     rhi::Handle<rhi::BindingLayout> highEndFrameBL_{};    // Set 0: Camera UBO + Instance SSBO + Meshlet/HiZ SSBOs
     rhi::Handle<rhi::BindingLayout> highEndShadingBL_{};  // Set 1: ShadowAo + FallbackAlbedo + Sampler
     rhi::Handle<rhi::BindingLayout> bindlessTableBL_{};   // Set 2: Dedicated BindlessTable
     rhi::Handle<rhi::PipelineLayout> highEndDepthPL_{};
+    rhi::Handle<rhi::PipelineLayout> highEndAlphaDepthPL_{};
     rhi::Handle<rhi::Pipeline> highEndDepthPipeline_{};
+    rhi::Handle<rhi::Pipeline> highEndDepthDoubleSidedPipeline_{};
+    rhi::Handle<rhi::Pipeline> highEndAlphaMaskDepthPipeline_{};
+    rhi::Handle<rhi::Pipeline> highEndAlphaMaskDepthDoubleSidedPipeline_{};
     rhi::Handle<rhi::PipelineLayout> highEndOpaquePL_{};
     rhi::Handle<rhi::Pipeline> highEndOpaquePipeline_{};
+    rhi::Handle<rhi::Pipeline> highEndOpaqueDoubleSidedPipeline_{};
+    rhi::Handle<rhi::Pipeline> highEndTransparentPipeline_{};
+    rhi::Handle<rhi::Pipeline> highEndTransparentDoubleSidedPipeline_{};
 
     rhi::Handle<rhi::BindingLayout> postProcessBL_{};
     rhi::Handle<rhi::PipelineLayout> postProcessPL_{};

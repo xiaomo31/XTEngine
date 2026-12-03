@@ -401,6 +401,126 @@ void TestBloomTaaAndFullStackResize(rhi::Device& dev) {
     dev.CollectGarbage();
 }
 
+// ============================================================================
+// 测试 5：SkyboxPass（远平面 Early-Z 零过绘、Y-up 正立天空渐变、独立于 IBL 启用与曝光控制）
+// ============================================================================
+void TestSkyboxPassEarlyZAndOrientation(rhi::Device& dev) {
+    std::cout << "[Test] 5. SkyboxPass (Early-Z Preservation, Y-Up Sky Gradient, Exposure)...\n";
+    constexpr uint32_t kW = 160;
+    constexpr uint32_t kH = 120;
+
+    // 放置一个居中偏下的前景不透明立方体，顶部留出大片天空区域、底部留出地平线以下地面区域
+    renderer::gpu_driven::GpuInstanceInput centerCube{};
+    centerCube.centerAndRadius[0] = 0.0f;
+    centerCube.centerAndRadius[1] = 0.0f;
+    centerCube.centerAndRadius[2] = 0.0f;
+    centerCube.centerAndRadius[3] = 1.2f;
+    centerCube.color[0] = 0.9f;
+    centerCube.color[1] = 0.5f;
+    centerCube.color[2] = 0.2f;
+    centerCube.color[3] = 1.0f;
+
+    auto renderAtPitch = [&](bool enableSky, float skyExposure, float pitchRad,
+                             std::vector<uint8_t>& outPix,
+                             renderer::SceneRendererStats* outSt = nullptr) -> bool {
+        renderer::SceneRendererConfig cfg = renderer::SceneRendererConfig::HighEnd();
+        cfg.enableHudOverlay = false;
+        cfg.enableRayTracedShadows = false;
+        cfg.enableMeshletPipeline = false;
+        cfg.enableIbl = false;  // 验证 Skybox 可不依赖 enableIbl 独立运行
+        cfg.enableSkybox = enableSky;
+        cfg.skyboxExposure = skyExposure;
+        cfg.customProceduralInstances = {centerCube};
+
+        rhi::TextureDesc td{};
+        td.type = rhi::TextureType::Texture2D;
+        td.format = rhi::Format::RGBA8Unorm;
+        td.extent = {kW, kH, 1};
+        td.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::CopySrc;
+        rhi::Handle<rhi::Texture> tex{};
+        if (!dev.CreateTexture(td, tex).ok()) return false;
+
+        renderer::SceneRenderer sr(dev, {}, cfg);
+        if (!sr.Initialize(rhi::Format::RGBA8Unorm).ok()) {
+            (void)dev.Destroy(tex);
+            return false;
+        }
+        sr.GetCamera().SetPosition(0.0f, 0.0f, 5.0f);
+        sr.GetCamera().SetAngles(0.0f, pitchRad);
+        rhi::SubmissionToken tok{};
+        bool ok = sr.RenderToTexture(0, 0.016f, tex, rhi::ResourceState::CopySrc, &tok).ok();
+        if (ok) ok = dev.WaitForToken(tok, 5000000000ull).ok();
+        if (ok) ok = ReadbackRgbaTexture(dev, tex, kW, kH, outPix);
+        if (outSt) *outSt = sr.GetLastFrameStats();
+        sr.ShutdownResources();
+        (void)dev.Destroy(tex);
+        dev.CollectGarbage();
+        return ok;
+    };
+
+    std::vector<uint8_t> pixNoSky, pixSky, pixSkyBright;
+    renderer::SceneRendererStats stSky{};
+    CHECK(renderAtPitch(false, 1.0f, 0.0f, pixNoSky));
+    CHECK(renderAtPitch(true, 1.0f, 0.0f, pixSky, &stSky));
+    CHECK(renderAtPitch(true, 1.8f, 0.0f, pixSkyBright));
+    CHECK(stSky.skyboxActive);
+
+    // 1. 检查顶部天空背景像素（前 15 行）：开启 Skybox 后明显变亮且偏天蓝（B > R）
+    auto regionMean = [&](const std::vector<uint8_t>& pix, uint32_t y0, uint32_t y1, uint32_t x0,
+                          uint32_t x1) -> std::array<double, 3> {
+        std::array<double, 3> m{0.0, 0.0, 0.0};
+        uint32_t cnt = 0;
+        for (uint32_t y = y0; y < y1; ++y) {
+            for (uint32_t x = x0; x < x1; ++x) {
+                const size_t o = (static_cast<size_t>(y) * kW + x) * 4u;
+                m[0] += pix[o + 0];
+                m[1] += pix[o + 1];
+                m[2] += pix[o + 2];
+                ++cnt;
+            }
+        }
+        if (cnt > 0) {
+            m[0] /= cnt;
+            m[1] /= cnt;
+            m[2] /= cnt;
+        }
+        return m;
+    };
+
+    const auto topNoSky = regionMean(pixNoSky, 2, 16, 20, kW - 20);
+    const auto topSky = regionMean(pixSky, 2, 16, 20, kW - 20);
+    const auto botSky = regionMean(pixSky, kH - 16, kH - 2, 20, kW - 20);
+    const auto topSkyBright = regionMean(pixSkyBright, 2, 16, 20, kW - 20);
+
+    std::cout << "  TopSky NoSky=(" << topNoSky[0] << "," << topNoSky[1] << "," << topNoSky[2]
+              << ") Sky=(" << topSky[0] << "," << topSky[1] << "," << topSky[2] << ") BotGround=("
+              << botSky[0] << "," << botSky[1] << "," << botSky[2] << ")\n";
+    // 天空显著亮于默认暗清屏，且天顶偏蓝（B > R）
+    CHECK(topSky[2] > topNoSky[2] + 40.0);
+    CHECK(topSky[2] > topSky[0] + 20.0);
+    // Y-up 正立验证：画面顶部为亮蓝天空，画面底部（地平线以下）为较暗地面，顶部蓝色显著高于底部
+    CHECK(topSky[2] > botSky[2] + 35.0);
+    // 曝光参数有效提升天空亮度
+    CHECK((topSkyBright[0] + topSkyBright[1] + topSkyBright[2]) >
+          (topSky[0] + topSky[1] + topSky[2]) + 15.0);
+
+    // 2. 中心不透明立方体区域（Early-Z 拒绝天空盒）：开启/关闭 Skybox 像素应几乎完全一致
+    double centerDiff = 0.0;
+    uint32_t centerCnt = 0;
+    for (uint32_t y = kH / 2 - 10; y < kH / 2 + 10; ++y) {
+        for (uint32_t x = kW / 2 - 10; x < kW / 2 + 10; ++x) {
+            const size_t o = (static_cast<size_t>(y) * kW + x) * 4u;
+            centerDiff += std::abs(double(pixSky[o + 0]) - double(pixNoSky[o + 0])) +
+                          std::abs(double(pixSky[o + 1]) - double(pixNoSky[o + 1])) +
+                          std::abs(double(pixSky[o + 2]) - double(pixNoSky[o + 2]));
+            ++centerCnt;
+        }
+    }
+    centerDiff /= static_cast<double>(centerCnt * 3u);
+    std::cout << "  Opaque center cube Early-Z preservation diff = " << centerDiff << "\n";
+    CHECK(centerDiff < 1.0);
+}
+
 }  // namespace
 
 int main() {
@@ -417,6 +537,7 @@ int main() {
     TestDynamicMultiPointLights(*dev);
     TestSoftShadowsAndBilateralDenoise(*dev);
     TestBloomTaaAndFullStackResize(*dev);
+    TestSkyboxPassEarlyZAndOrientation(*dev);
 
     if (gFailures == 0) {
         std::cout << "ALL LIGHTING, IBL, SOFT SHADOW & POST-PROCESS TESTS PASSED!\n";

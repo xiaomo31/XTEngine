@@ -1,6 +1,6 @@
 # RHI v1.4 与渲染/窗口平台参考实现（Null / Vulkan 1.4 / RenderGraph / 两阶段 Hi-Z / Bindless PBR+IBL / RayQuery 软阴影 / Meshlet / Bloom+TAA / WSI 平台层）
 
-依据 [docs/README.md](docs/README.md) 索引下的 [RHI设计文档.md](docs/RHI设计文档.md)（v1.4）、[渲染架构设计文档.md](docs/渲染架构设计文档.md)（v1.9）与 [平台与窗口设计文档.md](docs/平台与窗口设计文档.md)（v1.3）实现的现代 C++20 跨平台渲染硬件接口（RHI）、高层声明式帧图（`RenderGraph`）、GPU 驱动两阶段 Hi-Z / Meshlet 渲染、实时 PBR 光照与后处理链及游戏引擎窗口/输入/显示/电源平台层套件。
+依据 [docs/README.md](docs/README.md) 索引下的 [RHI设计文档.md](docs/RHI设计文档.md)（v1.4）、[渲染架构设计文档.md](docs/渲染架构设计文档.md)（v1.10）与 [平台与窗口设计文档.md](docs/平台与窗口设计文档.md)（v1.3）实现的现代 C++20 跨平台渲染硬件接口（RHI）、高层声明式帧图（`RenderGraph`）、GPU 驱动两阶段 Hi-Z / Meshlet 渲染、完整 glTF 2.0 材质与 Skybox / 实时 PBR 光照后处理链及游戏引擎窗口/输入/显示/电源平台层套件。
 
 ## 目录结构
 
@@ -10,22 +10,23 @@
 - `rhi/backends/null/`：完整覆盖 M1～M9、v1.4 扩展（`DrawIndexedIndirectCount` 与 `ReadbackDesc::srcBuffer` 异步缓冲回读）及主/次级命令缓冲（`Primary` / `Secondary`）契约的 Null 契约验证后端（含 `NullSwapChain`）
 - `rhi/backends/vulkan/`：完整覆盖 M1～M9 与 v1.4 扩展的真实 Vulkan 1.2/1.3/1.4 后端（支持 `VK_KHR_surface` / `VK_KHR_swapchain`、`VulkanSwapChain`、Timeline Semaphore、`vkQueueSubmit2`、批合并 `vkCmdPipelineBarrier2`、Dynamic Rendering、`Secondary` 录制汇入、`vkCmdDrawIndexedIndirectCount`（Core + `*KHR` 回退）、异步 Buffer-to-Buffer `ReadbackManager`、`VkDescriptorPool` 多池轮转、M8 `VulkanBindlessHeap`（`VK_EXT_descriptor_indexing` + `VK_EXT_robustness2` `nullDescriptor`）、M9 光线追踪（`VK_KHR_acceleration_structure` 构建/在线更新/压缩、`VK_KHR_ray_tracing_pipeline` + `ShaderBindingTable` 局部记录更新、`VK_KHR_ray_query`）、M9 `VK_EXT_mesh_shader`（Task/Mesh 阶段与间接分发）、轻量 SPIR-V 二进制反射、后台线程异步管线编译 `CreatePipelineAsync`、`VK_EXT_custom_border_color`、`VK_EXT_vertex_attribute_divisor`、`VK_KHR_depth_stencil_resolve`、多计数器 `PipelineStatistics` 查询，以及 `VK_LAYER_KHRONOS_validation` + `VK_EXT_debug_utils` 调试诊断桥接）
 - `rhi/platform/`：受控平台层（`window_host` 窗口模式/HiDPI/最小化/Headless 兜底、`vulkan_wsi` 表面桥接、`display_manager` 多显示器与毫赫兹刷新率/HDR 枚举、`input_system` 单调时间戳输入/Raw Mouse/Pointer Lock/失焦解锁/独立手柄、`text_clipboard` UTF-8 剪贴板/CJK IME 隔离/文件拖放、`power_present` RAII 防屏保休眠与直出检测）
-- `shaders/` & `scripts/compile_shaders.py`：23 份独立 GLSL 450/460 源码（DepthPrepass、SceneLit、PostTonemap+Bloom、HighEnd Bindless/Fallback PBR+IBL+TBN+多点光源、RayQuery 4-tap 软阴影/AO 与双边降噪、Meshlet PrepareIndirect/Task(Hi-Z)/DepthMesh/LitMesh、Hi-Z 保守最大深度降采样、两阶段 Hi-Z Compute 剔除、Compute IBL 天空/辐照度/预滤波/BRDF LUT、Mip-Chain Bloom 降采样/升采样、TAA 重投影解析）与离线构建/校验管线（`glslangValidator` + `spirv-val` 自动生成 `renderer/generated/compiled_shaders.h`，并在 `make ci` 校验源码与产物 SHA-256 一致性）
-- `assets/models/pbr_showcase.glb` & `scripts/generate_sample_gltf.py`：内置标准 glTF 2.0 / GLB v2 多材质 PBR 展示模型（4 独立图元、888 三角形、8 张嵌入式 PNG 纹理）
+- `shaders/` & `scripts/compile_shaders.py`：26 份独立 GLSL 450/460 源码（DepthPrepass、AlphaMask DepthPrepass、SceneLit、PostTonemap+Bloom、Skybox、HighEnd Bindless/Fallback PBR+IBL+TBN+AO+Emissive+DoubleSided+AlphaMask/Blend+Unlit+多点光源、RayQuery 4-tap 软阴影/AO 与双边降噪、Meshlet PrepareIndirect/Task(Hi-Z)/DepthMesh/LitMesh、Hi-Z 保守最大深度降采样、两阶段 Hi-Z Compute 剔除、Compute IBL 天空/辐照度/预滤波/BRDF LUT、Mip-Chain Bloom 降采样/升采样、TAA 重投影解析）与离线构建/校验管线（`glslangValidator` + `spirv-val` 自动生成 `renderer/generated/compiled_shaders.h`，并在 `make ci` 校验源码与产物 SHA-256 一致性）
+- `assets/models/` & `scripts/generate_sample_gltf.py`：内置标准 glTF 2.0 / GLB v2 展示资产：`pbr_showcase.glb`（4 图元、888 三角形、8 张嵌入式 PNG）与 `gltf_materials_showcase.glb`（7 图元、6 完整材质、9 张嵌入式 PNG，涵盖 NormalScale / Occlusion / Emissive+Strength / DoubleSided AlphaMask 格栅 / Blend 半透明玻璃 / Unlit）
 - `renderer/`：零原生类型、帧内零 `WaitIdle` 的高层渲染模块：
   - `renderer/minimal_renderer.{h,cpp}`：最小绘制闭环
   - `renderer/assets/meshlet_builder.{h,cpp}`：48B 含切线 `SceneVertex`、正交切线自动生成 `ComputeVertexTangents` 与贪心空间/顶点共享/法线对齐 Meshlet 切分器（≤64 顶点 / ≤64 三角形，计算每簇局部保守包围球与精确法线锥背面剔除参数）
-  - `renderer/assets/gltf_loader.{h,cpp}`：零外部依赖 glTF 2.0 / GLB 资产加载器与内置图像解码器（JSON、Base64、外部 `.bin`、GLB v2、节点层级 TRS/矩阵变换、缺失法线/UV/切线自动补齐与 `normalTexture` 解析、完整 RFC 1951 Inflate PNG / BMP / PPM 解码）
-  - `renderer/scene_renderer.{h,cpp}`：新一代高阶多通道端到端场景渲染器（支持内置程序化场景与真实 glTF 2.0 / GLB 模型，串联 `DepthPrepass`、两阶段 Hi-Z 深度金字塔与零闪现补绘、`RA-R-02` `DrawIndexedIndirectCount`、异步非阻塞 GPU 真实剔除统计回读、逐图元 BLAS + 动态 TLAS 构建/更新、`R-01` 异步 Compute 视锥剔除/Meshlet 间接参数生成重叠、4-tap IGN `RayQueryShadowPass` 软阴影与 `ShadowDenoisePass` 3×3 深度感知双边降噪、Bindless 多材质 GGX 微表面 PBR + Compute Split-Sum IBL + TBN 法线贴图 + 动态多点光源 `OpaqueScenePass`、`TaaResolvePass`、`BloomMipChainPass`、ACES `PostProcessToneMap` 与自绘 `DebugHudOverlay`，并支持按 `Caps` 自动优雅降级）
+  - `renderer/assets/gltf_loader.{h,cpp}`：零外部依赖 glTF 2.0 / GLB 资产加载器与内置图像解码器（JSON、Base64、外部 `.bin`、GLB v2、节点层级 TRS/矩阵变换、缺失法线/UV/切线自动补齐，完整解析 `baseColor` / `metallicRoughness` / `normalTexture+scale` / `occlusionTexture+strength` / `emissiveTexture+factor` / `alphaMode`(`OPAQUE`/`MASK`/`BLEND`) / `alphaCutoff` / `doubleSided` / `KHR_materials_emissive_strength` / `KHR_materials_unlit`，以及 RFC 1951 Inflate PNG / BMP / TGA / PPM 解码）
+  - `renderer/scene_renderer.{h,cpp}`：新一代高阶多通道端到端场景渲染器（支持内置程序化场景与完整材质 glTF 2.0 / GLB 模型，串联 `DepthPrepass`（含 AlphaMask 镂空深度剔除与双面管线）、两阶段 Hi-Z 深度金字塔与零闪现补绘、`RA-R-02` `DrawIndexedIndirectCount`、异步非阻塞 GPU 真实剔除统计回读、逐图元 BLAS + 动态 TLAS 构建/更新、`R-01` 异步 Compute 视锥剔除/Meshlet 间接参数生成重叠、4-tap IGN `RayQueryShadowPass` 软阴影与 `ShadowDenoisePass` 3×3 深度感知双边降噪、Bindless 多材质 GGX 微表面 PBR + Compute Split-Sum IBL + TBN 法线贴图 + 动态多点光源 `OpaqueScenePass`、`SkyboxPass`、按相机距离由远及近排序的 `TransparentPass`、`TaaResolvePass`、`BloomMipChainPass`、ACES `PostProcessToneMap` 与自绘 `DebugHudOverlay`，并支持按 `Caps` 自动优雅降级）
   - `renderer/graph/render_graph.{h,cpp}`：声明式 `RenderGraph`（支持纹理/缓冲/`AccelerationStructure` 外部导入与 `BindlessHeap` 帧级注入、DAG 队列感知拓扑排序、`R-01` Async Compute 细粒度重叠与精确跨队列栅栏、WAW 强屏障、死通道剔除、外部资源/`SwapChain` 闭合、`TransientResourcePool` 内存别名、多线程并行录制）
   - `renderer/passes/gpu_driven_culler.{h,cpp}`：GPU-Driven Compute 视锥/两阶段 Hi-Z 剔除 + `DrawIndexedIndirect` / `DrawIndexedIndirectCount` 调度器（含 `Caps` 驱动的确定性 CPU 视锥剔除回退路径）
   - `renderer/passes/hiz_pyramid_pass.{h,cpp}`：乒乓双份保守 max-depth Hi-Z 金字塔构建通道（`R32Float` 最多 8 级 mip，全程在 `GENERAL` 布局内完成逐级屏障降采样）
-  - `renderer/passes/ibl_baker.{h,cpp}`：启动期一次性 Compute IBL 预计算烘焙器（程序化物理天空盒 SkyEnv → 余弦加权漫反射辐照度图 → 5 级 GGX 镜面预滤波环境图 → Split-Sum BRDF LUT）
+  - `renderer/passes/ibl_baker.{h,cpp}`：启动期一次性 Compute IBL 预计算烘焙器（512×256 程序化物理天空盒 SkyEnv → 余弦加权漫反射辐照度图 → 5 级 GGX 镜面预滤波环境图 → Split-Sum BRDF LUT）
+  - `renderer/passes/skybox_pass.{h,cpp}`：全屏远平面（`z=1.0`，只读深度 Early-Z 零过绘）天空盒背景渲染通道，优先采样 `IblBaker` `SkyEnv` 并在无 Compute 能力时自动回退解析大气天空
   - `renderer/passes/post_process_pass.{h,cpp}`：后处理与降噪通道集合（3×3 深度感知双边阴影降噪、5 级半分辨率 Karis + Tent Mip-Chain Bloom、深度重投影 + 3×3 AABB 钳位 TAA 解析）
   - `renderer/passes/meshlet_pass.{h,cpp}`：`R-03` 数据驱动 Task + Mesh Shader 两级 GPU-Driven 剔除与渲染一体化通道（Async Compute 粗粒度分片剔除产出 `DispatchMeshIndirect` + Task 32 线程逐实例/逐 Meshlet 视锥/法线锥/两阶段 Hi-Z 遮挡剔除 + Mesh 64 线程从 SSBO 读取 48B 顶点含切线输出几何）
   - `renderer/passes/debug_hud_pass.{h,cpp}`：程序化 5x7 ASCII/CJK 标记字库与 Alpha 混合自绘调试统计 / 高阶特性指示（`BL` / `RT-SHD` / `MESH`）/ IME 预编辑文本框叠加通道
   - `renderer/scene/fps_camera.{h,cpp}`：平台无关 3D FPS 漫游相机、`[0, 1]` 深度透视/逆透视矩阵、TAA Halton(2,3) 抖动投影与 Gribb-Hartmann 世界视锥平面提取
-- `examples/window_app/main.cpp`：端到端高阶场景窗口主循环示例（默认启用 `SceneRendererConfig::HighEnd()`，支持 `--gltf <path>`、`--width <w>`、`--height <h>`、`--orbit` / `--no-orbit`、`--hiz`、`--ibl`、`--normal-map`、`--point-lights`、`--soft-shadows`、`--bloom`、`--taa`、`--ultra` 参数；真窗口模式默认开启自动环绕，支持左键/触屏拖拽旋转视角、`WASD`/`QE`/滚轮漫游、`O`/`Space` 开关自动环绕、`1`/`2`/`3` 特性热键切换与 `Esc` 退出）
+- `examples/window_app/main.cpp`：端到端高阶场景窗口主循环示例（默认启用 `SceneRendererConfig::HighEnd()`，支持 `--gltf <path>`、`--width <w>`、`--height <h>`、`--orbit` / `--no-orbit`、`--hiz`、`--ibl`、`--skybox`、`--normal-map`、`--point-lights`、`--soft-shadows`、`--bloom`、`--taa`、`--ultra` 参数；真窗口模式默认开启自动环绕，支持左键/触屏拖拽旋转视角、`WASD`/`QE`/滚轮漫游、`O`/`Space` 开关自动环绕、`1`/`2`/`3` 特性热键切换与 `Esc` 退出）
 - `scripts/ci_check.py`：`T-01` 原生类型与 `WaitIdle` CI 静态契约扫描脚本
 - `tests/`：
   - `test_m1_core_device` / `test_m2_m3_barriers_transfer` / `test_m4_m7_pipeline_query_lost` / `test_m8_m9_bindless_transient_rt`：RHI 核心契约套件
@@ -54,10 +55,10 @@ make shaders
 以自定义 glTF / GLB 模型或 `--ultra` 全特性模式运行 `window_app`（在已安装 GLFW 或 SDL2 开发库的桌面环境中可叠加 `USE_GLFW=1` 或 `USE_SDL2=1` 开启原生窗口）：
 
 ```bash
-./build/window_app --gltf assets/models/pbr_showcase.glb --ultra
+./build/window_app --gltf assets/models/gltf_materials_showcase.glb --ultra
 # 开启桌面 / Termux:X11 原生窗口（真窗口默认开启自动环绕，可拖拽/按键接管或加 --no-orbit 关闭）：
 make USE_GLFW=1 build/window_app
-DISPLAY=:0 ./build/window_app --gltf assets/models/pbr_showcase.glb --ultra
+DISPLAY=:0 ./build/window_app --gltf assets/models/gltf_materials_showcase.glb --ultra
 ```
 
 使用 CMake（自动探测本机 GLFW / SDL2）：
