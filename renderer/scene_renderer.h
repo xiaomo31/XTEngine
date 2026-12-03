@@ -12,6 +12,7 @@
 #include "renderer/passes/clustered_light_pass.h"
 #include "renderer/passes/csm_shadow_pass.h"
 #include "renderer/passes/debug_hud_pass.h"
+#include "renderer/passes/gi_pass.h"
 #include "renderer/passes/gpu_driven_culler.h"
 #include "renderer/passes/gtao_pass.h"
 #include "renderer/passes/hiz_pyramid_pass.h"
@@ -48,7 +49,8 @@ enum class DebugViewMode : uint32_t {
     LightClusterHeatmap = 9,
     Velocity = 10,
     Volumetric = 11,
-    Count = 12,
+    GlobalIllumination = 12,
+    Count = 13,
 };
 
 inline const char* DebugViewModeName(DebugViewMode mode) noexcept {
@@ -65,6 +67,7 @@ inline const char* DebugViewModeName(DebugViewMode mode) noexcept {
         case DebugViewMode::LightClusterHeatmap: return "CLUSTERS";
         case DebugViewMode::Velocity: return "VELOCITY";
         case DebugViewMode::Volumetric: return "VOLUMETRIC";
+        case DebugViewMode::GlobalIllumination: return "GI";
         case DebugViewMode::Count: break;
     }
     return "FINAL";
@@ -150,6 +153,12 @@ struct SceneRendererConfig {
     float volumetricFogStrength = 1.0f;     // 体积雾合成强度倍率
     float volumetricFogNear = 0.5f;         // Froxel 近裁面距离
     float volumetricFogFar = 42.0f;         // Froxel 远裁面距离
+
+    // M15：实时动态全局光照（半分辨率 SSGI + RayQuery 混合漫反射反弹 + 时空双边降噪）+ 清漆/折射材质
+    bool enableGi = false;                  // 开启实时动态漫反射 GI（含颜色溢色与时空降噪）
+    float giIntensity = 1.15f;              // GI 间接光叠加强度
+    float giMaxDistance = 8.0f;             // GI 追踪最大世界距离
+    float giThickness = 0.55f;              // 屏幕空间深度厚度容差
 
     // 可选 glTF 2.0 / GLB 场景路径（为空时使用内置程序化立方体场景）
     std::string gltfModelPath;
@@ -251,6 +260,11 @@ struct SceneRendererStats {
     bool motionVectorsActive = false;
     bool volumetricFogActive = false;
     bool volumetricRayQueryActive = false;
+    // M15：实时动态 GI + 清漆/折射材质统计
+    bool giActive = false;
+    bool giRayQueryActive = false;
+    uint32_t clearcoatMaterialCount = 0;
+    uint32_t transmissiveInstanceCount = 0;
 };
 
 // 新一代端到端场景渲染器：
@@ -332,6 +346,11 @@ public:
     bool IsVolumetricRayQueryActive() const noexcept {
         return volumetricFogActive_ && volumetricFogPass_.IsRayQueryInjectSupported() &&
                rayTracedShadowsActive_ && !config_.preferCsmOverRayQuery;
+    }
+    bool IsGiActive() const noexcept { return giActive_; }
+    bool IsGiRayQueryActive() const noexcept {
+        return giActive_ && giPass_.IsRayQueryGiSupported() && rayTracedShadowsActive_ &&
+               !config_.preferCsmOverRayQuery;
     }
 
     SceneRendererStats GetLastFrameStats() const noexcept { return lastStats_; }
@@ -418,6 +437,13 @@ private:
     uint32_t dynamicBlasRebuildCount_ = 0;
     bool motionVectorsActive_ = false;
     bool volumetricFogActive_ = false;
+    bool giActive_ = false;
+    bool useSurfaceMrt_ = false;
+    bool giHistoryValid_ = false;
+    uint32_t currGiSlot_ = 0;
+    bool hasTransmissiveMaterials_ = false;
+    uint32_t clearcoatMaterialCount_ = 0;
+    uint32_t transmissiveInstanceCount_ = 0;
     bool prevVertexValid_ = false;
     bool volFogHistoryValid_ = false;
     uint32_t currVolFogSlot_ = 0;
@@ -471,6 +497,7 @@ private:
     passes::SkinningPass skinningPass_;
     passes::VelocityPass velocityPass_;
     passes::VolumetricFogPass volumetricFogPass_;
+    passes::GiPass giPass_;
     passes::PostProcessPass postPass_;
     passes::DebugHudPass hudPass_;
     scene::GltfAnimator animator_;
@@ -614,6 +641,8 @@ private:
     std::unordered_map<uint32_t, CachedViewEntry> pooledHdrSsrViews_;
     std::unordered_map<uint32_t, CachedViewEntry> pooledVelocityViews_;
     std::unordered_map<uint32_t, CachedViewEntry> pooledHdrVolViews_;
+    std::unordered_map<uint32_t, CachedViewEntry> pooledHdrGiViews_;
+    std::unordered_map<uint32_t, CachedViewEntry> pooledOpaqueBgViews_;
 };
 
 }  // namespace renderer

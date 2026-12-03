@@ -1,0 +1,192 @@
+#version 460
+#ifdef ENABLE_GI_RAYQUERY
+#extension GL_EXT_ray_query : require
+#endif
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform CameraUBO {
+    mat4 viewProj;
+    vec4 cameraPosAndTime;
+    vec4 lightDirAndAmbient;
+    mat4 invViewProj;
+    vec4 invViewportAndFlags;
+    uvec4 bindlessSlots;
+    mat4 prevViewProj;
+    vec4 hizParams;
+    vec4 jitterAndPrevJitter;
+    uvec4 extraSlots;
+    vec4 lightingParams;
+    vec4 reserved[4];
+} uCam;
+
+layout(set = 0, binding = 1) uniform texture2D tHdrScene;
+layout(set = 0, binding = 2) uniform texture2D tDepth;
+layout(set = 0, binding = 3) uniform texture2D tSurface;  // rg = octNormal, b = roughness, a = metallic
+layout(set = 0, binding = 4) uniform sampler sLinear;
+layout(set = 0, binding = 5) uniform sampler sPoint;
+layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D uOutRawGi;
+
+#ifdef ENABLE_GI_RAYQUERY
+layout(set = 0, binding = 7) uniform accelerationStructureEXT uSceneTlas;
+#endif
+
+layout(push_constant) uniform GiTracePC {
+    float maxDistance;
+    float thickness;
+    float framePhase;
+    float skyBounceWeight;
+} pc;
+
+const float kPi = 3.14159265359;
+const float kTwoPi = 6.28318530718;
+
+vec3 OctDecode(vec2 e) {
+    vec3 v = vec3(e.xy, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0) {
+        vec2 signNotZero = vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+        v.xy = (1.0 - abs(v.yx)) * signNotZero;
+    }
+    return normalize(v);
+}
+
+vec3 ReconstructWorldPos(vec2 uv, float depth) {
+    vec4 ndc = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    vec4 wp = uCam.invViewProj * ndc;
+    return wp.xyz / max(abs(wp.w), 1e-6) * (wp.w < 0.0 ? -1.0 : 1.0);
+}
+
+float InterleavedGradientNoise(vec2 pixel) {
+    return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))));
+}
+
+void BuildOrthonormalBasis(vec3 N, out vec3 T, out vec3 B) {
+    vec3 up = (abs(N.y) < 0.99) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    T = normalize(cross(up, N));
+    B = cross(N, T);
+}
+
+vec3 CosineSampleHemisphere(float u1, float u2, vec3 N, vec3 T, vec3 B) {
+    float r = sqrt(clamp(u1, 0.0, 1.0));
+    float phi = kTwoPi * u2;
+    float x = r * cos(phi);
+    float y = r * sin(phi);
+    float z = sqrt(max(0.0, 1.0 - u1));
+    return normalize(T * x + B * y + N * z);
+}
+
+float LinearizeDepth(float d) {
+    float nearP = max(uCam.reserved[0].y, 1e-3);
+    float farP = max(uCam.reserved[0].z, 1.0);
+    return (nearP * farP) / max(farP - d * (farP - nearP), 1e-5);
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dims = imageSize(uOutRawGi);
+    if (gid.x >= dims.x || gid.y >= dims.y) return;
+
+    vec2 uv = (vec2(gid) + vec2(0.5)) / vec2(dims);
+    float d = texture(sampler2D(tDepth, sPoint), uv).r;
+    if (d >= 0.9997) {
+        imageStore(uOutRawGi, gid, vec4(0.0));
+        return;
+    }
+
+    vec4 surf = texture(sampler2D(tSurface, sPoint), uv);
+    vec3 N = OctDecode(surf.rg);
+    vec3 worldPos = ReconstructWorldPos(uv, d);
+
+    vec3 T, B;
+    BuildOrthonormalBasis(N, T, B);
+
+    // Golden-ratio temporal jitter for fast temporal convergence
+    float ign = InterleavedGradientNoise(vec2(gid) + vec2(pc.framePhase * 5.588238, pc.framePhase * 7.123456));
+    float ign2 = InterleavedGradientNoise(vec2(gid.yx) + vec2(pc.framePhase * 11.31, 3.71));
+
+    const int kRayCount = 6;
+    const int kMarchSteps = 12;
+    float maxDist = max(pc.maxDistance, 2.0);
+    float thickness = max(pc.thickness, 0.15);
+
+    vec3 accumIndirect = vec3(0.0);
+    float hitSum = 0.0;
+
+    for (int rIdx = 0; rIdx < kRayCount; ++rIdx) {
+        float fi = (float(rIdx) + ign) / float(kRayCount);
+        float fj = fract(ign2 + float(rIdx) * 0.61803398875);
+        vec3 rayDir = CosineSampleHemisphere(fi, fj, N, T, B);
+
+        vec3 rayOrigin = worldPos + N * 0.05;
+        bool ssHit = false;
+        vec3 bounceRad = vec3(0.0);
+        float hitDist = maxDist;
+
+        // Exponential screen-space march covers close color bleeding AND mid-range bounce cleanly
+        for (int s = 1; s <= kMarchSteps; ++s) {
+            float tFrac = float(s) / float(kMarchSteps);
+            float tDist = mix(0.14, maxDist, tFrac * tFrac);
+            vec3 samplePos = rayOrigin + rayDir * tDist;
+
+            vec4 clip = uCam.viewProj * vec4(samplePos, 1.0);
+            if (clip.w <= 1e-4) break;
+            vec3 ndc = clip.xyz / clip.w;
+            vec2 sUv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+            if (sUv.x < 0.002 || sUv.x > 0.998 || sUv.y < 0.002 || sUv.y > 0.998 ||
+                ndc.z <= 0.0 || ndc.z >= 1.0) {
+                break;
+            }
+
+            float sceneD = texture(sampler2D(tDepth, sPoint), sUv).r;
+            if (sceneD >= 0.9997) continue;
+
+            float rayLinZ = LinearizeDepth(ndc.z);
+            float sceneLinZ = LinearizeDepth(sceneD);
+            float dz = rayLinZ - sceneLinZ;
+            float adaptiveThick = thickness * (1.0 + 0.14 * tDist);
+
+            if (dz > 0.03 && dz < adaptiveThick) {
+                vec3 hitColor = texture(sampler2D(tHdrScene, sLinear), sUv).rgb;
+                // Firefly suppression keeps bright emissive totems vibrant without speckling
+                float luma = dot(hitColor, vec3(0.2126, 0.7152, 0.0722));
+                hitColor *= 1.0 / (1.0 + 0.12 * luma);
+
+                // Smooth edge fade near screen border + distance attenuation
+                vec2 edge = smoothstep(vec2(0.0), vec2(0.08), sUv) *
+                            smoothstep(vec2(1.0), vec2(0.92), sUv);
+                float distFade = 1.0 / (1.0 + 0.10 * tDist * tDist);
+                bounceRad = hitColor * (edge.x * edge.y * distFade);
+                hitDist = tDist;
+                ssHit = true;
+                break;
+            }
+        }
+
+        if (ssHit) {
+            accumIndirect += bounceRad;
+            hitSum += 1.0;
+        } else {
+            // Screen-space miss: verify 3D occlusion via hardware RayQuery when available
+            float skyVis = 1.0;
+#ifdef ENABLE_GI_RAYQUERY
+            rayQueryEXT rq;
+            rayQueryInitializeEXT(rq, uSceneTlas,
+                                  gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+                                  0xFF, rayOrigin, 0.04, rayDir, maxDist);
+            while (rayQueryProceedEXT(rq)) {}
+            if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+                skyVis = 0.0;
+                hitSum += 0.5;
+            }
+#endif
+            // Subtle hemisphere sky bounce only on genuinely unoccluded rays
+            vec3 skyBounce = mix(vec3(0.06, 0.07, 0.09), vec3(0.22, 0.28, 0.38),
+                                 clamp(rayDir.y * 0.5 + 0.5, 0.0, 1.0));
+            accumIndirect += skyBounce * (skyVis * pc.skyBounceWeight);
+        }
+    }
+
+    vec3 avgIndirect = accumIndirect / float(kRayCount);
+    float confidence = hitSum / float(kRayCount);
+    imageStore(uOutRawGi, gid, vec4(max(avgIndirect, vec3(0.0)), confidence));
+}

@@ -59,6 +59,10 @@ SHADER_SPECS = [
     ("volumetric_inject.comp", "kVolumetricInjectRtCompSpv", "Compute", "vulkan1.2", ("ENABLE_VOLUMETRIC_RAYQUERY=1",)),
     ("volumetric_integrate.comp", "kVolumetricIntegrateCompSpv", "Compute", "vulkan1.2"),
     ("volumetric_apply.comp", "kVolumetricApplyCompSpv", "Compute", "vulkan1.2"),
+    ("gi_trace.comp", "kGiTraceSsgiCompSpv", "Compute", "vulkan1.2"),
+    ("gi_trace.comp", "kGiTraceRtCompSpv", "Compute", "vulkan1.2", ("ENABLE_GI_RAYQUERY=1",)),
+    ("gi_denoise.comp", "kGiDenoiseCompSpv", "Compute", "vulkan1.2"),
+    ("gi_composite.comp", "kGiCompositeCompSpv", "Compute", "vulkan1.2"),
 ]
 
 

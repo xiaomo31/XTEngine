@@ -550,7 +550,10 @@ rhi::Result DebugHudPass::PrepareFrameVertices(rhi::ResourcePool& resourcePool,
 
     const char* shadowTag =
         data.rayTracedShadowsActive ? "RT" : (data.csmActive ? "CSM" : "--");
-    if (data.animationActive && data.volumetricFogActive) {
+    if (data.giActive) {
+        std::snprintf(lineBuf, sizeof(lineBuf), "FEAT SHD:%s GI:ON SSR:%s FOG:%s", shadowTag,
+                      data.ssrActive ? "ON" : "--", data.volumetricFogActive ? "ON" : "--");
+    } else if (data.animationActive && data.volumetricFogActive) {
         std::snprintf(lineBuf, sizeof(lineBuf), "FEAT SHD:%s SSR:%s FOG:ON ANIM:%s", shadowTag,
                       data.ssrActive ? "ON" : "--", data.animationPaused ? "P" : "ON");
     } else if (data.animationActive) {

@@ -43,8 +43,9 @@ struct alignas(16) PbrMaterialGpuEntry {
     float pbrParams[4] = {0.3f, 0.1f, 0.0f, 0.2f};        // [roughness, metallic, legacyEmissive, instTintMix]
     float emissiveAndScales[4] = {0.0f, 0.0f, 0.0f, 1.0f};// rgb = emissiveFactor * strength, w = normalScale
     float occlusionAndAlpha[4] = {1.0f, 0.5f, 0.0f, 0.0f};// x = occlusionStrength, y = alphaCutoff
+    float clearcoatAndTransmission[4] = {0.0f, 0.0f, 0.0f, 1.5f};  // x=clearcoat, y=ccRough, z=transmission, w=ior
 };
-static_assert(sizeof(PbrMaterialGpuEntry) == 96, "PbrMaterialGpuEntry must match std430 layout");
+static_assert(sizeof(PbrMaterialGpuEntry) == 112, "PbrMaterialGpuEntry must match std430 layout");
 
 constexpr uint32_t kCubeIndexCount = 36;
 
@@ -448,6 +449,11 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         if (!r.ok()) return r;
     }
 
+    if (config_.enableGi && bindlessActive_) {
+        r = giPass_.Initialize(device_);
+        if (!r.ok()) return r;
+    }
+
     const auto r32Sup = device_.QueryFormatSupport(rhi::Format::R32Float);
     const bool hizFormatsOk =
         rhi::Has(r32Sup, rhi::FormatSupport::Storage | rhi::FormatSupport::Sampled) &&
@@ -477,6 +483,8 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     clusteredLightingActive_ =
         config_.enableClusteredLighting && bindlessActive_ && clusteredLightPass_.IsSupported();
     ssrActive_ = config_.enableSsr && bindlessActive_ && ssrPass_.IsSupported();
+    giActive_ = config_.enableGi && bindlessActive_ && giPass_.IsSupported() && depthSampledOk;
+    useSurfaceMrt_ = ssrActive_ || giActive_;
     motionVectorsActive_ = config_.enableMotionVectors && velocityPass_.IsSupported() &&
                            taaActive_;
     volumetricFogActive_ =
@@ -582,8 +590,13 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         std::vector<uint32_t> orderMaskDouble;
         std::vector<uint32_t> orderBlend;
         bool anyGltfNormalMap = false;
+        clearcoatMaterialCount_ = 0u;
+        transmissiveInstanceCount_ = 0u;
+        hasTransmissiveMaterials_ = false;
         for (const auto& gm : gltfAsset.materials) {
             if (gm.normalTextureIndex >= 0) anyGltfNormalMap = true;
+            if (gm.clearcoatFactor > 0.01f) ++clearcoatMaterialCount_;
+            if (gm.transmissionFactor > 0.01f) hasTransmissiveMaterials_ = true;
         }
         if (anyGltfNormalMap && bindlessActive_) {
             normalMappingActive_ = true;
@@ -594,8 +607,9 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
             const auto& mat = (prim.materialIndex < gltfAsset.materials.size())
                                   ? gltfAsset.materials[prim.materialIndex]
                                   : assets::LoadedMaterial{};
-            if (mat.alphaMode == assets::AlphaMode::Blend) {
+            if (mat.alphaMode == assets::AlphaMode::Blend || mat.transmissionFactor > 0.01f) {
                 orderBlend.push_back(origP);
+                if (mat.transmissionFactor > 0.01f) ++transmissiveInstanceCount_;
             } else if (mat.alphaMode == assets::AlphaMode::Mask) {
                 if (mat.doubleSided) {
                     orderMaskDouble.push_back(origP);
@@ -655,7 +669,8 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
                 for (uint32_t m = 0; m < prim.meshletCount; ++m) {
                     clusterItems.push_back({p, prim.firstMeshlet + m});
                 }
-            } else if (mat.alphaMode == assets::AlphaMode::Blend) {
+            } else if (mat.alphaMode == assets::AlphaMode::Blend ||
+                       mat.transmissionFactor > 0.01f) {
                 instanceIsTransparent_[p] = 1u;
                 transparentInstances_.push_back({p, mat.doubleSided});
             } else if (mat.alphaMode == assets::AlphaMode::Mask) {
@@ -1330,6 +1345,10 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
                     matEntries[m].occlusionAndAlpha[1] = gm.alphaCutoff;
                     matEntries[m].occlusionAndAlpha[2] = 0.0f;
                     matEntries[m].occlusionAndAlpha[3] = 0.0f;
+                    matEntries[m].clearcoatAndTransmission[0] = gm.clearcoatFactor;
+                    matEntries[m].clearcoatAndTransmission[1] = gm.clearcoatRoughness;
+                    matEntries[m].clearcoatAndTransmission[2] = gm.transmissionFactor;
+                    matEntries[m].clearcoatAndTransmission[3] = gm.ior;
                 }
             } else {
                 matEntries.resize(kPbrMaterialCount);
@@ -1672,7 +1691,7 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
             {rhi::ShaderStage::Fragment, lang, fsSpv, "main", "HighEndPbrFS"}, highEndPbrFs_);
         if (!r.ok()) return r;
 
-        if (ssrActive_) {
+        if (useSurfaceMrt_) {
             r = device_.CreateShader(
                 {rhi::ShaderStage::Fragment, lang,
                  compiled_shaders::SpvBytes(compiled_shaders::kHighEndBindlessPbrMrtFragSpv),
@@ -1790,12 +1809,12 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         if (!r.ok()) return r;
 
         std::vector<rhi::Format> opaqueColorFmts{hdrFormat_};
-        if (ssrActive_) {
+        if (useSurfaceMrt_) {
             opaqueColorFmts.push_back(rhi::Format::RGBA16Float);
         }
         rhi::PipelineDesc heOpaquePso = opaquePso;
         heOpaquePso.vertexShader = highEndLitVs_;
-        heOpaquePso.fragmentShader = ssrActive_ ? highEndPbrMrtFs_ : highEndPbrFs_;
+        heOpaquePso.fragmentShader = useSurfaceMrt_ ? highEndPbrMrtFs_ : highEndPbrFs_;
         heOpaquePso.layout = highEndOpaquePL_;
         heOpaquePso.vertexInput = {sceneVbs, heSceneVas};
         heOpaquePso.renderTargetFormats = opaqueColorFmts;
@@ -1840,8 +1859,8 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
 
         r = meshletPass_.Initialize(
             device_, hdrFormat_, depthFormat_, highEndFrameBL_, highEndShadingBL_, bindlessTableBL_,
-            ssrActive_ ? highEndPbrMrtFs_ : highEndPbrFs_, !meshletDescBuffer_.IsValid(),
-            ssrActive_ ? rhi::Format::RGBA16Float : rhi::Format::Undefined);
+            useSurfaceMrt_ ? highEndPbrMrtFs_ : highEndPbrFs_, !meshletDescBuffer_.IsValid(),
+            useSurfaceMrt_ ? rhi::Format::RGBA16Float : rhi::Format::Undefined);
         if (!r.ok()) return r;
     }
 
@@ -2221,6 +2240,7 @@ void SceneRenderer::OnResize(uint32_t /*width*/, uint32_t /*height*/) {
     prevHiZValid_ = false;
     taaHistoryValid_ = false;
     volFogHistoryValid_ = false;
+    giHistoryValid_ = false;
     if (resourcePool_) {
         resourcePool_->TrimUnused(0);
     }
@@ -2393,6 +2413,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     }
     const bool wantVelocityDebug = (currentDebugView_ == DebugViewMode::Velocity);
     const bool wantVolumetricDebug = (currentDebugView_ == DebugViewMode::Volumetric);
+    const bool wantGiDebug = (currentDebugView_ == DebugViewMode::GlobalIllumination);
     const bool runVelocityThisFrame =
         velocityPass_.IsSupported() && ((taaActive_ && config_.enableMotionVectors) || wantVelocityDebug);
     const bool runTaaOrVelDebug = taaActive_ || (wantVelocityDebug && postPass_.IsTaaSupported());
@@ -2402,6 +2423,14 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         if (!r.ok()) return r;
         if (postResized) {
             taaHistoryValid_ = false;
+        }
+    }
+    if (giActive_) {
+        bool giResized = false;
+        r = giPass_.EnsureTargets(width, height, giResized);
+        if (!r.ok()) return r;
+        if (giResized) {
+            giHistoryValid_ = false;
         }
     }
 
@@ -2431,6 +2460,17 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     const bool runSsrThisFrame =
         ssrActive_ &&
         (currentDebugView_ == DebugViewMode::Final || currentDebugView_ == DebugViewMode::Ssr);
+    const bool runGiThisFrame =
+        giActive_ && (currentDebugView_ == DebugViewMode::Final || wantGiDebug);
+    const bool useGiRayQuery =
+        runGiThisFrame && giPass_.IsRayQueryGiSupported() && useRtShadowSource;
+    const uint32_t currGiIdx = currGiSlot_ & 1u;
+    const uint32_t prevGiIdx = currGiIdx ^ 1u;
+    const bool usePrevGi = runGiThisFrame && giHistoryValid_ &&
+                           giPass_.IsHistorySlotInitialized(prevGiIdx);
+    const bool runTransmissionCopy =
+        hasTransmissiveMaterials_ && !transparentInstances_.empty() && useHighEndShading_ &&
+        currentDebugView_ != DebugViewMode::Ssr && !wantGiDebug;
     const bool runVolFogThisFrame =
         volumetricFogActive_ &&
         (currentDebugView_ == DebugViewMode::Final || wantVolumetricDebug);
@@ -2490,6 +2530,8 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     rhi::Handle<rhi::Texture> pooledSurfaceTex{};
     rhi::Handle<rhi::Texture> pooledSsrRawTex{};
     rhi::Handle<rhi::Texture> pooledHdrSsrTex{};
+    rhi::Handle<rhi::Texture> pooledHdrGiTex{};
+    rhi::Handle<rhi::Texture> pooledOpaqueBgTex{};
     rhi::Handle<rhi::Texture> pooledVelocityTex{};
     rhi::Handle<rhi::Texture> pooledHdrVolTex{};
     rhi::Handle<rhi::Texture> pooledDepthTex{};
@@ -2513,6 +2555,8 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         if (pooledShadowAoTex.IsValid()) resourcePool_->ReleaseTexture(pooledShadowAoTex, toks);
         if (pooledDepthTex.IsValid()) resourcePool_->ReleaseTexture(pooledDepthTex, toks);
         if (pooledHdrSsrTex.IsValid()) resourcePool_->ReleaseTexture(pooledHdrSsrTex, toks);
+        if (pooledHdrGiTex.IsValid()) resourcePool_->ReleaseTexture(pooledHdrGiTex, toks);
+        if (pooledOpaqueBgTex.IsValid()) resourcePool_->ReleaseTexture(pooledOpaqueBgTex, toks);
         if (pooledHdrVolTex.IsValid()) resourcePool_->ReleaseTexture(pooledHdrVolTex, toks);
         if (pooledVelocityTex.IsValid()) resourcePool_->ReleaseTexture(pooledVelocityTex, toks);
         if (pooledSsrRawTex.IsValid()) resourcePool_->ReleaseTexture(pooledSsrRawTex, toks);
@@ -3035,7 +3079,8 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     hdrDesc.type = rhi::TextureType::Texture2D;
     hdrDesc.format = hdrFormat_;
     hdrDesc.extent = {width, height, 1};
-    hdrDesc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled;
+    hdrDesc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled |
+                    (runTransmissionCopy ? rhi::TextureUsage::CopySrc : rhi::TextureUsage::None);
     hdrDesc.memory = rhi::MemoryType::GpuOnly;
     hdrDesc.debugName = "PooledSceneHdrColor";
     r = resourcePool_->AcquireTexture(hdrDesc, pooledHdrTex);
@@ -3053,7 +3098,9 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     rhi::Handle<rhi::TextureView> pooledSurfaceView{};
     rhi::Handle<rhi::TextureView> pooledSsrRawView{};
     rhi::Handle<rhi::TextureView> pooledHdrSsrView{};
-    if (ssrActive_) {
+    rhi::Handle<rhi::TextureView> pooledHdrGiView{};
+    rhi::Handle<rhi::TextureView> pooledOpaqueBgView{};
+    if (useSurfaceMrt_) {
         rhi::TextureDesc surfDesc{};
         surfDesc.type = rhi::TextureType::Texture2D;
         surfDesc.format = rhi::Format::RGBA16Float;
@@ -3099,8 +3146,10 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         hdrSsrDesc.type = rhi::TextureType::Texture2D;
         hdrSsrDesc.format = hdrFormat_;
         hdrSsrDesc.extent = {width, height, 1};
-        hdrSsrDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled |
-                           rhi::TextureUsage::ColorAttachment;
+        hdrSsrDesc.usage =
+            rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled |
+            rhi::TextureUsage::ColorAttachment |
+            (runTransmissionCopy ? rhi::TextureUsage::CopySrc : rhi::TextureUsage::None);
         hdrSsrDesc.memory = rhi::MemoryType::GpuOnly;
         hdrSsrDesc.debugName = "PooledSceneHdrSsr";
         r = resourcePool_->AcquireTexture(hdrSsrDesc, pooledHdrSsrTex);
@@ -3114,6 +3163,51 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             releaseFramePooled({});
             return rhi::Result::Failure(rhi::ErrorCode::InternalError,
                                         "Failed to create HDR SSR view");
+        }
+    }
+    if (runGiThisFrame) {
+        rhi::TextureDesc hdrGiDesc{};
+        hdrGiDesc.type = rhi::TextureType::Texture2D;
+        hdrGiDesc.format = hdrFormat_;
+        hdrGiDesc.extent = {width, height, 1};
+        hdrGiDesc.usage =
+            rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled |
+            rhi::TextureUsage::ColorAttachment |
+            (runTransmissionCopy ? rhi::TextureUsage::CopySrc : rhi::TextureUsage::None);
+        hdrGiDesc.memory = rhi::MemoryType::GpuOnly;
+        hdrGiDesc.debugName = "PooledSceneHdrGi";
+        r = resourcePool_->AcquireTexture(hdrGiDesc, pooledHdrGiTex);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        pooledHdrGiView = GetOrCreatePooledView(
+            pooledHdrGiViews_, pooledHdrGiTex, hdrFormat_, "PooledSceneHdrGiView");
+        if (!pooledHdrGiView.IsValid()) {
+            releaseFramePooled({});
+            return rhi::Result::Failure(rhi::ErrorCode::InternalError,
+                                        "Failed to create HDR GI view");
+        }
+    }
+    if (runTransmissionCopy) {
+        rhi::TextureDesc bgDesc{};
+        bgDesc.type = rhi::TextureType::Texture2D;
+        bgDesc.format = hdrFormat_;
+        bgDesc.extent = {width, height, 1};
+        bgDesc.usage = rhi::TextureUsage::CopyDst | rhi::TextureUsage::Sampled;
+        bgDesc.memory = rhi::MemoryType::GpuOnly;
+        bgDesc.debugName = "PooledOpaqueBackgroundHdr";
+        r = resourcePool_->AcquireTexture(bgDesc, pooledOpaqueBgTex);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        pooledOpaqueBgView = GetOrCreatePooledView(
+            pooledOpaqueBgViews_, pooledOpaqueBgTex, hdrFormat_, "PooledOpaqueBackgroundView");
+        if (!pooledOpaqueBgView.IsValid()) {
+            releaseFramePooled({});
+            return rhi::Result::Failure(rhi::ErrorCode::InternalError,
+                                        "Failed to create opaque background view");
         }
     }
 
@@ -3170,7 +3264,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     rhi::Handle<rhi::TextureView> pooledRawGtaoView{};
     rhi::Handle<rhi::TextureView> pooledCombinedShadowView{};
     const bool needSampledDepth = hasDynamicShadows || hizOcclusionActive_ || taaActive_ ||
-                                  gtaoActive_ || ssrActive_ || runVelocityThisFrame ||
+                                  gtaoActive_ || ssrActive_ || giActive_ || runVelocityThisFrame ||
                                   runVolFogThisFrame;
     if (needSampledDepth) {
         rhi::TextureDesc dDesc{};
@@ -3304,6 +3398,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         hud.animationBoneCount = animator_.GetBoneCount();
         hud.volumetricFogActive = volumetricFogActive_;
         hud.motionVectorsActive = runVelocityThisFrame;
+        hud.giActive = giActive_;
         hud.meshletActive = meshletActive;
         hud.gtaoActive = gtaoActive_;
         hud.autoExposureActive = autoExposureActive_;
@@ -3348,6 +3443,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     rhi::Handle<rhi::BindingSet> frameSet0{};
     rhi::Handle<rhi::BindingSet> frameSet0Phase2{};
     rhi::Handle<rhi::BindingSet> shadingSet1{};
+    rhi::Handle<rhi::BindingSet> transparentShadingSet1{};
     rhi::Handle<rhi::BindingSet> rtShadowSet{};
     rhi::Handle<rhi::BindingSet> postSet{};
 
@@ -3453,6 +3549,18 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             return r;
         }
 
+        if (runTransmissionCopy && pooledOpaqueBgView.IsValid()) {
+            std::array<rhi::BindingItem, 3> trItems = s1Items;
+            trItems[1].textureView = pooledOpaqueBgView;
+            r = descriptorCache_->AcquireStageSplitSet(
+                {highEndShadingBL_, trItems, "HighEndTransmissionShadingSet1"},
+                {rhi::ShaderStageFlags::Fragment, 1, true}, transparentShadingSet1);
+            if (!r.ok()) {
+                releaseFramePooled({});
+                return r;
+            }
+        }
+
         if (useRtShadowSource) {
             std::array<rhi::BindingItem, 5> rtItems{};
             rtItems[0].binding = 0;
@@ -3501,8 +3609,10 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         }
     }
 
-    const rhi::Handle<rhi::TextureView> litHdrView =
+    const rhi::Handle<rhi::TextureView> preGiHdrView =
         runSsrThisFrame ? pooledHdrSsrView : pooledHdrView;
+    const rhi::Handle<rhi::TextureView> litHdrView =
+        runGiThisFrame ? pooledHdrGiView : preGiHdrView;
     const rhi::Handle<rhi::TextureView> postVolHdrView =
         runVolFogThisFrame ? pooledHdrVolView : litHdrView;
     const rhi::Handle<rhi::TextureView> finalHdrSampledView =
@@ -3815,7 +3925,12 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     uint32_t vSsrSurface = 0;
     uint32_t vSsrRaw = 0;
     uint32_t vHdrSsr = 0;
-    if (ssrActive_) {
+    uint32_t vRawGi = 0;
+    uint32_t vPrevGi = 0;
+    uint32_t vCurrGi = 0;
+    uint32_t vHdrGi = 0;
+    uint32_t vOpaqueBg = 0;
+    if (useSurfaceMrt_) {
         vSsrSurface = renderGraph_.ImportExternalTexture(
             pooledSurfaceTex, rhi::ResourceState::Undefined, rhi::ResourceState::ShaderRead);
     }
@@ -3824,6 +3939,27 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             pooledSsrRawTex, rhi::ResourceState::Undefined, rhi::ResourceState::ShaderRead);
         vHdrSsr = renderGraph_.ImportExternalTexture(
             pooledHdrSsrTex, rhi::ResourceState::Undefined, rhi::ResourceState::ShaderRead);
+    }
+    if (runGiThisFrame) {
+        vRawGi = renderGraph_.ImportExternalTexture(
+            giPass_.GetRawGiTexture(), rhi::ResourceState::Undefined,
+            rhi::ResourceState::ShaderRead);
+        const rhi::ResourceState currGiInit = giPass_.IsHistorySlotInitialized(currGiIdx)
+                                                  ? rhi::ResourceState::ShaderRead
+                                                  : rhi::ResourceState::Undefined;
+        vCurrGi = renderGraph_.ImportExternalTexture(
+            giPass_.GetHistoryTexture(currGiIdx), currGiInit, rhi::ResourceState::ShaderRead);
+        if (usePrevGi) {
+            vPrevGi = renderGraph_.ImportExternalTexture(
+                giPass_.GetHistoryTexture(prevGiIdx), rhi::ResourceState::ShaderRead,
+                rhi::ResourceState::ShaderRead);
+        }
+        vHdrGi = renderGraph_.ImportExternalTexture(
+            pooledHdrGiTex, rhi::ResourceState::Undefined, rhi::ResourceState::ShaderRead);
+    }
+    if (runTransmissionCopy) {
+        vOpaqueBg = renderGraph_.ImportExternalTexture(
+            pooledOpaqueBgTex, rhi::ResourceState::Undefined, rhi::ResourceState::ShaderRead);
     }
 
     uint32_t vOutput = 0;
@@ -4647,7 +4783,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         {vSceneDepth, graph::ResourceAccess::ReadDepthStencil, {0, 1, 0, 1}},
         {vSceneHdr, graph::ResourceAccess::WriteRenderTarget, {0, 1, 0, 1}},
     };
-    if (ssrActive_) {
+    if (useSurfaceMrt_) {
         opaqueUsages.push_back(
             {vSsrSurface, graph::ResourceAccess::WriteRenderTarget, {0, 1, 0, 1}});
     }
@@ -4708,7 +4844,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             colorAtt.clear.kind = rhi::ClearValue::Kind::Color;
             colorAtt.clear.color = {0.04f, 0.07f, 0.14f, 1.0f};
             std::vector<rhi::RenderPassAttachment> colors{colorAtt};
-            if (ssrActive_ && pooledSurfaceView.IsValid()) {
+            if (useSurfaceMrt_ && pooledSurfaceView.IsValid()) {
                 rhi::RenderPassAttachment surfAtt{};
                 surfAtt.view = pooledSurfaceView;
                 surfAtt.loadOp = rhi::LoadOp::Clear;
@@ -4800,7 +4936,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                 if (!useIndirectCount && config_.useSecondaryInOpaquePass &&
                     slot.secondaryContexts.size() >= 2 && opaqueCount >= 2u) {
                     std::vector<rhi::Format> inhColors{hdrFormat_};
-                    if (ssrActive_) {
+                    if (useSurfaceMrt_) {
                         inhColors.push_back(rhi::Format::RGBA16Float);
                     }
                     rhi::RenderPassInheritanceDesc inh{};
@@ -4982,11 +5118,101 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             });
     }
 
-    const uint32_t vLitHdr = runSsrThisFrame ? vHdrSsr : vSceneHdr;
+    const uint32_t vPreGiHdr = runSsrThisFrame ? vHdrSsr : vSceneHdr;
 
-    // Pass 3A-2 (可选): TransparentPass —— glTF BLEND 半透明材质按相机距离由远及近排序并 Alpha 混合
+    // Pass 3A-1.5 (M15 实时动态全局光照): 半分辨率 SSGI/RayQuery 漫反射反弹 -> 5x5 时空双边降噪 -> 全分辨率合成
+    if (runGiThisFrame) {
+        std::vector<graph::PassResourceUsage> giTraceUsages{
+            {vPreGiHdr, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vSceneDepth, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vSsrSurface, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vRawGi, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
+        };
+        if (useGiRayQuery) {
+            giTraceUsages.push_back(
+                {vSceneTlas, graph::ResourceAccess::ReadAccelerationStructure, {}});
+        }
+        const float giPhase = static_cast<float>(frameIndex % 64ull);
+        renderGraph_.AddPass(
+            "GiTracePass", rhi::QueueType::Graphics, giTraceUsages,
+            [this, pooledCameraUbo, preGiHdrView, pooledDepthView, pooledSurfaceView, useGiRayQuery,
+             giPhase, &postRecordErr](rhi::CommandList& cl,
+                                      const graph::RenderGraphPassResources&) {
+                rhi::Result gr = giPass_.RecordTrace(
+                    cl, *descriptorCache_, pooledCameraUbo, preGiHdrView, pooledDepthView,
+                    pooledSurfaceView, sceneTlas_, useGiRayQuery, config_.giMaxDistance,
+                    config_.giThickness, giPhase, 0.18f);
+                if (!gr.ok() && postRecordErr.ok()) postRecordErr = gr;
+            });
+
+        std::vector<graph::PassResourceUsage> giDenoiseUsages{
+            {vRawGi, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vSceneDepth, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vSsrSurface, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vCurrGi, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
+        };
+        if (usePrevGi) {
+            giDenoiseUsages.push_back({vPrevGi, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+        }
+        if (runVelocityThisFrame) {
+            giDenoiseUsages.push_back(
+                {vVelocityTex, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+        }
+        renderGraph_.AddPass(
+            "GiDenoisePass", rhi::QueueType::Graphics, giDenoiseUsages,
+            [this, pooledCameraUbo, pooledDepthView, pooledSurfaceView, pooledVelocityView,
+             prevGiIdx, currGiIdx, usePrevGi, &postRecordErr](
+                rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
+                rhi::Result gr = giPass_.RecordDenoise(
+                    cl, *descriptorCache_, pooledCameraUbo, pooledDepthView, pooledSurfaceView,
+                    pooledVelocityView, postPass_.GetFallbackBlackView(), prevGiIdx, currGiIdx,
+                    usePrevGi, 0.78f);
+                if (!gr.ok() && postRecordErr.ok()) postRecordErr = gr;
+            });
+
+        std::array<graph::PassResourceUsage, 5> giCompUsages{{
+            {vPreGiHdr, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vCurrGi, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vSceneDepth, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vSsrSurface, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vHdrGi, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
+        }};
+        renderGraph_.AddPass(
+            "GiCompositePass", rhi::QueueType::Graphics, giCompUsages,
+            [this, pooledCameraUbo, preGiHdrView, pooledDepthView, pooledSurfaceView,
+             pooledHdrGiView, currGiIdx, width, height, wantGiDebug, &postRecordErr](
+                rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
+                rhi::Result gr = giPass_.RecordComposite(
+                    cl, *descriptorCache_, pooledCameraUbo, preGiHdrView, pooledDepthView,
+                    pooledSurfaceView, pooledHdrGiView, currGiIdx, width, height,
+                    config_.giIntensity, wantGiDebug);
+                if (!gr.ok() && postRecordErr.ok()) postRecordErr = gr;
+            });
+    }
+
+    const uint32_t vLitHdr = runGiThisFrame ? vHdrGi : vPreGiHdr;
+
+    // Pass 3A-1.8 (M15 KHR_materials_transmission): 拷贝不透明+SSR+GI HDR 背景供物理玻璃折射采样
+    if (runTransmissionCopy) {
+        std::array<graph::PassResourceUsage, 2> copyBgUsages{{
+            {vLitHdr, graph::ResourceAccess::CopySrc, {0, 1, 0, 1}},
+            {vOpaqueBg, graph::ResourceAccess::CopyDst, {0, 1, 0, 1}},
+        }};
+        renderGraph_.AddPass(
+            "CopyOpaqueBgPass", rhi::QueueType::Graphics, copyBgUsages,
+            [vLitHdr, vOpaqueBg, width, height](rhi::CommandList& cl,
+                                                const graph::RenderGraphPassResources& res) {
+                rhi::CopyTextureDesc cd{};
+                cd.dst = res.GetTexture(vOpaqueBg);
+                cd.src = res.GetTexture(vLitHdr);
+                cd.extent = {width, height, 1};
+                cl.CopyTexture(cd);
+            });
+    }
+
+    // Pass 3A-2 (可选): TransparentPass —— glTF BLEND 半透明与 KHR_materials_transmission 物理折射材质由远及近排序绘制
     if (!transparentInstances_.empty() && useHighEndShading_ &&
-        currentDebugView_ != DebugViewMode::Ssr) {
+        currentDebugView_ != DebugViewMode::Ssr && !wantGiDebug) {
         std::vector<TransparentInstanceRef> sortedTrans = transparentInstances_;
         std::sort(sortedTrans.begin(), sortedTrans.end(),
                   [this, camPos](const TransparentInstanceRef& a,
@@ -5033,10 +5259,16 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                 {activeShadowRes, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
         }
 
+        if (runTransmissionCopy) {
+            transUsages.push_back({vOpaqueBg, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+        }
+        const rhi::Handle<rhi::BindingSet> activeTransShadingSet1 =
+            (runTransmissionCopy && transparentShadingSet1.IsValid()) ? transparentShadingSet1
+                                                                      : shadingSet1;
         renderGraph_.AddPass(
             "TransparentPass", rhi::QueueType::Graphics, transUsages,
-            [this, vSceneDepth, litHdrView, pooledDepthView, frameSet0, shadingSet1, width,
-             height, sortedTrans = std::move(sortedTrans)](
+            [this, vSceneDepth, litHdrView, pooledDepthView, frameSet0, activeTransShadingSet1,
+             width, height, sortedTrans = std::move(sortedTrans)](
                 rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
                 rhi::RenderPassAttachment colorAtt{};
                 colorAtt.view = litHdrView;
@@ -5071,7 +5303,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                         cl.SetPipeline(tref.doubleSided ? highEndTransparentDoubleSidedPipeline_
                                                         : highEndTransparentPipeline_);
                         cl.SetBindingSet(0, frameSet0);
-                        cl.SetBindingSet(1, shadingSet1);
+                        cl.SetBindingSet(1, activeTransShadingSet1);
                         if (bindlessActive_ && rgHeap.IsValid()) {
                             cl.SetBindlessHeap(2, 0, rgHeap);
                         }
@@ -5374,6 +5606,11 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         volFogHistoryValid_ = true;
         currVolFogSlot_ ^= 1u;
     }
+    if (runGiThisFrame) {
+        giPass_.MarkHistorySlotInitialized(currGiIdx);
+        giHistoryValid_ = true;
+        currGiSlot_ ^= 1u;
+    }
     if (runTaaOrVelDebug) {
         postPass_.MarkTaaHistoryInitialized(currTaaIdx);
         if (taaActive_ && !wantVelocityDebug) {
@@ -5490,6 +5727,10 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     lastStats_.motionVectorsActive = runVelocityThisFrame;
     lastStats_.volumetricFogActive = runVolFogThisFrame;
     lastStats_.volumetricRayQueryActive = useVolumetricRayQuery;
+    lastStats_.giActive = runGiThisFrame;
+    lastStats_.giRayQueryActive = useGiRayQuery;
+    lastStats_.clearcoatMaterialCount = clearcoatMaterialCount_;
+    lastStats_.transmissiveInstanceCount = transmissiveInstanceCount_;
 
     if (outFinalToken) *outFinalToken = finalTok;
     return rhi::Result::Success();
@@ -5531,6 +5772,7 @@ void SceneRenderer::ShutdownResources() {
     gpuProfiler_.Shutdown();
     hudPass_.Shutdown();
     postPass_.Shutdown();
+    giPass_.Shutdown();
     volumetricFogPass_.Shutdown();
     velocityPass_.Shutdown();
     skinningPass_.Shutdown();
@@ -5568,6 +5810,8 @@ void SceneRenderer::ShutdownResources() {
     destroyCachedViews(pooledHdrSsrViews_);
     destroyCachedViews(pooledVelocityViews_);
     destroyCachedViews(pooledHdrVolViews_);
+    destroyCachedViews(pooledHdrGiViews_);
+    destroyCachedViews(pooledOpaqueBgViews_);
 
     if (resourcePool_) {
         resourcePool_->Shutdown();
@@ -5715,6 +5959,13 @@ void SceneRenderer::ShutdownResources() {
     dynamicBlasRebuildCount_ = 0;
     motionVectorsActive_ = false;
     volumetricFogActive_ = false;
+    giActive_ = false;
+    useSurfaceMrt_ = false;
+    giHistoryValid_ = false;
+    currGiSlot_ = 0;
+    hasTransmissiveMaterials_ = false;
+    clearcoatMaterialCount_ = 0;
+    transmissiveInstanceCount_ = 0;
     prevVertexValid_ = false;
     volFogHistoryValid_ = false;
     currVolFogSlot_ = 0;

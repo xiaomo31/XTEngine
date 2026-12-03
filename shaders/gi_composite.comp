@@ -1,0 +1,69 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform CameraUBO {
+    mat4 viewProj;
+    vec4 cameraPosAndTime;
+    vec4 lightDirAndAmbient;
+    mat4 invViewProj;
+    vec4 invViewportAndFlags;
+    uvec4 bindlessSlots;
+    mat4 prevViewProj;
+    vec4 hizParams;
+    vec4 jitterAndPrevJitter;
+    uvec4 extraSlots;
+    vec4 lightingParams;
+    vec4 reserved[4];
+} uCam;
+
+layout(set = 0, binding = 1) uniform texture2D tLitHdr;
+layout(set = 0, binding = 2) uniform texture2D tDenoisedGi;
+layout(set = 0, binding = 3) uniform texture2D tDepth;
+layout(set = 0, binding = 4) uniform texture2D tSurface;
+layout(set = 0, binding = 5) uniform sampler sLinear;
+layout(set = 0, binding = 6) uniform sampler sPoint;
+layout(set = 0, binding = 7, rgba16f) uniform writeonly image2D uOutHdr;
+
+layout(push_constant) uniform GiCompositePC {
+    float intensity;
+    float debugGiOnly;
+    float pad0;
+    float pad1;
+} pc;
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dims = imageSize(uOutHdr);
+    if (gid.x >= dims.x || gid.y >= dims.y) return;
+
+    vec2 uv = (vec2(gid) + vec2(0.5)) / vec2(dims);
+    vec3 lit = texture(sampler2D(tLitHdr, sPoint), uv).rgb;
+    float d = texture(sampler2D(tDepth, sPoint), uv).r;
+
+    if (d >= 0.9997) {
+        if (pc.debugGiOnly > 0.5) {
+            imageStore(uOutHdr, gid, vec4(0.02, 0.03, 0.05, 1.0));
+        } else {
+            imageStore(uOutHdr, gid, vec4(lit, 1.0));
+        }
+        return;
+    }
+
+    vec4 surf = texture(sampler2D(tSurface, sPoint), uv);
+    float metallic = clamp(surf.a, 0.0, 1.0);
+    // Diffuse GI bounce primarily energizes dielectric / semi-rough surfaces (1 - metallic)
+    float diffuseWeight = mix(1.0, 0.15, metallic);
+    vec3 indirectGi = max(texture(sampler2D(tDenoisedGi, sLinear), uv).rgb, vec3(0.0)) *
+                      (pc.intensity * diffuseWeight);
+
+    if (pc.debugGiOnly > 0.5) {
+        // Soft-tonemapped visualization of real-time indirect diffuse GI color bleeding
+        vec3 vis = indirectGi * 1.85;
+        vis = vis / (vec3(1.0) + vis);
+        imageStore(uOutHdr, gid, vec4(vis, 1.0));
+        return;
+    }
+
+    imageStore(uOutHdr, gid, vec4(max(lit + indirectGi, vec3(0.0)), 1.0));
+}
