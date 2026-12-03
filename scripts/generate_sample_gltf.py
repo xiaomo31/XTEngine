@@ -300,5 +300,278 @@ def main():
     print(f"Generated {out_path} ({len(glb)} bytes, {len(meshes)} meshes, {total_tris} tris, {len(images)} PNG textures)")
 
 
+def make_quad(w, h):
+    hx, hy = w * 0.5, h * 0.5
+    pos = [-hx, -hy, 0.0, hx, -hy, 0.0, hx, hy, 0.0, -hx, hy, 0.0]
+    norm = [0.0, 0.0, 1.0] * 4
+    uv = [0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0]
+    idx = [0, 1, 2, 0, 2, 3]
+    return pos, norm, uv, idx
+
+
+def build_normal_png(dim=32):
+    rgba = bytearray(dim * dim * 4)
+    for y in range(dim):
+        v = (y + 0.5) / dim
+        for x in range(dim):
+            u = (x + 0.5) / dim
+            gx = math.cos(u * 6.0 * math.pi) * 0.65
+            gy = math.cos(v * 6.0 * math.pi) * 0.65
+            nx, ny, nz = -gx, -gy, 1.0
+            inv = 1.0 / math.sqrt(nx * nx + ny * ny + nz * nz)
+            o = (y * dim + x) * 4
+            rgba[o + 0] = int(max(0, min(255, (nx * inv * 0.5 + 0.5) * 255)))
+            rgba[o + 1] = int(max(0, min(255, (ny * inv * 0.5 + 0.5) * 255)))
+            rgba[o + 2] = int(max(0, min(255, (nz * inv * 0.5 + 0.5) * 255)))
+            rgba[o + 3] = 255
+    return make_png_rgba(dim, dim, rgba)
+
+
+def build_occlusion_png(dim=32):
+    rgba = bytearray(dim * dim * 4)
+    for y in range(dim):
+        for x in range(dim):
+            dx = (x + 0.5) / dim - 0.5
+            dy = (y + 0.5) / dim - 0.5
+            # Dark crevice near edges, bright center
+            dist = min(1.0, math.sqrt(dx * dx + dy * dy) * 1.8)
+            occ = int(max(32, min(255, (1.0 - 0.72 * dist) * 255)))
+            o = (y * dim + x) * 4
+            rgba[o : o + 4] = bytes([occ, occ, occ, 255])
+    return make_png_rgba(dim, dim, rgba)
+
+
+def build_emissive_png(dim=32):
+    rgba = bytearray(dim * dim * 4)
+    for y in range(dim):
+        for x in range(dim):
+            stripe = ((x % 8) in (3, 4)) or ((y % 8) in (3, 4))
+            o = (y * dim + x) * 4
+            rgba[o : o + 4] = bytes([60, 255, 220, 255] if stripe else [0, 0, 0, 255])
+    return make_png_rgba(dim, dim, rgba)
+
+
+def build_alpha_mask_lattice_png(dim=32):
+    rgba = bytearray(dim * dim * 4)
+    for y in range(dim):
+        for x in range(dim):
+            border = (x < 4 or x >= dim - 4 or y < 4 or y >= dim - 4)
+            cross = (abs(x - dim // 2) < 3) or (abs(y - dim // 2) < 3)
+            opaque = border or cross
+            o = (y * dim + x) * 4
+            rgba[o : o + 4] = bytes([72, 198, 108, 255] if opaque else [72, 198, 108, 0])
+    return make_png_rgba(dim, dim, rgba)
+
+
+def build_glass_tint_png(dim=32):
+    rgba = bytearray(dim * dim * 4)
+    for y in range(dim):
+        for x in range(dim):
+            frame = (x < 2 or x >= dim - 2 or y < 2 or y >= dim - 2)
+            o = (y * dim + x) * 4
+            rgba[o : o + 4] = bytes([210, 238, 255, 230] if frame else [120, 200, 255, 110])
+    return make_png_rgba(dim, dim, rgba)
+
+
+def generate_full_materials_showcase(repo_root):
+    out_path = os.path.join(repo_root, "assets", "models", "gltf_materials_showcase.glb")
+    bin_buf = bytearray()
+    buffer_views, accessors, images, textures, materials = [], [], [], [], []
+
+    def append_bv(raw_bytes):
+        while len(bin_buf) % 4 != 0:
+            bin_buf.append(0)
+        off = len(bin_buf)
+        bin_buf.extend(raw_bytes)
+        bv_idx = len(buffer_views)
+        buffer_views.append({"buffer": 0, "byteOffset": off, "byteLength": len(raw_bytes)})
+        return bv_idx
+
+    def append_tex(png_bytes):
+        bv = append_bv(png_bytes)
+        img_i = len(images)
+        images.append({"bufferView": bv, "mimeType": "image/png"})
+        tex_i = len(textures)
+        textures.append({"source": img_i})
+        return tex_i
+
+    def append_accessor(bv_idx, comp_type, count, type_str, min_v=None, max_v=None):
+        acc = {"bufferView": bv_idx, "componentType": comp_type, "count": count, "type": type_str}
+        if min_v is not None:
+            acc["min"] = min_v
+        if max_v is not None:
+            acc["max"] = max_v
+        idx = len(accessors)
+        accessors.append(acc)
+        return idx
+
+    alb_stone, mr_stone = build_pbr_png_pair(0, 32)
+    alb_gold, mr_gold = build_pbr_png_pair(1, 32)
+    tex_stone_alb = append_tex(alb_stone)
+    tex_stone_mr = append_tex(mr_stone)
+    tex_normal = append_tex(build_normal_png(32))
+    tex_occ = append_tex(build_occlusion_png(32))
+    tex_gold_alb = append_tex(alb_gold)
+    tex_gold_mr = append_tex(mr_gold)
+    tex_emissive = append_tex(build_emissive_png(32))
+    tex_mask = append_tex(build_alpha_mask_lattice_png(32))
+    tex_glass = append_tex(build_glass_tint_png(32))
+
+    materials = [
+        {
+            "name": "NormalOccludedStone",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [1.0, 0.97, 0.92, 1.0],
+                "metallicFactor": 0.1,
+                "roughnessFactor": 0.85,
+                "baseColorTexture": {"index": tex_stone_alb},
+                "metallicRoughnessTexture": {"index": tex_stone_mr},
+            },
+            "normalTexture": {"index": tex_normal, "scale": 1.25},
+            "occlusionTexture": {"index": tex_occ, "strength": 0.85},
+            "alphaMode": "OPAQUE",
+            "doubleSided": False,
+        },
+        {
+            "name": "SolarGoldTorus",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [1.0, 0.86, 0.48, 1.0],
+                "metallicFactor": 0.96,
+                "roughnessFactor": 0.32,
+                "baseColorTexture": {"index": tex_gold_alb},
+                "metallicRoughnessTexture": {"index": tex_gold_mr},
+            },
+            "normalTexture": {"index": tex_normal, "scale": 0.65},
+            "alphaMode": "OPAQUE",
+            "doubleSided": False,
+        },
+        {
+            "name": "EmissiveBeacon",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.16, 0.24, 0.28, 1.0],
+                "metallicFactor": 0.7,
+                "roughnessFactor": 0.35,
+            },
+            "emissiveTexture": {"index": tex_emissive},
+            "emissiveFactor": [0.35, 1.0, 0.85],
+            "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": 2.4}},
+            "alphaMode": "OPAQUE",
+            "doubleSided": False,
+        },
+        {
+            "name": "DoubleSidedAlphaMaskLattice",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
+                "metallicFactor": 0.15,
+                "roughnessFactor": 0.65,
+                "baseColorTexture": {"index": tex_mask},
+            },
+            "alphaMode": "MASK",
+            "alphaCutoff": 0.5,
+            "doubleSided": True,
+        },
+        {
+            "name": "TranslucentCrystalGlass",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.75, 0.92, 1.0, 0.55],
+                "metallicFactor": 0.05,
+                "roughnessFactor": 0.12,
+                "baseColorTexture": {"index": tex_glass},
+            },
+            "alphaMode": "BLEND",
+            "doubleSided": True,
+        },
+        {
+            "name": "UnlitSunMarker",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [1.0, 0.82, 0.25, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 1.0,
+            },
+            "extensions": {"KHR_materials_unlit": {}},
+            "alphaMode": "OPAQUE",
+            "doubleSided": True,
+        },
+    ]
+
+    mesh_defs = [
+        ("StonePedestal", make_box(12.0, 0.8, 12.0), 0),
+        ("GoldTorus", make_torus(1.0, 0.34, 24, 12), 1),
+        ("EmissivePillar", make_box(0.85, 2.2, 0.85), 2),
+        ("AlphaMaskScreen", make_quad(2.8, 2.8), 3),
+        ("GlassSphere", make_uv_sphere(0.95, 16, 10), 4),
+        ("GlassPaneFront", make_quad(2.2, 2.2), 4),
+        ("UnlitMarkerQuad", make_quad(0.65, 0.65), 5),
+    ]
+
+    meshes = []
+    for name, (pos, norm, uv, idx), mat_i in mesh_defs:
+        vc = len(pos) // 3
+        xs, ys, zs = pos[0::3], pos[1::3], pos[2::3]
+        bv_p = append_bv(struct.pack(f"<{len(pos)}f", *pos))
+        bv_n = append_bv(struct.pack(f"<{len(norm)}f", *norm))
+        bv_u = append_bv(struct.pack(f"<{len(uv)}f", *uv))
+        bv_i = append_bv(struct.pack(f"<{len(idx)}I", *idx))
+        acc_p = append_accessor(bv_p, 5126, vc, "VEC3", [min(xs), min(ys), min(zs)], [max(xs), max(ys), max(zs)])
+        acc_n = append_accessor(bv_n, 5126, vc, "VEC3")
+        acc_u = append_accessor(bv_u, 5126, vc, "VEC2")
+        acc_i = append_accessor(bv_i, 5125, len(idx), "SCALAR")
+        meshes.append({
+            "name": name,
+            "primitives": [{
+                "attributes": {"POSITION": acc_p, "NORMAL": acc_n, "TEXCOORD_0": acc_u},
+                "indices": acc_i,
+                "material": mat_i,
+            }],
+        })
+
+    rot_x35 = [math.sin(math.radians(35.0) * 0.5), 0.0, 0.0, math.cos(math.radians(35.0) * 0.5)]
+    nodes = [
+        {"name": "MaterialsShowcaseRoot", "children": [1, 2, 3, 4, 5, 6, 7]},
+        {"name": "PedestalNode", "mesh": 0, "translation": [0.0, -0.55, 0.0]},
+        {"name": "GoldTorusNode", "mesh": 1, "translation": [0.0, 1.0, 0.0], "rotation": rot_x35},
+        {"name": "EmissivePillarNode", "mesh": 2, "translation": [-2.5, 0.9, 0.8]},
+        {"name": "AlphaMaskScreenNode", "mesh": 3, "translation": [0.0, 1.4, -2.0]},
+        {"name": "GlassSphereNode", "mesh": 4, "translation": [2.2, 1.2, 1.1]},
+        {"name": "GlassPaneFrontNode", "mesh": 5, "translation": [0.0, 1.2, 3.2]},
+        {"name": "UnlitMarkerNode", "mesh": 6, "translation": [2.4, 3.0, -1.5]},
+    ]
+
+    while len(bin_buf) % 4 != 0:
+        bin_buf.append(0)
+
+    gltf = {
+        "asset": {"version": "2.0", "generator": "rhi/scripts/generate_sample_gltf.py"},
+        "extensionsUsed": ["KHR_materials_emissive_strength", "KHR_materials_unlit"],
+        "scene": 0,
+        "scenes": [{"name": "FullGltfMaterialsShowcase", "nodes": [0]}],
+        "nodes": nodes,
+        "meshes": meshes,
+        "materials": materials,
+        "textures": textures,
+        "images": images,
+        "accessors": accessors,
+        "bufferViews": buffer_views,
+        "buffers": [{"byteLength": len(bin_buf)}],
+    }
+
+    json_bytes = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+    while len(json_bytes) % 4 != 0:
+        json_bytes += b" "
+    total_len = 12 + 8 + len(json_bytes) + 8 + len(bin_buf)
+    glb = bytearray()
+    glb.extend(struct.pack("<III", 0x46546C67, 2, total_len))
+    glb.extend(struct.pack("<II", len(json_bytes), 0x4E4F534A))
+    glb.extend(json_bytes)
+    glb.extend(struct.pack("<II", len(bin_buf), 0x004E4942))
+    glb.extend(bin_buf)
+
+    with open(out_path, "wb") as f:
+        f.write(glb)
+    total_tris = sum(len(m[1][3]) // 3 for m in mesh_defs)
+    print(f"Generated {out_path} ({len(glb)} bytes, {len(meshes)} meshes, {total_tris} tris, {len(images)} PNG textures)")
+
+
 if __name__ == "__main__":
     main()
+    generate_full_materials_showcase(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))

@@ -56,6 +56,7 @@ RENDERER_SRCS := \
 	renderer/passes/gpu_driven_culler.cpp \
 	renderer/passes/hiz_pyramid_pass.cpp \
 	renderer/passes/ibl_baker.cpp \
+	renderer/passes/skybox_pass.cpp \
 	renderer/passes/post_process_pass.cpp \
 	renderer/passes/meshlet_pass.cpp \
 	renderer/passes/debug_hud_pass.cpp \

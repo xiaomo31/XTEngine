@@ -9,8 +9,8 @@
 namespace renderer::passes {
 
 namespace {
-constexpr uint32_t kSkyW = 128;
-constexpr uint32_t kSkyH = 64;
+constexpr uint32_t kSkyW = 512;
+constexpr uint32_t kSkyH = 256;
 constexpr uint32_t kIrrW = 64;
 constexpr uint32_t kIrrH = 32;
 constexpr uint32_t kPreW = 128;
