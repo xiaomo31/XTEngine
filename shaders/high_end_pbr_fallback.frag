@@ -7,6 +7,12 @@ layout(set = 0, binding = 0) uniform CameraUBO {
     mat4 invViewProj;
     vec4 invViewportAndFlags;
     uvec4 bindlessSlots;
+    mat4 prevViewProj;
+    vec4 hizParams;
+    vec4 jitterAndPrevJitter;
+    uvec4 extraSlots;
+    vec4 lightingParams;
+    vec4 reserved[4];
 } uCam;
 
 layout(set = 1, binding = 0) uniform texture2D tShadowAo;
@@ -24,6 +30,16 @@ layout(location = 0) out vec4 outHdrColor;
 
 const float kPi = 3.14159265359;
 
+vec3 HashClusterColor(uint id) {
+    uint h = id * 747796405u + 2891336453u;
+    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+    h = (h >> 22u) ^ h;
+    float hue = float(h & 0xFFFu) / 4096.0;
+    vec3 k = vec3(1.0, 2.0 / 3.0, 1.0 / 3.0);
+    vec3 p = abs(fract(vec3(hue) + k) * 6.0 - 3.0);
+    return mix(vec3(1.0), clamp(p - 1.0, 0.0, 1.0), 0.78) * 0.92;
+}
+
 void main() {
     vec3 alb = texture(sampler2D(tFallbackAlbedo, sLinear), inUv).rgb * inColor.rgb;
     vec2 screenUv = gl_FragCoord.xy * uCam.invViewportAndFlags.xy;
@@ -34,6 +50,40 @@ void main() {
     vec3 N = normalize(inNormal);
     vec3 V = normalize(uCam.cameraPosAndTime.xyz - inWorldPos);
     vec3 L = normalize(uCam.lightDirAndAmbient.xyz);
+
+    uint debugMode = uint(uCam.reserved[0].x + 0.5);
+    if (debugMode != 0u) {
+        if (debugMode == 1u) {
+            float nearP = max(uCam.reserved[0].y, 1e-3);
+            float farP = max(uCam.reserved[0].z, 1.0);
+            float linD = (nearP * farP) / max(farP - gl_FragCoord.z * (farP - nearP), 1e-5);
+            float dVis = 1.0 - clamp(log2(1.0 + max(linD - nearP, 0.0)) /
+                                     log2(1.0 + max(farP - nearP, 1.0)), 0.0, 1.0);
+            outHdrColor = vec4(vec3(dVis), 1.0);
+            return;
+        } else if (debugMode == 2u) {
+            outHdrColor = vec4(N * 0.5 + vec3(0.5), 1.0);
+            return;
+        } else if (debugMode == 3u) {
+            outHdrColor = vec4(alb, 1.0);
+            return;
+        } else if (debugMode == 4u) {
+            outHdrColor = vec4(0.15, 0.55, ao, 1.0);
+            return;
+        } else if (debugMode == 5u) {
+            outHdrColor = vec4(vec3(sunVis), 1.0);
+            return;
+        } else if (debugMode == 6u) {
+            outHdrColor = vec4(vec3(ao), 1.0);
+            return;
+        } else if (debugMode == 7u) {
+            uint clusterId = max(inMaterialId >> 16u, 1u);
+            float shade = 0.50 + 0.50 * max(dot(N, L), 0.0);
+            outHdrColor = vec4(HashClusterColor(clusterId) * shade, 1.0);
+            return;
+        }
+    }
+
     vec3 H = normalize(V + L);
 
     float NdotL = max(dot(N, L), 0.0);

@@ -7,6 +7,7 @@
 #include <utility>
 #include <vector>
 
+#include "renderer/graph/gpu_profiler.h"
 #include "rhi/core/rhi.h"
 
 namespace renderer::graph {
@@ -125,6 +126,10 @@ public:
     }
     rhi::Handle<rhi::BindlessHeap> GetBindlessHeap() const noexcept { return frameBindlessHeap_; }
 
+    // 挂载可选 GPU 时间戳剖析器（由外部持有生命周期，RenderGraph 仅在 ExecuteParallel 录制期注入查询）
+    void SetGpuProfiler(GpuProfiler* profiler) noexcept { profiler_ = profiler; }
+    GpuProfiler* GetGpuProfiler() const noexcept { return profiler_; }
+
     uint32_t CreateTransientTexture(const rhi::TextureDesc& desc) override;
     uint32_t CreateTransientBuffer(const rhi::BufferDesc& desc) override;
 
@@ -165,6 +170,8 @@ public:
 
     LifetimeInterval GetResourceLifetime(uint32_t virtualResourceId) const;
     std::vector<std::string> GetCompiledPassNames() const;
+    std::string ExportGraphvizDot() const;
+    std::string ExportMermaid() const;
     std::span<const rhi::SubmissionToken> GetLastSubmittedTokens() const noexcept {
         return lastSubmittedTokens_;
     }
@@ -226,6 +233,7 @@ private:
     struct CompiledPlan {
         uint64_t signature = 0;
         std::vector<CompiledPass> passes;
+        std::vector<std::pair<uint32_t, uint32_t>> liveEdges;  // (srcLiveIdx, dstLiveIdx)
         std::vector<LifetimeInterval> lifetimes;
         std::vector<PlannedBarrier> epilogueBarriers;
         std::vector<SubmissionBatch> batches;
@@ -244,6 +252,7 @@ private:
     rhi::Handle<rhi::TransientResourcePool> ownedTransientPool_{};
     rhi::Handle<rhi::TransientResourcePool> externalTransientPool_{};
     rhi::Handle<rhi::BindlessHeap> frameBindlessHeap_{};
+    GpuProfiler* profiler_ = nullptr;
     uint64_t executionFrameCounter_ = 0;
 
     std::vector<VirtualResourceNode> resources_;

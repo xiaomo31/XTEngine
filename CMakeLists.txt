@@ -67,6 +67,7 @@ add_library(minimal_renderer STATIC
     renderer/assets/meshlet_builder.cpp
     renderer/assets/gltf_loader.cpp
     renderer/assets/hdr_loader.cpp
+    renderer/graph/gpu_profiler.cpp
     renderer/graph/render_graph.cpp
     renderer/passes/gpu_driven_culler.cpp
     renderer/passes/hiz_pyramid_pass.cpp
@@ -94,7 +95,8 @@ foreach(test_name
     test_asset_pipeline
     test_hiz_occlusion_culling
     test_lighting_postprocess
-    test_m10_photoreal_quality)
+    test_m10_photoreal_quality
+    test_m11_profiler_debug_views)
     add_executable(${test_name} tests/${test_name}.cpp)
     target_link_libraries(${test_name} PRIVATE rhi_backends minimal_renderer)
     add_test(NAME ${test_name} COMMAND ${test_name} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

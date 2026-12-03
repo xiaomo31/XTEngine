@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <map>
 #include <queue>
+#include <sstream>
 #include <thread>
 
 namespace renderer::graph {
@@ -590,8 +591,10 @@ rhi::Result RenderGraph::Compile(rhi::Device& device) {
     built.lifetimes.resize(numRes);
 
     built.passes.resize(sortedLive.size());
+    std::vector<int32_t> origToLive(numPasses, -1);
     for (size_t idx = 0; idx < sortedLive.size(); ++idx) {
         const uint32_t origIdx = sortedLive[idx];
+        origToLive[origIdx] = static_cast<int32_t>(idx);
         const uint32_t passNumber1Based = static_cast<uint32_t>(idx + 1);
         built.passes[idx].originalPassIndex = origIdx;
         built.passes[idx].resolvedQueue = resolvedQueues[origIdx];
@@ -605,6 +608,14 @@ rhi::Result RenderGraph::Compile(rhi::Device& device) {
             } else {
                 lt.firstUse = std::min(lt.firstUse, passNumber1Based);
                 lt.lastUse = std::max(lt.lastUse, passNumber1Based);
+            }
+        }
+    }
+    for (uint32_t srcLive = 0; srcLive < static_cast<uint32_t>(sortedLive.size()); ++srcLive) {
+        const uint32_t srcOrig = sortedLive[srcLive];
+        for (uint32_t dstOrig : adj[srcOrig]) {
+            if (origToLive[dstOrig] >= 0) {
+                built.liveEdges.emplace_back(srcLive, static_cast<uint32_t>(origToLive[dstOrig]));
             }
         }
     }
@@ -846,6 +857,7 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
 
     // 若没有任何存活 Pass 且也无外部闭合屏障与呈现准备，则无需提交
     if (numLivePasses == 0 && plan_.epilogueBarriers.empty() && !hasSwapChainPrepare) {
+        if (profiler_) profiler_->EndFrame({});
         return rhi::Result::Success();
     }
 
@@ -1033,6 +1045,18 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
     }
 
     // 2. 录制每个存活 Pass（单上下文顺序录制，或多上下文多线程并行录制）
+    if (profiler_) {
+        std::vector<std::string> liveNames;
+        std::vector<rhi::QueueType> liveQueues;
+        liveNames.reserve(numLivePasses);
+        liveQueues.reserve(numLivePasses);
+        for (uint32_t i = 0; i < numLivePasses; ++i) {
+            liveNames.push_back(passes_[plan_.passes[i].originalPassIndex].name);
+            liveQueues.push_back(plan_.passes[i].resolvedQueue);
+        }
+        profiler_->PreparePasses(liveNames, liveQueues);
+    }
+
     std::vector<rhi::Handle<rhi::CommandList>> passCmdHandles(numLivePasses);
     std::vector<rhi::CommandList*> passCmdPtrs(numLivePasses, nullptr);
     std::vector<size_t> passCtxIndex(numLivePasses, 0);
@@ -1066,6 +1090,15 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
         }
         cl->BeginDebugLabel(pn.name.c_str());
 
+        rhi::Handle<rhi::QueryPool> profPool{};
+        uint32_t profBeg = 0;
+        uint32_t profEnd = 0;
+        const bool profActive =
+            profiler_ && profiler_->GetPassQueryRange(liveIdx, profPool, profBeg, profEnd);
+        if (profActive) {
+            cl->ResetQueryPool(profPool, profBeg, 2u);
+        }
+
         if (!cp.preBarriers.empty()) {
             std::vector<rhi::BarrierDesc> bds;
             bds.reserve(cp.preBarriers.size());
@@ -1075,8 +1108,16 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
             cl->ResourceBarriers(bds);
         }
 
+        if (profActive) {
+            cl->WriteTimestamp(profPool, profBeg, rhi::TimestampPoint::TopOfPipe);
+        }
+
         if (pn.recordFn) {
             pn.recordFn(*cl, passRes);
+        }
+
+        if (profActive) {
+            cl->WriteTimestamp(profPool, profEnd, rhi::TimestampPoint::BottomOfPipe);
         }
 
         if (!cp.postBarriers.empty()) {
@@ -1131,6 +1172,7 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
                     (void)contexts[passCtxIndex[j]]->FinalizeAndTrack(passCmdHandles[j], {});
                 }
             }
+            if (profiler_) profiler_->EndFrame({});
             cleanupTempResources();
             return passResults[i];
         }
@@ -1222,6 +1264,9 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
         }
     }
 
+    if (profiler_) {
+        profiler_->EndFrame(lastSubmittedTokens_);
+    }
     cleanupTempResources();
     if (outLastToken) *outLastToken = finalToken;
     return rhi::Result::Success();
@@ -1240,6 +1285,101 @@ std::vector<std::string> RenderGraph::GetCompiledPassNames() const {
         names.push_back(passes_[cp.originalPassIndex].name);
     }
     return names;
+}
+
+std::string RenderGraph::ExportGraphvizDot() const {
+    std::ostringstream oss;
+    oss << "digraph RenderGraph {\n";
+    oss << "  rankdir=LR;\n";
+    oss << "  node [shape=box, style=\"rounded,filled\", fontname=\"monospace\", fontsize=10];\n";
+    if (!isCompiled_) {
+        oss << "}\n";
+        return oss.str();
+    }
+
+    auto queueTag = [](rhi::QueueType q) -> const char* {
+        switch (q) {
+            case rhi::QueueType::Graphics: return "Graphics";
+            case rhi::QueueType::Compute: return "AsyncCompute";
+            case rhi::QueueType::Copy: return "Copy";
+        }
+        return "Graphics";
+    };
+    auto queueColor = [](rhi::QueueType q) -> const char* {
+        switch (q) {
+            case rhi::QueueType::Graphics: return "#d6ecff";
+            case rhi::QueueType::Compute: return "#ffe5c4";
+            case rhi::QueueType::Copy: return "#dff7df";
+        }
+        return "#d6ecff";
+    };
+
+    std::vector<bool> isLiveOrig(passes_.size(), false);
+    for (size_t bIdx = 0; bIdx < plan_.batches.size(); ++bIdx) {
+        const auto& batch = plan_.batches[bIdx];
+        oss << "  subgraph cluster_batch_" << bIdx << " {\n";
+        oss << "    label=\"Batch " << bIdx << " [" << queueTag(batch.queue) << "]\";\n";
+        oss << "    style=dashed; color=\"#8899aa\";\n";
+        for (uint32_t k = 0; k < batch.passCount; ++k) {
+            const uint32_t liveIdx = batch.firstCompiledPass + k;
+            const auto& cp = plan_.passes[liveIdx];
+            isLiveOrig[cp.originalPassIndex] = true;
+            const auto& pn = passes_[cp.originalPassIndex];
+            oss << "    p" << liveIdx << " [label=\"#" << liveIdx << " " << pn.name << "\\n("
+                << queueTag(cp.resolvedQueue) << ", preB=" << cp.preBarriers.size()
+                << ", postB=" << cp.postBarriers.size() << ")\", fillcolor=\""
+                << queueColor(cp.resolvedQueue) << "\"];\n";
+        }
+        oss << "  }\n";
+    }
+
+    for (size_t origIdx = 0; origIdx < passes_.size(); ++origIdx) {
+        if (!isLiveOrig[origIdx]) {
+            oss << "  culled_" << origIdx << " [label=\"[CULLED] " << passes_[origIdx].name
+                << "\", style=\"dashed,filled\", fillcolor=\"#eeeeee\", fontcolor=\"#777777\"];\n";
+        }
+    }
+
+    for (const auto& [src, dst] : plan_.liveEdges) {
+        const bool crossQ = (plan_.passes[src].resolvedQueue != plan_.passes[dst].resolvedQueue);
+        oss << "  p" << src << " -> p" << dst;
+        if (crossQ) {
+            oss << " [color=\"#d9534f\", penwidth=1.8, label=\"sync\"]";
+        }
+        oss << ";\n";
+    }
+    oss << "}\n";
+    return oss.str();
+}
+
+std::string RenderGraph::ExportMermaid() const {
+    std::ostringstream oss;
+    oss << "flowchart LR\n";
+    if (!isCompiled_) return oss.str();
+
+    auto queueTag = [](rhi::QueueType q) -> const char* {
+        switch (q) {
+            case rhi::QueueType::Graphics: return "GFX";
+            case rhi::QueueType::Compute: return "ASYNC";
+            case rhi::QueueType::Copy: return "COPY";
+        }
+        return "GFX";
+    };
+
+    for (size_t i = 0; i < plan_.passes.size(); ++i) {
+        const auto& cp = plan_.passes[i];
+        const auto& pn = passes_[cp.originalPassIndex];
+        oss << "  P" << i << "[\"" << pn.name << " (" << queueTag(cp.resolvedQueue) << ")\"]\n";
+    }
+    for (const auto& [src, dst] : plan_.liveEdges) {
+        const bool crossQ = (plan_.passes[src].resolvedQueue != plan_.passes[dst].resolvedQueue);
+        if (crossQ) {
+            oss << "  P" << src << " -. sync .-> P" << dst << "\n";
+        } else {
+            oss << "  P" << src << " --> P" << dst << "\n";
+        }
+    }
+    return oss.str();
 }
 
 }  // namespace renderer::graph

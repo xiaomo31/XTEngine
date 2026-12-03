@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "renderer/graph/gpu_profiler.h"
 #include "renderer/graph/render_graph.h"
 #include "renderer/passes/debug_hud_pass.h"
 #include "renderer/passes/gpu_driven_culler.h"
@@ -26,6 +27,33 @@ struct alignas(16) PointLightGpu {
     float colorAndIntensity[4] = {1.0f, 0.9f, 0.8f, 4.0f};  // rgb = 线性颜色, w = 光强
 };
 static_assert(sizeof(PointLightGpu) == 32, "PointLightGpu must match std430 layout");
+
+enum class DebugViewMode : uint32_t {
+    Final = 0,
+    Depth = 1,
+    WorldNormal = 2,
+    Albedo = 3,
+    RoughnessMetal = 4,
+    Shadow = 5,
+    AmbientOcclusion = 6,
+    MeshletCluster = 7,
+    Count = 8,
+};
+
+inline const char* DebugViewModeName(DebugViewMode mode) noexcept {
+    switch (mode) {
+        case DebugViewMode::Final: return "FINAL";
+        case DebugViewMode::Depth: return "DEPTH";
+        case DebugViewMode::WorldNormal: return "NORMAL";
+        case DebugViewMode::Albedo: return "ALBEDO";
+        case DebugViewMode::RoughnessMetal: return "ROUGH-METAL";
+        case DebugViewMode::Shadow: return "SHADOW";
+        case DebugViewMode::AmbientOcclusion: return "GTAO-AO";
+        case DebugViewMode::MeshletCluster: return "MESHLET";
+        case DebugViewMode::Count: break;
+    }
+    return "FINAL";
+}
 
 struct SceneRendererConfig {
     uint32_t instanceCount = 64;
@@ -73,6 +101,11 @@ struct SceneRendererConfig {
     float autoExposureMax = 3.20f;          // 自动曝光倍率上限
     float autoExposureSpeed = 3.0f;         // 时域适应速度（1/s）
     std::string hdrEnvironmentPath;         // 可选 Radiance .hdr 等距柱状环境贴图路径（为空时使用程序化天空）
+
+    // M11：GPU Pass 级时间戳性能剖析器 + RenderGraph 拓扑导出 + 中间缓冲可视化调试视图
+    bool enableGpuProfiler = true;          // 开启 RenderGraph 逐 Pass GPU 时间戳非阻塞剖析
+    bool showProfilerHud = true;            // 在 DebugHudPass 右上角显示 GPU 耗时排行与帧时波形
+    DebugViewMode debugView = DebugViewMode::Final;  // 实时渲染可视化诊断模式
 
     // 可选 glTF 2.0 / GLB 场景路径（为空时使用内置程序化立方体场景）
     std::string gltfModelPath;
@@ -150,6 +183,12 @@ struct SceneRendererStats {
     uint32_t transparentInstanceCount = 0;
     uint32_t tlasBuildCount = 0;
     uint32_t tlasUpdateCount = 0;
+    // M11：GPU 时间戳剖析与当前可视化视图统计
+    bool gpuProfilerActive = false;
+    bool gpuProfileValid = false;
+    double gpuTotalMs = 0.0;
+    double gpuSpanMs = 0.0;
+    DebugViewMode debugView = DebugViewMode::Final;
 };
 
 // 新一代端到端场景渲染器：
@@ -197,6 +236,20 @@ public:
 
     void OnResize(uint32_t width, uint32_t height);
     void ShutdownResources();
+
+    // M11：运行期零卡顿切换可视化视图、GPU 剖析面板与导出拓扑/Chrome Trace
+    void SetDebugViewMode(DebugViewMode mode) noexcept;
+    DebugViewMode GetDebugViewMode() const noexcept { return currentDebugView_; }
+    void CycleDebugViewMode() noexcept;
+    void SetShowProfilerHud(bool show) noexcept { showProfilerHud_ = show; }
+    bool GetShowProfilerHud() const noexcept { return showProfilerHud_; }
+    bool IsGpuProfilerActive() const noexcept { return gpuProfiler_.IsEnabled(); }
+    const graph::GpuProfilerSnapshot& GetLastGpuProfile() const noexcept {
+        return gpuProfiler_.GetLastSnapshot();
+    }
+    std::string ExportRenderGraphDot() const { return renderGraph_.ExportGraphvizDot(); }
+    std::string ExportRenderGraphMermaid() const { return renderGraph_.ExportMermaid(); }
+    std::string ExportChromeTraceJson() const { return gpuProfiler_.ExportChromeTraceJson(); }
 
     SceneRendererStats GetLastFrameStats() const noexcept { return lastStats_; }
     bool IsGpuDrivenActive() const noexcept {
@@ -272,6 +325,8 @@ private:
     bool exposureReadbackValid_ = false;
     float lastAdaptedExposure_ = 1.0f;
     float lastAvgLuminance_ = 0.18f;
+    DebugViewMode currentDebugView_ = DebugViewMode::Final;
+    bool showProfilerHud_ = true;
     bool tlasBuiltOnce_ = false;
     uint32_t tlasBuildCount_ = 0;
     uint32_t tlasUpdateCount_ = 0;
@@ -300,6 +355,7 @@ private:
 
     std::unique_ptr<rhi::DescriptorCache> descriptorCache_;
     std::unique_ptr<rhi::ResourcePool> resourcePool_;
+    graph::GpuProfiler gpuProfiler_;
     graph::RenderGraph renderGraph_;
     gpu_driven::IndirectDrawDispatcher culler_;
     passes::MeshletPass meshletPass_;
