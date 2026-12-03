@@ -18,9 +18,11 @@
 #include "renderer/passes/ibl_baker.h"
 #include "renderer/passes/meshlet_pass.h"
 #include "renderer/passes/post_process_pass.h"
+#include "renderer/passes/skinning_pass.h"
 #include "renderer/passes/skybox_pass.h"
 #include "renderer/passes/ssr_pass.h"
 #include "renderer/scene/fps_camera.h"
+#include "renderer/scene/gltf_animator.h"
 #include "rhi/core/rhi.h"
 
 namespace renderer {
@@ -128,6 +130,11 @@ struct SceneRendererConfig {
     float ssrThickness = 0.45f;             // 屏幕空间深度厚度容差
     float ssrIntensity = 0.85f;             // SSR 反射合成强度
 
+    // M13：动态场景、glTF 2.0 节点层级关键帧动画 + GPU Compute 骨骼蒙皮 + 动态 BLAS 重建
+    bool enableAnimation = true;            // 载入含动画/蒙皮 glTF 时启用实时关键帧与 GPU 蒙皮
+    float animationSpeed = 1.0f;            // 动画播放速率倍率
+    bool animationPaused = false;           // 启动时是否暂停动画（可运行期 M 键切换）
+
     // 可选 glTF 2.0 / GLB 场景路径（为空时使用内置程序化立方体场景）
     std::string gltfModelPath;
 
@@ -215,6 +222,15 @@ struct SceneRendererStats {
     bool clusteredLightingActive = false;
     uint32_t activeClusterLightCount = 0;
     bool ssrActive = false;
+    // M13：glTF 关键帧动画 + GPU Compute 骨骼蒙皮 + 动态 BLAS 重建统计
+    bool animationActive = false;
+    bool gpuSkinningActive = false;
+    bool animationPaused = false;
+    float animationTimeSec = 0.0f;
+    float animationDurationSec = 0.0f;
+    float animationSpeed = 1.0f;
+    uint32_t animationBoneCount = 0;
+    uint32_t dynamicBlasRebuildCount = 0;
 };
 
 // 新一代端到端场景渲染器：
@@ -279,6 +295,18 @@ public:
     std::string ExportRenderGraphDot() const { return renderGraph_.ExportGraphvizDot(); }
     std::string ExportRenderGraphMermaid() const { return renderGraph_.ExportMermaid(); }
     std::string ExportChromeTraceJson() const { return gpuProfiler_.ExportChromeTraceJson(); }
+
+    // M13：运行期零卡顿控制 glTF 动画播放、倍速与确定性时间定位
+    void SetAnimationPaused(bool paused) noexcept;
+    bool IsAnimationPaused() const noexcept { return animator_.IsPaused(); }
+    void SetAnimationSpeed(float speed) noexcept;
+    float GetAnimationSpeed() const noexcept { return animator_.GetPlaybackSpeed(); }
+    void SetAnimationTime(float seconds) noexcept;
+    float GetAnimationTime() const noexcept { return animator_.GetCurrentTime(); }
+    float GetAnimationDuration() const noexcept { return animator_.GetDuration(); }
+    bool IsAnimationActive() const noexcept { return animationActive_; }
+    bool IsGpuSkinningActive() const noexcept { return gpuSkinningActive_; }
+    uint32_t GetAnimationBoneCount() const noexcept { return animator_.GetBoneCount(); }
 
     SceneRendererStats GetLastFrameStats() const noexcept { return lastStats_; }
     bool IsGpuDrivenActive() const noexcept {
@@ -357,6 +385,11 @@ private:
     bool clusteredLightingActive_ = false;
     bool ssrActive_ = false;
     bool clusterLightsDirty_ = false;
+    bool animationActive_ = false;
+    bool gpuSkinningActive_ = false;
+    bool manualAnimTimePending_ = false;
+    uint32_t totalSceneVertexCount_ = 0;
+    uint32_t dynamicBlasRebuildCount_ = 0;
     bool autoExposureResetPending_ = true;
     bool exposureReadbackValid_ = false;
     float lastAdaptedExposure_ = 1.0f;
@@ -402,8 +435,10 @@ private:
     passes::SsrPass ssrPass_;
     passes::IblBaker iblBaker_;
     passes::SkyboxPass skyboxPass_;
+    passes::SkinningPass skinningPass_;
     passes::PostProcessPass postPass_;
     passes::DebugHudPass hudPass_;
+    scene::GltfAnimator animator_;
 
     struct FrameSlot {
         std::vector<std::unique_ptr<rhi::CommandContext>> workerContexts;
@@ -470,13 +505,26 @@ private:
     uint32_t bindlessClusterGridSlot_ = 0;
     uint32_t bindlessClusterIndexSlot_ = 0;
 
-    // 默认 1x1 白色阴影/AO 回退纹理与动态 BLAS/TLAS + RayQuery 阴影资源（M9）
+    // 默认 1x1 白色阴影/AO 回退纹理与动态 BLAS/TLAS + RayQuery 阴影资源（M9 + M13）
+    struct BlasPrimitiveRange {
+        uint32_t firstVertex = 0;
+        uint32_t vertexCount = 0;
+        uint32_t firstIndex = 0;
+        uint32_t indexCount = 0;
+        bool isAnimated = false;
+    };
     rhi::Handle<rhi::Texture> defaultShadowAoTex_{};
     rhi::Handle<rhi::TextureView> defaultShadowAoView_{};
     rhi::Handle<rhi::Buffer> blasPositionBuffer_{};
     rhi::Handle<rhi::Buffer> blasIndexBuffer_{};
+    std::vector<BlasPrimitiveRange> blasRanges_;
     std::vector<rhi::Handle<rhi::AccelerationStructure>> primitiveBlases_;
     rhi::Handle<rhi::AccelerationStructure> sceneTlas_{};
+
+    // M13：GPU Compute 蒙皮静态输入缓冲（绑定姿态顶点、关节权重与图元归一化参数）
+    rhi::Handle<rhi::Buffer> restVertexBuffer_{};
+    rhi::Handle<rhi::Buffer> skinInputBuffer_{};
+    rhi::Handle<rhi::Buffer> vertexNormParamBuffer_{};
     rhi::Handle<rhi::Shader> rtShadowCs_{};
     rhi::Handle<rhi::BindingLayout> rtShadowBL_{};
     rhi::Handle<rhi::PipelineLayout> rtShadowPL_{};

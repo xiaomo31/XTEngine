@@ -52,6 +52,7 @@ SHADER_SPECS = [
     ("cluster_light_cull.comp", "kClusterLightCullCompSpv", "Compute", "vulkan1.2"),
     ("ssr_trace.comp", "kSsrTraceCompSpv", "Compute", "vulkan1.2"),
     ("ssr_composite.comp", "kSsrCompositeCompSpv", "Compute", "vulkan1.2"),
+    ("skinning.comp", "kSkinningCompSpv", "Compute", "vulkan1.2"),
 ]
 
 

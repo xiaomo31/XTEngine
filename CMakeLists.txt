@@ -77,10 +77,12 @@ add_library(minimal_renderer STATIC
     renderer/passes/ssr_pass.cpp
     renderer/passes/ibl_baker.cpp
     renderer/passes/skybox_pass.cpp
+    renderer/passes/skinning_pass.cpp
     renderer/passes/post_process_pass.cpp
     renderer/passes/meshlet_pass.cpp
     renderer/passes/debug_hud_pass.cpp
     renderer/scene/fps_camera.cpp
+    renderer/scene/gltf_animator.cpp
 )
 target_link_libraries(minimal_renderer PUBLIC rhi_core Threads::Threads)
 
@@ -100,7 +102,8 @@ foreach(test_name
     test_lighting_postprocess
     test_m10_photoreal_quality
     test_m11_profiler_debug_views
-    test_m12_ssr_csm_clustered)
+    test_m12_ssr_csm_clustered
+    test_m13_animation_skinning)
     add_executable(${test_name} tests/${test_name}.cpp)
     target_link_libraries(${test_name} PRIVATE rhi_backends minimal_renderer)
     add_test(NAME ${test_name} COMMAND ${test_name} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

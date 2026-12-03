@@ -709,6 +709,17 @@ Result VulkanDevice::CreateAccelerationStructure(const AccelerationStructureDesc
         AccelerationStructureBuildSizes sz{};
         r = GetAccelerationStructureBuildSizes(desc, AccelerationStructureBuildFlags::None, &sz);
         if (!r.ok()) return r;
+        // 兼容运行期动态传入 PreferFastTrace / PreferFastBuild 标志，取三种构建模式的包络上限防止越界
+        for (AccelerationStructureBuildFlags f :
+             {AccelerationStructureBuildFlags::PreferFastTrace,
+              AccelerationStructureBuildFlags::PreferFastBuild}) {
+            AccelerationStructureBuildSizes fsz{};
+            if (GetAccelerationStructureBuildSizes(desc, f, &fsz).ok()) {
+                sz.resultBytes = std::max(sz.resultBytes, fsz.resultBytes);
+                sz.buildScratchBytes = std::max(sz.buildScratchBytes, fsz.buildScratchBytes);
+                sz.updateScratchBytes = std::max(sz.updateScratchBytes, fsz.updateScratchBytes);
+            }
+        }
         obj->sizeBytes = sz.resultBytes;
         obj->buildScratchBytes = sz.buildScratchBytes;
         obj->updateScratchBytes = sz.updateScratchBytes;

@@ -531,16 +531,12 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     // 3. 加载外部 glTF 2.0 / GLB 资产或生成内置程序化场景，并同步切分/打包 Meshlet 簇数据
     std::vector<SceneVertex> sceneVerts;
     std::vector<uint32_t> sceneIndices;
+    std::vector<SceneVertex> bindPoseVerts;
+    std::vector<assets::SkinVertexInput> skinInputs;
     assets::MeshletBuildOutput meshletData;
     std::vector<assets::MeshletClusterItem> clusterItems;
     assets::LoadedSceneAsset gltfAsset;
-    struct BlasPrimitiveRange {
-        uint32_t firstVertex = 0;
-        uint32_t vertexCount = 0;
-        uint32_t firstIndex = 0;
-        uint32_t indexCount = 0;
-    };
-    std::vector<BlasPrimitiveRange> blasRanges;
+    blasRanges_.clear();
 
     if (!config_.gltfModelPath.empty()) {
         r = assets::LoadGltfFromFile(config_.gltfModelPath, gltfAsset);
@@ -551,6 +547,15 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
                                         "glTF asset has no valid geometry");
         }
         gltfLoaded_ = true;
+        if (config_.enableAnimation && gltfAsset.HasAnimationsOrSkins()) {
+            animator_.InitializeFromAsset(gltfAsset);
+            animator_.SetPlaybackSpeed(config_.animationSpeed);
+            animator_.SetPaused(config_.animationPaused);
+            animationActive_ =
+                animator_.IsActive() || animator_.GetBoneCount() > 0u;
+            bindPoseVerts = std::move(gltfAsset.bindPoseVertices);
+            skinInputs = std::move(gltfAsset.skinInputs);
+        }
         sceneVerts = std::move(gltfAsset.vertices);
         sceneIndices = std::move(gltfAsset.indices);
         meshletData = std::move(gltfAsset.meshlets);
@@ -609,7 +614,7 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         instanceMeshletCounts_.resize(primCount, 0u);
         instanceBlasIndices_.resize(primCount);
         instanceIsTransparent_.assign(primCount, 0u);
-        blasRanges.resize(primCount);
+        blasRanges_.resize(primCount);
         for (uint32_t p = 0; p < primCount; ++p) {
             const auto& prim = gltfAsset.primitives[orderedPrims[p]];
             auto& inst = cpuInstances_[p];
@@ -630,7 +635,8 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
             inst.firstInstance = p;
 
             instanceBlasIndices_[p] = p;
-            blasRanges[p] = {prim.firstVertex, prim.vertexCount, prim.firstIndex, prim.indexCount};
+            blasRanges_[p] = {prim.firstVertex, prim.vertexCount, prim.firstIndex, prim.indexCount,
+                              prim.isAnimated};
 
             if (p < standardOpaqueCount_) {
                 instanceMeshletCounts_[p] = prim.meshletCount;
@@ -679,8 +685,8 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         instanceMeshletCounts_.assign(instCount, cubeMeshletCount);
         instanceBlasIndices_.assign(instCount, 0u);
         instanceIsTransparent_.assign(instCount, 0u);
-        blasRanges.push_back({0u, static_cast<uint32_t>(sceneVerts.size()), 0u,
-                              static_cast<uint32_t>(sceneIndices.size())});
+        blasRanges_.push_back({0u, static_cast<uint32_t>(sceneVerts.size()), 0u,
+                               static_cast<uint32_t>(sceneIndices.size()), false});
         clusterItems.reserve(static_cast<size_t>(instCount) * cubeMeshletCount);
         for (uint32_t i = 0; i < instCount; ++i) {
             for (uint32_t m = 0; m < cubeMeshletCount; ++m) {
@@ -689,6 +695,80 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         }
     }
     totalClusterCount_ = static_cast<uint32_t>(clusterItems.size());
+    totalSceneVertexCount_ = static_cast<uint32_t>(sceneVerts.size());
+
+    // M13：若 glTF 资产含动画或蒙皮，初始化 GPU Compute SkinningPass 及绑定姿态输入缓冲
+    if (animationActive_ && bindPoseVerts.size() == sceneVerts.size() &&
+        skinInputs.size() == sceneVerts.size() && !sceneVerts.empty()) {
+        r = skinningPass_.Initialize(device_);
+        if (!r.ok()) return r;
+        if (skinningPass_.IsSupported()) {
+            gpuSkinningActive_ = true;
+
+            std::vector<float> normParams(sceneVerts.size() * 4u, 0.0f);
+            for (size_t i = 0; i < sceneVerts.size(); ++i) {
+                normParams[i * 4 + 3] = 1.0f;
+            }
+            for (const auto& inst : cpuInstances_) {
+                const uint32_t firstV = static_cast<uint32_t>(std::max<int32_t>(0, inst.vertexOffset));
+                const float invR = 1.0f / std::max(inst.centerAndRadius[3], 1e-4f);
+                // 按图元对应顶点范围写入归一化中心与逆半径
+                (void)firstV;
+                (void)invR;
+            }
+            for (size_t p = 0; p < blasRanges_.size() && p < cpuInstances_.size(); ++p) {
+                const auto& rng = blasRanges_[p];
+                const auto& inst = cpuInstances_[p];
+                const float cx = inst.centerAndRadius[0];
+                const float cy = inst.centerAndRadius[1];
+                const float cz = inst.centerAndRadius[2];
+                const float invR = 1.0f / std::max(inst.centerAndRadius[3], 1e-4f);
+                for (uint32_t v = 0; v < rng.vertexCount; ++v) {
+                    const uint32_t vid = rng.firstVertex + v;
+                    if (vid < sceneVerts.size()) {
+                        normParams[static_cast<size_t>(vid) * 4u + 0u] = cx;
+                        normParams[static_cast<size_t>(vid) * 4u + 1u] = cy;
+                        normParams[static_cast<size_t>(vid) * 4u + 2u] = cz;
+                        normParams[static_cast<size_t>(vid) * 4u + 3u] = invR;
+                    }
+                }
+            }
+
+            rhi::BufferDesc rvbDesc{};
+            rvbDesc.size = bindPoseVerts.size() * sizeof(SceneVertex);
+            rvbDesc.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::CopyDst;
+            rvbDesc.memory = rhi::MemoryType::GpuOnly;
+            rvbDesc.debugName = "SkinningRestVB";
+            r = device_.CreateBuffer(rvbDesc, restVertexBuffer_);
+            if (!r.ok()) return r;
+
+            rhi::BufferDesc sibDesc{};
+            sibDesc.size = skinInputs.size() * sizeof(assets::SkinVertexInput);
+            sibDesc.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::CopyDst;
+            sibDesc.memory = rhi::MemoryType::GpuOnly;
+            sibDesc.debugName = "SkinningJointWeightSSBO";
+            r = device_.CreateBuffer(sibDesc, skinInputBuffer_);
+            if (!r.ok()) return r;
+
+            rhi::BufferDesc npbDesc{};
+            npbDesc.size = normParams.size() * sizeof(float);
+            npbDesc.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::CopyDst;
+            npbDesc.memory = rhi::MemoryType::GpuOnly;
+            npbDesc.debugName = "SkinningVertexNormParamsSSBO";
+            r = device_.CreateBuffer(npbDesc, vertexNormParamBuffer_);
+            if (!r.ok()) return r;
+
+            r = device_.GetUploadManager()->UploadBuffer(
+                {restVertexBuffer_, 0, rvbDesc.size}, std::as_bytes(std::span(bindPoseVerts)));
+            if (!r.ok()) return r;
+            r = device_.GetUploadManager()->UploadBuffer(
+                {skinInputBuffer_, 0, sibDesc.size}, std::as_bytes(std::span(skinInputs)));
+            if (!r.ok()) return r;
+            r = device_.GetUploadManager()->UploadBuffer(
+                {vertexNormParamBuffer_, 0, npbDesc.size}, std::as_bytes(std::span(normParams)));
+            if (!r.ok()) return r;
+        }
+    }
 
     rhi::BufferDesc vbDesc{};
     vbDesc.size = sceneVerts.size() * sizeof(SceneVertex);
@@ -1459,6 +1539,9 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
             rhi::BufferDesc bvb{};
             bvb.size = blasPositions.size() * sizeof(float);
             bvb.usage = rhi::BufferUsage::AccelerationStructureInput | rhi::BufferUsage::CopyDst;
+            if (gpuSkinningActive_) {
+                bvb.usage = bvb.usage | rhi::BufferUsage::Storage;
+            }
             bvb.memory = rhi::MemoryType::GpuOnly;
             bvb.debugName = "SceneBlasPositions";
             r = device_.CreateBuffer(bvb, blasPositionBuffer_);
@@ -1481,9 +1564,9 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
                 std::as_bytes(std::span(sceneIndices)));
             if (!r.ok()) return r;
 
-            primitiveBlases_.resize(blasRanges.size());
-            for (size_t b = 0; b < blasRanges.size(); ++b) {
-                const auto& rng = blasRanges[b];
+            primitiveBlases_.resize(blasRanges_.size());
+            for (size_t b = 0; b < blasRanges_.size(); ++b) {
+                const auto& rng = blasRanges_[b];
                 rhi::GeometryDesc geom{};
                 geom.kind = rhi::GeometryDesc::Kind::Triangles;
                 geom.triangles.vertexBuffer = blasPositionBuffer_;
@@ -1808,9 +1891,9 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         std::vector<rhi::BarrierDesc> initBarriers(4);
         initBarriers[0].buffer = sceneVertexBuffer_;
         initBarriers[0].before = rhi::ResourceState::CopyDst;
-        // 若 Meshlet 与特殊材质顶点路径并存，须转至 Common 同时对 Mesh StorageRead 与 VertexInput 可见
+        // 若启用 GPU 蒙皮，或 Meshlet 与特殊材质顶点路径并存，转至 Common 供 RenderGraph 精确管理
         initBarriers[0].after =
-            (meshletPass_.IsMeshletActive() && hasSpecialMaterials_)
+            (gpuSkinningActive_ || (meshletPass_.IsMeshletActive() && hasSpecialMaterials_))
                 ? rhi::ResourceState::Common
                 : (meshletPass_.IsMeshletActive() ? rhi::ResourceState::StorageRead
                                                   : rhi::ResourceState::VertexBuffer);
@@ -1857,6 +1940,11 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         addStorageBufBarrier(meshletClusterBuffer_);
         addStorageBufBarrier(meshletVisBuffer_, rhi::ResourceState::StorageReadWrite);
         addStorageBufBarrier(gpuStatsBuffer_, rhi::ResourceState::StorageReadWrite);
+        if (gpuSkinningActive_) {
+            addStorageBufBarrier(restVertexBuffer_);
+            addStorageBufBarrier(skinInputBuffer_);
+            addStorageBufBarrier(vertexNormParamBuffer_);
+        }
 
         if (config_.enableHudOverlay && hudPass_.GetFontAtlasTexture().IsValid()) {
             addPostTexRead(hudPass_.GetFontAtlasTexture());
@@ -1902,7 +1990,7 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
             blasBarriers.reserve(primitiveBlases_.size());
             for (size_t b = 0; b < primitiveBlases_.size(); ++b) {
                 if (!primitiveBlases_[b].IsValid()) continue;
-                const auto& rng = blasRanges[b];
+                const auto& rng = blasRanges_[b];
                 rhi::GeometryDesc geom{};
                 geom.kind = rhi::GeometryDesc::Kind::Triangles;
                 geom.triangles.vertexBuffer = blasPositionBuffer_;
@@ -1919,7 +2007,9 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
                 rhi::AccelerationStructureBuildDesc blasBuild{};
                 blasBuild.dst = primitiveBlases_[b];
                 blasBuild.mode = rhi::AccelerationStructureBuildMode::Build;
-                blasBuild.flags = rhi::AccelerationStructureBuildFlags::PreferFastTrace;
+                blasBuild.flags = rng.isAnimated
+                                      ? rhi::AccelerationStructureBuildFlags::PreferFastBuild
+                                      : rhi::AccelerationStructureBuildFlags::PreferFastTrace;
                 blasBuild.geometries = geoms;
                 upCl->BuildAccelerationStructure(blasBuild);
 
@@ -2053,6 +2143,16 @@ void SceneRenderer::CycleDebugViewMode() noexcept {
     const uint32_t nextIdx = (static_cast<uint32_t>(currentDebugView_) + 1u) %
                              static_cast<uint32_t>(DebugViewMode::Count);
     SetDebugViewMode(static_cast<DebugViewMode>(nextIdx));
+}
+
+void SceneRenderer::SetAnimationPaused(bool paused) noexcept { animator_.SetPaused(paused); }
+
+void SceneRenderer::SetAnimationSpeed(float speed) noexcept { animator_.SetPlaybackSpeed(speed); }
+
+void SceneRenderer::SetAnimationTime(float seconds) noexcept {
+    animator_.SetTime(seconds);
+    manualAnimTimePending_ = true;
+    taaHistoryValid_ = false;
 }
 
 void SceneRenderer::OnResize(uint32_t /*width*/, uint32_t /*height*/) {
@@ -2305,6 +2405,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     rhi::Handle<rhi::Buffer> pooledFrustumUbo{};
     rhi::Handle<rhi::Buffer> pooledMeshIndirectArgs{};
     rhi::Handle<rhi::Buffer> pooledTlasInstBuf{};
+    rhi::Handle<rhi::Buffer> pooledBonePaletteBuf{};
     rhi::Handle<rhi::Texture> pooledHdrTex{};
     rhi::Handle<rhi::Texture> pooledSurfaceTex{};
     rhi::Handle<rhi::Texture> pooledSsrRawTex{};
@@ -2333,6 +2434,9 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         if (pooledSsrRawTex.IsValid()) resourcePool_->ReleaseTexture(pooledSsrRawTex, toks);
         if (pooledSurfaceTex.IsValid()) resourcePool_->ReleaseTexture(pooledSurfaceTex, toks);
         if (pooledHdrTex.IsValid()) resourcePool_->ReleaseTexture(pooledHdrTex, toks);
+        if (pooledBonePaletteBuf.IsValid()) {
+            resourcePool_->ReleaseBuffer(pooledBonePaletteBuf, toks);
+        }
         if (pooledTlasInstBuf.IsValid()) resourcePool_->ReleaseBuffer(pooledTlasInstBuf, toks);
         if (pooledMeshIndirectArgs.IsValid()) {
             resourcePool_->ReleaseBuffer(pooledMeshIndirectArgs, toks);
@@ -2683,6 +2787,41 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         }
     }
 
+    // M13：推进 glTF 关键帧动画并上传本帧骨骼/节点矩阵调色板（池化 Upload 缓冲，零 WaitIdle）
+    uint32_t animBoneCount = 0u;
+    if (gpuSkinningActive_) {
+        if (manualAnimTimePending_) {
+            manualAnimTimePending_ = false;
+        } else {
+            animator_.Advance(dtSeconds);
+        }
+        const auto& palette = animator_.GetBonePalette();
+        animBoneCount = static_cast<uint32_t>(palette.size());
+        rhi::BufferDesc bpDesc{};
+        bpDesc.size = std::max<size_t>(1u, palette.size()) * sizeof(scene::Mat4);
+        bpDesc.usage = rhi::BufferUsage::Storage;
+        bpDesc.memory = rhi::MemoryType::Upload;
+        bpDesc.debugName = "PooledBonePaletteSSBO";
+        r = resourcePool_->AcquireBuffer(bpDesc, pooledBonePaletteBuf);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        void* mapped = nullptr;
+        r = device_.MapBuffer(pooledBonePaletteBuf, &mapped);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        if (!palette.empty()) {
+            std::memcpy(mapped, palette.data(), palette.size() * sizeof(scene::Mat4));
+        } else {
+            scene::Mat4 ident = scene::Mat4::Identity();
+            std::memcpy(mapped, &ident, sizeof(ident));
+        }
+        device_.UnmapBuffer(pooledBonePaletteBuf);
+    }
+
     if (useRtShadowSource) {
         rhi::BufferDesc tibDesc{};
         tibDesc.size = std::max<size_t>(1, cpuInstances_.size()) *
@@ -2936,6 +3075,9 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         hud.clusteredLightsActive = clusteredLightingActive_;
         hud.activeClusterLights =
             clusteredLightingActive_ ? static_cast<uint32_t>(cpuClusterLights_.size()) : 0u;
+        hud.animationActive = animationActive_;
+        hud.animationPaused = animator_.IsPaused();
+        hud.animationBoneCount = animator_.GetBoneCount();
         hud.meshletActive = meshletActive;
         hud.gtaoActive = gtaoActive_;
         hud.autoExposureActive = autoExposureActive_;
@@ -3352,12 +3494,40 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     const uint32_t vPostScratch = renderGraph_.CreateTransientBuffer(postScratchBd);
 
     uint32_t vSceneTlas = 0;
+    uint32_t vSceneVertexBuf = 0;
+    uint32_t vBlasPosBuf = 0;
+    std::vector<uint32_t> animatedBlasIndices;
+    std::vector<uint32_t> vAnimBlasIds;
+    if (gpuSkinningActive_) {
+        vSceneVertexBuf = renderGraph_.ImportExternalBuffer(
+            sceneVertexBuffer_, rhi::ResourceState::Common, rhi::ResourceState::Common);
+        if (useRtShadowSource && blasPositionBuffer_.IsValid()) {
+            for (uint32_t b = 0; b < primitiveBlases_.size() && b < blasRanges_.size(); ++b) {
+                if (primitiveBlases_[b].IsValid() && blasRanges_[b].isAnimated) {
+                    animatedBlasIndices.push_back(b);
+                }
+            }
+            if (!animatedBlasIndices.empty()) {
+                vBlasPosBuf = renderGraph_.ImportExternalBuffer(
+                    blasPositionBuffer_, rhi::ResourceState::Common, rhi::ResourceState::Common);
+                vAnimBlasIds.reserve(animatedBlasIndices.size());
+                for (uint32_t b : animatedBlasIndices) {
+                    vAnimBlasIds.push_back(renderGraph_.ImportExternalAccelerationStructure(
+                        primitiveBlases_[b], rhi::ResourceState::AccelerationStructureRead,
+                        rhi::ResourceState::AccelerationStructureRead));
+                }
+            }
+        }
+    }
+    const bool hasDynamicBlasRebuild = !animatedBlasIndices.empty();
+
     uint32_t vShadowAoMask = 0;
     uint32_t vDenoisedShadowAo = 0;
     uint32_t vRawGtao = 0;
     uint32_t vCombinedShadowAo = 0;
-    const bool tlasUseUpdate =
-        useRtShadowSource && tlasBuiltOnce_ && device_.GetCaps().rayTracingUpdate;
+    // 动态 BLAS 重建帧使用 TLAS Full Build 保证 Vulkan 规范严格一致，静态场景走增量 Update
+    const bool tlasUseUpdate = useRtShadowSource && tlasBuiltOnce_ &&
+                               device_.GetCaps().rayTracingUpdate && !hasDynamicBlasRebuild;
     if (useRtShadowSource) {
         const rhi::ResourceState tlasInitState =
             tlasBuiltOnce_ ? rhi::ResourceState::AccelerationStructureRead
@@ -3455,6 +3625,75 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             });
     }
 
+    // Pass 0-Skin (M13 可选): GPU Compute 骨骼蒙皮与刚体层级动画形变，原地写入 sceneVertexBuffer_ 与 blasPositionBuffer_
+    if (gpuSkinningActive_) {
+        std::vector<graph::PassResourceUsage> skinUsages{
+            {vSceneVertexBuf, graph::ResourceAccess::WriteStorage, {}},
+        };
+        if (hasDynamicBlasRebuild) {
+            skinUsages.push_back({vBlasPosBuf, graph::ResourceAccess::WriteStorage, {}});
+        }
+        renderGraph_.AddPass(
+            "GpuSkinningPass", rhi::QueueType::Graphics, skinUsages,
+            [this, pooledBonePaletteBuf, animBoneCount, hasDynamicBlasRebuild, &postRecordErr](
+                rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
+                const rhi::Handle<rhi::Buffer> blasOut =
+                    hasDynamicBlasRebuild ? blasPositionBuffer_ : sceneVertexBuffer_;
+                rhi::Result sr = skinningPass_.RecordSkinning(
+                    cl, *descriptorCache_, restVertexBuffer_, skinInputBuffer_,
+                    pooledBonePaletteBuf, vertexNormParamBuffer_, sceneVertexBuffer_, blasOut,
+                    totalSceneVertexCount_, animBoneCount, hasDynamicBlasRebuild);
+                if (!sr.ok() && postRecordErr.ok()) postRecordErr = sr;
+            });
+
+        // Pass 0-BLAS (M13 可选): 重建本帧形变图元的动态 BLAS，供随后的 TLAS 与 RayQuery 实时阴影追踪
+        if (hasDynamicBlasRebuild) {
+            std::vector<graph::PassResourceUsage> blasUsages{
+                {vBlasPosBuf, graph::ResourceAccess::ReadStorage, {}},
+            };
+            for (uint32_t vId : vAnimBlasIds) {
+                blasUsages.push_back({vId, graph::ResourceAccess::WriteAccelerationStructure, {}});
+            }
+            renderGraph_.AddPass(
+                "DynamicBlasUpdatePass", rhi::QueueType::Graphics, blasUsages,
+                [this, animatedBlasIndices](rhi::CommandList& cl,
+                                            const graph::RenderGraphPassResources&) {
+                    // 将 BLAS 顶点缓冲从 StorageRead 提升至 Common，使 ACCELERATION_STRUCTURE_BUILD 阶段可见
+                    rhi::BarrierDesc posReady{};
+                    posReady.buffer = blasPositionBuffer_;
+                    posReady.before = rhi::ResourceState::StorageRead;
+                    posReady.after = rhi::ResourceState::Common;
+                    std::array<rhi::BarrierDesc, 1> posBarriers{posReady};
+                    cl.ResourceBarriers(posBarriers);
+
+                    for (uint32_t b : animatedBlasIndices) {
+                        const auto& rng = blasRanges_[b];
+                        rhi::GeometryDesc geom{};
+                        geom.kind = rhi::GeometryDesc::Kind::Triangles;
+                        geom.triangles.vertexBuffer = blasPositionBuffer_;
+                        geom.triangles.vertexOffset =
+                            static_cast<uint64_t>(rng.firstVertex) * 12ull;
+                        geom.triangles.vertexCount = rng.vertexCount;
+                        geom.triangles.vertexStride = 12;
+                        geom.triangles.indexBuffer = blasIndexBuffer_;
+                        geom.triangles.indexOffset = static_cast<uint64_t>(rng.firstIndex) * 4ull;
+                        geom.triangles.indexCount = rng.indexCount;
+                        geom.triangles.indexFormat = rhi::IndexFormat::UInt32;
+                        geom.triangles.opaque = true;
+                        std::array<rhi::GeometryDesc, 1> geoms{geom};
+
+                        rhi::AccelerationStructureBuildDesc blasBuild{};
+                        blasBuild.dst = primitiveBlases_[b];
+                        blasBuild.mode = rhi::AccelerationStructureBuildMode::Build;
+                        blasBuild.flags = rhi::AccelerationStructureBuildFlags::PreferFastBuild;
+                        blasBuild.geometries = geoms;
+                        cl.BuildAccelerationStructure(blasBuild);
+                    }
+                    dynamicBlasRebuildCount_ += static_cast<uint32_t>(animatedBlasIndices.size());
+                });
+        }
+    }
+
     // Pass 0C (Vertex Hi-Z 模式): Phase 1 视锥 + 上帧 Hi-Z 遮挡剔除（在 DepthPrepass 之前产出紧凑绘制列表）
     if (vertexHiZMode) {
         std::vector<graph::PassResourceUsage> p1Usages{
@@ -3499,6 +3738,12 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     std::vector<graph::PassResourceUsage> depthUsages{
         {vSceneDepth, graph::ResourceAccess::WriteDepthStencil, {0, 1, 0, 1}},
     };
+    if (gpuSkinningActive_) {
+        depthUsages.push_back(
+            {vSceneVertexBuf,
+             meshletActive ? graph::ResourceAccess::ReadStorage : graph::ResourceAccess::ReadVertex,
+             {}});
+    }
     if (hasInstanceUpload) {
         depthUsages.push_back({vInstanceBuffer, graph::ResourceAccess::ReadStorage, {}});
     }
@@ -3523,13 +3768,22 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
              ? (passes::MeshletPass::kFlagHiZPhase1 |
                 (runTwoPhase ? 0u : passes::MeshletPass::kFlagSinglePhaseHiZ))
              : 0u) |
-        (useGpuStats ? passes::MeshletPass::kFlagRecordStats : 0u);
+        (useGpuStats ? passes::MeshletPass::kFlagRecordStats : 0u) |
+        (gpuSkinningActive_ ? passes::MeshletPass::kFlagDisableCone : 0u);
 
     renderGraph_.AddPass(
         "DepthPrepass", rhi::QueueType::Graphics, depthUsages,
         [this, vSceneDepth, vIndirectArgs, vVisibleCount, pooledDepthView, frameSet0, meshletActive,
          meshletDepthFlags, vertexHiZMode, useIndirectCount, width, height, opaqueCount](
             rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
+            if (gpuSkinningActive_ && meshletActive && hasSpecialMaterials_) {
+                rhi::BarrierDesc vbBoth{};
+                vbBoth.buffer = sceneVertexBuffer_;
+                vbBoth.before = rhi::ResourceState::StorageRead;
+                vbBoth.after = rhi::ResourceState::Common;
+                std::array<rhi::BarrierDesc, 1> vbArr{vbBoth};
+                cl.ResourceBarriers(vbArr);
+            }
             rhi::RenderPassAttachment depthAtt{};
             depthAtt.view =
                 pooledDepthView.IsValid() ? pooledDepthView : res.GetTextureView(vSceneDepth);
@@ -3651,8 +3905,13 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             if (hasInstanceUpload) {
                 p2DepthUsages.push_back({vInstanceBuffer, graph::ResourceAccess::ReadStorage, {}});
             }
-            const uint32_t p2Flags = passes::MeshletPass::kFlagHiZPhase2 |
-                                     (useGpuStats ? passes::MeshletPass::kFlagRecordStats : 0u);
+            if (gpuSkinningActive_) {
+                p2DepthUsages.push_back({vSceneVertexBuf, graph::ResourceAccess::ReadStorage, {}});
+            }
+            const uint32_t p2Flags =
+                passes::MeshletPass::kFlagHiZPhase2 |
+                (useGpuStats ? passes::MeshletPass::kFlagRecordStats : 0u) |
+                (gpuSkinningActive_ ? passes::MeshletPass::kFlagDisableCone : 0u);
             renderGraph_.AddPass(
                 "DepthPrepassPhase2", rhi::QueueType::Graphics, p2DepthUsages,
                 [this, pooledDepthView, frameSet0Phase2, p2Flags, width, height](
@@ -3719,6 +3978,9 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             if (hasInstanceUpload) {
                 p2DepthUsages.push_back({vInstanceBuffer, graph::ResourceAccess::ReadStorage, {}});
             }
+            if (gpuSkinningActive_) {
+                p2DepthUsages.push_back({vSceneVertexBuf, graph::ResourceAccess::ReadVertex, {}});
+            }
             renderGraph_.AddPass(
                 "DepthPrepassPhase2", rhi::QueueType::Graphics, p2DepthUsages,
                 [this, pooledDepthView, frameSet0, vPhase2Args, vPhase2Count, width, height,
@@ -3763,11 +4025,14 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             });
     }
 
-    // Pass 1B (可选): TlasBuildUpdatePass (Graphics 队列 —— 首帧 Build，后续帧动态 Update)
+    // Pass 1B (可选): TlasBuildUpdatePass (Graphics 队列 —— 首帧或动态 BLAS 帧 Build，静态帧增量 Update)
     if (useRtShadowSource) {
-        std::array<graph::PassResourceUsage, 1> tlasUsages{{
+        std::vector<graph::PassResourceUsage> tlasUsages{
             {vSceneTlas, graph::ResourceAccess::WriteAccelerationStructure, {}},
-        }};
+        };
+        for (uint32_t vId : vAnimBlasIds) {
+            tlasUsages.push_back({vId, graph::ResourceAccess::ReadAccelerationStructure, {}});
+        }
         renderGraph_.AddPass(
             "TlasBuildUpdatePass", rhi::QueueType::Graphics, tlasUsages,
             [vSceneTlas, pooledTlasInstBuf, totalInst, tlasUseUpdate](
@@ -3826,6 +4091,9 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         };
         if (hasInstanceUpload) {
             csmDepthUsages.push_back({vInstanceBuffer, graph::ResourceAccess::ReadStorage, {}});
+        }
+        if (gpuSkinningActive_) {
+            csmDepthUsages.push_back({vSceneVertexBuf, graph::ResourceAccess::ReadVertex, {}});
         }
         renderGraph_.AddPass(
             "CsmDepthPass", rhi::QueueType::Graphics, csmDepthUsages,
@@ -4031,6 +4299,12 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     if (opaqueCount > 0u) {
         opaqueUsages.push_back({vIndirectArgs, graph::ResourceAccess::ReadIndirectArgs, {}});
     }
+    if (gpuSkinningActive_) {
+        opaqueUsages.push_back(
+            {vSceneVertexBuf,
+             meshletActive ? graph::ResourceAccess::ReadStorage : graph::ResourceAccess::ReadVertex,
+             {}});
+    }
     if (hasInstanceUpload) {
         opaqueUsages.push_back({vInstanceBuffer, graph::ResourceAccess::ReadStorage, {}});
     }
@@ -4113,14 +4387,17 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                 if (meshletActive) {
                     if (clusterCount == 0) return;
                     if (hizOcclusionActive_) {
+                        const uint32_t opaqueFlags =
+                            passes::MeshletPass::kFlagUsePrecomputedVis |
+                            (gpuSkinningActive_ ? passes::MeshletPass::kFlagDisableCone : 0u);
                         meshletPass_.RecordOpaqueSliceWithFlags(
                             drawCl, frameSet0, shadingSet1, rgHeap, firstCluster, clusterCount,
-                            passes::MeshletPass::kFlagUsePrecomputedVis, indirectArgsBuf,
-                            meshIndirectSlotIdx * 16ull);
+                            opaqueFlags, indirectArgsBuf, meshIndirectSlotIdx * 16ull);
                     } else {
                         meshletPass_.RecordOpaqueSlice(drawCl, frameSet0, shadingSet1, rgHeap,
                                                        firstCluster, clusterCount, indirectArgsBuf,
-                                                       meshIndirectSlotIdx * 16ull, false);
+                                                       meshIndirectSlotIdx * 16ull,
+                                                       gpuSkinningActive_);
                     }
                     return;
                 }
@@ -4377,6 +4654,9 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             {vSceneDepth, graph::ResourceAccess::ReadDepthStencil, {0, 1, 0, 1}},
             {vLitHdr, graph::ResourceAccess::WriteRenderTarget, {0, 1, 0, 1}},
         };
+        if (gpuSkinningActive_) {
+            transUsages.push_back({vSceneVertexBuf, graph::ResourceAccess::ReadVertex, {}});
+        }
         if (hasInstanceUpload) {
             transUsages.push_back({vInstanceBuffer, graph::ResourceAccess::ReadStorage, {}});
         }
@@ -4800,6 +5080,14 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     lastStats_.activeClusterLightCount =
         clusteredLightingActive_ ? static_cast<uint32_t>(cpuClusterLights_.size()) : 0u;
     lastStats_.ssrActive = ssrActive_;
+    lastStats_.animationActive = animationActive_;
+    lastStats_.gpuSkinningActive = gpuSkinningActive_;
+    lastStats_.animationPaused = animator_.IsPaused();
+    lastStats_.animationTimeSec = animator_.GetCurrentTime();
+    lastStats_.animationDurationSec = animator_.GetDuration();
+    lastStats_.animationSpeed = animator_.GetPlaybackSpeed();
+    lastStats_.animationBoneCount = animator_.GetBoneCount();
+    lastStats_.dynamicBlasRebuildCount = dynamicBlasRebuildCount_;
 
     if (outFinalToken) *outFinalToken = finalTok;
     return rhi::Result::Success();
@@ -4841,6 +5129,7 @@ void SceneRenderer::ShutdownResources() {
     gpuProfiler_.Shutdown();
     hudPass_.Shutdown();
     postPass_.Shutdown();
+    skinningPass_.Shutdown();
     skyboxPass_.Shutdown();
     iblBaker_.Shutdown();
     ssrPass_.Shutdown();
@@ -4941,8 +5230,12 @@ void SceneRenderer::ShutdownResources() {
     destroyHandle(sceneTlas_);
     for (auto& bh : primitiveBlases_) destroyHandle(bh);
     primitiveBlases_.clear();
+    blasRanges_.clear();
     destroyHandle(blasIndexBuffer_);
     destroyHandle(blasPositionBuffer_);
+    destroyHandle(vertexNormParamBuffer_);
+    destroyHandle(skinInputBuffer_);
+    destroyHandle(restVertexBuffer_);
 
     destroyHandle(clampSampler_);
     destroyHandle(linearSampler_);
@@ -5008,6 +5301,12 @@ void SceneRenderer::ShutdownResources() {
     clusteredLightingActive_ = false;
     ssrActive_ = false;
     clusterLightsDirty_ = false;
+    animationActive_ = false;
+    gpuSkinningActive_ = false;
+    manualAnimTimePending_ = false;
+    totalSceneVertexCount_ = 0;
+    dynamicBlasRebuildCount_ = 0;
+    animator_.Reset();
     bindlessClusterLightSlot_ = 0;
     bindlessClusterGridSlot_ = 0;
     bindlessClusterIndexSlot_ = 0;
