@@ -53,6 +53,12 @@ SHADER_SPECS = [
     ("ssr_trace.comp", "kSsrTraceCompSpv", "Compute", "vulkan1.2"),
     ("ssr_composite.comp", "kSsrCompositeCompSpv", "Compute", "vulkan1.2"),
     ("skinning.comp", "kSkinningCompSpv", "Compute", "vulkan1.2"),
+    ("velocity.vert", "kVelocityVertSpv", "Vertex", "vulkan1.2"),
+    ("velocity.frag", "kVelocityFragSpv", "Fragment", "vulkan1.2"),
+    ("volumetric_inject.comp", "kVolumetricInjectCsmCompSpv", "Compute", "vulkan1.2"),
+    ("volumetric_inject.comp", "kVolumetricInjectRtCompSpv", "Compute", "vulkan1.2", ("ENABLE_VOLUMETRIC_RAYQUERY=1",)),
+    ("volumetric_integrate.comp", "kVolumetricIntegrateCompSpv", "Compute", "vulkan1.2"),
+    ("volumetric_apply.comp", "kVolumetricApplyCompSpv", "Compute", "vulkan1.2"),
 ]
 
 

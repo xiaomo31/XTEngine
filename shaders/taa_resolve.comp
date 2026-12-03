@@ -22,13 +22,39 @@ layout(set = 0, binding = 2) uniform texture2D tHistoryHdr;
 layout(set = 0, binding = 3) uniform texture2D tDepth;
 layout(set = 0, binding = 4) uniform sampler sLinear;
 layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D uOutResolved;
+layout(set = 0, binding = 6) uniform texture2D tVelocity;
 
 layout(push_constant) uniform TaaPC {
     float blendAlpha;
     float historyValid;
     float varianceGamma;
-    float pad;
+    float useVelocityBuffer;  // >0.5 uses per-pixel motion vectors; >1.5 outputs Velocity debug view
 } pc;
+
+vec3 RgbToYCoCg(vec3 c) {
+    float y  =  0.25 * c.r + 0.5 * c.g + 0.25 * c.b;
+    float co =  0.50 * c.r             - 0.50 * c.b;
+    float cg = -0.25 * c.r + 0.5 * c.g - 0.25 * c.b;
+    return vec3(y, co, cg);
+}
+
+vec3 YCoCgToRgb(vec3 ycc) {
+    float tmp = ycc.x - ycc.z;
+    return vec3(tmp + ycc.y, ycc.x + ycc.z, tmp - ycc.y);
+}
+
+vec3 VelocityToDebugColor(vec2 vel) {
+    float speed = length(vel);
+    if (speed < 1e-4) {
+        return vec3(0.04, 0.05, 0.08);
+    }
+    float ang = atan(vel.y, vel.x);  // [-pi, pi]
+    float hue = fract(ang / 6.2831853 + 1.0);
+    // Vivid HSV-to-RGB wheel scaled by pixel motion magnitude
+    vec3 k = clamp(abs(mod(hue * 6.0 + vec3(0.0, 4.0, 2.0), 6.0) - 3.0) - 1.0, 0.0, 1.0);
+    float mag = clamp(speed * 28.0, 0.08, 1.0);
+    return mix(vec3(0.04, 0.05, 0.08), k * (0.25 + 1.35 * mag), clamp(speed * 45.0, 0.0, 1.0));
+}
 
 void main() {
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
@@ -41,25 +67,59 @@ void main() {
     vec2 uv = (vec2(gid) + vec2(0.5)) * invDims;
     vec3 curr = texture(sampler2D(tCurrHdr, sLinear), uv).rgb;
 
+    // DebugViewMode::Velocity visualization mode
+    if (pc.useVelocityBuffer > 1.5) {
+        vec2 rawVel = texture(sampler2D(tVelocity, sLinear), uv).rg;
+        imageStore(uOutResolved, gid, vec4(VelocityToDebugColor(rawVel), 1.0));
+        return;
+    }
+
     if (pc.historyValid < 0.5) {
         imageStore(uOutResolved, gid, vec4(curr, 1.0));
         return;
     }
 
-    // Reconstruct world position from current depth & unjittered invViewProj, then reproject to previous frame
-    float depth = texture(sampler2D(tDepth, sLinear), uv).r;
-    vec4 ndc = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
-    vec4 worldH = uCam.invViewProj * ndc;
-    vec3 worldPos = worldH.xyz / max(worldH.w, 1e-6);
+    // 3x3 closest-depth velocity dilation to eliminate silhouette ghosting on moving skinned edges
+    float centerDepth = texture(sampler2D(tDepth, sLinear), uv).r;
+    float bestDepth = centerDepth;
+    vec2 bestUv = uv;
+    if (pc.useVelocityBuffer > 0.5) {
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                vec2 sUv = clamp(uv + vec2(float(dx), float(dy)) * invDims, vec2(0.0), vec2(1.0));
+                float sd = texture(sampler2D(tDepth, sLinear), sUv).r;
+                if (sd < bestDepth) {
+                    bestDepth = sd;
+                    bestUv = sUv;
+                }
+            }
+        }
+    }
 
-    vec4 prevClip = uCam.prevViewProj * vec4(worldPos, 1.0);
     vec2 prevUv = uv;
-    bool validReproj = (prevClip.w > 1e-5);
-    if (validReproj) {
-        vec2 prevNdc = prevClip.xy / prevClip.w;
-        prevUv = vec2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+    bool validReproj = false;
+    float motionMag = 0.0;
+
+    if (pc.useVelocityBuffer > 0.5 && bestDepth < 0.9995) {
+        vec2 vel = texture(sampler2D(tVelocity, sLinear), bestUv).rg;
+        prevUv = uv - vel;
+        motionMag = length(vel);
         validReproj = all(greaterThanEqual(prevUv, vec2(0.0))) &&
                       all(lessThanEqual(prevUv, vec2(1.0)));
+    } else {
+        // Sky or velocity-disabled fallback: camera-only reprojection
+        vec4 ndc = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, centerDepth, 1.0);
+        vec4 worldH = uCam.invViewProj * ndc;
+        vec3 worldPos = worldH.xyz / max(abs(worldH.w), 1e-6) * (worldH.w < 0.0 ? -1.0 : 1.0);
+        vec4 prevClip = uCam.prevViewProj * vec4(worldPos, 1.0);
+        if (prevClip.w > 1e-5) {
+            vec2 prevNdc = prevClip.xy / prevClip.w;
+            prevUv = vec2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+            motionMag = length(uv - prevUv);
+            validReproj = all(greaterThanEqual(prevUv, vec2(0.0))) &&
+                          all(lessThanEqual(prevUv, vec2(1.0)));
+        }
     }
 
     if (!validReproj) {
@@ -67,21 +127,35 @@ void main() {
         return;
     }
 
-    // 3x3 neighborhood AABB clamping to prevent temporal ghosting
+    // 3x3 neighborhood YCoCg variance clipping + min/max AABB clamping
+    vec3 m1 = vec3(0.0);
+    vec3 m2 = vec3(0.0);
     vec3 minC = curr;
     vec3 maxC = curr;
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
-            if (dx == 0 && dy == 0) continue;
             vec2 sUv = clamp(uv + vec2(float(dx), float(dy)) * invDims, vec2(0.0), vec2(1.0));
             vec3 s = texture(sampler2D(tCurrHdr, sLinear), sUv).rgb;
             minC = min(minC, s);
             maxC = max(maxC, s);
+            vec3 ycc = RgbToYCoCg(s);
+            m1 += ycc;
+            m2 += ycc * ycc;
         }
     }
+    vec3 meanYcc = m1 / 9.0;
+    vec3 sigmaYcc = sqrt(max(m2 / 9.0 - meanYcc * meanYcc, vec3(0.0)));
+    float gamma = max(pc.varianceGamma, 0.75);
+    vec3 vMinYcc = meanYcc - sigmaYcc * gamma;
+    vec3 vMaxYcc = meanYcc + sigmaYcc * gamma;
 
     vec3 history = texture(sampler2D(tHistoryHdr, sLinear), prevUv).rgb;
-    vec3 clampedHistory = clamp(history, minC, maxC);
-    vec3 resolved = mix(clampedHistory, curr, clamp(pc.blendAlpha, 0.02, 1.0));
+    vec3 histYcc = clamp(RgbToYCoCg(history), vMinYcc, vMaxYcc);
+    vec3 clampedHistory = clamp(YCoCgToRgb(histYcc), minC, maxC);
+
+    // Boost current-frame weight smoothly on high-velocity pixels to eliminate residual smear
+    float velBoost = clamp(motionMag * 32.0, 0.0, 1.0);
+    float alpha = clamp(mix(pc.blendAlpha, max(pc.blendAlpha, 0.34), velBoost), 0.02, 1.0);
+    vec3 resolved = mix(clampedHistory, curr, alpha);
     imageStore(uOutResolved, gid, vec4(max(resolved, vec3(0.0)), 1.0));
 }

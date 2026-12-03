@@ -440,6 +440,14 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         if (!r.ok()) return r;
     }
 
+    r = velocityPass_.Initialize(device_, depthFormat_);
+    if (!r.ok()) return r;
+
+    if (config_.enableVolumetricFog) {
+        r = volumetricFogPass_.Initialize(device_);
+        if (!r.ok()) return r;
+    }
+
     const auto r32Sup = device_.QueryFormatSupport(rhi::Format::R32Float);
     const bool hizFormatsOk =
         rhi::Has(r32Sup, rhi::FormatSupport::Storage | rhi::FormatSupport::Sampled) &&
@@ -469,6 +477,10 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     clusteredLightingActive_ =
         config_.enableClusteredLighting && bindlessActive_ && clusteredLightPass_.IsSupported();
     ssrActive_ = config_.enableSsr && bindlessActive_ && ssrPass_.IsSupported();
+    motionVectorsActive_ = config_.enableMotionVectors && velocityPass_.IsSupported() &&
+                           taaActive_;
+    volumetricFogActive_ =
+        config_.enableVolumetricFog && volumetricFogPass_.IsSupported() && depthSampledOk;
     autoExposureResetPending_ = true;
 
     if (config_.enableHudOverlay) {
@@ -773,10 +785,26 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     rhi::BufferDesc vbDesc{};
     vbDesc.size = sceneVerts.size() * sizeof(SceneVertex);
     vbDesc.usage = rhi::BufferUsage::Vertex | rhi::BufferUsage::Storage | rhi::BufferUsage::CopyDst;
+    if (gpuSkinningActive_) {
+        vbDesc.usage = vbDesc.usage | rhi::BufferUsage::CopySrc;
+    }
     vbDesc.memory = rhi::MemoryType::GpuOnly;
     vbDesc.debugName = gltfLoaded_ ? "GltfSceneVB" : "SceneCubeVB";
     r = device_.CreateBuffer(vbDesc, sceneVertexBuffer_);
     if (!r.ok()) return r;
+
+    if (gpuSkinningActive_) {
+        rhi::BufferDesc pvbDesc{};
+        pvbDesc.size = sceneVerts.size() * sizeof(SceneVertex);
+        pvbDesc.usage = rhi::BufferUsage::Vertex | rhi::BufferUsage::CopyDst;
+        pvbDesc.memory = rhi::MemoryType::GpuOnly;
+        pvbDesc.debugName = "GltfScenePrevVB";
+        r = device_.CreateBuffer(pvbDesc, prevSceneVertexBuffer_);
+        if (!r.ok()) return r;
+        r = device_.GetUploadManager()->UploadBuffer(
+            {prevSceneVertexBuffer_, 0, pvbDesc.size}, std::as_bytes(std::span(sceneVerts)));
+        if (!r.ok()) return r;
+    }
 
     rhi::BufferDesc ibDesc{};
     ibDesc.size = sceneIndices.size() * sizeof(uint32_t);
@@ -1864,6 +1892,9 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         addPreTexUpload(albedoTexture_);
         addPreTexUpload(hizPass_.GetFallbackTexture());
         addPreTexUpload(postPass_.GetFallbackBlackTexture());
+        if (volumetricFogActive_) {
+            addPreTexUpload(volumetricFogPass_.GetFallbackDepth2D());
+        }
         if (config_.enableHudOverlay) {
             addPreTexUpload(hudPass_.GetFontAtlasTexture());
         }
@@ -1919,6 +1950,30 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         };
         addPostTexRead(hizPass_.GetFallbackTexture());
         addPostTexRead(postPass_.GetFallbackBlackTexture());
+        if (volumetricFogActive_) {
+            addPostTexRead(volumetricFogPass_.GetFallbackDepth2D());
+            for (uint32_t s = 0; s < 2u; ++s) {
+                rhi::BarrierDesc vb{};
+                vb.texture = volumetricFogPass_.GetScatterVolume(s);
+                vb.range = {0, 1, 0, 1};
+                vb.before = rhi::ResourceState::Undefined;
+                vb.after = rhi::ResourceState::ShaderRead;
+                initBarriers.push_back(vb);
+            }
+            {
+                rhi::BarrierDesc fbUbo{};
+                fbUbo.buffer = volumetricFogPass_.GetFallbackCsmUbo();
+                fbUbo.before = rhi::ResourceState::CopyDst;
+                fbUbo.after = rhi::ResourceState::Common;
+                initBarriers.push_back(fbUbo);
+
+                rhi::BarrierDesc fbLight{};
+                fbLight.buffer = volumetricFogPass_.GetFallbackLightBuffer();
+                fbLight.before = rhi::ResourceState::CopyDst;
+                fbLight.after = rhi::ResourceState::StorageRead;
+                initBarriers.push_back(fbLight);
+            }
+        }
 
         auto addStorageBufBarrier = [&](rhi::Handle<rhi::Buffer> buf,
                                         rhi::ResourceState dstState =
@@ -1944,6 +1999,13 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
             addStorageBufBarrier(restVertexBuffer_);
             addStorageBufBarrier(skinInputBuffer_);
             addStorageBufBarrier(vertexNormParamBuffer_);
+            if (prevSceneVertexBuffer_.IsValid()) {
+                rhi::BarrierDesc pvb{};
+                pvb.buffer = prevSceneVertexBuffer_;
+                pvb.before = rhi::ResourceState::CopyDst;
+                pvb.after = rhi::ResourceState::VertexBuffer;
+                initBarriers.push_back(pvb);
+            }
         }
 
         if (config_.enableHudOverlay && hudPass_.GetFontAtlasTexture().IsValid()) {
@@ -2158,6 +2220,7 @@ void SceneRenderer::SetAnimationTime(float seconds) noexcept {
 void SceneRenderer::OnResize(uint32_t /*width*/, uint32_t /*height*/) {
     prevHiZValid_ = false;
     taaHistoryValid_ = false;
+    volFogHistoryValid_ = false;
     if (resourcePool_) {
         resourcePool_->TrimUnused(0);
     }
@@ -2328,9 +2391,14 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             prevHiZValid_ = false;
         }
     }
-    if (bloomActive_ || taaActive_) {
+    const bool wantVelocityDebug = (currentDebugView_ == DebugViewMode::Velocity);
+    const bool wantVolumetricDebug = (currentDebugView_ == DebugViewMode::Volumetric);
+    const bool runVelocityThisFrame =
+        velocityPass_.IsSupported() && ((taaActive_ && config_.enableMotionVectors) || wantVelocityDebug);
+    const bool runTaaOrVelDebug = taaActive_ || (wantVelocityDebug && postPass_.IsTaaSupported());
+    if (bloomActive_ || runTaaOrVelDebug) {
         bool postResized = false;
-        r = postPass_.EnsureTargets(width, height, bloomActive_, taaActive_, postResized);
+        r = postPass_.EnsureTargets(width, height, bloomActive_, runTaaOrVelDebug, postResized);
         if (!r.ok()) return r;
         if (postResized) {
             taaHistoryValid_ = false;
@@ -2363,6 +2431,15 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     const bool runSsrThisFrame =
         ssrActive_ &&
         (currentDebugView_ == DebugViewMode::Final || currentDebugView_ == DebugViewMode::Ssr);
+    const bool runVolFogThisFrame =
+        volumetricFogActive_ &&
+        (currentDebugView_ == DebugViewMode::Final || wantVolumetricDebug);
+    const bool useVolumetricRayQuery =
+        runVolFogThisFrame && volumetricFogPass_.IsRayQueryInjectSupported() && useRtShadowSource;
+    const uint32_t currVolIdx = currVolFogSlot_ & 1u;
+    const uint32_t prevVolIdx = currVolIdx ^ 1u;
+    const bool usePrevVolFog = runVolFogThisFrame && volFogHistoryValid_ &&
+                               volumetricFogPass_.IsScatterSlotInitialized(prevVolIdx);
     const uint32_t hizMips = hizOcclusionActive_ ? hizPass_.GetMipCount() : 1u;
     const uint32_t currTaaIdx = currTaaSlot_ & 1u;
     const uint32_t prevTaaIdx = currTaaIdx ^ 1u;
@@ -2385,6 +2462,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                    : unjitteredViewProj;
     const scene::Mat4 prevVp = hasPrevViewProj_ ? prevViewProj_ : unjitteredViewProj;
     const scene::Vec3 camPos = camera_.GetPosition();
+    const scene::Vec3 camFwd = camera_.GetForwardDir();
 
     uint32_t cpuVisibleEstimate = 0;
     for (const auto& inst : cpuInstances_) {
@@ -2406,10 +2484,14 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     rhi::Handle<rhi::Buffer> pooledMeshIndirectArgs{};
     rhi::Handle<rhi::Buffer> pooledTlasInstBuf{};
     rhi::Handle<rhi::Buffer> pooledBonePaletteBuf{};
+    rhi::Handle<rhi::Buffer> pooledVelocityUbo{};
+    rhi::Handle<rhi::Buffer> pooledVolFogUbo{};
     rhi::Handle<rhi::Texture> pooledHdrTex{};
     rhi::Handle<rhi::Texture> pooledSurfaceTex{};
     rhi::Handle<rhi::Texture> pooledSsrRawTex{};
     rhi::Handle<rhi::Texture> pooledHdrSsrTex{};
+    rhi::Handle<rhi::Texture> pooledVelocityTex{};
+    rhi::Handle<rhi::Texture> pooledHdrVolTex{};
     rhi::Handle<rhi::Texture> pooledDepthTex{};
     rhi::Handle<rhi::Texture> pooledShadowAoTex{};
     rhi::Handle<rhi::Texture> pooledDenoisedShadowTex{};
@@ -2431,9 +2513,13 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         if (pooledShadowAoTex.IsValid()) resourcePool_->ReleaseTexture(pooledShadowAoTex, toks);
         if (pooledDepthTex.IsValid()) resourcePool_->ReleaseTexture(pooledDepthTex, toks);
         if (pooledHdrSsrTex.IsValid()) resourcePool_->ReleaseTexture(pooledHdrSsrTex, toks);
+        if (pooledHdrVolTex.IsValid()) resourcePool_->ReleaseTexture(pooledHdrVolTex, toks);
+        if (pooledVelocityTex.IsValid()) resourcePool_->ReleaseTexture(pooledVelocityTex, toks);
         if (pooledSsrRawTex.IsValid()) resourcePool_->ReleaseTexture(pooledSsrRawTex, toks);
         if (pooledSurfaceTex.IsValid()) resourcePool_->ReleaseTexture(pooledSurfaceTex, toks);
         if (pooledHdrTex.IsValid()) resourcePool_->ReleaseTexture(pooledHdrTex, toks);
+        if (pooledVolFogUbo.IsValid()) resourcePool_->ReleaseBuffer(pooledVolFogUbo, toks);
+        if (pooledVelocityUbo.IsValid()) resourcePool_->ReleaseBuffer(pooledVelocityUbo, toks);
         if (pooledBonePaletteBuf.IsValid()) {
             resourcePool_->ReleaseBuffer(pooledBonePaletteBuf, toks);
         }
@@ -2822,6 +2908,96 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         device_.UnmapBuffer(pooledBonePaletteBuf);
     }
 
+    // M14：动态运动矢量 UBO（未抖动当前/上帧投影 + 抖动裁剪投影）
+    if (runVelocityThisFrame) {
+        rhi::BufferDesc vuDesc{};
+        vuDesc.size = sizeof(passes::VelocityUniformBlock);
+        vuDesc.usage = rhi::BufferUsage::Uniform;
+        vuDesc.memory = rhi::MemoryType::Upload;
+        vuDesc.debugName = "PooledVelocityUBO";
+        r = resourcePool_->AcquireBuffer(vuDesc, pooledVelocityUbo);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        passes::VelocityUniformBlock vu{};
+        vu.currJitteredVP = currViewProj;
+        vu.currUnjitteredVP = unjitteredViewProj;
+        vu.prevUnjitteredVP = prevVp;
+        vu.params[0] = (gpuSkinningActive_ && prevVertexValid_) ? 1.0f : 0.0f;
+        void* mapped = nullptr;
+        r = device_.MapBuffer(pooledVelocityUbo, &mapped);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        std::memcpy(mapped, &vu, sizeof(vu));
+        device_.UnmapBuffer(pooledVelocityUbo);
+    }
+
+    // M14：Froxel 3D 体积雾 UBO（指数深度切片、相位、太阳/环境散射、Clustered 光源与时域重投影）
+    if (runVolFogThisFrame) {
+        rhi::BufferDesc vfDesc{};
+        vfDesc.size = sizeof(passes::VolumetricFogUniformBlock);
+        vfDesc.usage = rhi::BufferUsage::Uniform;
+        vfDesc.memory = rhi::MemoryType::Upload;
+        vfDesc.debugName = "PooledVolumetricFogUBO";
+        r = resourcePool_->AcquireBuffer(vfDesc, pooledVolFogUbo);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        const float fogNear = std::max(0.15f, config_.volumetricFogNear);
+        const float fogFar = std::max(fogNear + 2.0f, config_.volumetricFogFar);
+        passes::VolumetricFogUniformBlock vfu{};
+        vfu.gridDimsAndFlags[0] = passes::VolumetricFogPass::kGridX;
+        vfu.gridDimsAndFlags[1] = passes::VolumetricFogPass::kGridY;
+        vfu.gridDimsAndFlags[2] = passes::VolumetricFogPass::kGridZ;
+        uint32_t vfFlags = 0u;
+        if (usePrevVolFog) vfFlags |= 1u;
+        if (useCsmShadowSource) vfFlags |= 2u;
+        if (clusteredLightingActive_ && !cpuClusterLights_.empty()) vfFlags |= 4u;
+        vfu.gridDimsAndFlags[3] = vfFlags;
+        vfu.depthParams[0] = fogNear;
+        vfu.depthParams[1] = fogFar;
+        vfu.depthParams[2] = std::log(fogFar / fogNear);
+        vfu.depthParams[3] = static_cast<float>(frameIndex);
+        vfu.fogParams[0] = std::max(0.0f, config_.volumetricFogDensity);
+        vfu.fogParams[1] = std::max(0.01f, config_.volumetricFogHeightFalloff);
+        vfu.fogParams[2] = 0.0f;
+        vfu.fogParams[3] = std::clamp(config_.volumetricFogAnisotropy, -0.85f, 0.85f);
+        vfu.sunColorAndIntensity[0] = 1.0f;
+        vfu.sunColorAndIntensity[1] = 0.84f;
+        vfu.sunColorAndIntensity[2] = 0.62f;
+        vfu.sunColorAndIntensity[3] = 1.85f;
+        vfu.ambientColorAndStrength[0] = 0.42f;
+        vfu.ambientColorAndStrength[1] = 0.56f;
+        vfu.ambientColorAndStrength[2] = 0.78f;
+        vfu.ambientColorAndStrength[3] = 0.22f;
+        vfu.camForwardAndLightCount[0] = camFwd.x;
+        vfu.camForwardAndLightCount[1] = camFwd.y;
+        vfu.camForwardAndLightCount[2] = camFwd.z;
+        vfu.camForwardAndLightCount[3] =
+            clusteredLightingActive_ ? static_cast<float>(cpuClusterLights_.size()) : 0.0f;
+        vfu.prevCamPosAndBlend[0] = hasPrevViewProj_ ? prevCamPos_[0] : camPos.x;
+        vfu.prevCamPosAndBlend[1] = hasPrevViewProj_ ? prevCamPos_[1] : camPos.y;
+        vfu.prevCamPosAndBlend[2] = hasPrevViewProj_ ? prevCamPos_[2] : camPos.z;
+        vfu.prevCamPosAndBlend[3] = 0.78f;
+        vfu.prevCamForwardAndPad[0] = hasPrevViewProj_ ? prevCamForward_[0] : camFwd.x;
+        vfu.prevCamForwardAndPad[1] = hasPrevViewProj_ ? prevCamForward_[1] : camFwd.y;
+        vfu.prevCamForwardAndPad[2] = hasPrevViewProj_ ? prevCamForward_[2] : camFwd.z;
+        vfu.prevCamForwardAndPad[3] = 0.0f;
+
+        void* mapped = nullptr;
+        r = device_.MapBuffer(pooledVolFogUbo, &mapped);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        std::memcpy(mapped, &vfu, sizeof(vfu));
+        device_.UnmapBuffer(pooledVolFogUbo);
+    }
+
     if (useRtShadowSource) {
         rhi::BufferDesc tibDesc{};
         tibDesc.size = std::max<size_t>(1, cpuInstances_.size()) *
@@ -2941,13 +3117,61 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         }
     }
 
+    rhi::Handle<rhi::TextureView> pooledVelocityView{};
+    if (runVelocityThisFrame) {
+        rhi::TextureDesc velDesc{};
+        velDesc.type = rhi::TextureType::Texture2D;
+        velDesc.format = rhi::Format::RG16Float;
+        velDesc.extent = {width, height, 1};
+        velDesc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled;
+        velDesc.memory = rhi::MemoryType::GpuOnly;
+        velDesc.debugName = "PooledVelocityRG16F";
+        r = resourcePool_->AcquireTexture(velDesc, pooledVelocityTex);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        pooledVelocityView = GetOrCreatePooledView(
+            pooledVelocityViews_, pooledVelocityTex, rhi::Format::RG16Float, "PooledVelocityView");
+        if (!pooledVelocityView.IsValid()) {
+            releaseFramePooled({});
+            return rhi::Result::Failure(rhi::ErrorCode::InternalError,
+                                        "Failed to create velocity view");
+        }
+    }
+
+    rhi::Handle<rhi::TextureView> pooledHdrVolView{};
+    if (runVolFogThisFrame) {
+        rhi::TextureDesc hvDesc{};
+        hvDesc.type = rhi::TextureType::Texture2D;
+        hvDesc.format = hdrFormat_;
+        hvDesc.extent = {width, height, 1};
+        hvDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled |
+                       rhi::TextureUsage::ColorAttachment;
+        hvDesc.memory = rhi::MemoryType::GpuOnly;
+        hvDesc.debugName = "PooledSceneHdrVolumetric";
+        r = resourcePool_->AcquireTexture(hvDesc, pooledHdrVolTex);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        pooledHdrVolView = GetOrCreatePooledView(
+            pooledHdrVolViews_, pooledHdrVolTex, hdrFormat_, "PooledSceneHdrVolView");
+        if (!pooledHdrVolView.IsValid()) {
+            releaseFramePooled({});
+            return rhi::Result::Failure(rhi::ErrorCode::InternalError,
+                                        "Failed to create HDR volumetric view");
+        }
+    }
+
     rhi::Handle<rhi::TextureView> pooledDepthView{};
     rhi::Handle<rhi::TextureView> pooledShadowAoView{};
     rhi::Handle<rhi::TextureView> pooledDenoisedShadowView{};
     rhi::Handle<rhi::TextureView> pooledRawGtaoView{};
     rhi::Handle<rhi::TextureView> pooledCombinedShadowView{};
-    const bool needSampledDepth =
-        hasDynamicShadows || hizOcclusionActive_ || taaActive_ || gtaoActive_ || ssrActive_;
+    const bool needSampledDepth = hasDynamicShadows || hizOcclusionActive_ || taaActive_ ||
+                                  gtaoActive_ || ssrActive_ || runVelocityThisFrame ||
+                                  runVolFogThisFrame;
     if (needSampledDepth) {
         rhi::TextureDesc dDesc{};
         dDesc.type = rhi::TextureType::Texture2D;
@@ -3078,6 +3302,8 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         hud.animationActive = animationActive_;
         hud.animationPaused = animator_.IsPaused();
         hud.animationBoneCount = animator_.GetBoneCount();
+        hud.volumetricFogActive = volumetricFogActive_;
+        hud.motionVectorsActive = runVelocityThisFrame;
         hud.meshletActive = meshletActive;
         hud.gtaoActive = gtaoActive_;
         hud.autoExposureActive = autoExposureActive_;
@@ -3277,8 +3503,10 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
 
     const rhi::Handle<rhi::TextureView> litHdrView =
         runSsrThisFrame ? pooledHdrSsrView : pooledHdrView;
+    const rhi::Handle<rhi::TextureView> postVolHdrView =
+        runVolFogThisFrame ? pooledHdrVolView : litHdrView;
     const rhi::Handle<rhi::TextureView> finalHdrSampledView =
-        taaActive_ ? postPass_.GetTaaHistoryView(currTaaIdx) : litHdrView;
+        runTaaOrVelDebug ? postPass_.GetTaaHistoryView(currTaaIdx) : postVolHdrView;
     const rhi::Handle<rhi::TextureView> activeBloomView =
         bloomActive_ ? postPass_.GetBloomSampledView() : postPass_.GetFallbackBlackView();
     const rhi::Handle<rhi::Buffer> activeExposureBuf =
@@ -3377,7 +3605,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
 
     uint32_t vCurrTaa = 0;
     uint32_t vPrevTaa = 0;
-    if (taaActive_) {
+    if (runTaaOrVelDebug) {
         const rhi::ResourceState taaInitState = postPass_.IsTaaHistoryInitialized(currTaaIdx)
                                                     ? rhi::ResourceState::ShaderRead
                                                     : rhi::ResourceState::Undefined;
@@ -3389,6 +3617,30 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                 postPass_.GetTaaHistoryTexture(prevTaaIdx), rhi::ResourceState::ShaderRead,
                 rhi::ResourceState::ShaderRead);
         }
+    }
+
+    uint32_t vVelocityTex = 0;
+    if (runVelocityThisFrame) {
+        vVelocityTex = renderGraph_.ImportExternalTexture(
+            pooledVelocityTex, rhi::ResourceState::Undefined, rhi::ResourceState::ShaderRead);
+    }
+
+    uint32_t vPrevVolScatter = 0;
+    uint32_t vCurrVolScatter = 0;
+    uint32_t vIntegratedVol = 0;
+    uint32_t vHdrVol = 0;
+    if (runVolFogThisFrame) {
+        vPrevVolScatter = renderGraph_.ImportExternalTexture(
+            volumetricFogPass_.GetScatterVolume(prevVolIdx), rhi::ResourceState::ShaderRead,
+            rhi::ResourceState::ShaderRead);
+        vCurrVolScatter = renderGraph_.ImportExternalTexture(
+            volumetricFogPass_.GetScatterVolume(currVolIdx), rhi::ResourceState::ShaderRead,
+            rhi::ResourceState::ShaderRead);
+        vIntegratedVol = renderGraph_.ImportExternalTexture(
+            volumetricFogPass_.GetIntegratedVolume(), rhi::ResourceState::Undefined,
+            rhi::ResourceState::ShaderRead);
+        vHdrVol = renderGraph_.ImportExternalTexture(
+            pooledHdrVolTex, rhi::ResourceState::Undefined, rhi::ResourceState::ShaderRead);
     }
 
     uint32_t vBloomTex = 0;
@@ -3495,12 +3747,18 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
 
     uint32_t vSceneTlas = 0;
     uint32_t vSceneVertexBuf = 0;
+    uint32_t vPrevSceneVertexBuf = 0;
     uint32_t vBlasPosBuf = 0;
     std::vector<uint32_t> animatedBlasIndices;
     std::vector<uint32_t> vAnimBlasIds;
     if (gpuSkinningActive_) {
         vSceneVertexBuf = renderGraph_.ImportExternalBuffer(
             sceneVertexBuffer_, rhi::ResourceState::Common, rhi::ResourceState::Common);
+        if (prevSceneVertexBuffer_.IsValid() && prevVertexValid_ && runVelocityThisFrame) {
+            vPrevSceneVertexBuf = renderGraph_.ImportExternalBuffer(
+                prevSceneVertexBuffer_, rhi::ResourceState::VertexBuffer,
+                rhi::ResourceState::VertexBuffer);
+        }
         if (useRtShadowSource && blasPositionBuffer_.IsValid()) {
             for (uint32_t b = 0; b < primitiveBlases_.size() && b < blasRanges_.size(); ++b) {
                 if (primitiveBlases_[b].IsValid() && blasRanges_[b].isAnimated) {
@@ -3625,8 +3883,24 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             });
     }
 
-    // Pass 0-Skin (M13 可选): GPU Compute 骨骼蒙皮与刚体层级动画形变，原地写入 sceneVertexBuffer_ 与 blasPositionBuffer_
+    // Pass 0-Skin (M13 + M14 可选): 先备份上帧蒙皮顶点供 VelocityPass 计算形变速度，再执行本帧 GPU Compute 蒙皮
     if (gpuSkinningActive_) {
+        if (vPrevSceneVertexBuf != 0) {
+            std::array<graph::PassResourceUsage, 2> copyPrevUsages{{
+                {vSceneVertexBuf, graph::ResourceAccess::CopySrc, {}},
+                {vPrevSceneVertexBuf, graph::ResourceAccess::CopyDst, {}},
+            }};
+            const uint64_t vbBytes =
+                static_cast<uint64_t>(totalSceneVertexCount_) * sizeof(SceneVertex);
+            renderGraph_.AddPass(
+                "PrevVertexCopyPass", rhi::QueueType::Graphics, copyPrevUsages,
+                [vSceneVertexBuf, vPrevSceneVertexBuf, vbBytes](
+                    rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
+                    cl.CopyBuffer(res.GetBuffer(vPrevSceneVertexBuf), 0,
+                                  res.GetBuffer(vSceneVertexBuf), 0, vbBytes);
+                });
+        }
+
         std::vector<graph::PassResourceUsage> skinUsages{
             {vSceneVertexBuf, graph::ResourceAccess::WriteStorage, {}},
         };
@@ -4103,6 +4377,87 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                     cl, *descriptorCache_, pooledCsmUbo, instanceBuffer_, sceneVertexBuffer_,
                     sceneIndexBuffer_, cpuInstances_, instanceIsTransparent_);
                 if (!cr.ok() && postRecordErr.ok()) postRecordErr = cr;
+            });
+    }
+
+    // M14 Pass (可选): VelocityPass —— 复用 DepthPrepass 只读深度输出逐像素 RG16Float 动态运动矢量
+    if (runVelocityThisFrame) {
+        std::vector<graph::PassResourceUsage> velUsages{
+            {vSceneDepth, graph::ResourceAccess::ReadDepthStencil, {0, 1, 0, 1}},
+            {vVelocityTex, graph::ResourceAccess::WriteRenderTarget, {0, 1, 0, 1}},
+        };
+        if (hasInstanceUpload) {
+            velUsages.push_back({vInstanceBuffer, graph::ResourceAccess::ReadStorage, {}});
+        }
+        if (gpuSkinningActive_) {
+            velUsages.push_back({vSceneVertexBuf, graph::ResourceAccess::ReadVertex, {}});
+            if (vPrevSceneVertexBuf != 0) {
+                velUsages.push_back({vPrevSceneVertexBuf, graph::ResourceAccess::ReadVertex, {}});
+            }
+        }
+        renderGraph_.AddPass(
+            "VelocityPass", rhi::QueueType::Graphics, velUsages,
+            [this, pooledVelocityUbo, pooledVelocityView, pooledDepthView, width, height,
+             &postRecordErr](rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
+                const rhi::Handle<rhi::Buffer> prevVb =
+                    (gpuSkinningActive_ && prevVertexValid_ && prevSceneVertexBuffer_.IsValid())
+                        ? prevSceneVertexBuffer_
+                        : sceneVertexBuffer_;
+                rhi::Result vr = velocityPass_.RecordVelocityPass(
+                    cl, *descriptorCache_, pooledVelocityUbo, instanceBuffer_, sceneVertexBuffer_,
+                    prevVb, sceneIndexBuffer_, pooledVelocityView, pooledDepthView, width, height,
+                    cpuInstances_, instanceIsTransparent_, gltfLoaded_, kCubeIndexCount);
+                if (!vr.ok() && postRecordErr.ok()) postRecordErr = vr;
+            });
+    }
+
+    // M14 Pass (可选): Froxel 3D 体积雾注入（RayQuery TLAS 或 3 级 CSM 实时光束 + Clustered 聚光/点光 + 时域重投影）与前向积分
+    if (runVolFogThisFrame) {
+        std::vector<graph::PassResourceUsage> volInjUsages{
+            {vPrevVolScatter, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vCurrVolScatter, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
+        };
+        if (useVolumetricRayQuery) {
+            volInjUsages.push_back(
+                {vSceneTlas, graph::ResourceAccess::ReadAccelerationStructure, {}});
+        } else if (useCsmShadowSource) {
+            volInjUsages.push_back({vCsmMaps[0], graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+            volInjUsages.push_back({vCsmMaps[1], graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+            volInjUsages.push_back({vCsmMaps[2], graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+        }
+        if (clusteredLightingActive_) {
+            volInjUsages.push_back({vClusterLightBuf, graph::ResourceAccess::ReadStorage, {}});
+        }
+        std::array<rhi::Handle<rhi::TextureView>, 3> csmViews{};
+        if (useCsmShadowSource) {
+            for (uint32_t c = 0; c < 3u; ++c) csmViews[c] = csmPass_.GetCascadeView(c);
+        }
+        const rhi::Handle<rhi::Buffer> clBuf =
+            clusteredLightingActive_ ? clusteredLightPass_.GetLightBuffer()
+                                     : rhi::Handle<rhi::Buffer>{};
+        renderGraph_.AddPass(
+            "VolumetricInjectPass", rhi::QueueType::Graphics, volInjUsages,
+            [this, pooledCameraUbo, pooledVolFogUbo, pooledCsmUbo, clBuf, prevVolIdx, currVolIdx,
+             usePrevVolFog, csmViews, useVolumetricRayQuery, &postRecordErr](
+                rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
+                rhi::Result vr = volumetricFogPass_.RecordInject(
+                    cl, *descriptorCache_, pooledCameraUbo, pooledVolFogUbo, pooledCsmUbo, clBuf,
+                    prevVolIdx, currVolIdx, usePrevVolFog, csmViews, sceneTlas_,
+                    useVolumetricRayQuery);
+                if (!vr.ok() && postRecordErr.ok()) postRecordErr = vr;
+            });
+
+        std::array<graph::PassResourceUsage, 2> volIntUsages{{
+            {vCurrVolScatter, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vIntegratedVol, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
+        }};
+        renderGraph_.AddPass(
+            "VolumetricIntegratePass", rhi::QueueType::Graphics, volIntUsages,
+            [this, pooledCameraUbo, pooledVolFogUbo, currVolIdx, &postRecordErr](
+                rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
+                rhi::Result vr = volumetricFogPass_.RecordIntegrate(
+                    cl, *descriptorCache_, pooledCameraUbo, pooledVolFogUbo, currVolIdx);
+                if (!vr.ok() && postRecordErr.ok()) postRecordErr = vr;
             });
     }
 
@@ -4751,29 +5106,57 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             true);
     }
 
-    // Pass 3C (方向一 TAA): 深度重投影 + 3x3 邻域 AABB 色彩钳位时域抗锯齿解析
-    if (taaActive_) {
-        std::vector<graph::PassResourceUsage> taaUsages{
+    // M14 Pass (可选): VolumetricApplyPass —— 三线性采样 3D 体积光查找表并与 HDR 场景/天空盒合成
+    if (runVolFogThisFrame) {
+        std::array<graph::PassResourceUsage, 4> volApplyUsages{{
             {vLitHdr, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vSceneDepth, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vIntegratedVol, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vHdrVol, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
+        }};
+        renderGraph_.AddPass(
+            "VolumetricApplyPass", rhi::QueueType::Graphics, volApplyUsages,
+            [this, pooledCameraUbo, pooledVolFogUbo, litHdrView, pooledDepthView, pooledHdrVolView,
+             width, height, wantVolumetricDebug, &postRecordErr](
+                rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
+                rhi::Result vr = volumetricFogPass_.RecordApply(
+                    cl, *descriptorCache_, pooledCameraUbo, pooledVolFogUbo, litHdrView,
+                    pooledDepthView, pooledHdrVolView, width, height,
+                    config_.volumetricFogStrength, wantVolumetricDebug);
+                if (!vr.ok() && postRecordErr.ok()) postRecordErr = vr;
+            });
+    }
+
+    const uint32_t vPostVolHdr = runVolFogThisFrame ? vHdrVol : vLitHdr;
+
+    // Pass 3C (方向一 + M14 运动矢量 TAA): 逐像素动态运动矢量重投影 + YCoCg 方差钳位时域抗锯齿解析
+    if (runTaaOrVelDebug) {
+        std::vector<graph::PassResourceUsage> taaUsages{
+            {vPostVolHdr, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
             {vSceneDepth, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
             {vCurrTaa, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
         };
+        if (runVelocityThisFrame) {
+            taaUsages.push_back(
+                {vVelocityTex, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+        }
         if (usePrevTaa) {
             taaUsages.push_back({vPrevTaa, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
         }
         renderGraph_.AddPass(
             "TaaResolvePass", rhi::QueueType::Graphics, taaUsages,
-            [this, pooledCameraUbo, litHdrView, pooledDepthView, prevTaaIdx, currTaaIdx,
-             usePrevTaa, &postRecordErr](rhi::CommandList& cl,
-                                         const graph::RenderGraphPassResources&) {
+            [this, pooledCameraUbo, postVolHdrView, pooledDepthView, pooledVelocityView, prevTaaIdx,
+             currTaaIdx, usePrevTaa, wantVelocityDebug, &postRecordErr](
+                rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
                 rhi::Result pr = postPass_.RecordTaaResolve(
-                    cl, *descriptorCache_, pooledCameraUbo, litHdrView, pooledDepthView,
-                    prevTaaIdx, currTaaIdx, usePrevTaa, 0.14f);
+                    cl, *descriptorCache_, pooledCameraUbo, postVolHdrView, pooledDepthView,
+                    prevTaaIdx, currTaaIdx, usePrevTaa, 0.14f, pooledVelocityView,
+                    wantVelocityDebug);
                 if (!pr.ok() && postRecordErr.ok()) postRecordErr = pr;
             });
     }
 
-    const uint32_t vFinalHdr = taaActive_ ? vCurrTaa : vLitHdr;
+    const uint32_t vFinalHdr = runTaaOrVelDebug ? vCurrTaa : vPostVolHdr;
 
     // Pass 3D (方向一 Bloom): 5 级半分辨率 Karis 亮部提取 + 降采样 + Tent 升采样泛光
     if (bloomActive_) {
@@ -4970,17 +5353,33 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
 
     prevViewProj_ = unjitteredViewProj;
     hasPrevViewProj_ = true;
+    prevCamPos_[0] = camPos.x;
+    prevCamPos_[1] = camPos.y;
+    prevCamPos_[2] = camPos.z;
+    prevCamForward_[0] = camFwd.x;
+    prevCamForward_[1] = camFwd.y;
+    prevCamForward_[2] = camFwd.z;
     prevJitterX_ = currJitterX;
     prevJitterY_ = currJitterY;
+    if (gpuSkinningActive_) {
+        prevVertexValid_ = true;
+    }
     if (hizOcclusionActive_) {
         hizPass_.MarkPyramidInitialized(currHiZIdx);
         prevHiZValid_ = true;
         currHiZSlot_ ^= 1u;
     }
-    if (taaActive_) {
+    if (runVolFogThisFrame) {
+        volumetricFogPass_.MarkScatterSlotInitialized(currVolIdx);
+        volFogHistoryValid_ = true;
+        currVolFogSlot_ ^= 1u;
+    }
+    if (runTaaOrVelDebug) {
         postPass_.MarkTaaHistoryInitialized(currTaaIdx);
-        taaHistoryValid_ = true;
-        currTaaSlot_ ^= 1u;
+        if (taaActive_ && !wantVelocityDebug) {
+            taaHistoryValid_ = true;
+            currTaaSlot_ ^= 1u;
+        }
     }
 
     if (useRtShadowSource) {
@@ -5088,6 +5487,9 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     lastStats_.animationSpeed = animator_.GetPlaybackSpeed();
     lastStats_.animationBoneCount = animator_.GetBoneCount();
     lastStats_.dynamicBlasRebuildCount = dynamicBlasRebuildCount_;
+    lastStats_.motionVectorsActive = runVelocityThisFrame;
+    lastStats_.volumetricFogActive = runVolFogThisFrame;
+    lastStats_.volumetricRayQueryActive = useVolumetricRayQuery;
 
     if (outFinalToken) *outFinalToken = finalTok;
     return rhi::Result::Success();
@@ -5129,6 +5531,8 @@ void SceneRenderer::ShutdownResources() {
     gpuProfiler_.Shutdown();
     hudPass_.Shutdown();
     postPass_.Shutdown();
+    volumetricFogPass_.Shutdown();
+    velocityPass_.Shutdown();
     skinningPass_.Shutdown();
     skyboxPass_.Shutdown();
     iblBaker_.Shutdown();
@@ -5162,6 +5566,8 @@ void SceneRenderer::ShutdownResources() {
     destroyCachedViews(pooledSurfaceViews_);
     destroyCachedViews(pooledSsrRawViews_);
     destroyCachedViews(pooledHdrSsrViews_);
+    destroyCachedViews(pooledVelocityViews_);
+    destroyCachedViews(pooledHdrVolViews_);
 
     if (resourcePool_) {
         resourcePool_->Shutdown();
@@ -5260,6 +5666,7 @@ void SceneRenderer::ShutdownResources() {
     destroyHandle(meshletDescBuffer_);
     destroyHandle(instanceBuffer_);
     destroyHandle(sceneIndexBuffer_);
+    destroyHandle(prevSceneVertexBuffer_);
     destroyHandle(sceneVertexBuffer_);
 
     cpuInstances_.clear();
@@ -5306,6 +5713,11 @@ void SceneRenderer::ShutdownResources() {
     manualAnimTimePending_ = false;
     totalSceneVertexCount_ = 0;
     dynamicBlasRebuildCount_ = 0;
+    motionVectorsActive_ = false;
+    volumetricFogActive_ = false;
+    prevVertexValid_ = false;
+    volFogHistoryValid_ = false;
+    currVolFogSlot_ = 0;
     animator_.Reset();
     bindlessClusterLightSlot_ = 0;
     bindlessClusterGridSlot_ = 0;
