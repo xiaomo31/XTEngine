@@ -1,5 +1,6 @@
 #include "renderer/scene_renderer.h"
 #include "renderer/assets/gltf_loader.h"
+#include "renderer/assets/hdr_loader.h"
 #include "renderer/assets/meshlet_builder.h"
 #include "renderer/generated/compiled_shaders.h"
 
@@ -331,18 +332,21 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     const bool wantBindless = config_.enableBindlessMaterials || config_.enableIbl ||
                               config_.enableNormalMapping || config_.enablePointLights;
     anyHighEndRequested_ = wantBindless || config_.enableRayTracedShadows ||
-                           config_.enableMeshletPipeline;
+                           config_.enableMeshletPipeline || config_.enableGtao;
 
     // 按后端 Caps 自动协商高阶特性，任一不支持均自动降级而不报错
     bindlessActive_ = wantBindless && caps.bindless &&
                       (caps.maxBindingSets == rhi::kUnlimited || caps.maxBindingSets >= 3u);
 
     const auto rgba8Sup = device_.QueryFormatSupport(rhi::Format::RGBA8Unorm);
+    const auto srgbSup = device_.QueryFormatSupport(rhi::Format::RGBA8UnormSrgb);
     const auto depthSup = device_.QueryFormatSupport(depthFormat_);
+    const bool depthSampledOk =
+        rhi::Has(depthSup, rhi::FormatSupport::DepthStencil | rhi::FormatSupport::Sampled);
     rayTracedShadowsActive_ =
         config_.enableRayTracedShadows && caps.rayQuery && caps.computeShader &&
         rhi::Has(rgba8Sup, rhi::FormatSupport::Storage | rhi::FormatSupport::Sampled) &&
-        rhi::Has(depthSup, rhi::FormatSupport::DepthStencil | rhi::FormatSupport::Sampled);
+        depthSampledOk;
 
     const bool canActivateMeshlet =
         config_.enableMeshletPipeline && !config_.forceCpuCullingFallback && caps.meshShader &&
@@ -350,7 +354,12 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         caps.maxMeshOutputPrimitives >= assets::kMaxMeshletTriangles &&
         caps.maxMeshWorkgroupSize[0] >= assets::kMaxMeshletVertices;
 
-    useHighEndShading_ = bindlessActive_ || rayTracedShadowsActive_ || canActivateMeshlet;
+    const bool canActivateGtao =
+        config_.enableGtao && caps.computeShader && depthSampledOk &&
+        rhi::Has(rgba8Sup, rhi::FormatSupport::Storage | rhi::FormatSupport::Sampled);
+
+    useHighEndShading_ =
+        bindlessActive_ || rayTracedShadowsActive_ || canActivateMeshlet || canActivateGtao;
 
     // 选择 HDR 中间缓冲格式（优先 RGBA16Float，回退 RGBA8Unorm）
     const auto hdrSup = device_.QueryFormatSupport(rhi::Format::RGBA16Float);
@@ -383,11 +392,22 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     r = hizPass_.Initialize(device_);
     if (!r.ok()) return r;
 
+    r = gtaoPass_.Initialize(device_);
+    if (!r.ok()) return r;
+
     r = postPass_.Initialize(device_);
     if (!r.ok()) return r;
 
-    if ((config_.enableIbl && bindlessActive_) || config_.enableSkybox) {
-        r = iblBaker_.Initialize(device_);
+    assets::LoadedHdrImage extHdr{};
+    bool hasExtHdr = false;
+    if (!config_.hdrEnvironmentPath.empty()) {
+        r = assets::LoadRadianceHdrFromFile(config_.hdrEnvironmentPath, extHdr);
+        if (!r.ok()) return r;
+        hasExtHdr = true;
+    }
+
+    if ((config_.enableIbl && bindlessActive_) || config_.enableSkybox || hasExtHdr) {
+        r = iblBaker_.Initialize(device_, hasExtHdr ? &extHdr : nullptr);
         if (!r.ok()) return r;
     }
 
@@ -399,7 +419,7 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     const auto r32Sup = device_.QueryFormatSupport(rhi::Format::R32Float);
     const bool hizFormatsOk =
         rhi::Has(r32Sup, rhi::FormatSupport::Storage | rhi::FormatSupport::Sampled) &&
-        rhi::Has(depthSup, rhi::FormatSupport::DepthStencil | rhi::FormatSupport::Sampled);
+        depthSampledOk;
     hizOcclusionActive_ =
         config_.enableHiZOcclusionCulling && !config_.forceCpuCullingFallback &&
         hizPass_.IsSupported() && hizFormatsOk && (culler_.IsGpuDrivenActive() || canActivateMeshlet);
@@ -414,8 +434,14 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     softShadowsActive_ =
         rayTracedShadowsActive_ && config_.enableSoftShadows && postPass_.IsShadowDenoiseSupported();
     bloomActive_ = config_.enableBloom && postPass_.IsBloomSupported();
-    taaActive_ = config_.enableTaa && postPass_.IsTaaSupported() &&
-                 rhi::Has(depthSup, rhi::FormatSupport::DepthStencil | rhi::FormatSupport::Sampled);
+    taaActive_ = config_.enableTaa && postPass_.IsTaaSupported() && depthSampledOk;
+    srgbTexturesActive_ =
+        config_.enableSrgbTextures && rhi::Has(srgbSup, rhi::FormatSupport::Sampled);
+    mipmapsActive_ = config_.enableMipmaps;
+    gtaoActive_ = canActivateGtao && gtaoPass_.IsSupported();
+    autoExposureActive_ = config_.enableAutoExposure && postPass_.IsAutoExposureSupported();
+    externalHdrEnvActive_ = hasExtHdr && iblBaker_.UsesExternalHdr();
+    autoExposureResetPending_ = true;
 
     if (config_.enableHudOverlay) {
         r = hudPass_.Initialize(device_, initialOutFmt);
@@ -456,6 +482,15 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
             rbDesc.memory = rhi::MemoryType::Readback;
             rbDesc.debugName = "FrameSlotGpuStatsReadback";
             r = device_.CreateBuffer(rbDesc, frameSlots_[s].statsReadbackBuf);
+            if (!r.ok()) return r;
+        }
+        if (autoExposureActive_) {
+            rhi::BufferDesc erbDesc{};
+            erbDesc.size = 16;
+            erbDesc.usage = rhi::BufferUsage::CopyDst;
+            erbDesc.memory = rhi::MemoryType::Readback;
+            erbDesc.debugName = "FrameSlotExposureReadback";
+            r = device_.CreateBuffer(erbDesc, frameSlots_[s].exposureReadbackBuf);
             if (!r.ok()) return r;
         }
     }
@@ -730,9 +765,14 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     rhi::SamplerDesc sd{};
     sd.minFilter = rhi::Filter::Linear;
     sd.magFilter = rhi::Filter::Linear;
-    sd.mipFilter = rhi::Filter::Nearest;
+    sd.mipFilter = mipmapsActive_ ? rhi::Filter::Linear : rhi::Filter::Nearest;
     sd.addressU = rhi::AddressMode::Repeat;
     sd.addressV = rhi::AddressMode::Repeat;
+    if (mipmapsActive_) {
+        sd.maxAnisotropy =
+            std::clamp<uint32_t>(config_.maxAnisotropy, 1u, std::max<uint32_t>(1u, caps.maxSamplerAnisotropy));
+        sd.maxLod = 16.0f;
+    }
     sd.debugName = "SceneLinearSampler";
     r = device_.CreateSampler(sd, linearSampler_);
     if (!r.ok()) return r;
@@ -933,32 +973,112 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
             if (!r.ok()) return r;
             bindlessSamplerSlot_ = sampIdx.slot;
 
+            auto srgbToLin = [](uint8_t c) -> float {
+                const float s = static_cast<float>(c) / 255.0f;
+                return (s <= 0.04045f) ? (s / 12.92f) : std::pow((s + 0.055f) / 1.055f, 2.4f);
+            };
+            auto linToSrgb = [](float v) -> uint8_t {
+                v = std::clamp(v, 0.0f, 1.0f);
+                const float s = (v <= 0.0031308f) ? (v * 12.92f)
+                                                  : (1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f);
+                return static_cast<uint8_t>(std::clamp(std::lround(s * 255.0f), 0l, 255l));
+            };
+
             auto uploadBindlessTex = [&](uint32_t w, uint32_t h, const uint8_t* rgba,
-                                         const char* dbgName, uint32_t& outSlot) -> rhi::Result {
+                                         bool isColorSrgb, bool allowMipmaps, const char* dbgName,
+                                         uint32_t& outSlot) -> rhi::Result {
+                const bool useSrgbFmt = isColorSrgb && srgbTexturesActive_;
+                const rhi::Format texFmt =
+                    useSrgbFmt ? rhi::Format::RGBA8UnormSrgb : rhi::Format::RGBA8Unorm;
+                uint32_t mipLevels = 1u;
+                if (allowMipmaps && mipmapsActive_ && (w > 1u || h > 1u)) {
+                    uint32_t dim = std::max(w, h);
+                    while (dim > 1u) {
+                        dim >>= 1u;
+                        ++mipLevels;
+                    }
+                }
+
                 rhi::Handle<rhi::Texture> tex{};
                 rhi::Handle<rhi::TextureView> view{};
                 rhi::TextureDesc ptd{};
                 ptd.type = rhi::TextureType::Texture2D;
-                ptd.format = rhi::Format::RGBA8Unorm;
+                ptd.format = texFmt;
                 ptd.extent = {w, h, 1};
+                ptd.mipLevels = mipLevels;
                 ptd.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::CopyDst;
                 ptd.debugName = dbgName;
                 rhi::Result ur = device_.CreateTexture(ptd, tex);
                 if (!ur.ok()) return ur;
                 pbrTextures_.push_back(tex);
+                pbrTextureMipCounts_.push_back(mipLevels);
 
-                ur = device_.CreateTextureView(
-                    {tex, rhi::TextureViewType::Texture2D, rhi::Format::RGBA8Unorm}, view);
+                rhi::TextureViewDesc tvd{};
+                tvd.texture = tex;
+                tvd.viewType = rhi::TextureViewType::Texture2D;
+                tvd.format = texFmt;
+                tvd.baseMip = 0;
+                tvd.mipCount = mipLevels;
+                ur = device_.CreateTextureView(tvd, view);
                 if (!ur.ok()) return ur;
                 pbrTextureViews_.push_back(view);
 
-                rhi::UploadTextureDesc utd{};
-                utd.texture = tex;
-                utd.extent = {w, h, 1};
-                utd.data = rgba;
-                utd.dataSize = static_cast<size_t>(w) * h * 4u;
-                ur = device_.GetUploadManager()->UploadTexture(utd);
-                if (!ur.ok()) return ur;
+                std::vector<uint8_t> currData(rgba, rgba + static_cast<size_t>(w) * h * 4u);
+                uint32_t mw = w;
+                uint32_t mh = h;
+                for (uint32_t mip = 0; mip < mipLevels; ++mip) {
+                    rhi::UploadTextureDesc utd{};
+                    utd.texture = tex;
+                    utd.mip = mip;
+                    utd.extent = {mw, mh, 1};
+                    utd.data = currData.data();
+                    utd.dataSize = currData.size();
+                    ur = device_.GetUploadManager()->UploadTexture(utd);
+                    if (!ur.ok()) return ur;
+
+                    if (mip + 1u < mipLevels) {
+                        const uint32_t nw = std::max<uint32_t>(1u, mw >> 1u);
+                        const uint32_t nh = std::max<uint32_t>(1u, mh >> 1u);
+                        std::vector<uint8_t> nextData(static_cast<size_t>(nw) * nh * 4u);
+                        for (uint32_t y = 0; y < nh; ++y) {
+                            const uint32_t sy0 = std::min(y * 2u, mh - 1u);
+                            const uint32_t sy1 = std::min(y * 2u + 1u, mh - 1u);
+                            for (uint32_t x = 0; x < nw; ++x) {
+                                const uint32_t sx0 = std::min(x * 2u, mw - 1u);
+                                const uint32_t sx1 = std::min(x * 2u + 1u, mw - 1u);
+                                const size_t o00 = (static_cast<size_t>(sy0) * mw + sx0) * 4u;
+                                const size_t o10 = (static_cast<size_t>(sy0) * mw + sx1) * 4u;
+                                const size_t o01 = (static_cast<size_t>(sy1) * mw + sx0) * 4u;
+                                const size_t o11 = (static_cast<size_t>(sy1) * mw + sx1) * 4u;
+                                const size_t dst = (static_cast<size_t>(y) * nw + x) * 4u;
+                                if (useSrgbFmt) {
+                                    for (size_t c = 0; c < 3u; ++c) {
+                                        const float avgLin =
+                                            0.25f * (srgbToLin(currData[o00 + c]) +
+                                                     srgbToLin(currData[o10 + c]) +
+                                                     srgbToLin(currData[o01 + c]) +
+                                                     srgbToLin(currData[o11 + c]));
+                                        nextData[dst + c] = linToSrgb(avgLin);
+                                    }
+                                } else {
+                                    for (size_t c = 0; c < 3u; ++c) {
+                                        nextData[dst + c] = static_cast<uint8_t>(
+                                            (uint32_t(currData[o00 + c]) + currData[o10 + c] +
+                                             currData[o01 + c] + currData[o11 + c] + 2u) >>
+                                            2u);
+                                    }
+                                }
+                                nextData[dst + 3u] = static_cast<uint8_t>(
+                                    (uint32_t(currData[o00 + 3u]) + currData[o10 + 3u] +
+                                     currData[o01 + 3u] + currData[o11 + 3u] + 2u) >>
+                                    2u);
+                            }
+                        }
+                        currData = std::move(nextData);
+                        mw = nw;
+                        mh = nh;
+                    }
+                }
 
                 rhi::BindlessIndex idx{};
                 ur = heap->Allocate(rhi::BindlessType::SampledTexture, &idx);
@@ -972,7 +1092,8 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
 
             const uint8_t flatNormalRgba[4] = {128u, 128u, 255u, 255u};
             uint32_t defaultFlatNormalSlot = 0;
-            r = uploadBindlessTex(1, 1, flatNormalRgba, "DefaultFlatNormal", defaultFlatNormalSlot);
+            r = uploadBindlessTex(1, 1, flatNormalRgba, false, false, "DefaultFlatNormal",
+                                  defaultFlatNormalSlot);
             if (!r.ok()) return r;
 
             std::vector<PbrMaterialGpuEntry> matEntries;
@@ -980,16 +1101,32 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
                 const uint8_t whiteRgba[4] = {255u, 255u, 255u, 255u};
                 uint32_t defaultWhiteSlot = 0;
                 uint32_t defaultMrSlot = 0;
-                r = uploadBindlessTex(1, 1, whiteRgba, "GltfDefaultWhiteAlbedo", defaultWhiteSlot);
+                r = uploadBindlessTex(1, 1, whiteRgba, true, false, "GltfDefaultWhiteAlbedo",
+                                      defaultWhiteSlot);
                 if (!r.ok()) return r;
-                r = uploadBindlessTex(1, 1, whiteRgba, "GltfDefaultMrEmissive", defaultMrSlot);
+                r = uploadBindlessTex(1, 1, whiteRgba, false, false, "GltfDefaultMrEmissive",
+                                      defaultMrSlot);
                 if (!r.ok()) return r;
+
+                // 按 glTF 2.0 规范区分色彩贴图（baseColor/emissive -> sRGB）与数据贴图（MR/Normal/Occlusion -> Linear）
+                std::vector<bool> texIsColorSrgb(gltfAsset.textures.size(), false);
+                for (const auto& gm : gltfAsset.materials) {
+                    if (gm.baseColorTextureIndex >= 0 &&
+                        static_cast<size_t>(gm.baseColorTextureIndex) < texIsColorSrgb.size()) {
+                        texIsColorSrgb[static_cast<size_t>(gm.baseColorTextureIndex)] = true;
+                    }
+                    if (gm.emissiveTextureIndex >= 0 &&
+                        static_cast<size_t>(gm.emissiveTextureIndex) < texIsColorSrgb.size()) {
+                        texIsColorSrgb[static_cast<size_t>(gm.emissiveTextureIndex)] = true;
+                    }
+                }
 
                 std::vector<uint32_t> gltfTexSlots(gltfAsset.textures.size(), defaultWhiteSlot);
                 for (size_t t = 0; t < gltfAsset.textures.size(); ++t) {
                     const auto& img = gltfAsset.textures[t];
                     if (img.width == 0 || img.height == 0 || img.rgba8.empty()) continue;
-                    r = uploadBindlessTex(img.width, img.height, img.rgba8.data(), "GltfPbrTexture",
+                    r = uploadBindlessTex(img.width, img.height, img.rgba8.data(),
+                                          texIsColorSrgb[t], true, "GltfPbrTexture",
                                           gltfTexSlots[t]);
                     if (!r.ok()) return r;
                 }
@@ -1071,15 +1208,15 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
                     uint32_t albSlot = 0;
                     uint32_t mrSlot = 0;
                     uint32_t normSlot = defaultFlatNormalSlot;
-                    r = uploadBindlessTex(kTexDim, kTexDim, albBytes.data(), "BindlessPbrAlbedo",
-                                          albSlot);
+                    r = uploadBindlessTex(kTexDim, kTexDim, albBytes.data(), true, true,
+                                          "BindlessPbrAlbedo", albSlot);
                     if (!r.ok()) return r;
-                    r = uploadBindlessTex(kTexDim, kTexDim, mrBytes.data(), "BindlessPbrMrEmissive",
-                                          mrSlot);
+                    r = uploadBindlessTex(kTexDim, kTexDim, mrBytes.data(), false, true,
+                                          "BindlessPbrMrEmissive", mrSlot);
                     if (!r.ok()) return r;
                     if (normalMappingActive_) {
                         BuildProceduralNormalMap(m, kTexDim, normBytes);
-                        r = uploadBindlessTex(kTexDim, kTexDim, normBytes.data(),
+                        r = uploadBindlessTex(kTexDim, kTexDim, normBytes.data(), false, true,
                                               "BindlessPbrNormalMap", normSlot);
                         if (!r.ok()) return r;
                     }
@@ -1468,11 +1605,12 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         if (!r.ok()) return r;
     }
 
-    // PostProcess ToneMap 布局与管线（binding 0=HDR, 1=Sampler, 2=Bloom）
-    std::array<rhi::BindingLayoutItem, 3> postLayoutItems{{
+    // PostProcess ToneMap 布局与管线（binding 0=HDR, 1=Sampler, 2=Bloom, 3=ExposureBuf）
+    std::array<rhi::BindingLayoutItem, 4> postLayoutItems{{
         {0, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Fragment, false, {}},
         {1, rhi::BindingType::Sampler, 1, rhi::ShaderStageFlags::Fragment, false, {}},
         {2, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Fragment, false, {}},
+        {3, rhi::BindingType::ReadOnlyStorageBuffer, 1, rhi::ShaderStageFlags::Fragment, false, {}},
     }};
     r = device_.CreateBindingLayout({postLayoutItems, "PostProcessBL"}, postProcessBL_);
     if (!r.ok()) return r;
@@ -1558,11 +1696,11 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         initBarriers[3].before = rhi::ResourceState::CopyDst;
         initBarriers[3].after = rhi::ResourceState::ShaderRead;
 
-        auto addPostTexRead = [&](rhi::Handle<rhi::Texture> tex) {
+        auto addPostTexRead = [&](rhi::Handle<rhi::Texture> tex, uint32_t mipCount = 1u) {
             if (!tex.IsValid()) return;
             rhi::BarrierDesc b{};
             b.texture = tex;
-            b.range = {0, 1, 0, 1};
+            b.range = {0, mipCount, 0, 1};
             b.before = rhi::ResourceState::CopyDst;
             b.after = rhi::ResourceState::ShaderRead;
             initBarriers.push_back(b);
@@ -1580,6 +1718,10 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
             b.after = dstState;
             initBarriers.push_back(b);
         };
+        addStorageBufBarrier(postPass_.GetFallbackExposureBuffer(),
+                             rhi::ResourceState::StorageRead);
+        addStorageBufBarrier(postPass_.GetExposureBuffer(), rhi::ResourceState::StorageReadWrite);
+        addStorageBufBarrier(postPass_.GetHistogramBuffer(), rhi::ResourceState::StorageReadWrite);
         addStorageBufBarrier(meshletDescBuffer_);
         addStorageBufBarrier(meshletVertIndexBuffer_);
         addStorageBufBarrier(meshletTriBuffer_);
@@ -1593,8 +1735,10 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         }
         addPostTexRead(defaultShadowAoTex_);
         if (bindlessActive_) {
-            for (const auto& pt : pbrTextures_) {
-                addPostTexRead(pt);
+            for (size_t i = 0; i < pbrTextures_.size(); ++i) {
+                const uint32_t mips =
+                    (i < pbrTextureMipCounts_.size()) ? pbrTextureMipCounts_[i] : 1u;
+                addPostTexRead(pbrTextures_[i], mips);
             }
             addStorageBufBarrier(pbrMaterialBuffer_);
             addStorageBufBarrier(pointLightBuffer_);
@@ -1798,6 +1942,21 @@ rhi::Result SceneRenderer::RenderFrame(uint64_t frameIndex, float dtSeconds) {
         }
         slot.statsReadbackPending = false;
     }
+    if (slot.exposureReadbackPending) {
+        std::array<std::byte, 16> raw{};
+        rhi::Result rr =
+            device_.GetReadbackManager()->WaitFor(slot.exposureReadbackTicket, raw, 2000000000ull);
+        if (rr.ok()) {
+            float expState[4]{};
+            std::memcpy(expState, raw.data(), sizeof(expState));
+            if (expState[3] > 0.5f && expState[0] > 0.0f) {
+                lastAdaptedExposure_ = expState[0];
+                lastAvgLuminance_ = expState[1];
+                exposureReadbackValid_ = true;
+            }
+        }
+        slot.exposureReadbackPending = false;
+    }
 
     rhi::AcquireResult acq{};
     rhi::Result r = sc->AcquireNextImage(acq, 1000000000ull);
@@ -1845,6 +2004,21 @@ rhi::Result SceneRenderer::RenderToTexture(uint64_t frameIndex, float dtSeconds,
             gpuStatsValid_ = true;
         }
         slot.statsReadbackPending = false;
+    }
+    if (slot.exposureReadbackPending) {
+        std::array<std::byte, 16> raw{};
+        rhi::Result rr =
+            device_.GetReadbackManager()->WaitFor(slot.exposureReadbackTicket, raw, 2000000000ull);
+        if (rr.ok()) {
+            float expState[4]{};
+            std::memcpy(expState, raw.data(), sizeof(expState));
+            if (expState[3] > 0.5f && expState[0] > 0.0f) {
+                lastAdaptedExposure_ = expState[0];
+                lastAvgLuminance_ = expState[1];
+                exposureReadbackValid_ = true;
+            }
+        }
+        slot.exposureReadbackPending = false;
     }
 
     rhi::SubmissionToken finalTok{};
@@ -1966,10 +2140,18 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     rhi::Handle<rhi::Texture> pooledDepthTex{};
     rhi::Handle<rhi::Texture> pooledShadowAoTex{};
     rhi::Handle<rhi::Texture> pooledDenoisedShadowTex{};
+    rhi::Handle<rhi::Texture> pooledRawGtaoTex{};
+    rhi::Handle<rhi::Texture> pooledCombinedShadowTex{};
     rhi::Handle<rhi::Buffer> pooledHudVb{};
 
     auto releaseFramePooled = [&](std::span<const rhi::SubmissionToken> toks) {
         if (pooledHudVb.IsValid()) resourcePool_->ReleaseBuffer(pooledHudVb, toks);
+        if (pooledCombinedShadowTex.IsValid()) {
+            resourcePool_->ReleaseTexture(pooledCombinedShadowTex, toks);
+        }
+        if (pooledRawGtaoTex.IsValid()) {
+            resourcePool_->ReleaseTexture(pooledRawGtaoTex, toks);
+        }
         if (pooledDenoisedShadowTex.IsValid()) {
             resourcePool_->ReleaseTexture(pooledDenoisedShadowTex, toks);
         }
@@ -2018,7 +2200,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         camUbo.invViewportAndFlags[0] = 1.0f / static_cast<float>(std::max(1u, width));
         camUbo.invViewportAndFlags[1] = 1.0f / static_cast<float>(std::max(1u, height));
         camUbo.invViewportAndFlags[2] = bindlessActive_ ? 1.0f : 0.0f;
-        camUbo.invViewportAndFlags[3] = rayTracedShadowsActive_ ? 1.0f : 0.0f;
+        camUbo.invViewportAndFlags[3] = (rayTracedShadowsActive_ || gtaoActive_) ? 1.0f : 0.0f;
         camUbo.bindlessSlots[0] = iblActive_ ? bindlessIblIrrSlot_ : 0u;
         camUbo.bindlessSlots[1] = bindlessSamplerSlot_;
         camUbo.bindlessSlots[2] = bindlessMaterialBufSlot_;
@@ -2267,7 +2449,10 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     rhi::Handle<rhi::TextureView> pooledDepthView{};
     rhi::Handle<rhi::TextureView> pooledShadowAoView{};
     rhi::Handle<rhi::TextureView> pooledDenoisedShadowView{};
-    const bool needSampledDepth = rayTracedShadowsActive_ || hizOcclusionActive_ || taaActive_;
+    rhi::Handle<rhi::TextureView> pooledRawGtaoView{};
+    rhi::Handle<rhi::TextureView> pooledCombinedShadowView{};
+    const bool needSampledDepth =
+        rayTracedShadowsActive_ || hizOcclusionActive_ || taaActive_ || gtaoActive_;
     if (needSampledDepth) {
         rhi::TextureDesc dDesc{};
         dDesc.type = rhi::TextureType::Texture2D;
@@ -2328,6 +2513,42 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             }
         }
     }
+    if (gtaoActive_) {
+        rhi::TextureDesc gDesc{};
+        gDesc.type = rhi::TextureType::Texture2D;
+        gDesc.format = rhi::Format::RGBA8Unorm;
+        gDesc.extent = {width, height, 1};
+        gDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled;
+        gDesc.memory = rhi::MemoryType::GpuOnly;
+        gDesc.debugName = "PooledRawGtaoTex";
+        r = resourcePool_->AcquireTexture(gDesc, pooledRawGtaoTex);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        pooledRawGtaoView = GetOrCreatePooledView(pooledRawGtaoViews_, pooledRawGtaoTex,
+                                                  rhi::Format::RGBA8Unorm, "PooledRawGtaoView");
+        if (!pooledRawGtaoView.IsValid()) {
+            releaseFramePooled({});
+            return rhi::Result::Failure(rhi::ErrorCode::InternalError,
+                                        "Failed to create raw GTAO view");
+        }
+
+        gDesc.debugName = "PooledCombinedShadowGtaoTex";
+        r = resourcePool_->AcquireTexture(gDesc, pooledCombinedShadowTex);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        pooledCombinedShadowView =
+            GetOrCreatePooledView(pooledCombinedShadowViews_, pooledCombinedShadowTex,
+                                  rhi::Format::RGBA8Unorm, "PooledCombinedShadowGtaoView");
+        if (!pooledCombinedShadowView.IsValid()) {
+            releaseFramePooled({});
+            return rhi::Result::Failure(rhi::ErrorCode::InternalError,
+                                        "Failed to create combined Shadow+GTAO view");
+        }
+    }
 
     if (config_.enableHudOverlay) {
         passes::HudOverlayData hud{};
@@ -2355,6 +2576,9 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         hud.bindlessActive = bindlessActive_;
         hud.rayTracedShadowsActive = rayTracedShadowsActive_;
         hud.meshletActive = meshletActive;
+        hud.gtaoActive = gtaoActive_;
+        hud.autoExposureActive = autoExposureActive_;
+        hud.adaptedExposure = exposureReadbackValid_ ? lastAdaptedExposure_ : 1.0f;
         hud.imeActive = textState_.imeActive;
         hud.imePreedit = textState_.imePreedit;
         hud.imeCursorOffset = textState_.imeCursorOffset;
@@ -2456,10 +2680,12 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             }
         }
 
-        const rhi::Handle<rhi::TextureView> activeShadowView =
+        const rhi::Handle<rhi::TextureView> baseShadowView =
             rayTracedShadowsActive_
                 ? (softShadowsActive_ ? pooledDenoisedShadowView : pooledShadowAoView)
                 : defaultShadowAoView_;
+        const rhi::Handle<rhi::TextureView> activeShadowView =
+            gtaoActive_ ? pooledCombinedShadowView : baseShadowView;
         std::array<rhi::BindingItem, 3> s1Items{};
         s1Items[0].binding = 0;
         s1Items[0].textureView = activeShadowView;
@@ -2527,14 +2753,19 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         taaActive_ ? postPass_.GetTaaHistoryView(currTaaIdx) : pooledHdrView;
     const rhi::Handle<rhi::TextureView> activeBloomView =
         bloomActive_ ? postPass_.GetBloomSampledView() : postPass_.GetFallbackBlackView();
+    const rhi::Handle<rhi::Buffer> activeExposureBuf =
+        autoExposureActive_ ? postPass_.GetExposureBuffer()
+                            : postPass_.GetFallbackExposureBuffer();
     {
-        std::array<rhi::BindingItem, 3> postItems{};
+        std::array<rhi::BindingItem, 4> postItems{};
         postItems[0].binding = 0;
         postItems[0].textureView = finalHdrSampledView;
         postItems[1].binding = 1;
         postItems[1].sampler = linearSampler_;
         postItems[2].binding = 2;
         postItems[2].textureView = activeBloomView;
+        postItems[3].binding = 3;
+        postItems[3].buffer = activeExposureBuf;
         r = descriptorCache_->AcquireStageSplitSet(
             {postProcessBL_, postItems, "PostProcessSet0"},
             {rhi::ShaderStageFlags::Fragment, 0, true}, postSet);
@@ -2613,6 +2844,22 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         vBloomTex = renderGraph_.ImportExternalTexture(
             postPass_.GetBloomTexture(), rhi::ResourceState::Undefined,
             rhi::ResourceState::ShaderRead);
+    }
+
+    uint32_t vExposureBuf = 0;
+    uint32_t vHistogramBuf = 0;
+    uint32_t vExposureStaging = 0;
+    if (autoExposureActive_) {
+        vExposureBuf = renderGraph_.ImportExternalBuffer(
+            postPass_.GetExposureBuffer(), rhi::ResourceState::StorageReadWrite,
+            rhi::ResourceState::StorageReadWrite);
+        vHistogramBuf = renderGraph_.ImportExternalBuffer(
+            postPass_.GetHistogramBuffer(), rhi::ResourceState::StorageReadWrite,
+            rhi::ResourceState::StorageReadWrite);
+        if (slot.exposureReadbackBuf.IsValid()) {
+            vExposureStaging = renderGraph_.ImportExternalBuffer(
+                slot.exposureReadbackBuf, rhi::ResourceState::Common, rhi::ResourceState::CopyDst);
+        }
     }
 
     uint32_t vClusterVis = 0;
@@ -2697,6 +2944,8 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     uint32_t vSceneTlas = 0;
     uint32_t vShadowAoMask = 0;
     uint32_t vDenoisedShadowAo = 0;
+    uint32_t vRawGtao = 0;
+    uint32_t vCombinedShadowAo = 0;
     const bool tlasUseUpdate =
         rayTracedShadowsActive_ && tlasBuiltOnce_ && device_.GetCaps().rayTracingUpdate;
     if (rayTracedShadowsActive_) {
@@ -2712,6 +2961,12 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                 pooledDenoisedShadowTex, rhi::ResourceState::Undefined,
                 rhi::ResourceState::ShaderRead);
         }
+    }
+    if (gtaoActive_) {
+        vRawGtao = renderGraph_.ImportExternalTexture(
+            pooledRawGtaoTex, rhi::ResourceState::Undefined, rhi::ResourceState::ShaderRead);
+        vCombinedShadowAo = renderGraph_.ImportExternalTexture(
+            pooledCombinedShadowTex, rhi::ResourceState::Undefined, rhi::ResourceState::ShaderRead);
     }
 
     const uint32_t vSceneHdr = renderGraph_.ImportExternalTexture(
@@ -3204,6 +3459,49 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         }
     }
 
+    // Pass 2D (M10 GTAO): 屏幕空间地平线环境光遮蔽 + 3x3 深度感知双边模糊并与 ShadowAO 合成
+    if (gtaoActive_) {
+        std::array<graph::PassResourceUsage, 2> gtaoUsages{{
+            {vSceneDepth, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vRawGtao, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
+        }};
+        renderGraph_.AddPass(
+            "GtaoPass", rhi::QueueType::Graphics, gtaoUsages,
+            [this, pooledCameraUbo, pooledDepthView, pooledRawGtaoView, width, height,
+             &postRecordErr](rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
+                rhi::Result gr = gtaoPass_.RecordGtao(
+                    cl, *descriptorCache_, pooledCameraUbo, pooledDepthView, pooledRawGtaoView,
+                    width, height, config_.gtaoRadius, config_.gtaoIntensity, 0.04f);
+                if (!gr.ok() && postRecordErr.ok()) postRecordErr = gr;
+            });
+
+        std::vector<graph::PassResourceUsage> blurUsages{
+            {vRawGtao, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vSceneDepth, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vCombinedShadowAo, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
+        };
+        if (rayTracedShadowsActive_) {
+            const uint32_t baseShadowRes = softShadowsActive_ ? vDenoisedShadowAo : vShadowAoMask;
+            blurUsages.push_back(
+                {baseShadowRes, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+        }
+        const rhi::Handle<rhi::TextureView> baseShadowView =
+            rayTracedShadowsActive_
+                ? (softShadowsActive_ ? pooledDenoisedShadowView : pooledShadowAoView)
+                : defaultShadowAoView_;
+        renderGraph_.AddPass(
+            "GtaoBlurCompositePass", rhi::QueueType::Graphics, blurUsages,
+            [this, pooledRawGtaoView, baseShadowView, pooledDepthView, pooledCombinedShadowView,
+             width, height, &postRecordErr](rhi::CommandList& cl,
+                                            const graph::RenderGraphPassResources&) {
+                rhi::Result br = gtaoPass_.RecordBlurAndComposite(
+                    cl, *descriptorCache_, pooledRawGtaoView, baseShadowView, pooledDepthView,
+                    pooledCombinedShadowView, width, height, config_.gtaoStrength,
+                    rayTracedShadowsActive_);
+                if (!br.ok() && postRecordErr.ok()) postRecordErr = br;
+            });
+    }
+
     // 可选诊断死通道：仅写未被任何外部目标引用的瞬态纹理，验证真实管线中的 Dead-Pass 自动剔除
     if (config_.enableCulledDiagnosticPass) {
         rhi::TextureDesc diagDesc{};
@@ -3245,7 +3543,10 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         opaqueUsages.push_back({vPhase2Args, graph::ResourceAccess::ReadIndirectArgs, {}});
         opaqueUsages.push_back({vPhase2Count, graph::ResourceAccess::ReadIndirectArgs, {}});
     }
-    if (rayTracedShadowsActive_) {
+    if (gtaoActive_) {
+        opaqueUsages.push_back(
+            {vCombinedShadowAo, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+    } else if (rayTracedShadowsActive_) {
         const uint32_t activeShadowRes = softShadowsActive_ ? vDenoisedShadowAo : vShadowAoMask;
         opaqueUsages.push_back(
             {activeShadowRes, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
@@ -3506,7 +3807,10 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         if (hasPointLightUpload) {
             transUsages.push_back({vPointLightBuffer, graph::ResourceAccess::ReadStorage, {}});
         }
-        if (rayTracedShadowsActive_) {
+        if (gtaoActive_) {
+            transUsages.push_back(
+                {vCombinedShadowAo, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+        } else if (rayTracedShadowsActive_) {
             const uint32_t activeShadowRes = softShadowsActive_ ? vDenoisedShadowAo : vShadowAoMask;
             transUsages.push_back(
                 {activeShadowRes, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
@@ -3626,7 +3930,51 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             });
     }
 
-    // Pass 4: PostProcessToneMap (Graphics 队列，合成 Bloom 并输出 ACES Filmic 色调映射图像)
+    // Pass 3E (M10 Compute Auto-Exposure): 256-bin Log2 亮度直方图 + 百分位裁剪 + 时域人眼自适应
+    rhi::ReadbackTicket pendingExposureTicket{};
+    rhi::Result exposureEnqueueErr = rhi::Result::Success();
+    if (autoExposureActive_) {
+        std::array<graph::PassResourceUsage, 3> aeUsages{{
+            {vFinalHdr, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vHistogramBuf, graph::ResourceAccess::ReadWriteStorage, {}},
+            {vExposureBuf, graph::ResourceAccess::ReadWriteStorage, {}},
+        }};
+        const bool doAeReset = autoExposureResetPending_;
+        renderGraph_.AddPass(
+            "AutoExposurePass", rhi::QueueType::Graphics, aeUsages,
+            [this, finalHdrSampledView, width, height, dtSeconds, doAeReset, &postRecordErr](
+                rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
+                rhi::Result pr = postPass_.RecordAutoExposure(
+                    cl, *descriptorCache_, finalHdrSampledView, width, height, dtSeconds,
+                    config_.autoExposureKeyValue, config_.autoExposureMin, config_.autoExposureMax,
+                    config_.autoExposureSpeed, doAeReset);
+                if (!pr.ok() && postRecordErr.ok()) postRecordErr = pr;
+            });
+
+        if (vExposureStaging != 0) {
+            std::array<graph::PassResourceUsage, 2> aeRbUsages{{
+                {vExposureBuf, graph::ResourceAccess::CopySrc, {}},
+                {vExposureStaging, graph::ResourceAccess::CopyDst, {}},
+            }};
+            renderGraph_.AddPass(
+                "AutoExposureReadbackPass", rhi::QueueType::Graphics, aeRbUsages,
+                [this, vExposureBuf, vExposureStaging, &pendingExposureTicket,
+                 &exposureEnqueueErr](rhi::CommandList& cl,
+                                      const graph::RenderGraphPassResources& res) {
+                    rhi::ReadbackDesc rbd{};
+                    rbd.stagingBuffer = res.GetBuffer(vExposureStaging);
+                    rbd.bufferOffset = 0;
+                    rbd.srcBuffer = res.GetBuffer(vExposureBuf);
+                    rbd.srcOffset = 0;
+                    rbd.srcSize = 16;
+                    exposureEnqueueErr =
+                        device_.GetReadbackManager()->Enqueue(cl, rbd, &pendingExposureTicket);
+                },
+                true);
+        }
+    }
+
+    // Pass 4: PostProcessToneMap (Graphics 队列，合成 Bloom/AutoExposure 并输出 ACES Filmic 色调映射图像)
     std::vector<graph::PassResourceUsage> postUsages{
         {vFinalHdr, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
         {vPostScratch, graph::ResourceAccess::CopyDst, {}},
@@ -3634,6 +3982,9 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     };
     if (bloomActive_) {
         postUsages.push_back({vBloomTex, graph::ResourceAccess::ReadSampled, {0, bloomMips, 0, 1}});
+    }
+    if (autoExposureActive_) {
+        postUsages.push_back({vExposureBuf, graph::ResourceAccess::ReadStorage, {}});
     }
     renderGraph_.AddPass(
         "PostProcessToneMap", rhi::QueueType::Graphics, postUsages,
@@ -3654,7 +4005,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             rp.renderArea = {0, 0, width, height};
             rp.debugName = "PostProcessToneMap";
 
-            const float pc[4] = {1.15f, 0.55f, 1.0f / 2.2f,
+            const float pc[4] = {autoExposureActive_ ? 1.0f : 1.15f, 0.55f, 1.0f / 2.2f,
                                  bloomActive_ ? config_.bloomIntensity : 0.0f};
             cl.BeginRenderPass(rp);
             cl.SetPipeline(postProcessPipeline_);
@@ -3710,6 +4061,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     if (!skyboxRecordErr.ok()) return skyboxRecordErr;
     if (!postRecordErr.ok()) return postRecordErr;
     if (!statsEnqueueErr.ok()) return statsEnqueueErr;
+    if (!exposureEnqueueErr.ok()) return exposureEnqueueErr;
     if (!secRecordErr.ok()) return secRecordErr;
     if (!hudRecordErr.ok()) return hudRecordErr;
 
@@ -3718,6 +4070,17 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         if (regRes.ok()) {
             slot.statsReadbackTicket = pendingStatsTicket;
             slot.statsReadbackPending = true;
+        }
+    }
+    if (autoExposureActive_) {
+        autoExposureResetPending_ = false;
+        if (pendingExposureTicket.size > 0 && finalTok.IsValid()) {
+            rhi::Result regRes =
+                device_.GetReadbackManager()->Register(finalTok, pendingExposureTicket);
+            if (regRes.ok()) {
+                slot.exposureReadbackTicket = pendingExposureTicket;
+                slot.exposureReadbackPending = true;
+            }
         }
     }
 
@@ -3806,6 +4169,14 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     lastStats_.softShadowsActive = softShadowsActive_;
     lastStats_.bloomActive = bloomActive_;
     lastStats_.taaActive = taaActive_;
+    lastStats_.srgbTexturesActive = srgbTexturesActive_;
+    lastStats_.mipmapsActive = mipmapsActive_;
+    lastStats_.gtaoActive = gtaoActive_;
+    lastStats_.autoExposureActive = autoExposureActive_;
+    lastStats_.externalHdrEnvActive = externalHdrEnvActive_;
+    lastStats_.exposureReadbackValid = exposureReadbackValid_;
+    lastStats_.adaptedExposure = lastAdaptedExposure_;
+    lastStats_.avgLuminance = lastAvgLuminance_;
     lastStats_.opaqueInstanceCount =
         standardOpaqueCount_ + static_cast<uint32_t>(doubleSidedOpaqueIndices_.size());
     lastStats_.alphaMaskedInstanceCount =
@@ -3838,6 +4209,12 @@ void SceneRenderer::ShutdownResources() {
             (void)device_.Destroy(slot.statsReadbackBuf);
             slot.statsReadbackBuf = {};
         }
+        slot.exposureReadbackPending = false;
+        slot.exposureReadbackTicket = {};
+        if (slot.exposureReadbackBuf.IsValid()) {
+            (void)device_.Destroy(slot.exposureReadbackBuf);
+            slot.exposureReadbackBuf = {};
+        }
         for (auto& sc : slot.secondaryContexts) {
             if (sc) sc->Shutdown();
         }
@@ -3854,6 +4231,7 @@ void SceneRenderer::ShutdownResources() {
     postPass_.Shutdown();
     skyboxPass_.Shutdown();
     iblBaker_.Shutdown();
+    gtaoPass_.Shutdown();
     hizPass_.Shutdown();
     meshletPass_.Shutdown();
     culler_.Shutdown();
@@ -3875,6 +4253,8 @@ void SceneRenderer::ShutdownResources() {
     destroyCachedViews(pooledDepthViews_);
     destroyCachedViews(pooledShadowAoViews_);
     destroyCachedViews(pooledDenoisedShadowViews_);
+    destroyCachedViews(pooledRawGtaoViews_);
+    destroyCachedViews(pooledCombinedShadowViews_);
 
     if (resourcePool_) {
         resourcePool_->Shutdown();
@@ -3954,6 +4334,7 @@ void SceneRenderer::ShutdownResources() {
     pbrTextureViews_.clear();
     for (auto& pt : pbrTextures_) destroyHandle(pt);
     pbrTextures_.clear();
+    pbrTextureMipCounts_.clear();
     destroyHandle(pointLightBuffer_);
     destroyHandle(pbrMaterialBuffer_);
 
@@ -3998,6 +4379,15 @@ void SceneRenderer::ShutdownResources() {
     softShadowsActive_ = false;
     bloomActive_ = false;
     taaActive_ = false;
+    srgbTexturesActive_ = false;
+    mipmapsActive_ = false;
+    gtaoActive_ = false;
+    autoExposureActive_ = false;
+    externalHdrEnvActive_ = false;
+    autoExposureResetPending_ = true;
+    exposureReadbackValid_ = false;
+    lastAdaptedExposure_ = 1.0f;
+    lastAvgLuminance_ = 0.18f;
     prevHiZValid_ = false;
     currHiZSlot_ = 0;
     taaHistoryValid_ = false;

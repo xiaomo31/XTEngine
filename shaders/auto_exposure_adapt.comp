@@ -1,0 +1,88 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer HistogramBuf {
+    uint bins[256];
+} uHist;
+
+layout(std430, set = 0, binding = 1) buffer ExposureBuf {
+    // x = adaptedExposure, y = avgLuminance, z = targetExposure, w = initialized (1.0 after first frame)
+    vec4 state;
+} uExp;
+
+layout(push_constant) uniform AdaptPC {
+    float minLogLum;
+    float logLumRange;
+    float dtSeconds;
+    float adaptSpeed;
+    float keyValue;
+    float minExposure;
+    float maxExposure;
+    float resetFlag;  // > 0.5 时忽略历史直接吸附目标曝光
+} pc;
+
+shared uint sBinCounts[256];
+
+void main() {
+    uint idx = gl_LocalInvocationIndex;
+    uint count = uHist.bins[idx];
+    sBinCounts[idx] = count;
+    // 就地清零直方图缓冲供下一帧复用
+    uHist.bins[idx] = 0u;
+    barrier();
+
+    if (idx == 0u) {
+        uint totalNonBlack = 0u;
+        for (uint i = 1u; i < 256u; ++i) {
+            totalNonBlack += sBinCounts[i];
+        }
+
+        float avgLum = 0.18;
+        if (totalNonBlack > 0u) {
+            // 剔除最暗 10% 与最亮 5% 极端像素以防止天空太阳或黑边拉偏曝光
+            uint lowCut = uint(float(totalNonBlack) * 0.10);
+            uint highCut = uint(float(totalNonBlack) * 0.95);
+            if (highCut <= lowCut) {
+                lowCut = 0u;
+                highCut = totalNonBlack;
+            }
+
+            uint accumCount = 0u;
+            float weightedLogSum = 0.0;
+            uint usedCount = 0u;
+
+            for (uint i = 1u; i < 256u; ++i) {
+                uint c = sBinCounts[i];
+                if (c == 0u) continue;
+                uint nextAccum = accumCount + c;
+                uint lo = max(accumCount, lowCut);
+                uint hi = min(nextAccum, highCut);
+                if (hi > lo) {
+                    uint take = hi - lo;
+                    float binNorm = (float(i) - 1.0) / 254.0;
+                    float binLogLum = pc.minLogLum + binNorm * pc.logLumRange;
+                    weightedLogSum += binLogLum * float(take);
+                    usedCount += take;
+                }
+                accumCount = nextAccum;
+            }
+
+            if (usedCount > 0u) {
+                avgLum = exp2(weightedLogSum / float(usedCount));
+            }
+        }
+
+        float targetExp = clamp(pc.keyValue / max(avgLum, 1e-3), pc.minExposure, pc.maxExposure);
+        float prevExp = uExp.state.x;
+        float wasInit = uExp.state.w;
+
+        float adaptedExp = targetExp;
+        if (wasInit > 0.5 && pc.resetFlag < 0.5 && prevExp > 1e-4) {
+            float alpha = 1.0 - exp(-max(pc.dtSeconds, 1e-4) * max(pc.adaptSpeed, 0.1));
+            adaptedExp = mix(prevExp, targetExp, clamp(alpha, 0.0, 1.0));
+        }
+
+        uExp.state = vec4(adaptedExp, avgLum, targetExp, 1.0);
+    }
+}

@@ -1,0 +1,46 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D tHdrScene;
+layout(set = 0, binding = 1) uniform sampler sLinear;
+layout(std430, set = 0, binding = 2) buffer HistogramBuf {
+    uint bins[256];
+} uHist;
+
+layout(push_constant) uniform HistPC {
+    uint width;
+    uint height;
+    float minLogLum;
+    float invLogLumRange;
+} pc;
+
+shared uint sLocalBins[256];
+
+uint LuminanceToBin(float lum, float minLogLum, float invRange) {
+    if (lum < 1e-4) {
+        return 0u;
+    }
+    float logLum = clamp((log2(lum) - minLogLum) * invRange, 0.0, 1.0);
+    return uint(clamp(logLum * 254.0 + 1.0, 1.0, 255.0));
+}
+
+void main() {
+    uint lid = gl_LocalInvocationIndex;
+    sLocalBins[lid] = 0u;
+    barrier();
+
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x < pc.width && gid.y < pc.height) {
+        vec2 uv = (vec2(gid) + vec2(0.5)) / vec2(float(pc.width), float(pc.height));
+        vec3 hdr = max(texture(sampler2D(tHdrScene, sLinear), uv).rgb, vec3(0.0));
+        float lum = dot(hdr, vec3(0.2126, 0.7152, 0.0722));
+        uint bin = LuminanceToBin(lum, pc.minLogLum, pc.invLogLumRange);
+        atomicAdd(sLocalBins[bin], 1u);
+    }
+
+    barrier();
+    if (sLocalBins[lid] > 0u) {
+        atomicAdd(uHist.bins[lid], sLocalBins[lid]);
+    }
+}

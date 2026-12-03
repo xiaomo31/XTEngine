@@ -32,6 +32,9 @@ struct HudOverlayData {
     bool bindlessActive = false;
     bool rayTracedShadowsActive = false;
     bool meshletActive = false;
+    bool gtaoActive = false;
+    bool autoExposureActive = false;
+    float adaptedExposure = 1.0f;
 
     // 自绘文本 / IME 输入叠加状态（由上层从 TextAndClipboardService 同步）
     bool imeActive = false;

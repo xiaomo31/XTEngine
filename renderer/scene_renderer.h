@@ -10,6 +10,7 @@
 #include "renderer/graph/render_graph.h"
 #include "renderer/passes/debug_hud_pass.h"
 #include "renderer/passes/gpu_driven_culler.h"
+#include "renderer/passes/gtao_pass.h"
 #include "renderer/passes/hiz_pyramid_pass.h"
 #include "renderer/passes/ibl_baker.h"
 #include "renderer/passes/meshlet_pass.h"
@@ -57,6 +58,21 @@ struct SceneRendererConfig {
     float bloomThreshold = 0.95f;           // Bloom 亮部提取阈值
     float bloomIntensity = 0.35f;           // Bloom 合成强度
     bool enableTaa = false;                 // Halton(2,3) 抖动 + 深度重投影 + 3x3 AABB 钳位 TAA
+
+    // M10：真实感画质闭环（sRGB 色彩空间 + Mipmap/各向异性 + GTAO 接触遮蔽 + Compute 自动曝光 + 外部 .hdr 环境贴图）
+    bool enableSrgbTextures = false;        // 颜色贴图（BaseColor/Emissive）使用 RGBA8UnormSrgb 硬件 sRGB->Linear 解码
+    bool enableMipmaps = false;             // 生成完整 Mipmap 链（sRGB 感知线性降采样）并开启各向异性过滤
+    uint32_t maxAnisotropy = 8;             // 各向异性过滤上限（自动钳制至 Caps.maxSamplerAnisotropy）
+    bool enableGtao = false;                // 屏幕空间地平线环境光遮蔽（GTAO）+ 3x3 深度感知双边模糊
+    float gtaoRadius = 1.35f;               // GTAO 世界空间采样半径
+    float gtaoIntensity = 1.35f;            // GTAO 对比度幂次
+    float gtaoStrength = 0.85f;             // GTAO 叠加权重 [0, 1]
+    bool enableAutoExposure = false;        // Compute 256-bin Log2 亮度直方图 + 时域人眼自适应曝光
+    float autoExposureKeyValue = 0.24f;     // 目标中灰键值（越大画面越亮）
+    float autoExposureMin = 0.22f;          // 自动曝光倍率下限
+    float autoExposureMax = 3.20f;          // 自动曝光倍率上限
+    float autoExposureSpeed = 3.0f;         // 时域适应速度（1/s）
+    std::string hdrEnvironmentPath;         // 可选 Radiance .hdr 等距柱状环境贴图路径（为空时使用程序化天空）
 
     // 可选 glTF 2.0 / GLB 场景路径（为空时使用内置程序化立方体场景）
     std::string gltfModelPath;
@@ -120,6 +136,14 @@ struct SceneRendererStats {
     bool softShadowsActive = false;
     bool bloomActive = false;
     bool taaActive = false;
+    bool srgbTexturesActive = false;
+    bool mipmapsActive = false;
+    bool gtaoActive = false;
+    bool autoExposureActive = false;
+    bool externalHdrEnvActive = false;
+    bool exposureReadbackValid = false;
+    float adaptedExposure = 1.0f;
+    float avgLuminance = 0.18f;
     uint32_t opaqueInstanceCount = 0;
     uint32_t alphaMaskedInstanceCount = 0;
     uint32_t doubleSidedInstanceCount = 0;
@@ -192,6 +216,11 @@ public:
     bool IsSoftShadowsActive() const noexcept { return softShadowsActive_; }
     bool IsBloomActive() const noexcept { return bloomActive_; }
     bool IsTaaActive() const noexcept { return taaActive_; }
+    bool IsSrgbTexturesActive() const noexcept { return srgbTexturesActive_; }
+    bool IsMipmapsActive() const noexcept { return mipmapsActive_; }
+    bool IsGtaoActive() const noexcept { return gtaoActive_; }
+    bool IsAutoExposureActive() const noexcept { return autoExposureActive_; }
+    bool IsExternalHdrEnvActive() const noexcept { return externalHdrEnvActive_; }
     bool IsGltfLoaded() const noexcept { return gltfLoaded_; }
     uint32_t GetTotalMeshletCount() const noexcept { return totalClusterCount_; }
     uint32_t GetTransparentInstanceCount() const noexcept {
@@ -234,6 +263,15 @@ private:
     bool softShadowsActive_ = false;
     bool bloomActive_ = false;
     bool taaActive_ = false;
+    bool srgbTexturesActive_ = false;
+    bool mipmapsActive_ = false;
+    bool gtaoActive_ = false;
+    bool autoExposureActive_ = false;
+    bool externalHdrEnvActive_ = false;
+    bool autoExposureResetPending_ = true;
+    bool exposureReadbackValid_ = false;
+    float lastAdaptedExposure_ = 1.0f;
+    float lastAvgLuminance_ = 0.18f;
     bool tlasBuiltOnce_ = false;
     uint32_t tlasBuildCount_ = 0;
     uint32_t tlasUpdateCount_ = 0;
@@ -266,6 +304,7 @@ private:
     gpu_driven::IndirectDrawDispatcher culler_;
     passes::MeshletPass meshletPass_;
     passes::HiZPyramidPass hizPass_;
+    passes::GtaoPass gtaoPass_;
     passes::IblBaker iblBaker_;
     passes::SkyboxPass skyboxPass_;
     passes::PostProcessPass postPass_;
@@ -278,6 +317,9 @@ private:
         rhi::Handle<rhi::Buffer> statsReadbackBuf{};
         rhi::ReadbackTicket statsReadbackTicket{};
         bool statsReadbackPending = false;
+        rhi::Handle<rhi::Buffer> exposureReadbackBuf{};
+        rhi::ReadbackTicket exposureReadbackTicket{};
+        bool exposureReadbackPending = false;
     };
     std::vector<FrameSlot> frameSlots_;
 
@@ -315,9 +357,10 @@ private:
     rhi::Handle<rhi::Sampler> linearSampler_{};
     rhi::Handle<rhi::Sampler> clampSampler_{};
 
-    // Bindless 多材质 GGX PBR / IBL / 点光源资源（M8 + 方向一）
+    // Bindless 多材质 GGX PBR / IBL / 点光源资源（M8 + 方向一 + M10）
     rhi::Handle<rhi::BindlessHeap> bindlessHeap_{};
     std::vector<rhi::Handle<rhi::Texture>> pbrTextures_;
+    std::vector<uint32_t> pbrTextureMipCounts_;
     std::vector<rhi::Handle<rhi::TextureView>> pbrTextureViews_;
     rhi::Handle<rhi::Buffer> pbrMaterialBuffer_{};
     std::vector<rhi::BindlessIndex> allocatedBindlessIndices_;
@@ -380,6 +423,8 @@ private:
     std::unordered_map<uint32_t, CachedViewEntry> pooledDepthViews_;
     std::unordered_map<uint32_t, CachedViewEntry> pooledShadowAoViews_;
     std::unordered_map<uint32_t, CachedViewEntry> pooledDenoisedShadowViews_;
+    std::unordered_map<uint32_t, CachedViewEntry> pooledRawGtaoViews_;
+    std::unordered_map<uint32_t, CachedViewEntry> pooledCombinedShadowViews_;
 };
 
 }  // namespace renderer

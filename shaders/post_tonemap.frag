@@ -3,6 +3,9 @@
 layout(set = 0, binding = 0) uniform texture2D tHdrScene;
 layout(set = 0, binding = 1) uniform sampler sLinear;
 layout(set = 0, binding = 2) uniform texture2D tBloom;
+layout(std430, set = 0, binding = 3) readonly buffer ExposureBuf {
+    vec4 state;  // x = adaptedExposure (1.0 when disabled), y = avgLum, z = targetExp, w = init
+} uExposure;
 
 layout(push_constant) uniform PostPC {
     float exposure;
@@ -20,7 +23,8 @@ void main() {
         vec3 bloomHdr = texture(sampler2D(tBloom, sLinear), inUv).rgb;
         sceneHdr += bloomHdr * pc.bloomIntensity;
     }
-    vec3 hdr = sceneHdr * pc.exposure;
+    float effectiveExposure = pc.exposure * max(uExposure.state.x, 1e-4);
+    vec3 hdr = sceneHdr * effectiveExposure;
     // ACES Filmic tone mapping curve (Narkowicz 2015)
     vec3 a = hdr * (2.51 * hdr + 0.03);
     vec3 b = hdr * (2.43 * hdr + 0.59) + 0.14;
