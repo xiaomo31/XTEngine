@@ -63,10 +63,12 @@ RENDERER_SRCS := \
 	renderer/passes/ssr_pass.cpp \
 	renderer/passes/ibl_baker.cpp \
 	renderer/passes/skybox_pass.cpp \
+	renderer/passes/skinning_pass.cpp \
 	renderer/passes/post_process_pass.cpp \
 	renderer/passes/meshlet_pass.cpp \
 	renderer/passes/debug_hud_pass.cpp \
-	renderer/scene/fps_camera.cpp
+	renderer/scene/fps_camera.cpp \
+	renderer/scene/gltf_animator.cpp
 
 LIB_SRCS := $(CORE_SRCS) $(NULL_SRCS) $(VULKAN_SRCS) $(PLATFORM_SRCS) $(RENDERER_SRCS)
 LIB_OBJS := $(patsubst %.cpp,build/%.o,$(LIB_SRCS))
@@ -86,7 +88,8 @@ TEST_BINS := \
 	build/test_lighting_postprocess \
 	build/test_m10_photoreal_quality \
 	build/test_m11_profiler_debug_views \
-	build/test_m12_ssr_csm_clustered
+	build/test_m12_ssr_csm_clustered \
+	build/test_m13_animation_skinning
 
 .PHONY: all shaders test ci clean
 

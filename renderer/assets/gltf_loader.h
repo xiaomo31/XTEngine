@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -42,6 +43,67 @@ struct LoadedMaterial {
     int32_t emissiveTextureIndex = -1;
 };
 
+struct SkinVertexInput {
+    uint32_t joints[4] = {0u, 0u, 0u, 0u};
+    float weights[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+};
+static_assert(sizeof(SkinVertexInput) == 32, "SkinVertexInput must match std430 layout");
+
+struct LoadedNode {
+    std::string name;
+    int32_t parentIndex = -1;
+    std::vector<uint32_t> children;
+    float translation[3] = {0.0f, 0.0f, 0.0f};
+    float rotation[4] = {0.0f, 0.0f, 0.0f, 1.0f};  // xyzw 四元数
+    float scale[3] = {1.0f, 1.0f, 1.0f};
+    bool hasMatrix = false;
+    float matrix[16] = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f,
+    };
+    int32_t meshIndex = -1;
+    int32_t skinIndex = -1;
+};
+
+struct LoadedSkin {
+    std::string name;
+    std::vector<uint32_t> jointNodeIndices;
+    std::vector<std::array<float, 16>> inverseBindMatrices;  // 列主序 4x4 逆绑定矩阵
+};
+
+enum class AnimationInterpolation : uint8_t {
+    Linear = 0,
+    Step = 1,
+    CubicSpline = 2,
+};
+
+enum class AnimationPath : uint8_t {
+    Translation = 0,
+    Rotation = 1,
+    Scale = 2,
+};
+
+struct AnimationSampler {
+    AnimationInterpolation interpolation = AnimationInterpolation::Linear;
+    std::vector<float> timestamps;
+    std::vector<float> values;
+};
+
+struct AnimationChannel {
+    uint32_t samplerIndex = 0;
+    uint32_t targetNode = 0;
+    AnimationPath path = AnimationPath::Translation;
+};
+
+struct LoadedAnimationClip {
+    std::string name;
+    float duration = 0.0f;
+    std::vector<AnimationSampler> samplers;
+    std::vector<AnimationChannel> channels;
+};
+
 struct LoadedPrimitiveInstance {
     std::string name;
     uint32_t firstVertex = 0;
@@ -51,6 +113,10 @@ struct LoadedPrimitiveInstance {
     uint32_t firstMeshlet = 0;
     uint32_t meshletCount = 0;
     uint32_t materialIndex = 0;
+    int32_t nodeIndex = -1;
+    int32_t skinIndex = -1;
+    bool isSkinned = false;
+    bool isAnimated = false;
     BoundingSphere worldBound{};
 };
 
@@ -63,6 +129,17 @@ struct LoadedSceneAsset {
     std::vector<LoadedTexture> textures;
     std::vector<LoadedPrimitiveInstance> primitives;
     BoundingSphere sceneBound{};
+
+    // M13：完整场景图层级、骨骼皮肤、关键帧动画与蒙皮绑定姿态数据（无动画/骨骼时为空）
+    std::vector<LoadedNode> nodes;
+    std::vector<uint32_t> rootNodes;
+    std::vector<LoadedSkin> skins;
+    std::vector<LoadedAnimationClip> animations;
+    std::vector<SceneVertex> bindPoseVertices;   // 与 vertices 1:1 对应的局部/绑定姿态顶点
+    std::vector<SkinVertexInput> skinInputs;     // 与 vertices 1:1 对应的骨骼索引与权重
+    uint32_t totalBonePaletteCount = 0;          // 蒙皮关节 + 刚体节点总矩阵槽数
+
+    bool HasAnimationsOrSkins() const noexcept { return !animations.empty() || !skins.empty(); }
 };
 
 // 解码内置支持的图像格式（PNG 含 RFC1951 Inflate 与全滤波、24/32-bit BMP、TGA、PPM P6）为 RGBA8

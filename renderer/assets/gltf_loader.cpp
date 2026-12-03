@@ -1214,11 +1214,229 @@ rhi::Result LoadGltfFromMemory(std::span<const uint8_t> bytes, const std::string
     // 6. 遍历场景节点层级并实例化全部 Mesh Primitives
     const JsonValue* meshesVal = root.Find("meshes");
     const JsonValue* nodesVal = root.Find("nodes");
+    const JsonValue* skinsVal = root.Find("skins");
+    const JsonValue* animsVal = root.Find("animations");
     if (!meshesVal || !meshesVal->IsArray() || meshesVal->AsArray().empty()) {
         return rhi::Result::Failure(rhi::ErrorCode::InvalidArgument, "glTF contains no meshes");
     }
 
-    auto emitMesh = [&](uint32_t meshIdx, const Mat4f& worldMat, const std::string& nodeName) -> rhi::Result {
+    // 6.5 解析完整节点层级、骨骼皮肤 (skins) 与关键帧动画 (animations)（M13）
+    const bool hasSkins = skinsVal && skinsVal->IsArray() && !skinsVal->AsArray().empty();
+    const bool hasAnims = animsVal && animsVal->IsArray() && !animsVal->AsArray().empty();
+    const bool hasAnimOrSkin = hasSkins || hasAnims;
+
+    if (nodesVal && nodesVal->IsArray() && !nodesVal->AsArray().empty()) {
+        const auto& jNodes = nodesVal->AsArray();
+        outAsset.nodes.resize(jNodes.size());
+        for (size_t ni = 0; ni < jNodes.size(); ++ni) {
+            const JsonValue& jn = jNodes[ni];
+            LoadedNode& ln = outAsset.nodes[ni];
+            ln.name = jn.Find("name") ? jn.Find("name")->AsString()
+                                      : ("Node_" + std::to_string(ni));
+            if (const JsonValue* mv = jn.Find("matrix");
+                mv && mv->IsArray() && mv->AsArray().size() == 16) {
+                ln.hasMatrix = true;
+                for (int k = 0; k < 16; ++k) {
+                    ln.matrix[k] = static_cast<float>(mv->AsArray()[k].AsNumber(0.0));
+                }
+            } else {
+                if (const JsonValue* tv = jn.Find("translation");
+                    tv && tv->IsArray() && tv->AsArray().size() >= 3) {
+                    for (int k = 0; k < 3; ++k) {
+                        ln.translation[k] = static_cast<float>(tv->AsArray()[k].AsNumber(0.0));
+                    }
+                }
+                if (const JsonValue* rv = jn.Find("rotation");
+                    rv && rv->IsArray() && rv->AsArray().size() >= 4) {
+                    for (int k = 0; k < 4; ++k) {
+                        ln.rotation[k] =
+                            static_cast<float>(rv->AsArray()[k].AsNumber(k == 3 ? 1.0 : 0.0));
+                    }
+                }
+                if (const JsonValue* sv = jn.Find("scale");
+                    sv && sv->IsArray() && sv->AsArray().size() >= 3) {
+                    for (int k = 0; k < 3; ++k) {
+                        ln.scale[k] = static_cast<float>(sv->AsArray()[k].AsNumber(1.0));
+                    }
+                }
+            }
+            if (const JsonValue* meshV = jn.Find("mesh"); meshV && meshV->IsNumber()) {
+                ln.meshIndex = static_cast<int32_t>(meshV->AsInt(-1));
+            }
+            if (const JsonValue* skinV = jn.Find("skin"); skinV && skinV->IsNumber()) {
+                ln.skinIndex = static_cast<int32_t>(skinV->AsInt(-1));
+            }
+            if (const JsonValue* chV = jn.Find("children"); chV && chV->IsArray()) {
+                for (const auto& ch : chV->AsArray()) {
+                    const uint32_t cIdx = static_cast<uint32_t>(ch.AsInt(0));
+                    if (cIdx < jNodes.size()) {
+                        ln.children.push_back(cIdx);
+                    }
+                }
+            }
+        }
+        for (size_t ni = 0; ni < outAsset.nodes.size(); ++ni) {
+            for (uint32_t cIdx : outAsset.nodes[ni].children) {
+                outAsset.nodes[cIdx].parentIndex = static_cast<int32_t>(ni);
+            }
+        }
+    }
+
+    std::vector<uint32_t> skinPaletteBase;
+    uint32_t nextBoneSlot = static_cast<uint32_t>(outAsset.nodes.size());
+    if (hasSkins) {
+        const auto& jSkins = skinsVal->AsArray();
+        outAsset.skins.resize(jSkins.size());
+        skinPaletteBase.resize(jSkins.size(), 0u);
+        for (size_t si = 0; si < jSkins.size(); ++si) {
+            const JsonValue& js = jSkins[si];
+            LoadedSkin& ls = outAsset.skins[si];
+            ls.name = js.Find("name") ? js.Find("name")->AsString()
+                                      : ("Skin_" + std::to_string(si));
+            if (const JsonValue* jv = js.Find("joints"); jv && jv->IsArray()) {
+                for (const auto& jn : jv->AsArray()) {
+                    ls.jointNodeIndices.push_back(static_cast<uint32_t>(jn.AsInt(0)));
+                }
+            }
+            const size_t jCount = ls.jointNodeIndices.size();
+            ls.inverseBindMatrices.resize(jCount);
+            for (size_t ji = 0; ji < jCount; ++ji) {
+                ls.inverseBindMatrices[ji] = {
+                    1.0f, 0.0f, 0.0f, 0.0f,
+                    0.0f, 1.0f, 0.0f, 0.0f,
+                    0.0f, 0.0f, 1.0f, 0.0f,
+                    0.0f, 0.0f, 0.0f, 1.0f,
+                };
+            }
+            if (const JsonValue* ibmV = js.Find("inverseBindMatrices");
+                ibmV && ibmV->IsNumber()) {
+                const uint32_t ibmAccIdx = static_cast<uint32_t>(ibmV->AsInt(0));
+                if (ibmAccIdx < accessors.size()) {
+                    const auto& acc = accessors[ibmAccIdx];
+                    const uint32_t cSz = ComponentByteSize(acc.componentType);
+                    size_t dummyStride = 0;
+                    const size_t nRead = std::min<size_t>(jCount, acc.count);
+                    for (size_t ji = 0; ji < nRead; ++ji) {
+                        const uint8_t* ptr =
+                            getAccessorElem(ibmAccIdx, static_cast<uint32_t>(ji), dummyStride);
+                        if (!ptr) continue;
+                        for (int k = 0; k < 16; ++k) {
+                            ls.inverseBindMatrices[ji][k] =
+                                ReadFloatComponent(ptr + k * cSz, acc.componentType, false);
+                        }
+                    }
+                }
+            }
+            skinPaletteBase[si] = nextBoneSlot;
+            nextBoneSlot += static_cast<uint32_t>(jCount);
+        }
+    }
+
+    std::vector<uint8_t> nodeAnimated(outAsset.nodes.size(), 0u);
+    if (hasAnims) {
+        const auto& jAnims = animsVal->AsArray();
+        outAsset.animations.reserve(jAnims.size());
+        for (size_t ai = 0; ai < jAnims.size(); ++ai) {
+            const JsonValue& ja = jAnims[ai];
+            LoadedAnimationClip clip{};
+            clip.name = ja.Find("name") ? ja.Find("name")->AsString()
+                                        : ("Anim_" + std::to_string(ai));
+            if (const JsonValue* sArr = ja.Find("samplers"); sArr && sArr->IsArray()) {
+                clip.samplers.reserve(sArr->AsArray().size());
+                for (const auto& js : sArr->AsArray()) {
+                    AnimationSampler samp{};
+                    const std::string interp =
+                        js.Find("interpolation") ? js.Find("interpolation")->AsString() : "LINEAR";
+                    if (interp == "STEP") {
+                        samp.interpolation = AnimationInterpolation::Step;
+                    } else if (interp == "CUBICSPLINE") {
+                        samp.interpolation = AnimationInterpolation::CubicSpline;
+                    } else {
+                        samp.interpolation = AnimationInterpolation::Linear;
+                    }
+
+                    const uint32_t inAcc = static_cast<uint32_t>(
+                        js.Find("input") ? js.Find("input")->AsInt(0) : 0);
+                    const uint32_t outAcc = static_cast<uint32_t>(
+                        js.Find("output") ? js.Find("output")->AsInt(0) : 0);
+                    size_t dummyStride = 0;
+                    if (inAcc < accessors.size()) {
+                        const auto& acc = accessors[inAcc];
+                        samp.timestamps.resize(acc.count);
+                        for (uint32_t k = 0; k < acc.count; ++k) {
+                            const uint8_t* ptr = getAccessorElem(inAcc, k, dummyStride);
+                            const float t =
+                                ptr ? ReadFloatComponent(ptr, acc.componentType, false) : 0.0f;
+                            samp.timestamps[k] = t;
+                            clip.duration = std::max(clip.duration, t);
+                        }
+                    }
+                    if (outAcc < accessors.size()) {
+                        const auto& acc = accessors[outAcc];
+                        const uint32_t comps = TypeComponentCount(acc.type);
+                        const uint32_t cSz = ComponentByteSize(acc.componentType);
+                        samp.values.resize(static_cast<size_t>(acc.count) * comps);
+                        for (uint32_t k = 0; k < acc.count; ++k) {
+                            const uint8_t* ptr = getAccessorElem(outAcc, k, dummyStride);
+                            if (!ptr) continue;
+                            for (uint32_t c = 0; c < comps; ++c) {
+                                samp.values[static_cast<size_t>(k) * comps + c] =
+                                    ReadFloatComponent(ptr + c * cSz, acc.componentType,
+                                                       acc.normalized);
+                            }
+                        }
+                    }
+                    clip.samplers.push_back(std::move(samp));
+                }
+            }
+            if (const JsonValue* cArr = ja.Find("channels"); cArr && cArr->IsArray()) {
+                for (const auto& jc : cArr->AsArray()) {
+                    const JsonValue* tgt = jc.Find("target");
+                    if (!tgt || !tgt->IsObject() || !tgt->Find("node")) continue;
+                    const uint32_t tgtNode = static_cast<uint32_t>(tgt->Find("node")->AsInt(0));
+                    const std::string pathStr =
+                        tgt->Find("path") ? tgt->Find("path")->AsString() : "";
+                    AnimationChannel ch{};
+                    ch.samplerIndex = static_cast<uint32_t>(
+                        jc.Find("sampler") ? jc.Find("sampler")->AsInt(0) : 0);
+                    ch.targetNode = tgtNode;
+                    if (pathStr == "translation") {
+                        ch.path = AnimationPath::Translation;
+                    } else if (pathStr == "rotation") {
+                        ch.path = AnimationPath::Rotation;
+                    } else if (pathStr == "scale") {
+                        ch.path = AnimationPath::Scale;
+                    } else {
+                        continue;
+                    }
+                    if (tgtNode < nodeAnimated.size()) {
+                        nodeAnimated[tgtNode] = 1u;
+                    }
+                    clip.channels.push_back(ch);
+                }
+            }
+            outAsset.animations.push_back(std::move(clip));
+        }
+        // 将动画标记向下传播至全部子节点（父节点旋转时子节点同步动态变形）
+        auto markSubtreeAnimated = [&](auto& self, uint32_t nIdx) -> void {
+            if (nIdx >= nodeAnimated.size()) return;
+            nodeAnimated[nIdx] = 1u;
+            for (uint32_t ch : outAsset.nodes[nIdx].children) {
+                self(self, ch);
+            }
+        };
+        std::vector<uint32_t> rootsAnim;
+        for (uint32_t ni = 0; ni < static_cast<uint32_t>(nodeAnimated.size()); ++ni) {
+            if (nodeAnimated[ni]) rootsAnim.push_back(ni);
+        }
+        for (uint32_t ni : rootsAnim) markSubtreeAnimated(markSubtreeAnimated, ni);
+    }
+    if (hasAnimOrSkin) {
+        outAsset.totalBonePaletteCount = std::max<uint32_t>(1u, nextBoneSlot);
+    }
+
+    auto emitMesh = [&](uint32_t meshIdx, const Mat4f& worldMat, const std::string& nodeName,
+                        int32_t nodeIdx, int32_t skinIdx) -> rhi::Result {
         const auto& meshes = meshesVal->AsArray();
         if (meshIdx >= meshes.size()) {
             return rhi::Result::Failure(rhi::ErrorCode::InvalidArgument, "glTF mesh index out of range");
@@ -1254,8 +1472,29 @@ rhi::Result LoadGltfFromMemory(std::span<const uint8_t> bytes, const std::string
             const int32_t tanAccIdx = attrs->Find("TANGENT")
                                           ? static_cast<int32_t>(attrs->Find("TANGENT")->AsInt(-1))
                                           : -1;
+            const int32_t jointsAccIdx =
+                attrs->Find("JOINTS_0")
+                    ? static_cast<int32_t>(attrs->Find("JOINTS_0")->AsInt(-1))
+                    : -1;
+            const int32_t weightsAccIdx =
+                attrs->Find("WEIGHTS_0")
+                    ? static_cast<int32_t>(attrs->Find("WEIGHTS_0")->AsInt(-1))
+                    : -1;
 
+            const bool primSkinned =
+                hasSkins && skinIdx >= 0 && static_cast<size_t>(skinIdx) < outAsset.skins.size() &&
+                jointsAccIdx >= 0 && weightsAccIdx >= 0;
+            const bool primAnimated =
+                primSkinned ||
+                (nodeIdx >= 0 && static_cast<size_t>(nodeIdx) < nodeAnimated.size() &&
+                 nodeAnimated[static_cast<size_t>(nodeIdx)] != 0u);
+
+            std::vector<SceneVertex> localVerts(vCount);
             std::vector<SceneVertex> worldVerts(vCount);
+            std::vector<SkinVertexInput> primSkinInputs;
+            if (hasAnimOrSkin) {
+                primSkinInputs.resize(vCount);
+            }
             size_t dummyStride = 0;
             for (uint32_t v = 0; v < vCount; ++v) {
                 const uint8_t* pPtr = getAccessorElem(posAccIdx, v, dummyStride);
@@ -1268,6 +1507,9 @@ rhi::Result LoadGltfFromMemory(std::span<const uint8_t> bytes, const std::string
                 const float lx = ReadFloatComponent(pPtr + 0 * pSz, pComp, false);
                 const float ly = ReadFloatComponent(pPtr + 1 * pSz, pComp, false);
                 const float lz = ReadFloatComponent(pPtr + 2 * pSz, pComp, false);
+                localVerts[v].px = lx;
+                localVerts[v].py = ly;
+                localVerts[v].pz = lz;
                 TransformPoint(worldMat, lx, ly, lz, worldVerts[v].px, worldVerts[v].py, worldVerts[v].pz);
 
                 if (normAccIdx >= 0) {
@@ -1278,6 +1520,9 @@ rhi::Result LoadGltfFromMemory(std::span<const uint8_t> bytes, const std::string
                         const float lnx = ReadFloatComponent(nPtr + 0 * nSz, nComp, false);
                         const float lny = ReadFloatComponent(nPtr + 1 * nSz, nComp, false);
                         const float lnz = ReadFloatComponent(nPtr + 2 * nSz, nComp, false);
+                        localVerts[v].nx = lnx;
+                        localVerts[v].ny = lny;
+                        localVerts[v].nz = lnz;
                         TransformNormal(worldMat, lnx, lny, lnz, worldVerts[v].nx, worldVerts[v].ny,
                                         worldVerts[v].nz);
                     }
@@ -1295,6 +1540,9 @@ rhi::Result LoadGltfFromMemory(std::span<const uint8_t> bytes, const std::string
                     worldVerts[v].u = worldVerts[v].px * 0.5f + 0.5f;
                     worldVerts[v].v = worldVerts[v].pz * 0.5f + 0.5f;
                 }
+                localVerts[v].u = worldVerts[v].u;
+                localVerts[v].v = worldVerts[v].v;
+
                 if (tanAccIdx >= 0) {
                     const uint8_t* tPtr = getAccessorElem(static_cast<uint32_t>(tanAccIdx), v, dummyStride);
                     if (tPtr) {
@@ -1304,9 +1552,67 @@ rhi::Result LoadGltfFromMemory(std::span<const uint8_t> bytes, const std::string
                         const float lty = ReadFloatComponent(tPtr + 1 * tSz, tComp, false);
                         const float ltz = ReadFloatComponent(tPtr + 2 * tSz, tComp, false);
                         const float ltw = ReadFloatComponent(tPtr + 3 * tSz, tComp, false);
+                        localVerts[v].tx = ltx;
+                        localVerts[v].ty = lty;
+                        localVerts[v].tz = ltz;
+                        localVerts[v].tw = (ltw < 0.0f) ? -1.0f : 1.0f;
                         TransformNormal(worldMat, ltx, lty, ltz, worldVerts[v].tx, worldVerts[v].ty,
                                         worldVerts[v].tz);
                         worldVerts[v].tw = (ltw < 0.0f) ? -1.0f : 1.0f;
+                    }
+                }
+
+                if (hasAnimOrSkin) {
+                    if (primSkinned) {
+                        const auto& jAcc = accessors[static_cast<size_t>(jointsAccIdx)];
+                        const auto& wAcc = accessors[static_cast<size_t>(weightsAccIdx)];
+                        const uint8_t* jPtr =
+                            getAccessorElem(static_cast<uint32_t>(jointsAccIdx), v, dummyStride);
+                        const uint8_t* wPtr =
+                            getAccessorElem(static_cast<uint32_t>(weightsAccIdx), v, dummyStride);
+                        const uint32_t jSz = ComponentByteSize(jAcc.componentType);
+                        const uint32_t wSz = ComponentByteSize(wAcc.componentType);
+                        const uint32_t baseSlot = skinPaletteBase[static_cast<size_t>(skinIdx)];
+                        const uint32_t maxJoint = static_cast<uint32_t>(
+                            std::max<size_t>(1u, outAsset.skins[static_cast<size_t>(skinIdx)]
+                                                     .jointNodeIndices.size()) -
+                            1u);
+                        float wSum = 0.0f;
+                        for (int k = 0; k < 4; ++k) {
+                            const uint32_t localJ =
+                                jPtr ? std::min(ReadUintComponent(jPtr + k * jSz, jAcc.componentType),
+                                                maxJoint)
+                                     : 0u;
+                            const float wf =
+                                wPtr ? std::max(0.0f, ReadFloatComponent(wPtr + k * wSz,
+                                                                         wAcc.componentType,
+                                                                         wAcc.normalized))
+                                     : (k == 0 ? 1.0f : 0.0f);
+                            primSkinInputs[v].joints[k] = baseSlot + localJ;
+                            primSkinInputs[v].weights[k] = wf;
+                            wSum += wf;
+                        }
+                        if (wSum > 1e-5f) {
+                            const float invW = 1.0f / wSum;
+                            for (int k = 0; k < 4; ++k) primSkinInputs[v].weights[k] *= invW;
+                        } else {
+                            primSkinInputs[v].joints[0] = baseSlot;
+                            primSkinInputs[v].weights[0] = 1.0f;
+                            primSkinInputs[v].weights[1] = 0.0f;
+                            primSkinInputs[v].weights[2] = 0.0f;
+                            primSkinInputs[v].weights[3] = 0.0f;
+                        }
+                    } else {
+                        const uint32_t rigidSlot =
+                            (nodeIdx >= 0) ? static_cast<uint32_t>(nodeIdx) : 0u;
+                        primSkinInputs[v].joints[0] = rigidSlot;
+                        primSkinInputs[v].joints[1] = rigidSlot;
+                        primSkinInputs[v].joints[2] = rigidSlot;
+                        primSkinInputs[v].joints[3] = rigidSlot;
+                        primSkinInputs[v].weights[0] = 1.0f;
+                        primSkinInputs[v].weights[1] = 0.0f;
+                        primSkinInputs[v].weights[2] = 0.0f;
+                        primSkinInputs[v].weights[3] = 0.0f;
                     }
                 }
             }
@@ -1335,9 +1641,9 @@ rhi::Result LoadGltfFromMemory(std::span<const uint8_t> bytes, const std::string
 
             if (localIndices.size() < 3) continue;
 
-            // 若缺少 NORMAL 属性，根据三角形叉积自动生成平滑顶点法线
-            if (normAccIdx < 0) {
-                for (auto& v : worldVerts) {
+            // 若缺少 NORMAL 属性，根据三角形叉积自动生成平滑顶点法线（同步补齐 localVerts）
+            auto fillMissingNormals = [&](std::vector<SceneVertex>& verts) {
+                for (auto& v : verts) {
                     v.nx = 0.0f; v.ny = 0.0f; v.nz = 0.0f;
                 }
                 for (size_t t = 0; t + 2 < localIndices.size(); t += 3) {
@@ -1345,22 +1651,22 @@ rhi::Result LoadGltfFromMemory(std::span<const uint8_t> bytes, const std::string
                     const uint32_t i1 = localIndices[t + 1];
                     const uint32_t i2 = localIndices[t + 2];
                     if (i0 >= vCount || i1 >= vCount || i2 >= vCount) continue;
-                    const float e1x = worldVerts[i1].px - worldVerts[i0].px;
-                    const float e1y = worldVerts[i1].py - worldVerts[i0].py;
-                    const float e1z = worldVerts[i1].pz - worldVerts[i0].pz;
-                    const float e2x = worldVerts[i2].px - worldVerts[i0].px;
-                    const float e2y = worldVerts[i2].py - worldVerts[i0].py;
-                    const float e2z = worldVerts[i2].pz - worldVerts[i0].pz;
+                    const float e1x = verts[i1].px - verts[i0].px;
+                    const float e1y = verts[i1].py - verts[i0].py;
+                    const float e1z = verts[i1].pz - verts[i0].pz;
+                    const float e2x = verts[i2].px - verts[i0].px;
+                    const float e2y = verts[i2].py - verts[i0].py;
+                    const float e2z = verts[i2].pz - verts[i0].pz;
                     const float nx = e1y * e2z - e1z * e2y;
                     const float ny = e1z * e2x - e1x * e2z;
                     const float nz = e1x * e2y - e1y * e2x;
                     for (uint32_t idx : {i0, i1, i2}) {
-                        worldVerts[idx].nx += nx;
-                        worldVerts[idx].ny += ny;
-                        worldVerts[idx].nz += nz;
+                        verts[idx].nx += nx;
+                        verts[idx].ny += ny;
+                        verts[idx].nz += nz;
                     }
                 }
-                for (auto& v : worldVerts) {
+                for (auto& v : verts) {
                     const float len = std::sqrt(v.nx * v.nx + v.ny * v.ny + v.nz * v.nz);
                     if (len > 1e-7f) {
                         v.nx /= len; v.ny /= len; v.nz /= len;
@@ -1368,16 +1674,24 @@ rhi::Result LoadGltfFromMemory(std::span<const uint8_t> bytes, const std::string
                         v.nx = 0.0f; v.ny = 1.0f; v.nz = 0.0f;
                     }
                 }
+            };
+            if (normAccIdx < 0) {
+                fillMissingNormals(worldVerts);
+                if (hasAnimOrSkin) fillMissingNormals(localVerts);
             }
 
             if (tanAccIdx < 0) {
                 ComputeVertexTangents(worldVerts, localIndices);
+                if (hasAnimOrSkin) ComputeVertexTangents(localVerts, localIndices);
             }
 
             // 计算世界包围球，并将顶点归一化到 [-1, 1] 单位球局部空间（v_norm = (v_world - c) / r）
-            // 使着色器 pos * r + c 与 TLAS diag(r)+translate(c) 精确还原旋转与非均匀缩放后的世界坐标
+            // 对动画/蒙皮图元适度扩大保守包围球，确保肢体摆动或旋转期间不被视锥/Hi-Z 误剔除
             BoundingSphere bs = ComputeBoundingSphere(worldVerts);
             if (bs.radius < 1e-4f) bs.radius = 1e-4f;
+            if (primAnimated) {
+                bs.radius = std::max(bs.radius * 3.0f, 4.5f);
+            }
             const float invR = 1.0f / bs.radius;
             for (auto& v : worldVerts) {
                 v.px = (v.px - bs.cx) * invR;
@@ -1391,6 +1705,10 @@ rhi::Result LoadGltfFromMemory(std::span<const uint8_t> bytes, const std::string
             inst.vertexCount = static_cast<uint32_t>(worldVerts.size());
             inst.firstIndex = static_cast<uint32_t>(outAsset.indices.size());
             inst.indexCount = static_cast<uint32_t>(localIndices.size());
+            inst.nodeIndex = nodeIdx;
+            inst.skinIndex = primSkinned ? skinIdx : -1;
+            inst.isSkinned = primSkinned;
+            inst.isAnimated = primAnimated;
             inst.worldBound = bs;
             const int32_t rawMat =
                 prim.Find("material") ? static_cast<int32_t>(prim.Find("material")->AsInt(0)) : 0;
@@ -1404,6 +1722,12 @@ rhi::Result LoadGltfFromMemory(std::span<const uint8_t> bytes, const std::string
 
             outAsset.vertices.insert(outAsset.vertices.end(), worldVerts.begin(), worldVerts.end());
             outAsset.indices.insert(outAsset.indices.end(), localIndices.begin(), localIndices.end());
+            if (hasAnimOrSkin) {
+                outAsset.bindPoseVertices.insert(outAsset.bindPoseVertices.end(),
+                                                 localVerts.begin(), localVerts.end());
+                outAsset.skinInputs.insert(outAsset.skinInputs.end(), primSkinInputs.begin(),
+                                           primSkinInputs.end());
+            }
             outAsset.primitives.push_back(std::move(inst));
         }
         return rhi::Result::Success();
@@ -1440,8 +1764,13 @@ rhi::Result LoadGltfFromMemory(std::span<const uint8_t> bytes, const std::string
         const Mat4f worldMat = Mul(parentMat, localMat);
         const std::string nodeName = node.Find("name") ? node.Find("name")->AsString()
                                                        : ("Node_" + std::to_string(nodeIdx));
+        const int32_t skinIdx =
+            (node.Find("skin") && node.Find("skin")->IsNumber())
+                ? static_cast<int32_t>(node.Find("skin")->AsInt(-1))
+                : -1;
         if (const JsonValue* mVal = node.Find("mesh"); mVal && mVal->IsNumber()) {
-            rhi::Result r = emitMesh(static_cast<uint32_t>(mVal->AsInt()), worldMat, nodeName);
+            rhi::Result r = emitMesh(static_cast<uint32_t>(mVal->AsInt()), worldMat, nodeName,
+                                     static_cast<int32_t>(nodeIdx), skinIdx);
             if (!r.ok()) return r;
         }
         if (const JsonValue* children = node.Find("children"); children && children->IsArray()) {
@@ -1469,6 +1798,7 @@ rhi::Result LoadGltfFromMemory(std::span<const uint8_t> bytes, const std::string
         if (rootNodes.empty()) {
             for (uint32_t i = 0; i < nodesVal->AsArray().size(); ++i) rootNodes.push_back(i);
         }
+        outAsset.rootNodes = rootNodes;
         Mat4f identity{};
         for (uint32_t rn : rootNodes) {
             rhi::Result r = visitNode(visitNode, rn, identity);
@@ -1477,7 +1807,7 @@ rhi::Result LoadGltfFromMemory(std::span<const uint8_t> bytes, const std::string
     } else {
         Mat4f identity{};
         for (uint32_t mi = 0; mi < meshesVal->AsArray().size(); ++mi) {
-            rhi::Result r = emitMesh(mi, identity, "Mesh_" + std::to_string(mi));
+            rhi::Result r = emitMesh(mi, identity, "Mesh_" + std::to_string(mi), -1, -1);
             if (!r.ok()) return r;
         }
     }

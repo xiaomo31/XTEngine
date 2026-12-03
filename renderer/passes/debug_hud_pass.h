@@ -45,6 +45,9 @@ struct HudOverlayData {
     bool ssrActive = false;
     bool clusteredLightsActive = false;
     uint32_t activeClusterLights = 0;
+    bool animationActive = false;
+    bool animationPaused = false;
+    uint32_t animationBoneCount = 0;
 
     // M11：当前 Debug 视图与实时 GPU Profiler 数据
     std::string debugViewLabel = "FINAL";

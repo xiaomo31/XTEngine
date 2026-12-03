@@ -1,0 +1,107 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct PackedSceneVertex {
+    float px, py, pz;
+    float nx, ny, nz;
+    float u, v;
+    float tx, ty, tz, tw;
+};
+
+struct SkinVertexInput {
+    uvec4 joints;
+    vec4 weights;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer RestVertexBuf {
+    PackedSceneVertex verts[];
+} bRestVerts;
+
+layout(std430, set = 0, binding = 1) readonly buffer SkinInputBuf {
+    SkinVertexInput inputs[];
+} bSkinIn;
+
+layout(std430, set = 0, binding = 2) readonly buffer BonePaletteBuf {
+    mat4 bones[];
+} bBones;
+
+layout(std430, set = 0, binding = 3) readonly buffer VertexNormParamBuf {
+    vec4 centerAndInvRadius[];  // xyz = primitive worldBound center, w = 1.0 / radius
+} bNormParams;
+
+layout(std430, set = 0, binding = 4) writeonly buffer OutSceneVertexBuf {
+    PackedSceneVertex verts[];
+} bOutVerts;
+
+layout(std430, set = 0, binding = 5) writeonly buffer OutBlasPosBuf {
+    float coords[];  // tightly packed 12B float3 positions (3 floats per vertex)
+} bOutBlasPos;
+
+layout(push_constant) uniform SkinningPC {
+    uint vertexCount;
+    uint boneCount;
+    uint writeBlasPositions;
+    uint pad;
+} pc;
+
+void main() {
+    uint vid = gl_GlobalInvocationID.x;
+    if (vid >= pc.vertexCount) return;
+
+    PackedSceneVertex rv = bRestVerts.verts[vid];
+    SkinVertexInput si = bSkinIn.inputs[vid];
+    uint maxBone = max(pc.boneCount, 1u) - 1u;
+
+    uint j0 = min(si.joints.x, maxBone);
+    uint j1 = min(si.joints.y, maxBone);
+    uint j2 = min(si.joints.z, maxBone);
+    uint j3 = min(si.joints.w, maxBone);
+
+    mat4 skinMat = bBones.bones[j0] * si.weights.x +
+                   bBones.bones[j1] * si.weights.y +
+                   bBones.bones[j2] * si.weights.z +
+                   bBones.bones[j3] * si.weights.w;
+
+    vec3 restPos = vec3(rv.px, rv.py, rv.pz);
+    vec3 restN = vec3(rv.nx, rv.ny, rv.nz);
+    vec3 restT = vec3(rv.tx, rv.ty, rv.tz);
+
+    vec3 worldPos = (skinMat * vec4(restPos, 1.0)).xyz;
+    mat3 m3 = mat3(skinMat);
+    float det = determinant(m3);
+    mat3 normalMat = (abs(det) > 1e-6) ? transpose(inverse(m3)) : m3;
+
+    vec3 worldN = normalMat * restN;
+    float nLen = length(worldN);
+    worldN = (nLen > 1e-6) ? (worldN / nLen) : vec3(0.0, 1.0, 0.0);
+
+    vec3 worldT = m3 * restT;
+    float tLen = length(worldT);
+    worldT = (tLen > 1e-6) ? (worldT / tLen) : vec3(1.0, 0.0, 0.0);
+
+    vec4 normP = bNormParams.centerAndInvRadius[vid];
+    vec3 localNormPos = (worldPos - normP.xyz) * normP.w;
+
+    PackedSceneVertex outV;
+    outV.px = localNormPos.x;
+    outV.py = localNormPos.y;
+    outV.pz = localNormPos.z;
+    outV.nx = worldN.x;
+    outV.ny = worldN.y;
+    outV.nz = worldN.z;
+    outV.u = rv.u;
+    outV.v = rv.v;
+    outV.tx = worldT.x;
+    outV.ty = worldT.y;
+    outV.tz = worldT.z;
+    outV.tw = rv.tw;
+    bOutVerts.verts[vid] = outV;
+
+    if (pc.writeBlasPositions != 0u) {
+        uint base = vid * 3u;
+        bOutBlasPos.coords[base + 0u] = localNormPos.x;
+        bOutBlasPos.coords[base + 1u] = localNormPos.y;
+        bOutBlasPos.coords[base + 2u] = localNormPos.z;
+    }
+}

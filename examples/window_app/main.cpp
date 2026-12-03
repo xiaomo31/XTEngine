@@ -39,6 +39,8 @@ constexpr uint32_t kKey8 = '8';
 constexpr uint32_t kKeyV = 'V';
 constexpr uint32_t kKeyP = 'P';
 constexpr uint32_t kKeyG = 'G';
+constexpr uint32_t kKeyM = 'M';
+constexpr uint32_t kKeyN = 'N';
 
 bool WriteTextFile(const std::string& path, const std::string& content) {
     std::ofstream ofs(path, std::ios::out | std::ios::trunc);
@@ -81,6 +83,8 @@ struct AppInputTracker {
     bool resetDebugViewRequested = false;
     bool toggleProfilerHudRequested = false;
     bool dumpProfileArtifactsRequested = false;
+    bool toggleAnimPauseRequested = false;
+    bool cycleAnimSpeedRequested = false;
     bool toggleOrbitRequested = false;
     bool quitRequested = false;
     bool hadManualCameraInput = false;
@@ -102,6 +106,8 @@ struct AppInputTracker {
         resetDebugViewRequested = false;
         toggleProfilerHudRequested = false;
         dumpProfileArtifactsRequested = false;
+        toggleAnimPauseRequested = false;
+        cycleAnimSpeedRequested = false;
         toggleOrbitRequested = false;
         quitRequested = false;
         hadManualCameraInput = false;
@@ -145,6 +151,10 @@ struct AppInputTracker {
                         toggleProfilerHudRequested = true;
                     } else if (down && !ev.isRepeat && (ev.keyCode == kKeyG || ev.keyCode == 'g')) {
                         dumpProfileArtifactsRequested = true;
+                    } else if (down && !ev.isRepeat && (ev.keyCode == kKeyM || ev.keyCode == 'm')) {
+                        toggleAnimPauseRequested = true;
+                    } else if (down && !ev.isRepeat && (ev.keyCode == kKeyN || ev.keyCode == 'n')) {
+                        cycleAnimSpeedRequested = true;
                     } else if (down && !ev.isRepeat &&
                              (ev.keyCode == kKeyO || ev.keyCode == 'o' ||
                               ev.keyCode == kKeySpace)) {
@@ -299,6 +309,9 @@ int main(int argc, char** argv) {
     bool cliPreferCsm = false;
     bool cliClusteredLights = false;
     bool cliSsr = false;
+    bool cliEnableAnim = true;
+    bool cliPauseAnim = false;
+    float cliAnimSpeed = 1.0f;
     int cliOrbitOverride = 0;  // 0 = auto (ON for real window, OFF for headless), 1 = ON, -1 = OFF
     uint32_t cliWidth = 1280;
     uint32_t cliHeight = 720;
@@ -359,6 +372,13 @@ int main(int argc, char** argv) {
             cliClusteredLights = true;
         } else if (arg == "--ssr") {
             cliSsr = true;
+        } else if (arg == "--no-anim") {
+            cliEnableAnim = false;
+        } else if (arg == "--pause-anim") {
+            cliPauseAnim = true;
+        } else if (arg == "--anim-speed" && i + 1 < argc) {
+            const float sp = static_cast<float>(std::atof(argv[++i]));
+            if (sp > 0.0f && sp <= 10.0f) cliAnimSpeed = sp;
         } else if (arg == "--ultra") {
             cliHiZ = cliIbl = cliSkybox = cliNormalMap = cliPointLights = cliSoftShadows =
                 cliBloom = cliTaa = cliSrgb = cliMipmaps = cliGtao = cliAutoExposure =
@@ -368,11 +388,13 @@ int main(int argc, char** argv) {
                          "[--orbit|--no-orbit] [--hiz] [--ibl] [--skybox] [--normal-map] "
                          "[--point-lights] [--soft-shadows] [--bloom] [--taa] "
                          "[--srgb] [--mipmaps] [--gtao] [--auto-exposure] "
-                         "[--csm] [--prefer-csm] [--clustered-lights] [--ssr] [--ultra] "
+                         "[--csm] [--prefer-csm] [--clustered-lights] [--ssr] "
+                         "[--anim-speed <f>] [--pause-anim] [--no-anim] [--ultra] "
                          "[--debug-view <final|depth|normal|albedo|rm|shadow|ao|meshlet|ssr|clusters>] "
                          "[--no-profiler] [--dump-graph <dot>] [--dump-trace <json>]\n"
                          "Controls (real window): Drag/Touch=Look, WASD/QE=Move, Wheel=Zoom, "
                          "O/Space=Toggle Auto-Orbit, 1-8=Toggle BL/RT/MESH/GTAO/AE/CSM/SSR/CLUSTER, "
+                         "M=Pause/Resume Anim, N=Cycle Anim Speed, "
                          "V=Cycle Debug View, 0=Final View, P=Toggle GPU Profiler HUD, "
                          "G=Dump Graph/Trace, Esc=Quit\n";
             return 0;
@@ -536,6 +558,9 @@ int main(int argc, char** argv) {
     sceneCfg.preferCsmOverRayQuery = cliPreferCsm;
     sceneCfg.enableClusteredLighting = cliClusteredLights;
     sceneCfg.enableSsr = cliSsr;
+    sceneCfg.enableAnimation = cliEnableAnim;
+    sceneCfg.animationPaused = cliPauseAnim;
+    sceneCfg.animationSpeed = cliAnimSpeed;
 
     auto sceneRenderer = std::make_unique<renderer::SceneRenderer>(*device, swapChain, sceneCfg);
     r = sceneRenderer->Initialize();
@@ -546,7 +571,14 @@ int main(int argc, char** argv) {
     }
     if (sceneRenderer->IsGltfLoaded()) {
         std::cout << "[WindowApp] Loaded glTF scene: " << gltfModelPath
-                  << " | MeshletClusters=" << sceneRenderer->GetTotalMeshletCount() << "\n";
+                  << " | MeshletClusters=" << sceneRenderer->GetTotalMeshletCount();
+        if (sceneRenderer->IsAnimationActive()) {
+            std::cout << " | Anim=ON(GpuSkin="
+                      << (sceneRenderer->IsGpuSkinningActive() ? "ON" : "OFF")
+                      << ", Bones=" << sceneRenderer->GetAnimationBoneCount()
+                      << ", Duration=" << sceneRenderer->GetAnimationDuration() << "s)";
+        }
+        std::cout << "\n";
     }
 
     // 5. 端到端主循环（输入采样 -> 1/2/3 高阶开关切换 -> 自动环绕/FPS 相机推进 -> IME 叠加 -> RenderGraph 渲染）
@@ -632,6 +664,19 @@ int main(int argc, char** argv) {
                       << "), render_graph.mmd(" << (okMmd ? "ok" : "err") << "), gpu_trace.json("
                       << (okTrace ? "ok" : "err") << ")\n";
         }
+        if (inputTracker.toggleAnimPauseRequested && sceneRenderer->IsAnimationActive()) {
+            const bool nextPaused = !sceneRenderer->IsAnimationPaused();
+            sceneRenderer->SetAnimationPaused(nextPaused);
+            sceneCfg.animationPaused = nextPaused;
+            std::cout << "[WindowApp] Animation: " << (nextPaused ? "PAUSED" : "PLAYING") << "\n";
+        }
+        if (inputTracker.cycleAnimSpeedRequested && sceneRenderer->IsAnimationActive()) {
+            const float curSp = sceneRenderer->GetAnimationSpeed();
+            const float nextSp = (curSp < 0.75f) ? 1.0f : ((curSp < 1.5f) ? 2.0f : 0.5f);
+            sceneRenderer->SetAnimationSpeed(nextSp);
+            sceneCfg.animationSpeed = nextSp;
+            std::cout << "[WindowApp] Animation Speed: " << nextSp << "x\n";
+        }
         if (inputTracker.toggleBindlessRequested || inputTracker.toggleRtShadowRequested ||
             inputTracker.toggleMeshletRequested || inputTracker.toggleGtaoRequested ||
             inputTracker.toggleAutoExposureRequested || inputTracker.toggleCsmModeRequested ||
@@ -639,6 +684,7 @@ int main(int argc, char** argv) {
             const auto savedPos = sceneRenderer->GetCamera().GetPosition();
             const float savedYaw = sceneRenderer->GetCamera().GetYawRad();
             const float savedPitch = sceneRenderer->GetCamera().GetPitchRad();
+            const float savedAnimTime = sceneRenderer->GetAnimationTime();
             if (inputTracker.toggleBindlessRequested) {
                 sceneCfg.enableBindlessMaterials = !sceneCfg.enableBindlessMaterials;
             }
@@ -675,6 +721,9 @@ int main(int argc, char** argv) {
             if (!sceneRenderer->Initialize().ok()) break;
             sceneRenderer->GetCamera().SetPosition(savedPos.x, savedPos.y, savedPos.z);
             sceneRenderer->GetCamera().SetAngles(savedYaw, savedPitch);
+            if (sceneRenderer->IsAnimationActive()) {
+                sceneRenderer->SetAnimationTime(savedAnimTime);
+            }
         }
         if (orbitEnabled) {
             orbitAngleRad += kOrbitSpeedRadPerSec * dtSeconds;
@@ -752,11 +801,13 @@ int main(int argc, char** argv) {
               << ",CSM:" << (st.csmShadowsActive ? "ON" : "OFF")
               << ",SSR:" << (st.ssrActive ? "ON" : "OFF")
               << ",CL:" << st.activeClusterLightCount
+              << ",ANIM:" << (st.animationActive ? (st.gpuSkinningActive ? "SKIN" : "ON") : "OFF")
               << ",GLTF:" << (st.gltfLoaded ? "ON" : "OFF")
               << ",PROF:" << (st.gpuProfilerActive ? "ON" : "OFF") << "]"
               << ", View=" << renderer::DebugViewModeName(st.debugView)
               << ", GpuMs=" << st.gpuTotalMs
-              << ", TLAS(Build=" << st.tlasBuildCount << ",Update=" << st.tlasUpdateCount << ")"
+              << ", TLAS(Build=" << st.tlasBuildCount << ",Update=" << st.tlasUpdateCount
+              << ",DynBLAS=" << st.dynamicBlasRebuildCount << ")"
               << ", Visible=" << st.visibleInstances << "/" << st.totalInstances
               << " (Mask=" << st.alphaMaskedInstanceCount
               << ",DS=" << st.doubleSidedInstanceCount
