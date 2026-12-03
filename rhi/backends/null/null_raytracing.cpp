@@ -18,8 +18,8 @@ Result NullDevice::GetAccelerationStructureBuildSizes(const AccelerationStructur
     if (!r.ok()) return r;
     if (!out) return Result::Failure(ErrorCode::InvalidArgument, "out is null");
     *out = {};
-    if (!caps_.rayTracing) {
-        return Result::Failure(ErrorCode::Unsupported, "RayTracing unsupported by Caps");
+    if (!caps_.rayTracing && !caps_.rayQuery) {
+        return Result::Failure(ErrorCode::Unsupported, "RayTracing/RayQuery unsupported by Caps");
     }
     if (desc.allowUpdate && !caps_.rayTracingUpdate) {
         return Result::Failure(ErrorCode::Unsupported, "RayTracing Update unsupported");
@@ -82,7 +82,7 @@ Result NullDevice::GetAccelerationStructureCompactedSize(Handle<AccelerationStru
     if (!r.ok()) return r;
     if (!out) return Result::Failure(ErrorCode::InvalidArgument, "out is null");
     *out = 0;
-    if (!caps_.rayTracing || !caps_.rayTracingCompaction) {
+    if ((!caps_.rayTracing && !caps_.rayQuery) || !caps_.rayTracingCompaction) {
         return Result::Failure(ErrorCode::Unsupported, "RayTracing compaction unsupported");
     }
     ErrorCode ec = accelStructs_.Validate(srcH, id_);
@@ -103,8 +103,8 @@ Result NullDevice::CreateAccelerationStructure(const AccelerationStructureDesc& 
     out = {};
     Result r = CheckUsable();
     if (!r.ok()) return r;
-    if (!caps_.rayTracing) {
-        return Result::Failure(ErrorCode::Unsupported, "RayTracing unsupported by Caps");
+    if (!caps_.rayTracing && !caps_.rayQuery) {
+        return Result::Failure(ErrorCode::Unsupported, "RayTracing/RayQuery unsupported by Caps");
     }
     if (desc.allowUpdate && !caps_.rayTracingUpdate) {
         return Result::Failure(ErrorCode::Unsupported, "RayTracing Update unsupported");
@@ -186,8 +186,8 @@ Result NullDevice::CreateRayTracingPipeline(const RayTracingPipelineDesc& desc,
     out = {};
     Result r = CheckUsable();
     if (!r.ok()) return r;
-    if (!caps_.rayTracing) {
-        return Result::Failure(ErrorCode::Unsupported, "RayTracing unsupported by Caps");
+    if (!caps_.rayTracing && !caps_.rayQuery) {
+        return Result::Failure(ErrorCode::Unsupported, "RayTracing/RayQuery unsupported by Caps");
     }
     ErrorCode lec = pipelineLayouts_.Validate(desc.layout, id_);
     if (lec != ErrorCode::Ok) return Result::Failure(lec);
@@ -318,8 +318,8 @@ Result NullDevice::CreateShaderBindingTable(const ShaderBindingTableDesc& desc,
     out = {};
     Result r = CheckUsable();
     if (!r.ok()) return r;
-    if (!caps_.rayTracing) {
-        return Result::Failure(ErrorCode::Unsupported, "RayTracing unsupported by Caps");
+    if (!caps_.rayTracing && !caps_.rayQuery) {
+        return Result::Failure(ErrorCode::Unsupported, "RayTracing/RayQuery unsupported by Caps");
     }
     ErrorCode ec = rtPipelines_.Validate(desc.pipeline, id_);
     if (ec != ErrorCode::Ok) return Result::Failure(ec);

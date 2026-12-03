@@ -649,9 +649,10 @@ Result VulkanDevice::CreateBindingLayout(const BindingLayoutDesc& desc, Handle<B
         expandedSlots += 1;
 
         if (item.type == BindingType::AccelerationStructure) {
-            if (!caps_.rayTracing) {
-                return Result::Failure(ErrorCode::Unsupported,
-                                       "AccelerationStructure binding requires Caps.rayTracing");
+            if (!caps_.rayTracing && !caps_.rayQuery) {
+                return Result::Failure(
+                    ErrorCode::Unsupported,
+                    "AccelerationStructure binding requires Caps.rayTracing or Caps.rayQuery");
             }
             if (item.stageMask == ShaderStageFlags::None) {
                 return Result::Failure(ErrorCode::ValidationFailed,
@@ -976,7 +977,7 @@ Result VulkanDevice::CreateBindingSet(const BindingSetDesc& desc, Handle<Binding
             {VK_DESCRIPTOR_TYPE_SAMPLER, perTypeCount},
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, perTypeCount},
         };
-        if (caps_.rayTracing) {
+        if (caps_.rayTracing || caps_.rayQuery) {
             poolSizes.push_back({VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, perTypeCount});
         }
         VkDescriptorPoolCreateInfo dpci{};

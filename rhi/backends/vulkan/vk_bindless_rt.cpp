@@ -507,8 +507,8 @@ Result VulkanDevice::GetAccelerationStructureBuildSizes(
     if (!r.ok()) return r;
     if (!out) return Result::Failure(ErrorCode::InvalidArgument, "out is null");
     *out = {};
-    if (!caps_.rayTracing || !dp_.vkGetAccelerationStructureBuildSizesKHR) {
-        return Result::Failure(ErrorCode::Unsupported, "RayTracing unsupported by Caps");
+    if ((!caps_.rayTracing && !caps_.rayQuery) || !dp_.vkGetAccelerationStructureBuildSizesKHR) {
+        return Result::Failure(ErrorCode::Unsupported, "RayTracing/RayQuery unsupported by Caps");
     }
     if (desc.allowUpdate && !caps_.rayTracingUpdate) {
         return Result::Failure(ErrorCode::Unsupported, "RayTracing Update unsupported");
@@ -625,7 +625,7 @@ Result VulkanDevice::GetAccelerationStructureCompactedSize(Handle<AccelerationSt
     if (!r.ok()) return r;
     if (!out) return Result::Failure(ErrorCode::InvalidArgument, "out is null");
     *out = 0;
-    if (!caps_.rayTracing || !caps_.rayTracingCompaction) {
+    if ((!caps_.rayTracing && !caps_.rayQuery) || !caps_.rayTracingCompaction) {
         return Result::Failure(ErrorCode::Unsupported, "RayTracing compaction unsupported");
     }
     ErrorCode ec = accelStructs_.Validate(srcH, id_);
@@ -658,8 +658,8 @@ Result VulkanDevice::CreateAccelerationStructure(const AccelerationStructureDesc
     out = {};
     Result r = CheckUsable();
     if (!r.ok()) return r;
-    if (!caps_.rayTracing || !dp_.vkCreateAccelerationStructureKHR) {
-        return Result::Failure(ErrorCode::Unsupported, "RayTracing unsupported by Caps");
+    if ((!caps_.rayTracing && !caps_.rayQuery) || !dp_.vkCreateAccelerationStructureKHR) {
+        return Result::Failure(ErrorCode::Unsupported, "RayTracing/RayQuery unsupported by Caps");
     }
     if (desc.allowUpdate && !caps_.rayTracingUpdate) {
         return Result::Failure(ErrorCode::Unsupported, "RayTracing Update unsupported");

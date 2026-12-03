@@ -859,7 +859,7 @@ void TestSceneRendererVulkanHighEndBindlessRtMeshlet() {
     renderConfigFrames(fullHighEnd, 2u, fullPixels, &fullStats);
 
     if (caps.bindless) RHI_EXPECT(fullStats.bindlessActive);
-    if (caps.rayTracing && caps.rayQuery) {
+    if (caps.rayQuery) {
         RHI_EXPECT(fullStats.rayTracedShadowsActive);
         RHI_EXPECT_EQ(fullStats.tlasBuildCount, 1u);
         if (caps.rayTracingUpdate) {
@@ -1019,7 +1019,7 @@ void TestSceneRendererVulkanHighEndBindlessRtMeshlet() {
         RHI_EXPECT_EQ(steady.descriptorCacheMisses, convergedBase.descriptorCacheMisses);
         RHI_EXPECT_EQ(steady.resourcePoolBufferMisses, convergedBase.resourcePoolBufferMisses);
         RHI_EXPECT_EQ(steady.resourcePoolTextureMisses, convergedBase.resourcePoolTextureMisses);
-        if (caps.rayTracing && caps.rayQuery) {
+        if (caps.rayQuery) {
             RHI_EXPECT(steady.rayTracedShadowsActive);
             RHI_EXPECT_EQ(steady.tlasBuildCount, 1u);
             if (caps.rayTracingUpdate) {

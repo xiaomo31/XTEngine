@@ -442,7 +442,8 @@ static void TestVulkanHighEndCoreAndBindless() {
               << ", divisor=" << caps.vertexAttributeDivisor
               << ", depthResolve=" << caps.depthResolve
               << ", meshShader=" << caps.meshShader
-              << ", rayTracing=" << caps.rayTracing << "\n";
+              << ", rayTracing=" << caps.rayTracing
+              << ", rayQuery=" << caps.rayQuery << "\n";
 
     // 1. SPIR-V 二进制反射与超限工作组尺寸管线拦截
     {
@@ -601,7 +602,6 @@ static void TestVulkanHighEndCoreAndBindless() {
         RHI_EXPECT_OK(dev->GetUploadManager()->Flush(*cl));
         if (statQp.IsValid()) {
             cl->ResetQueryPool(statQp, 0, 1);
-            cl->BeginQuery(statQp, 0);
         }
 
         RenderPassAttachment ca{};
@@ -625,16 +625,18 @@ static void TestVulkanHighEndCoreAndBindless() {
         rp.depthStencil.clear.stencil = 0;
 
         cl->BeginRenderPass(rp);
+        if (statQp.IsValid()) {
+            cl->BeginQuery(statQp, 0);
+        }
         cl->SetPipeline(asyncPso);
         std::array<Handle<Buffer>, 3> vbufs{vbPos, vbCol, vbOff};
         std::array<uint64_t, 3> voffs{0, 0, 0};
         cl->SetVertexBuffers(0, vbufs, voffs);
         cl->Draw(3, 4, 0, 0);
-        cl->EndRenderPass();
-
         if (statQp.IsValid()) {
             cl->EndQuery(statQp, 0);
         }
+        cl->EndRenderPass();
 
         ReadbackTicket tCol{}, tDep{};
         RHI_EXPECT_OK(dev->GetReadbackManager()->Enqueue(
@@ -688,6 +690,12 @@ static void TestVulkanHighEndCoreAndBindless() {
             std::array<QueryResult, 1> qr{};
             RHI_EXPECT_OK(dev->GetQueryResults(statQp, 0, qr, 5000000000ull));
             RHI_EXPECT(qr[0].available);
+            std::cout << "[Vulkan] PipelineStats: iaVerts=" << qr[0].pipelineStats.inputAssemblyVertices
+                      << ", iaPrims=" << qr[0].pipelineStats.inputAssemblyPrimitives
+                      << ", vsInv=" << qr[0].pipelineStats.vertexShaderInvocations
+                      << ", clipInv=" << qr[0].pipelineStats.clipperInvocations
+                      << ", clipOut=" << qr[0].pipelineStats.clipperPrimitivesOut
+                      << ", fsInv=" << qr[0].pipelineStats.fragmentShaderInvocations << "\n";
             RHI_EXPECT_EQ(qr[0].pipelineStats.inputAssemblyVertices, 12u);
             RHI_EXPECT_EQ(qr[0].pipelineStats.inputAssemblyPrimitives, 4u);
             RHI_EXPECT_EQ(qr[0].pipelineStats.vertexShaderInvocations, 12u);
@@ -1039,8 +1047,8 @@ static void TestVulkanRayTracingPipelineAndRayQuery() {
     RHI_EXPECT_OK(CreateDevice(dd, dev));
 
     const auto& caps = dev->GetCaps();
-    if (!caps.rayTracing) {
-        std::cout << "[Vulkan] Ray tracing unsupported on adapter, skipping.\n";
+    if (!caps.rayTracing && !caps.rayQuery) {
+        std::cout << "[Vulkan] Ray tracing / RayQuery unsupported on adapter, skipping.\n";
         RHI_EXPECT_OK(dev->Shutdown());
         return;
     }
@@ -1185,7 +1193,9 @@ static void TestVulkanRayTracingPipelineAndRayQuery() {
     Handle<Buffer> rbBuf;
     RHI_EXPECT_OK(dev->CreateBuffer({32 * 32 * 4, BufferUsage::CopyDst, MemoryType::Readback}, rbBuf));
 
-    ShaderStageFlags rtAndCsStages = ShaderStageFlags::Compute | ShaderStageFlags::RayGen;
+    ShaderStageFlags rtAndCsStages =
+        (caps.rayQuery ? ShaderStageFlags::Compute : ShaderStageFlags::None) |
+        (caps.rayTracing ? ShaderStageFlags::RayGen : ShaderStageFlags::None);
     std::array<BindingLayoutItem, 2> rtItems{{
         {0, BindingType::AccelerationStructure, 1, rtAndCsStages},
         {1, BindingType::StorageTexture, 1, rtAndCsStages},
@@ -1208,7 +1218,7 @@ static void TestVulkanRayTracingPipelineAndRayQuery() {
     RHI_EXPECT_OK(dev->CreateBindingSet({rtBindLayout, bsItems}, rtBindingSet));
 
     // 4. RayTracingPipeline + SBT (含 shaderRecordEXT localData 与 UpdateLocalData) + DispatchRays(/Indirect)
-    {
+    if (caps.rayTracing) {
         Handle<Shader> rgenS, rmissS, rchitS;
         RHI_EXPECT_OK(dev->CreateShader({ShaderStage::RayGen, ShaderLanguage::SPIRV,
                                          SpvBytes(kRayGenSpv), "main"}, rgenS));
