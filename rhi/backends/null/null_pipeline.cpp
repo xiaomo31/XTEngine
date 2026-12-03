@@ -118,9 +118,10 @@ Result NullDevice::CreateBindingLayout(const BindingLayoutDesc& desc, Handle<Bin
         }
 
         if (item.type == BindingType::AccelerationStructure) {
-            if (!caps_.rayTracing) {
-                return Result::Failure(ErrorCode::Unsupported,
-                                       "AccelerationStructure binding requires Caps.rayTracing");
+            if (!caps_.rayTracing && !caps_.rayQuery) {
+                return Result::Failure(
+                    ErrorCode::Unsupported,
+                    "AccelerationStructure binding requires Caps.rayTracing or Caps.rayQuery");
             }
             if (item.stageMask == ShaderStageFlags::None) {
                 return Result::Failure(ErrorCode::ValidationFailed,

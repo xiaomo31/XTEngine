@@ -41,6 +41,28 @@ static void TestAdapterAndDeviceLifecycle_T18_T30() {
         null_backend::SetNullCapsOverride(bad);
         RHI_EXPECT_ERR(CreateDevice(dd, dev), ErrorCode::InvalidState);
 
+        // Q-165: 独立 rayQuery（无 rayTracingPipeline）须依赖 bufferDeviceAddress 且不开启 rayTracingIndirect
+        Caps rqOnly = null_backend::MakeDefaultNullCaps();
+        rqOnly.rayTracing = false;
+        rqOnly.rayTracingIndirect = false;
+        rqOnly.maxRayRecursionDepth = 0;
+        rqOnly.rayQuery = true;
+        rqOnly.rayTracingUpdate = true;
+        rqOnly.rayTracingCompaction = true;
+        null_backend::SetNullCapsOverride(rqOnly);
+        RHI_EXPECT_OK(CreateDevice(dd, dev));
+        RHI_EXPECT_OK(dev->Shutdown());
+        dev.reset();
+
+        rqOnly.bufferDeviceAddress = false;
+        null_backend::SetNullCapsOverride(rqOnly);
+        RHI_EXPECT_ERR(CreateDevice(dd, dev), ErrorCode::InvalidState);
+
+        rqOnly.bufferDeviceAddress = true;
+        rqOnly.rayTracingIndirect = true;
+        null_backend::SetNullCapsOverride(rqOnly);
+        RHI_EXPECT_ERR(CreateDevice(dd, dev), ErrorCode::InvalidState);
+
         null_backend::SetNullCapsOverride(std::nullopt);
     }
 

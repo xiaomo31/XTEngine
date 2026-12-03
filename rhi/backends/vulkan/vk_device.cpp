@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <deque>
 
 namespace rhi::vulkan_backend {
 
@@ -10,7 +11,7 @@ namespace {
 
 std::atomic<DeviceId> g_vkNextDeviceId{10000};
 std::mutex g_adapterNameMutex;
-std::vector<std::string> g_adapterNames;
+std::deque<std::string> g_adapterNames;
 
 const char* InternAdapterName(const char* name) {
     std::lock_guard<std::mutex> lock(g_adapterNameMutex);
@@ -242,20 +243,30 @@ VkProbedDeviceInfo ProbePhysicalDevice(const VkInstanceProcs& ip, VkPhysicalDevi
                                    c.maxBindlessSamplers + c.maxBindlessBuffers;
     }
 
-    if (c.bufferDeviceAddress && info.hasDeferredHostOps && info.hasAccelStruct &&
-        info.hasRtPipeline && info.asFeat.accelerationStructure == VK_TRUE &&
-        info.rtFeat.rayTracingPipeline == VK_TRUE && info.rtProps.maxRayRecursionDepth >= 1) {
+    const bool canAccelStruct =
+        c.bufferDeviceAddress && info.hasDeferredHostOps && info.hasAccelStruct &&
+        info.asFeat.accelerationStructure == VK_TRUE;
+    const bool canRtPipeline =
+        canAccelStruct && info.hasRtPipeline && info.rtFeat.rayTracingPipeline == VK_TRUE &&
+        info.rtProps.maxRayRecursionDepth >= 1;
+    const bool canRayQuery =
+        canAccelStruct && info.hasRayQuery && info.rqFeat.rayQuery == VK_TRUE;
+    if (canRtPipeline) {
         c.rayTracing = true;
-        c.rayTracingUpdate = true;
-        c.rayTracingCompaction = true;
         c.rayTracingIndirect = (info.rtFeat.rayTracingPipelineTraceRaysIndirect == VK_TRUE);
-        c.rayQuery = (info.hasRayQuery && info.rqFeat.rayQuery == VK_TRUE);
         c.maxRayRecursionDepth = info.rtProps.maxRayRecursionDepth;
         c.maxRayDispatchInvocations = info.rtProps.maxRayDispatchInvocationCount > 0
                                           ? info.rtProps.maxRayDispatchInvocationCount
                                           : kUnlimited;
         c.maxRayAttributeSize =
             info.rtProps.maxRayHitAttributeSize > 0 ? info.rtProps.maxRayHitAttributeSize : 32u;
+    }
+    if (canRayQuery) {
+        c.rayQuery = true;
+    }
+    if (canRtPipeline || canRayQuery) {
+        c.rayTracingUpdate = true;
+        c.rayTracingCompaction = true;
     }
 
     if (info.hasMeshShader && info.meshFeat.meshShader == VK_TRUE &&
@@ -735,18 +746,21 @@ Result CreateVulkanDevice(const DeviceDesc& desc, std::unique_ptr<Device>& out) 
     enableRt.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR;
     VkPhysicalDeviceRayQueryFeaturesKHR enableRq{};
     enableRq.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
-    if (caps.rayTracing) {
+    if (caps.rayTracing || caps.rayQuery) {
         addDevExt("VK_KHR_deferred_host_operations");
         addDevExt("VK_KHR_acceleration_structure");
-        addDevExt("VK_KHR_ray_tracing_pipeline");
         enableAs.accelerationStructure = VK_TRUE;
         enableAs.descriptorBindingAccelerationStructureUpdateAfterBind =
             probed.asFeat.descriptorBindingAccelerationStructureUpdateAfterBind;
         pushEnableFeat(enableAs);
 
-        enableRt.rayTracingPipeline = VK_TRUE;
-        enableRt.rayTracingPipelineTraceRaysIndirect = caps.rayTracingIndirect ? VK_TRUE : VK_FALSE;
-        pushEnableFeat(enableRt);
+        if (caps.rayTracing) {
+            addDevExt("VK_KHR_ray_tracing_pipeline");
+            enableRt.rayTracingPipeline = VK_TRUE;
+            enableRt.rayTracingPipelineTraceRaysIndirect =
+                caps.rayTracingIndirect ? VK_TRUE : VK_FALSE;
+            pushEnableFeat(enableRt);
+        }
 
         if (caps.rayQuery) {
             addDevExt("VK_KHR_ray_query");
@@ -1078,9 +1092,10 @@ Result VulkanDevice::CreateBuffer(const BufferDesc& desc, Handle<Buffer>& out) {
     if (Has(desc.usage, BufferUsage::DeviceAddress) && !caps_.bufferDeviceAddress) {
         return Result::Failure(ErrorCode::Unsupported, "BufferUsage::DeviceAddress unsupported");
     }
-    if (Has(desc.usage, BufferUsage::AccelerationStructureInput) && !caps_.rayTracing) {
+    const bool hasAccelStruct = caps_.rayTracing || caps_.rayQuery;
+    if (Has(desc.usage, BufferUsage::AccelerationStructureInput) && !hasAccelStruct) {
         return Result::Failure(ErrorCode::Unsupported,
-                               "BufferUsage::AccelerationStructureInput requires Caps.rayTracing");
+                               "BufferUsage::AccelerationStructureInput requires Caps.rayTracing or Caps.rayQuery");
     }
     if (desc.memory == MemoryType::Upload && Has(desc.usage, BufferUsage::CopyDst)) {
         return Result::Failure(ErrorCode::InvalidArgument, "Upload buffer cannot have CopyDst");
@@ -1097,7 +1112,7 @@ Result VulkanDevice::CreateBuffer(const BufferDesc& desc, Handle<Buffer>& out) {
     const bool needsDeviceAddr =
         caps_.bufferDeviceAddress &&
         (Has(desc.usage, BufferUsage::DeviceAddress) ||
-         (caps_.rayTracing && Has(desc.usage, BufferUsage::AccelerationStructureInput)) ||
+         (hasAccelStruct && Has(desc.usage, BufferUsage::AccelerationStructureInput)) ||
          (caps_.rayTracingIndirect && Has(desc.usage, BufferUsage::Indirect)));
 
     VkBufferCreateInfo bci{};

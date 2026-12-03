@@ -492,7 +492,7 @@ void TestVulkanGltfEndToEndHighEndAndConsistency() {
     RHI_EXPECT(stMeshRt.descriptorCacheHits > 0u);
     RHI_EXPECT(stMeshRt.resourcePoolBufferHits > 0u);
     RHI_EXPECT(stMeshRt.resourcePoolTextureHits > 0u);
-    if (dev->GetCaps().rayTracing && dev->GetCaps().rayQuery) {
+    if (dev->GetCaps().rayQuery) {
         RHI_EXPECT(stMeshRt.rayTracedShadowsActive);
         RHI_EXPECT_EQ(stMeshRt.tlasBuildCount, 1u);
         RHI_EXPECT(stMeshRt.tlasUpdateCount >= 1u);

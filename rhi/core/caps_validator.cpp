@@ -82,11 +82,19 @@ Result ValidateCapsCompleteness(const Caps& c) {
         }
     }
 
-    // RayTracing 能力一致性
-    if ((c.rayTracingUpdate || c.rayTracingCompaction || c.rayTracingIndirect || c.rayQuery) &&
-        !c.rayTracing) {
+    // RayTracing / RayQuery 能力一致性（允许移动端 GPU 仅暴露 AS + RayQuery 而不支持 RayTracingPipeline）
+    const bool hasAccelStruct = c.rayTracing || c.rayQuery;
+    if ((c.rayTracingUpdate || c.rayTracingCompaction) && !hasAccelStruct) {
         return Result::Failure(ErrorCode::InvalidState,
-                               "RayTracing sub-features require rayTracing=true");
+                               "rayTracingUpdate/rayTracingCompaction require rayTracing=true or rayQuery=true");
+    }
+    if (c.rayTracingIndirect && !c.rayTracing) {
+        return Result::Failure(ErrorCode::InvalidState,
+                               "rayTracingIndirect requires rayTracing=true");
+    }
+    if (c.rayQuery && !c.bufferDeviceAddress) {
+        return Result::Failure(ErrorCode::InvalidState,
+                               "rayQuery=true requires bufferDeviceAddress=true");
     }
     if (c.rayTracing) {
         if (!c.bufferDeviceAddress || c.maxRayRecursionDepth < 1) {

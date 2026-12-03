@@ -1,11 +1,11 @@
 # RHI 设计文档
 
-版本：v1.4（Vulkan M1～M9 高阶特性全量对齐 + `rhi/core` 工具层收口 + `DrawIndexedIndirectCount` 与异步 Buffer 回读）
-状态：接口冻结，已通过 Null 与真实 Vulkan 后端（Mesa Lavapipe + `VK_LAYER_KHRONOS_validation` + Adreno 840）M1～M9 及 v1.4 扩展全量验证
+版本：v1.5（独立 `Caps.rayQuery` 与加速结构解耦 + 多适配器稳定性 + Vulkan 1.4 真机/Lavapipe 双端实测对齐）
+状态：接口冻结，已通过 Null 与真实 Vulkan 后端（Adreno 840 Turnip + Mesa Lavapipe + `VK_LAYER_KHRONOS_validation`）M1～M9 及 v1.4/v1.5 扩展全量验证
 适用范围：渲染器与图形后端（Vulkan / D3D12 / Metal / 其他）之间的抽象层
 核心约束：渲染器仅依赖 RHI 契约；RHI 集中管控后端差异；允许受控泄漏，不允许原生类型随意渗透。
 
-> 版本说明：v1.2 在保持 v1.0/v1.1 全部公共接口与核心契约（C-01～C-55、T-01～T-40）完全兼容的基础上，补齐了 `rhi/backends/vulkan/` 的全部 M8/M9 与高阶扩展落地（`VulkanBindlessHeap` + `VK_EXT_robustness2` `nullDescriptor`、`VK_KHR_acceleration_structure` 构建/更新/压缩、`VK_KHR_ray_tracing_pipeline` + SBT + `VK_KHR_ray_query`、`VK_EXT_mesh_shader`、SPIR-V 二进制反射、真异步 PSO 编译、自定义边界色、顶点属性除数、MSAA 深度解析、多计数器管线统计与 Khronos 验证层集成）。v1.3 将 `rhi/core` 的主/次级命令列表、`CommandContext`、`DescriptorCache`、`ResourcePool` 与跨 API 屏障映射的规范正文统一收口到本文（5.3、5.19、4.2）。v1.4 新增 `Caps.multiDrawIndirectCount`、`CommandList::DrawIndexedIndirectCount`（闭合 `RA-R-02`）与 `ReadbackDesc` 异步 Buffer-to-Buffer 回读。历史演进与逐项决策见第 10 章与附录 C。
+> 版本说明：v1.2 在保持 v1.0/v1.1 全部公共接口与核心契约（C-01～C-55、T-01～T-40）完全兼容的基础上，补齐了 `rhi/backends/vulkan/` 的全部 M8/M9 与高阶扩展落地（`VulkanBindlessHeap` + `VK_EXT_robustness2` `nullDescriptor`、`VK_KHR_acceleration_structure` 构建/更新/压缩、`VK_KHR_ray_tracing_pipeline` + SBT + `VK_KHR_ray_query`、`VK_EXT_mesh_shader`、SPIR-V 二进制反射、真异步 PSO 编译、自定义边界色、顶点属性除数、MSAA 深度解析、多计数器管线统计与 Khronos 验证层集成）。v1.3 将 `rhi/core` 的主/次级命令列表、`CommandContext`、`DescriptorCache`、`ResourcePool` 与跨 API 屏障映射的规范正文统一收口到本文（5.3、5.19、4.2）。v1.4 新增 `Caps.multiDrawIndirectCount`、`CommandList::DrawIndexedIndirectCount`（闭合 `RA-R-02`）与 `ReadbackDesc` 异步 Buffer-to-Buffer 回读。v1.5 将 `Caps.rayQuery` 与 `AccelerationStructure` 从 `Caps.rayTracing`（`VK_KHR_ray_tracing_pipeline` / SBT / `DispatchRays`）解耦（Q-165），使仅具备硬件 AS + `VK_KHR_ray_query` 的移动 GPU（如 Adreno 840 / Turnip）可直接启用硬件 RayQuery。历史演进与逐项决策见第 10 章与附录 C。
 > 阅读方式：第 2、3 章定义边界与不变量；第 4 章为关键机制实现约束；第 5 章为接口契约与数据结构；第 6、7 章是评审与验收依据。伪代码不约束具体编码风格，但其中的语义、校验顺序与错误码具备约束力。
 > 文档体系：总览与边界规则见 [docs/README.md](./README.md)。本文（编号前缀 `RHI-`）是 `rhi/core` + `rhi/backends` 的唯一权威规范；其上层的 Render Graph、GPU-Driven 与 `SceneRenderer` 见 [渲染架构设计文档.md](./渲染架构设计文档.md)（`RA-`），平台窗口/输入/显示见 [平台与窗口设计文档.md](./平台与窗口设计文档.md)（`WIN-`）。跨文档编号引用规则见文末“文档维护约定”。
 
@@ -990,7 +990,7 @@ SbtLayout ComputeSbtLayout(const ShaderBindingTableDesc& d, uint32_t handleSize)
 
 **规则：**
 
-1. 几何/实例输入缓冲在构建前必须处于 `ShaderRead`（仅声明 `BufferUsage::AccelerationStructureInput` 的缓冲亦允许转入该状态；`Caps.rayTracing=true` 时后端须在构建前屏障中覆盖 AS 构建管线阶段，如 Vulkan `VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR`）；TLAS 构建与 `DispatchRays`/ray query 间接引用的 BLAS 无法在提交期从 `GpuOnly` `instanceBuffer` 逐个枚举，因此自动模式在当前队列存在未同步的 `AccelerationStructureWrite` 时，于 TLAS 构建或光追分发前发射全局/管线级加速结构内存屏障（如 Vulkan `AS_BUILD_WRITE → AS_READ` 全局内存屏障 / D3D12 全局 UAV 屏障），并将队列内挂起的 BLAS 写状态统一推进为 `AccelerationStructureRead`。构建后不自动改回，需由后续用途驱动。
+1. 几何/实例输入缓冲在构建前必须处于 `ShaderRead`（仅声明 `BufferUsage::AccelerationStructureInput` 的缓冲亦允许转入该状态；`Caps.rayTracing=true || Caps.rayQuery=true` 时后端须在构建前屏障中覆盖 AS 构建管线阶段，如 Vulkan `VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR`）；TLAS 构建与 `DispatchRays`/ray query 间接引用的 BLAS 无法在提交期从 `GpuOnly` `instanceBuffer` 逐个枚举，因此自动模式在当前队列存在未同步的 `AccelerationStructureWrite` 时，于 TLAS 构建或光追分发前发射全局/管线级加速结构内存屏障（如 Vulkan `AS_BUILD_WRITE → AS_READ` 全局内存屏障 / D3D12 全局 UAV 屏障），并将队列内挂起的 BLAS 写状态统一推进为 `AccelerationStructureRead`。构建后不自动改回，需由后续用途驱动。
 2. AS 构建与 `DispatchRays` 均在 `Graphics` 队列录制（见 5.3），同队列内由自动/手动屏障衔接；若 `Compute` 队列上的普通 `Dispatch` 通过 `rayQuery` 跨队列读取 AS，调用者必须通过 `waitTokens` 显式等待构建 token。
 3. `DispatchRays` 在 RenderPass 外录制；网格 dispatch 可在 RenderPass 内录制，其附件状态由 `BeginRenderPass` 统一处理，不额外引入 AS 状态。
 4. 手动屏障模式下，AS 的 `Undefined/Write/Read` 转换由调用者负责；RHI 只在 Debug 层校验，不插入任何隐藏屏障。
@@ -1065,7 +1065,7 @@ struct DeviceDesc {
 - `requestedQueues` 中同一 `QueueType` 最多出现一次（`GetQueue(QueueType)` 每类型只返回一个队列），重复项返回 `InvalidArgument`；队列总数不得超过 `kMaxQueues`（见 4.1，当前版本 3 种 `QueueType` 去重后最多为 3，此处为未来扩展队列类型的预留校验），超出返回 `Unsupported`。
 - 同一进程允许创建多个 Device（如编辑器分屏），但**同一适配器上的多 Device 共享显存**，由调用方负责预算。
 - `backend` 必须与当前编译期启用的后端匹配；未编译的后端返回 `Unsupported`。
-- `CreateDevice` 必须在返回前校验 `Caps` 完整性：`maxFramesInFlight >= 1`、全部六类对齐字段均 `>= 1`、`shaderLanguage != Unknown`、`maxTexture2DDimension/maxTextureArrayLayers/maxBufferSizeMB/maxBindingSets/maxBindingsPerSet/maxPushConstantSize/maxVertexBuffers/maxVertexInputStride/maxColorAttachments/maxFramebufferWidth/maxFramebufferHeight/maxStorageBufferRange/maxUniformBufferRange` 均 `> 0`、`computeShader=true` 时 `maxComputeWorkgroupSize[0..2]` 均 `> 0`、`supportedSampleCounts & 1 != 0`、`maxSamplerAnisotropy >= 1`、`maxDrawIndirectCount >= 1`，且能力位与关联容量一致（`bindless=true` 时 `maxBindingsPerSet >= 4`、`maxBindlessDescriptors > 0` 且 `maxBindlessSampledTextures/maxBindlessStorageTextures/maxBindlessSamplers/maxBindlessBuffers` 至少一项 `> 0`，`bindlessUpdateAfterBind||bindlessPartiallyBound` 为 true 时 `bindless` 必须为 true；`rayTracing=true` 时 `bufferDeviceAddress=true` 且 `maxRayRecursionDepth>=1`；`rayTracingUpdate||rayTracingCompaction||rayTracingIndirect||rayQuery` 为 true 时 `rayTracing` 必须为 true；`meshShader=true` 时 `maxMeshOutputVertices>=1`、`maxMeshOutputPrimitives>=1` 且 `maxMeshWorkgroupSize[0..2]>0`；`taskShader||meshShaderIndirect` 为 true 时 `meshShader` 必须为 true；`timestampQuery||occlusionQuery||pipelineStatisticsQuery` 为 true 时 `maxQueriesPerPool>0`，且 `timestampQuery` 还要求 `timestampFrequencyHz>0`，`timestampAtBlit=true` 要求 `timestampQuery=true && copyQueue=true`）。任一不满足视为后端实现缺陷，返回 `InvalidState`（见 C-45）。`maxTexture3DDimension` 允许为 `0`（表示不支持 3D 纹理）；大于 `0` 时必须按 5.10 校验 3D 纹理尺寸。
+- `CreateDevice` 必须在返回前校验 `Caps` 完整性：`maxFramesInFlight >= 1`、全部六类对齐字段均 `>= 1`、`shaderLanguage != Unknown`、`maxTexture2DDimension/maxTextureArrayLayers/maxBufferSizeMB/maxBindingSets/maxBindingsPerSet/maxPushConstantSize/maxVertexBuffers/maxVertexInputStride/maxColorAttachments/maxFramebufferWidth/maxFramebufferHeight/maxStorageBufferRange/maxUniformBufferRange` 均 `> 0`、`computeShader=true` 时 `maxComputeWorkgroupSize[0..2]` 均 `> 0`、`supportedSampleCounts & 1 != 0`、`maxSamplerAnisotropy >= 1`、`maxDrawIndirectCount >= 1`，且能力位与关联容量一致（`bindless=true` 时 `maxBindingsPerSet >= 4`、`maxBindlessDescriptors > 0` 且 `maxBindlessSampledTextures/maxBindlessStorageTextures/maxBindlessSamplers/maxBindlessBuffers` 至少一项 `> 0`，`bindlessUpdateAfterBind||bindlessPartiallyBound` 为 true 时 `bindless` 必须为 true；`rayTracing=true` 时 `bufferDeviceAddress=true` 且 `maxRayRecursionDepth>=1`；`rayQuery=true` 时 `bufferDeviceAddress=true`；`rayTracingUpdate||rayTracingCompaction` 为 true 时 `rayTracing || rayQuery` 必须为 true；`rayTracingIndirect=true` 时 `rayTracing` 必须为 true；`meshShader=true` 时 `maxMeshOutputVertices>=1`、`maxMeshOutputPrimitives>=1` 且 `maxMeshWorkgroupSize[0..2]>0`；`taskShader||meshShaderIndirect` 为 true 时 `meshShader` 必须为 true；`timestampQuery||occlusionQuery||pipelineStatisticsQuery` 为 true 时 `maxQueriesPerPool>0`，且 `timestampQuery` 还要求 `timestampFrequencyHz>0`，`timestampAtBlit=true` 要求 `timestampQuery=true && copyQueue=true`）。任一不满足视为后端实现缺陷，返回 `InvalidState`（见 C-45）。`maxTexture3DDimension` 允许为 `0`（表示不支持 3D 纹理）；大于 `0` 时必须按 5.10 校验 3D 纹理尺寸。
 - `CommandList` 的自动屏障采用三态：`CommandListDesc.automaticBarriers == Inherit` 时取 `DeviceDesc.enableAutomaticBarriersDefault`；显式 `Enabled`/`Disabled` 优先，不受 Device 默认影响。
 - `CreateDevice` 必须校验 `DeviceDesc.framesInFlight`：为 0 时返回 `InvalidArgument`，大于 `capsPreview.maxFramesInFlight` 时返回 `Unsupported`，不得静默截断（否则帧槽数组越界）。
 - `CreateDevice` 失败不得留下部分初始化的全局状态（如已创建的实例/工厂），由后端在返回前回滚。
@@ -1287,12 +1287,12 @@ struct Caps {
     bool bindlessPartiallyBound = false;   // 是否允许未写入的槽位参与渲染而不报错
     bool dynamicRendering = false;
     // 扩展管线
-    bool bufferDeviceAddress = false;     // 支持 BufferUsage::DeviceAddress 与 GetBufferInfo().deviceAddress；rayTracing=true 时必须为 true
-    bool rayTracing = false;              // AS 构建 + DispatchRays
-    bool rayTracingUpdate = false;        // 支持 Update 模式（否则只能整体重建）
-    bool rayTracingCompaction = false;    // 支持 Compact 拷贝以缩小 AS
-    bool rayTracingIndirect = false;      // 支持 DispatchRaysIndirect
-    bool rayQuery = false;                // 支持 Compute 阶段 ray query
+    bool bufferDeviceAddress = false;     // 支持 BufferUsage::DeviceAddress 与 GetBufferInfo().deviceAddress；rayTracing=true 或 rayQuery=true 时必须为 true
+    bool rayTracing = false;              // 完整光追管线（AS 构建 + RayTracingPipeline / SBT / DispatchRays）
+    bool rayTracingUpdate = false;        // 支持 AS Update 模式（否则只能整体重建；要求 rayTracing || rayQuery）
+    bool rayTracingCompaction = false;    // 支持 AS Compact 拷贝以缩小占用（要求 rayTracing || rayQuery）
+    bool rayTracingIndirect = false;      // 支持 DispatchRaysIndirect（要求 rayTracing）
+    bool rayQuery = false;                // 支持 AS 构建 + Compute 阶段 ray query（可独立于 rayTracing 启用，适配移动 GPU，见 Q-165）
     bool meshShader = false;              // 支持 Mesh 阶段
     bool meshShaderIndirect = false;      // 支持 DispatchMeshIndirect
     bool taskShader = false;              // 支持 Task（amplification）阶段；要求 meshShader
@@ -1376,7 +1376,7 @@ struct Caps {
 - `Format` 的压缩与深度补充说明见附录 D；所有压缩/深度格式在使用前必须通过 `QueryFormatSupport` 校验；块尺寸、纹素/块字节数统一通过 `GetFormatInfo` 查询（见 5.2、附录 D）。
 - 位标志类型（`FormatSupport`、`BufferUsage`、`TextureUsage`、`ShaderStageFlags`）统一按位使用并需提供 `operator|`（文中仅展示 `FormatSupport` 的实现）；禁止直接对位标志做 `==` 比较。`ShaderStage` 是单值枚举，不得按位组合。
 - **对齐字段分两类**：`min*Alignment`（含 `minBufferCopyOffsetAlignment`/`minBufferCopyRowPitchAlignment`）是硬性下限（不满足返回 `InvalidArgument`）；`optimal*Alignment` 只是性能建议，禁止作为合法性硬校验。纯缓冲区拷贝的硬性要求为 4 字节倍数；直接 GPU 缓冲↔纹理拷贝与回读须同时满足 `minBufferCopy*Alignment` 与纹素块字节数对齐；`UploadManager::UploadTexture`（CPU 侧拷贝进内部暂存）仅要求按纹素块字节数对齐（C-51）。
-- 光追与网格着色由 Caps 一次性开关：`rayTracing=false` 时 AS/SBT/光追管线相关创建与命令返回 `Unsupported`；`meshShader=false` 时含 Mesh/Task 阶段的管线返回 `Unsupported`。`taskShader` 仅在 `meshShader=true` 时有效。
+- 光追与网格着色由 Caps 显式开关：加速结构（AS 创建/构建/拷贝与 `BufferUsage::AccelerationStructureInput`）由 `rayTracing || rayQuery` 门控，`RayTracingPipeline`/SBT/`DispatchRays` 由 `rayTracing` 独立门控（未开启时返回 `Unsupported`）；`meshShader=false` 时含 Mesh/Task 阶段的管线返回 `Unsupported`。`taskShader` 仅在 `meshShader=true` 时有效。
 
 创建类接口统一标记 `[[nodiscard]]`。致命错误进入 Device 错误状态，后续创建/提交快速失败，并可通过 Debug 接口取诊断。
 
@@ -1561,7 +1561,7 @@ public:
 - `Shutdown()` 成功后 `GetId()` 仍返回原 `DeviceId`：旧句柄若被交给已关闭的 Device 得到 `InvalidState`（状态检查优先），若被交给其他 Device 则因 `DeviceId` 不同得到 `ForeignHandle`，不会被误判为有效句柄。
 - `CreateBindlessHeap` 要求 `Caps.bindless=true`，各分项容量不超过对应的 `Caps.maxBindless*`，且四项容量之和不超过 `Caps.maxBindlessDescriptors`；超出返回 `Unsupported`，不得静默截断。
 - `CreateTransientPool` 要求 `Caps.memoryAliasing=true`；同一 Device 同时只允许一个活动池，重复创建返回 `InvalidState`。`Destroy(Handle<TransientResourcePool>)` 在池处于活动帧（`frameActive_ == true`）时先强制收尾当前帧（若仍有未闭合 pass 则 Debug 告警并强制闭合），再按 4.1 水位延迟回收；未开帧（`frameActive_ == false`）时直接按水位延迟回收，不因未开帧返回 `InvalidState`。
-- `CreateAccelerationStructure` 要求 `Caps.rayTracing=true`；`allowUpdate=true` 需 `Caps.rayTracingUpdate`，`allowCompaction=true` 需 `Caps.rayTracingCompaction`，不满足返回 `Unsupported`。
+- `CreateAccelerationStructure` 要求 `Caps.rayTracing=true || Caps.rayQuery=true`；`allowUpdate=true` 需 `Caps.rayTracingUpdate`，`allowCompaction=true` 需 `Caps.rayTracingCompaction`，不满足返回 `Unsupported`。
 - `CreateRayTracingPipeline` 要求 `Caps.rayTracing=true`，`groups` 至少含一个 RayGen 组；`maxRecursionDepth == 0` 返回 `InvalidArgument`，大于 `Caps.maxRayRecursionDepth` 返回 `Unsupported`。
 - `CreateShaderBindingTable` 要求 `Caps.rayTracing=true`，且 `pipeline` 有效并处于 `Ready`；区域计数为 0 的区域合法，但 RayGen 区域计数必须 ≥ 1，否则 `InvalidArgument`。
 - `CreateSwapChain` 由后端内部实现并注册入 `Device` 槽位表：`width == 0 || height == 0 || imageCount == 0` 或启用呈现的真实后端传入空 `nativeSurface` 返回 `InvalidArgument`；不支持的 `PresentMode` 返回 `Unsupported`；创建成功后所有权归 `Device`。
@@ -2011,7 +2011,7 @@ struct BindingSetDesc {
 - `BindingLayoutDesc.items` 内 `binding` 不得重复（重复返回 `InvalidArgument`）；`BindingSetDesc.items` 内 `(binding, arrayElement)` 组合不得重复（重复返回 `InvalidArgument`）；普通 `BindingLayout` 的全部 `(binding, 0 .. arrayCount-1)` 槽位与 `BindingSetDesc.items` 必须一一对应，缺失或多余项均返回 `ValidationFailed`。
 - 当前版本不支持运行时修改绑定集；需要频繁变化时按帧创建并池化（见 4.8）。
 - `BindingType::BindlessTable` 时 `arrayCount` 必须为 0，且必须独占专用 `BindingLayout`（禁止与普通绑定混放于同一 `BindingLayout`，否则 `CreateBindingLayout` 返回 `InvalidArgument`；对该布局调用 `CreateBindingSet` 返回 `InvalidArgument`），实际资源仅由 `CommandList::SetBindlessHeap(setSlot, bindingBase, heap)` 绑定（见 5.14）。每个 `BindlessTable` 占用从 `binding` 开始的 **4 个连续槽位** `[binding, binding+3]`，`maxBindingsPerSet` 按 4 个槽位计入；`SetBindlessHeap` 的 `bindingBase` 为基址。管线含该绑定时未设置对应堆即绘制，返回 `ValidationFailed`。同一管线可绑定多个 Bindless 堆，但每个专用 Bindless `BindingLayout` 仅允许包含一个 `BindlessTable`（多堆须位于不同 `setSlot`，避免 Vulkan 传统 `VkDescriptorSet` 下同一 set 无法直接绑定多个独立堆的实现障碍），且每个 `(setSlot, bindingBase)` 只能对应一个堆。
-- `BindingType::AccelerationStructure` 只能绑定 TLAS；绑定 BLAS 返回 `InvalidArgument`。TLAS 必须在引用它的绘制/分发执行前已有前置构建（同队列顺序/屏障或跨队列 `waitTokens` 保证），录制/提交期由 Debug 层校验，否则 `ValidationFailed`。创建含该绑定的布局要求 `Caps.rayTracing=true`（否则返回 `Unsupported`）；其 `stageMask` 不得为 `None`，只能取 `AllRayTracing | Compute` 的非空子集（即仅允许光追各阶段和/或 `Compute`，传入其他阶段或 `None` 在 `CreateBindingLayout` 返回 `ValidationFailed`）；含 `Compute` 时另要求 `Caps.rayQuery=true`（不支持返回 `Unsupported`）。
+- `BindingType::AccelerationStructure` 只能绑定 TLAS；绑定 BLAS 返回 `InvalidArgument`。TLAS 必须在引用它的绘制/分发执行前已有前置构建（同队列顺序/屏障或跨队列 `waitTokens` 保证），录制/提交期由 Debug 层校验，否则 `ValidationFailed`。创建含该绑定的布局要求 `Caps.rayTracing=true || Caps.rayQuery=true`（否则返回 `Unsupported`）；其 `stageMask` 不得为 `None`，只能取 `AllRayTracing | Compute` 的非空子集（即仅允许光追各阶段和/或 `Compute`，传入其他阶段或 `None` 在 `CreateBindingLayout` 返回 `ValidationFailed`）；含 `AllRayTracing` 阶段时要求 `Caps.rayTracing=true`，含 `Compute` 时要求 `Caps.rayQuery=true`（不支持均返回 `Unsupported`）。
 - 非 `BindlessTable` 绑定仍走 BindingSet 路径；禁止用 Bindless 替换所有绑定（避免丢失早期校验）。
 
 ### 5.8 Shader、PipelineLayout 与 Pipeline
@@ -3097,7 +3097,7 @@ public:
 | C-42 | `DispatchRays` 必须绑定匹配的 RT 管线与已 `Build` 的 SBT，区域索引不得越界 | 强制 | 绑定校验 + 负例测试 |
 | C-43 | 网格着色管线必须声明 Mesh 阶段，workgroup 与输出上限不得超过 Caps | 强制 | 管线校验 + 负例测试 |
 | C-44 | AS/SBT 的销毁与压缩必须遵循 token 水位，飞行中不得改写或复用 | 强制 | 多队列水位测试 + 注入滞后 |
-| C-45 | Caps 完整性：关键容量（含默认值为 0 的 `maxBindingsPerSet`/`maxColorAttachments`）与对齐字段必须 `> 0`（`computeShader=false` 时 `maxComputeWorkgroupSize` 可为 0）、`supportedSampleCounts` 必须含 1x、`maxSamplerAnisotropy >= 1`、`maxDrawIndirectCount >= 1`；能力位与关联容量及前置能力必须一致（`multiDrawIndirectCount` 要求 `indirectDraw=true`；`bindless` 时 `maxBindingsPerSet >= 4`、`maxBindlessDescriptors > 0` 且四个分项容量至少一项 `> 0`，各 Bindless 上限均报告扣除保留 `slot=0` 后的最大可用容量，`bindlessUpdateAfterBind/PartiallyBound` 要求 `bindless=true`；`rayTracing` 时 `bufferDeviceAddress=true` 且 `maxRayRecursionDepth>=1`；`rayTracingUpdate/Compaction/Indirect/rayQuery` 要求 `rayTracing=true`；`meshShader` 时 `maxMeshOutputVertices>=1`、`maxMeshOutputPrimitives>=1` 且 `maxMeshWorkgroupSize[0..2]>0`；`taskShader/meshShaderIndirect` 要求 `meshShader=true`；查询类能力与各自容量，`timestampAtBlit` 要求 `timestampQuery=true && copyQueue=true`）；`shaderLanguage != Unknown`；容量字段 `0` 表示不支持、`kUnlimited` 表示无限制（`maxTexture3DDimension == 0` 表示不支持 3D 纹理）；各上限字段（含 `maxBindlessDescriptors` 总和上限）必须在对应创建/录制校验中生效；不满足时 `CreateDevice` 返回 `InvalidState` | 强制 | Null 后端漏填负例 + 上限字段生效负例 + 逐后端 Caps 快照测试 |
+| C-45 | Caps 完整性：关键容量（含默认值为 0 的 `maxBindingsPerSet`/`maxColorAttachments`）与对齐字段必须 `> 0`（`computeShader=false` 时 `maxComputeWorkgroupSize` 可为 0）、`supportedSampleCounts` 必须含 1x、`maxSamplerAnisotropy >= 1`、`maxDrawIndirectCount >= 1`；能力位与关联容量及前置能力必须一致（`multiDrawIndirectCount` 要求 `indirectDraw=true`；`bindless` 时 `maxBindingsPerSet >= 4`、`maxBindlessDescriptors > 0` 且四个分项容量至少一项 `> 0`，各 Bindless 上限均报告扣除保留 `slot=0` 后的最大可用容量，`bindlessUpdateAfterBind/PartiallyBound` 要求 `bindless=true`；`rayTracing` 时 `bufferDeviceAddress=true` 且 `maxRayRecursionDepth>=1`；`rayQuery` 时 `bufferDeviceAddress=true`；`rayTracingUpdate/Compaction` 要求 `rayTracing || rayQuery`；`rayTracingIndirect` 要求 `rayTracing=true`；`meshShader` 时 `maxMeshOutputVertices>=1`、`maxMeshOutputPrimitives>=1` 且 `maxMeshWorkgroupSize[0..2]>0`；`taskShader/meshShaderIndirect` 要求 `meshShader=true`；查询类能力与各自容量，`timestampAtBlit` 要求 `timestampQuery=true && copyQueue=true`）；`shaderLanguage != Unknown`；容量字段 `0` 表示不支持、`kUnlimited` 表示无限制（`maxTexture3DDimension == 0` 表示不支持 3D 纹理）；各上限字段（含 `maxBindlessDescriptors` 总和上限）必须在对应创建/录制校验中生效；不满足时 `CreateDevice` 返回 `InvalidState` | 强制 | Null 后端漏填负例 + 上限字段生效负例 + 逐后端 Caps 快照测试 |
 | C-46 | `SubmissionToken` 为值语义，不持有裸指针；Device 记录已签发值，手工构造/未签发 token 被拒；`Submit` 不接受外部 `Fence*` 且不提供独立 `CreateFence`/`Destroy(Handle<Fence>)`，CPU 等待经 `Device::WaitForToken`；`Shutdown`/设备丢失后 `IsTokenComplete` 返回 false | 强制 | token 生命周期单测 + 悬垂注入 |
 | C-47 | 录制/提交边界：`End` 只产出 IR，`Submit` 负责屏障插入与 finalize；提交期校验失败不得留下半更新全局状态表 | 强制 | Null IR 快照测试 + 注入提交失败 |
 | C-48 | 同状态写后写/跨 Pass 写-读（`StorageWrite`、`StorageReadWrite`、加速结构写、`CopyDst`、`ResolveDst` 及 Pass 外清屏与后续 RenderPass）必须发射执行/内存/UAV 屏障，不得以状态相等为由省略；RenderPass 内附件连续写不得插入屏障 | 强制 | D3D12/Vulkan 屏障序列断言 + 负例 |
@@ -3319,7 +3319,7 @@ public:
 
 ## 10. 决策记录与遗留问题
 
-### 10.1 架构与接口决策记录（Q-01～Q-164）
+### 10.1 架构与接口决策记录（Q-01～Q-165）
 
 | 编号 | 问题 | 决策 | 落地 |
 | --- | --- | --- | --- |
@@ -3487,6 +3487,7 @@ public:
 | Q-162 | 异步管线编译任务闭包按值捕获缓存条目 `std::shared_ptr` 与 `future` 形成强引用环导致关闭期泄漏 | 规定异步管线后台任务仅通过 `std::weak_ptr` 引用缓存条目，消除引用环 | v1.1（4.13） |
 | Q-163 | GPU-Driven 剔除后固定 `maxDrawCount` 的 `DrawIndexedIndirect` 会对大量 `instanceCount=0` 空槽做冗余遍历，且 Vulkan 1.1/1.2 入口差异需统一封装 | 新增 `Caps.multiDrawIndirectCount`（`C-45` 强制要求 `indirectDraw=true`）与 `CommandList::DrawIndexedIndirectCount`，Vulkan 优先走 1.2 Core `vkCmdDrawIndexedIndirectCount` 并自动回退 `VK_KHR_draw_indirect_count`，不支持时由上层无缝回退至 `DrawIndexedIndirect`（闭合 `RA-R-02`） | v1.4（5.1、5.3、6、附录 A） |
 | Q-164 | 上层需以零阻塞方式回读 GPU 统计缓冲（如可见/剔除计数），若另设一套新回读接口会破坏统一 `ReadbackTicket` 水位语义 | 直接扩展 `ReadbackDesc` 新增 `srcBuffer`/`srcOffset`/`srcSize` 字段复用 `ReadbackManager::Enqueue → Submit → Register → WaitFor` 契约，支持每帧槽以 `timeoutNs == 0` 零停顿收割 | v1.4（4.5、5.6） |
+| Q-165 | 移动 GPU（如 Adreno 840 / Turnip）普遍原生支持 `VK_KHR_acceleration_structure` + `VK_KHR_ray_query` 但不提供 `VK_KHR_ray_tracing_pipeline`；原 Q-58 强制 `rayQuery ⇒ rayTracing` 导致真机硬件 RayQuery 软阴影被禁用 | 将加速结构（创建/构建/更新/压缩/拷贝/屏障/TLAS 绑定）门控从 `Caps.rayTracing` 放宽为 `Caps.rayTracing || Caps.rayQuery`，`RayTracingPipeline`/SBT/`DispatchRays`/`rayTracingIndirect` 仍由 `Caps.rayTracing` 严格门控；`C-45` 更新为 `rayQuery ⇒ bufferDeviceAddress`、`rayTracingUpdate/Compaction ⇒ (rayTracing || rayQuery)` | v1.5（4.16、5.0、5.1、5.2、5.7、C-45、附录 A） |
 
 ### 10.2 遗留问题（v1.0 以后）
 
@@ -3530,7 +3531,7 @@ public:
 | 适配器/设备创建 | `vkEnumeratePhysicalDevices` + `vkCreateDevice` | DXGI Factory + `D3D12CreateDevice` | `MTLCreateSystemDefaultDevice` | `EnumerateAdapters` + `CreateDevice`；Metal 单设备但仍走同一流程 |
 | Bindless | descriptor indexing（`descriptorIndexing`） | 描述符堆 + 非连续描述符表 | argument buffer | `BindlessHeap`；不支持时回退逐绑定 BindingSet |
 | 内存别名 | `VkDeviceMemory` 别名 + 内存屏障 | placed resource + alias barrier | `MTLHeap` | `TransientResourcePool`；`Caps.memoryAliasing` 为前置 |
-| 加速结构 | `VK_KHR_acceleration_structure`（BLAS/TLAS） | `BuildRaytracingAccelerationStructure` + AS buffer | 本版本不接入 | `AccelerationStructure`；`Caps.rayTracing` 为前置；TLAS 实例布局由 RHI 定义 |
+| 加速结构 | `VK_KHR_acceleration_structure`（BLAS/TLAS） | `BuildRaytracingAccelerationStructure` + AS buffer | 本版本不接入 | `AccelerationStructure`；`Caps.rayTracing || Caps.rayQuery` 为前置；TLAS 实例布局由 RHI 定义 |
 | 光追管线/SBT | `vkCmdTraceRaysKHR` + SBT buffer | `DispatchRays` + shader identifier + SBT | 本版本不接入；回退 CPU/顶点管线 | `RayTracingPipeline` + `ShaderBindingTable`；SBT 布局由 RHI 计算 |
 | 光追间接分发 | `vkCmdTraceRaysIndirectKHR`（原生支持 3×uint32 间接缓冲） | `ExecuteIndirect`（要求 104B `D3D12_DISPATCH_RAYS_DESC`；后端须以前置 Compute 着色器将 3×uint32 与 SBT 地址拼装至内部缓冲并保存/恢复 Compute 绑定点状态） | 本版本不接入；回退 CPU/顶点管线 | `DispatchRaysIndirect`；`Caps.rayTracingIndirect` 为前置，`args` 须声明 `Indirect | Storage` |
 | 网格着色 | `VK_EXT_mesh_shader`（Mesh/Task 阶段） | `DispatchMesh` + MS/AS 阶段 | 本版本不接入（Metal 3 已支持 mesh shader，后续按 Caps 评估）；回退顶点管线 | `PipelineType::Mesh`；`Caps.meshShader/taskShader` 为前置 |
@@ -3580,6 +3581,7 @@ public:
 | v1.2 | Vulkan M1～M9 高阶特性全量落地：在 `rhi/backends/vulkan/`（新增 `vk_bindless_rt.cpp`）补齐 `VulkanBindlessHeap`（`VK_EXT_descriptor_indexing` 四子表动态索引 + `VK_EXT_robustness2` `nullDescriptor`）、`VK_KHR_acceleration_structure`（BLAS/TLAS 构建/在线更新/压缩查询与 `Compact` 拷贝 + `C-47` 提交期原子回滚）、`VK_KHR_ray_tracing_pipeline` + `ShaderBindingTable`（含 `shaderRecordEXT` 局部数据写入与 `UpdateLocalData`）+ `VK_KHR_ray_query`、`VK_EXT_mesh_shader`（Task/Mesh 管线与直接/间接分发）、轻量 SPIR-V 二进制反射、后台线程真异步管线编译 `CreatePipelineAsync`、`VK_EXT_custom_border_color`、`VK_EXT_vertex_attribute_divisor`、`VK_KHR_depth_stencil_resolve`、多计数器 `PipelineStatistics` 解包，以及 `VK_LAYER_KHRONOS_validation` + `VK_EXT_debug_utils` 调试层桥接，在 `test_vulkan_backend` 开启官方验证层实现 393 项断言零报错通过 |
 | v1.3 | 文档体系重整（方案 A）：将原《图形API 设计文档》中属于 `rhi/core` 的规范正文收口至本文——5.3 `CommandListState` 对齐代码基线（`ReadyForBegin` 别名、`InsideRenderPass`）并补齐 `CommandListLevel` / `ExecuteSecondary` 主次级命令列表规则；新增 5.19 `CommandContext` / `DescriptorCache` / `ResourcePool`；4.2 新增 `ResourceState` 跨 API（D3D12 / Vulkan Sync2 / Metal）映射表；4.3/4.9/4.10 补齐相应多线程、生命周期与线程安全条目。原文档更名为《渲染架构设计文档》并只保留 `renderer/` 层内容；新增跨文档编号命名空间约定（`RHI-` / `RA-` / `WIN-`）。接口签名与既有契约编号不变 |
 | v1.4 | 新增 `Caps.multiDrawIndirectCount` 与 `CommandList::DrawIndexedIndirectCount`（对应 Vulkan 1.2 `vkCmdDrawIndexedIndirectCount` + `*KHR` 回退与 Null 后端校验，闭合 `RA-R-02`）；扩展 `ReadbackDesc` 支持 `srcBuffer` / `srcOffset` / `srcSize` 异步 Buffer-to-Buffer 回读，支撑高层非阻塞 GPU 统计计数回读 |
+| v1.5 | 实机 Adreno 840（Turnip Mesa 26.3.1）+ Lavapipe + GLFW/Termux:X11 双端验证修订（Q-165）：将 `Caps.rayQuery` 与加速结构操作从 `Caps.rayTracing`（`VK_KHR_ray_tracing_pipeline`）解耦（更新 `C-45`、5.0/5.1/5.2/5.7 与 Null/Vulkan 双后端），使 Adreno 840 真机原生跑通 BLAS 压缩、TLAS 动态更新与 Compute RayQuery 软阴影；修复 `vk_device.cpp` `InternAdapterName` 在多 ICD 枚举时的 `std::vector` 重分配悬垂指针（改用 `std::deque`）；修正 `test_vulkan_backend` 中 `PipelineStatistics` 查询范围使其仅包裹 RenderPass 内 `Draw`（消除 Lavapipe `EndRenderPass` 内部 MSAA Resolve 三角形污染 `clipperPrimitivesOut`） |
 
 ## 附录 D 压缩与深度格式
 

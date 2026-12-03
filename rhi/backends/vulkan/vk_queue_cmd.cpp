@@ -113,8 +113,10 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
             m &= ~VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT;
         }
         if (!caps.rayTracing) {
-            m &= ~(VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
-                   VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR);
+            m &= ~VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR;
+        }
+        if (!caps.rayTracing && !caps.rayQuery) {
+            m &= ~VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
         }
         if ((queueFlags_ & VK_QUEUE_GRAPHICS_BIT) == 0) {
             m &= ~(VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
@@ -147,9 +149,11 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
         if (a == 0) return 0;
         VkFlags64 m = a;
         if (!caps.rayTracing) {
+            m &= ~VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR;
+        }
+        if (!caps.rayTracing && !caps.rayQuery) {
             m &= ~(VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
-                   VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
-                   VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR);
+                   VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
         }
         if ((queueFlags_ & VK_QUEUE_GRAPHICS_BIT) == 0) {
             m &= ~(VK_ACCESS_2_INDEX_READ_BIT | VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
@@ -2358,7 +2362,8 @@ void VulkanCommandList::SetRayTracingPipeline(Handle<RayTracingPipeline> h) {
 
 void VulkanCommandList::BuildAccelerationStructure(const AccelerationStructureBuildDesc& desc) {
     if (!EnsureRecording("BuildAccelerationStructure")) return;
-    if (!device_->GetCaps().rayTracing || queueType_ != QueueType::Graphics || inRenderPass_) {
+    if ((!device_->GetCaps().rayTracing && !device_->GetCaps().rayQuery) ||
+        queueType_ != QueueType::Graphics || inRenderPass_) {
         ReportError("validation", "BuildAccelerationStructure precondition failed");
         return;
     }
@@ -2491,7 +2496,8 @@ void VulkanCommandList::CopyAccelerationStructure(Handle<AccelerationStructure> 
                                                   Handle<AccelerationStructure> srcH,
                                                   AccelerationStructureCopyMode mode) {
     if (!EnsureRecording("CopyAccelerationStructure")) return;
-    if (!device_->GetCaps().rayTracing || queueType_ != QueueType::Graphics || inRenderPass_) {
+    if ((!device_->GetCaps().rayTracing && !device_->GetCaps().rayQuery) ||
+        queueType_ != QueueType::Graphics || inRenderPass_) {
         ReportError("validation", "CopyAccelerationStructure precondition failed");
         return;
     }

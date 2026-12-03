@@ -1047,7 +1047,8 @@ void NullCommandList::DispatchMeshIndirect(Handle<Buffer> args, uint64_t offset)
 
 void NullCommandList::BuildAccelerationStructure(const AccelerationStructureBuildDesc& desc) {
     if (!EnsureRecording("BuildAccelerationStructure")) return;
-    if (!device_->GetCaps().rayTracing || queueType_ != QueueType::Graphics || inRenderPass_) {
+    if ((!device_->GetCaps().rayTracing && !device_->GetCaps().rayQuery) ||
+        queueType_ != QueueType::Graphics || inRenderPass_) {
         ReportValidation("validation", "BuildAccelerationStructure precondition failed");
         return;
     }
@@ -1187,7 +1188,8 @@ void NullCommandList::CopyAccelerationStructure(Handle<AccelerationStructure> ds
                                                 Handle<AccelerationStructure> srcH,
                                                 AccelerationStructureCopyMode mode) {
     if (!EnsureRecording("CopyAccelerationStructure")) return;
-    if (!device_->GetCaps().rayTracing || queueType_ != QueueType::Graphics || inRenderPass_) {
+    if ((!device_->GetCaps().rayTracing && !device_->GetCaps().rayQuery) ||
+        queueType_ != QueueType::Graphics || inRenderPass_) {
         ReportValidation("validation", "CopyAccelerationStructure precondition failed");
         return;
     }

@@ -261,7 +261,7 @@ void TestDynamicMultiPointLights(rhi::Device& dev) {
 // 3. 4-tap IGN 旋转泊松盘软阴影 + 3x3 深度感知双边降噪
 void TestSoftShadowsAndBilateralDenoise(rhi::Device& dev) {
     std::cout << "[Test] 3. 4-Tap IGN Soft Shadows & 3x3 Depth-Aware Bilateral Denoise...\n";
-    if (!dev.GetCaps().rayTracing || !dev.GetCaps().rayQuery) {
+    if (!dev.GetCaps().rayQuery) {
         std::cout << "  [SKIP] RayQuery unsupported\n";
         return;
     }

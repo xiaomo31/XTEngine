@@ -340,7 +340,7 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     const auto rgba8Sup = device_.QueryFormatSupport(rhi::Format::RGBA8Unorm);
     const auto depthSup = device_.QueryFormatSupport(depthFormat_);
     rayTracedShadowsActive_ =
-        config_.enableRayTracedShadows && caps.rayTracing && caps.rayQuery && caps.computeShader &&
+        config_.enableRayTracedShadows && caps.rayQuery && caps.computeShader &&
         rhi::Has(rgba8Sup, rhi::FormatSupport::Storage | rhi::FormatSupport::Sampled) &&
         rhi::Has(depthSup, rhi::FormatSupport::DepthStencil | rhi::FormatSupport::Sampled);
 
