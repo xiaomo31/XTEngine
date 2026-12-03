@@ -407,6 +407,49 @@ static void TestVulkanTriangleRasterization() {
               << "," << int(cb) << "," << int(ca_px) << ")\n";
     RHI_EXPECT(cr > 50 && cg > 50 && cb > 50 && ca_px == 255);
 
+    // 回归验证 ToVkBlendFactor：SrcAlpha/OneMinusSrcAlpha 混合到纯黑背景应与非混合像素一致
+    // （若误映射为 VK_BLEND_FACTOR_DST_COLOR，纯黑背景会得出 (0,0,0)）
+    {
+        BlendTargetState alphaBlend{};
+        alphaBlend.blendEnable = true;
+        alphaBlend.srcColor = BlendFactor::SrcAlpha;
+        alphaBlend.dstColor = BlendFactor::OneMinusSrcAlpha;
+        alphaBlend.colorOp = BlendOp::Add;
+        alphaBlend.srcAlpha = BlendFactor::One;
+        alphaBlend.dstAlpha = BlendFactor::OneMinusSrcAlpha;
+        alphaBlend.alphaOp = BlendOp::Add;
+        std::array<BlendTargetState, 1> blendTargets{alphaBlend};
+
+        PipelineDesc bpd = pd;
+        bpd.blend.targets = blendTargets;
+        Handle<Pipeline> blendPso;
+        RHI_EXPECT_OK(dev->CreatePipeline(bpd, blendPso));
+
+        RHI_EXPECT_OK(cl->Reset());
+        RHI_EXPECT_OK(cl->Begin());
+        cl->BeginRenderPass({cas});
+        cl->SetPipeline(blendPso);
+        cl->SetVertexBuffer(0, vb, 0);
+        cl->Draw(3, 1, 0, 0);
+        cl->EndRenderPass();
+
+        ReadbackTicket bTicket{};
+        RHI_EXPECT_OK(dev->GetReadbackManager()->Enqueue(
+            *cl, {rb, rt, 0, 0, TextureAspect::All, {64, 64, 1}, 0, 0}, &bTicket));
+        RHI_EXPECT_OK(cl->End());
+
+        SubmissionToken bTok{};
+        RHI_EXPECT_OK(dev->GetQueue(QueueType::Graphics)->Submit({lists}, &bTok));
+        RHI_EXPECT_OK(dev->GetReadbackManager()->Register(bTok, bTicket));
+        std::vector<std::byte> bpx(static_cast<size_t>(bTicket.size));
+        RHI_EXPECT_OK(dev->GetReadbackManager()->WaitFor(bTicket, bpx, 5000000000ull));
+
+        RHI_EXPECT_EQ(static_cast<uint8_t>(bpx[cIdx + 0]), cr);
+        RHI_EXPECT_EQ(static_cast<uint8_t>(bpx[cIdx + 1]), cg);
+        RHI_EXPECT_EQ(static_cast<uint8_t>(bpx[cIdx + 2]), cb);
+        RHI_EXPECT_EQ(static_cast<uint8_t>(bpx[cIdx + 3]), 255u);
+    }
+
     RHI_EXPECT_OK(dev->WaitIdle());
     RHI_EXPECT_OK(dev->Shutdown());
 }
