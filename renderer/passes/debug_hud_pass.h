@@ -48,6 +48,8 @@ struct HudOverlayData {
     bool animationActive = false;
     bool animationPaused = false;
     uint32_t animationBoneCount = 0;
+    bool volumetricFogActive = false;
+    bool motionVectorsActive = false;
 
     // M11：当前 Debug 视图与实时 GPU Profiler 数据
     std::string debugViewLabel = "FINAL";

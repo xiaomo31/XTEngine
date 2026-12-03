@@ -1,0 +1,217 @@
+#version 460
+#ifdef ENABLE_VOLUMETRIC_RAYQUERY
+#extension GL_EXT_ray_query : require
+#endif
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(set = 0, binding = 0) uniform CameraUBO {
+    mat4 viewProj;
+    vec4 cameraPosAndTime;
+    vec4 lightDirAndAmbient;
+    mat4 invViewProj;
+    vec4 invViewportAndFlags;
+    uvec4 bindlessSlots;
+    mat4 prevViewProj;
+    vec4 hizParams;
+    vec4 jitterAndPrevJitter;
+    uvec4 extraSlots;
+    vec4 lightingParams;
+    vec4 reserved[4];
+} uCam;
+
+layout(set = 0, binding = 1) uniform VolumetricFogUBO {
+    uvec4 gridDimsAndFlags;      // xyz = (96, 54, 48), w = bit0:historyValid, bit1:useCsm, bit2:useClusterLights
+    vec4 depthParams;            // x = fogNear, y = fogFar, z = log(fogFar/fogNear), w = frameIndex
+    vec4 fogParams;              // x = baseDensity, y = heightFalloff, z = baseHeight, w = anisotropyG
+    vec4 sunColorAndIntensity;   // rgb = sun scatter color, w = sun intensity
+    vec4 ambientColorAndStrength;// rgb = ambient sky haze color, w = ambient intensity
+    vec4 camForwardAndLightCount;// xyz = curr camForward, w = activeClusterLightCount (<=32 evaluated)
+    vec4 prevCamPosAndPad;       // xyz = prev camPos, w = temporalBlend
+    vec4 prevCamForwardAndPad;   // xyz = prev camForward, w = 0
+} uFog;
+
+layout(set = 0, binding = 2) uniform CsmUBO {
+    mat4 lightViewProj[3];
+    vec4 splitDepths;
+    vec4 shadowParams;
+} uCsm;
+
+struct ClusterLightGpu {
+    vec4 posAndRadius;
+    vec4 colorAndIntensity;
+    vec4 dirAndInnerCos;
+    vec4 outerCosAndType;
+};
+
+layout(std430, set = 0, binding = 3) readonly buffer ClusterLightBuf {
+    ClusterLightGpu lights[];
+} bLights;
+
+layout(set = 0, binding = 4) uniform texture3D tPrevScatter;
+layout(set = 0, binding = 5) uniform texture2D tCascade0;
+layout(set = 0, binding = 6) uniform texture2D tCascade1;
+layout(set = 0, binding = 7) uniform texture2D tCascade2;
+layout(set = 0, binding = 8) uniform sampler sLinearClamp;
+layout(set = 0, binding = 9, rgba16f) uniform writeonly image3D uOutScatter;
+
+#ifdef ENABLE_VOLUMETRIC_RAYQUERY
+layout(set = 0, binding = 10) uniform accelerationStructureEXT uSceneTlas;
+#endif
+
+float Hash31(vec3 p) {
+    p = fract(p * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return fract((p.x + p.y) * p.z);
+}
+
+float HenyeyGreenstein(float cosTheta, float g) {
+    float g2 = g * g;
+    float denom = max(1.0 + g2 - 2.0 * g * cosTheta, 1e-4);
+    return (1.0 - g2) / (4.0 * 3.14159265 * pow(denom, 1.5));
+}
+
+float SliceToLinearZ(float w) {
+    return uFog.depthParams.x * exp(w * uFog.depthParams.z);
+}
+
+float LinearZToSlice(float z) {
+    return log(max(z, uFog.depthParams.x) / uFog.depthParams.x) / max(uFog.depthParams.z, 1e-4);
+}
+
+float SampleCsmVisibility(vec3 worldPos, float linDepth) {
+    uint cIdx = 2u;
+    if (linDepth <= uCsm.splitDepths.x) {
+        cIdx = 0u;
+    } else if (linDepth <= uCsm.splitDepths.y) {
+        cIdx = 1u;
+    }
+    vec4 clip = uCsm.lightViewProj[cIdx] * vec4(worldPos, 1.0);
+    vec3 ndc = clip.xyz / max(abs(clip.w), 1e-6);
+    vec2 uv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if (uv.x < 0.002 || uv.x > 0.998 || uv.y < 0.002 || uv.y > 0.998 ||
+        ndc.z <= 0.0 || ndc.z >= 1.0) {
+        return 1.0;
+    }
+    float mapZ = 1.0;
+    if (cIdx == 0u) mapZ = texture(sampler2D(tCascade0, sLinearClamp), uv).r;
+    else if (cIdx == 1u) mapZ = texture(sampler2D(tCascade1, sLinearClamp), uv).r;
+    else mapZ = texture(sampler2D(tCascade2, sLinearClamp), uv).r;
+    return (ndc.z - 0.0012 <= mapZ) ? 1.0 : 0.0;
+}
+
+float EvaluateSunVisibility(vec3 worldPos, float linDepth, vec3 L) {
+#ifdef ENABLE_VOLUMETRIC_RAYQUERY
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, uSceneTlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+                          0xFF, worldPos, 0.02, L, 60.0);
+    while (rayQueryProceedEXT(rq)) {}
+    return (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+               ? 1.0
+               : 0.0;
+#else
+    if ((uFog.gridDimsAndFlags.w & 2u) != 0u) {
+        return SampleCsmVisibility(worldPos, linDepth);
+    }
+    return 1.0;
+#endif
+}
+
+void main() {
+    uvec3 gid = gl_GlobalInvocationID.xyz;
+    uvec3 dims = uFog.gridDimsAndFlags.xyz;
+    if (gid.x >= dims.x || gid.y >= dims.y || gid.z >= dims.z) {
+        return;
+    }
+
+    vec2 uv = (vec2(gid.xy) + vec2(0.5)) / vec2(dims.xy);
+    // Temporal sub-slice jitter removes volumetric slice banding when temporally filtered
+    float jitter = ((uFog.gridDimsAndFlags.w & 1u) != 0u)
+                       ? (Hash31(vec3(gid) + vec3(0.0, 0.0, mod(uFog.depthParams.w, 64.0) * 1.618)) - 0.5)
+                       : 0.0;
+    float wSlice = clamp((float(gid.z) + 0.5 + jitter * 0.75) / float(dims.z), 0.0, 1.0);
+    float linZ = SliceToLinearZ(wSlice);
+
+    // Reconstruct world-space ray passing through froxel (u, v)
+    vec4 ndcNear = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    vec4 ndcFar = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 1.0, 1.0);
+    vec4 wNear = uCam.invViewProj * ndcNear;
+    vec4 wFar = uCam.invViewProj * ndcFar;
+    vec3 pNear = wNear.xyz / max(abs(wNear.w), 1e-6) * (wNear.w < 0.0 ? -1.0 : 1.0);
+    vec3 pFar = wFar.xyz / max(abs(wFar.w), 1e-6) * (wFar.w < 0.0 ? -1.0 : 1.0);
+    vec3 rayDir = normalize(pFar - pNear);
+    float cosCam = max(dot(rayDir, normalize(uFog.camForwardAndLightCount.xyz)), 0.12);
+    vec3 worldPos = uCam.cameraPosAndTime.xyz + rayDir * (linZ / cosCam);
+
+    // Height-exponential participating medium density
+    float hDelta = max(worldPos.y - uFog.fogParams.z, 0.0);
+    float density = uFog.fogParams.x * exp(-hDelta * uFog.fogParams.y);
+    // Subtle organic atmospheric turbulence for richer sunbeams
+    float mist = 0.85 + 0.15 * sin(worldPos.x * 0.45 + uCam.cameraPosAndTime.w * 0.35) *
+                        cos(worldPos.z * 0.45 - uCam.cameraPosAndTime.w * 0.25);
+    density *= mist;
+
+    // 1. Directional Sun in-scattering with Henyey-Greenstein phase + real-time shadow shafts
+    vec3 L = normalize(uCam.lightDirAndAmbient.xyz);
+    float sunVis = EvaluateSunVisibility(worldPos, linZ, L);
+    float cosTheta = dot(rayDir, L);
+    float phase = HenyeyGreenstein(cosTheta, clamp(uFog.fogParams.w, -0.85, 0.85));
+    // Boost forward + side scattering visibility so god-rays read clearly across all camera angles
+    float phaseBoost = mix(0.22, phase * 3.2, 0.78);
+    vec3 scatter = uFog.sunColorAndIntensity.rgb * (uFog.sunColorAndIntensity.w * sunVis * phaseBoost);
+
+    // 2. Ambient sky/ground atmospheric in-scattering
+    scatter += uFog.ambientColorAndStrength.rgb * uFog.ambientColorAndStrength.w;
+
+    // 3. Clustered Forward+ local Point & Spot Lights volumetric halos and cones
+    if ((uFog.gridDimsAndFlags.w & 4u) != 0u) {
+        uint lightCount = min(uint(uFog.camForwardAndLightCount.w), 32u);
+        for (uint i = 0u; i < lightCount; ++i) {
+            ClusterLightGpu cl = bLights.lights[i];
+            vec3 toLight = cl.posAndRadius.xyz - worldPos;
+            float distSq = dot(toLight, toLight);
+            float radius = max(cl.posAndRadius.w, 0.01);
+            if (distSq >= radius * radius) continue;
+
+            float dist = sqrt(max(distSq, 1e-4));
+            vec3 lDir = toLight / dist;
+            float atten = 1.0 - smoothstep(0.0, radius, dist);
+            atten = (atten * atten) / (1.0 + 0.35 * distSq);
+
+            if (cl.outerCosAndType.y > 0.5) {
+                float spotCos = dot(-lDir, normalize(cl.dirAndInnerCos.xyz));
+                float spotAtten = smoothstep(cl.outerCosAndType.x, cl.dirAndInnerCos.w, spotCos);
+                atten *= spotAtten;
+            }
+            if (atten > 1e-4) {
+                float lPhase = HenyeyGreenstein(dot(rayDir, lDir), 0.35);
+                scatter += cl.colorAndIntensity.rgb * (cl.colorAndIntensity.w * atten * (0.28 + 0.85 * lPhase));
+            }
+        }
+    }
+
+    vec4 currVal = vec4(scatter * density, density);
+
+    // 4. Temporal froxel reprojection for smooth, noise-free god rays
+    if ((uFog.gridDimsAndFlags.w & 1u) != 0u) {
+        // Reproject unjittered froxel center to previous frame volume
+        float unjitZ = SliceToLinearZ((float(gid.z) + 0.5) / float(dims.z));
+        vec3 unjitWorld = uCam.cameraPosAndTime.xyz + rayDir * (unjitZ / cosCam);
+        vec4 prevClip = uCam.prevViewProj * vec4(unjitWorld, 1.0);
+        if (prevClip.w > 1e-4) {
+            vec2 prevNdc = prevClip.xy / prevClip.w;
+            vec2 prevUv = vec2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+            float prevLinZ = dot(unjitWorld - uFog.prevCamPosAndPad.xyz,
+                                 normalize(uFog.prevCamForwardAndPad.xyz));
+            float prevW = LinearZToSlice(prevLinZ);
+            if (prevUv.x >= 0.0 && prevUv.x <= 1.0 && prevUv.y >= 0.0 && prevUv.y <= 1.0 &&
+                prevW >= 0.0 && prevW <= 1.0) {
+                vec4 prevVal = texture(sampler3D(tPrevScatter, sLinearClamp), vec3(prevUv, prevW));
+                float blend = clamp(uFog.prevCamPosAndPad.w, 0.0, 0.92);
+                currVal = mix(currVal, prevVal, blend);
+            }
+        }
+    }
+
+    imageStore(uOutScatter, ivec3(gid), max(currVal, vec4(0.0)));
+}

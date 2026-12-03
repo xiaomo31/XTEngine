@@ -1,0 +1,79 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform CameraUBO {
+    mat4 viewProj;
+    vec4 cameraPosAndTime;
+    vec4 lightDirAndAmbient;
+    mat4 invViewProj;
+    vec4 invViewportAndFlags;
+    uvec4 bindlessSlots;
+    mat4 prevViewProj;
+    vec4 hizParams;
+    vec4 jitterAndPrevJitter;
+    uvec4 extraSlots;
+    vec4 lightingParams;
+    vec4 reserved[4];
+} uCam;
+
+layout(set = 0, binding = 1) uniform VolumetricFogUBO {
+    uvec4 gridDimsAndFlags;
+    vec4 depthParams;             // x = fogNear, y = fogFar, z = log(fogFar/fogNear), w = frameIndex
+    vec4 fogParams;
+    vec4 sunColorAndIntensity;
+    vec4 ambientColorAndStrength;
+    vec4 camForwardAndLightCount;
+    vec4 prevCamPosAndPad;
+    vec4 prevCamForwardAndPad;
+} uFog;
+
+layout(set = 0, binding = 2) uniform texture2D tLitHdr;
+layout(set = 0, binding = 3) uniform texture2D tDepth;
+layout(set = 0, binding = 4) uniform texture3D tIntegratedVol;
+layout(set = 0, binding = 5) uniform sampler sLinearClamp;
+layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D uOutHdr;
+
+layout(push_constant) uniform VolumetricApplyPC {
+    float strength;
+    float debugVolumetricOnly;
+    float pad0;
+    float pad1;
+} pc;
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dims = imageSize(uOutHdr);
+    if (gid.x >= dims.x || gid.y >= dims.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + vec2(0.5)) / vec2(dims);
+    vec3 lit = texture(sampler2D(tLitHdr, sLinearClamp), uv).rgb;
+    float d = texture(sampler2D(tDepth, sLinearClamp), uv).r;
+
+    float nearP = max(uCam.reserved[0].y, 1e-3);
+    float farP = max(uCam.reserved[0].z, 1.0);
+    float linDepth = (d >= 0.9998)
+                         ? uFog.depthParams.y
+                         : ((nearP * farP) / max(farP - d * (farP - nearP), 1e-5));
+
+    float wSlice = log(clamp(linDepth, uFog.depthParams.x, uFog.depthParams.y) / uFog.depthParams.x) /
+                   max(uFog.depthParams.z, 1e-4);
+    wSlice = clamp(wSlice, 0.0, 1.0);
+
+    vec4 vol = texture(sampler3D(tIntegratedVol, sLinearClamp), vec3(uv, wSlice));
+    vec3 inScatter = max(vol.rgb, vec3(0.0)) * pc.strength;
+    float transmittance = mix(1.0, clamp(vol.a, 0.0, 1.0), clamp(pc.strength, 0.0, 1.0));
+
+    if (pc.debugVolumetricOnly > 0.5) {
+        // Soft-tonemapped visualization of volumetric scattering, god-ray shafts & colored spotlight cones
+        vec3 vis = inScatter * 2.2;
+        vis = vis / (vec3(1.0) + vis);
+        imageStore(uOutHdr, gid, vec4(vis, 1.0));
+        return;
+    }
+
+    vec3 outCol = lit * transmittance + inScatter;
+    imageStore(uOutHdr, gid, vec4(max(outCol, vec3(0.0)), 1.0));
+}

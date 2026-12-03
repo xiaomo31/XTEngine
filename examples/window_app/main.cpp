@@ -36,6 +36,7 @@ constexpr uint32_t kKey5 = '5';
 constexpr uint32_t kKey6 = '6';
 constexpr uint32_t kKey7 = '7';
 constexpr uint32_t kKey8 = '8';
+constexpr uint32_t kKey9 = '9';
 constexpr uint32_t kKeyV = 'V';
 constexpr uint32_t kKeyP = 'P';
 constexpr uint32_t kKeyG = 'G';
@@ -59,6 +60,8 @@ renderer::DebugViewMode ParseDebugViewArg(const std::string& s) {
     if (s == "meshlet" || s == "cluster") return renderer::DebugViewMode::MeshletCluster;
     if (s == "ssr" || s == "reflection") return renderer::DebugViewMode::Ssr;
     if (s == "clusters" || s == "lights") return renderer::DebugViewMode::LightClusterHeatmap;
+    if (s == "velocity" || s == "motion" || s == "mv") return renderer::DebugViewMode::Velocity;
+    if (s == "volumetric" || s == "fog" || s == "godrays") return renderer::DebugViewMode::Volumetric;
     return renderer::DebugViewMode::Final;
 }
 
@@ -79,6 +82,7 @@ struct AppInputTracker {
     bool toggleCsmModeRequested = false;
     bool toggleSsrRequested = false;
     bool toggleClusteredRequested = false;
+    bool toggleVolFogRequested = false;
     bool cycleDebugViewRequested = false;
     bool resetDebugViewRequested = false;
     bool toggleProfilerHudRequested = false;
@@ -102,6 +106,7 @@ struct AppInputTracker {
         toggleCsmModeRequested = false;
         toggleSsrRequested = false;
         toggleClusteredRequested = false;
+        toggleVolFogRequested = false;
         cycleDebugViewRequested = false;
         resetDebugViewRequested = false;
         toggleProfilerHudRequested = false;
@@ -144,6 +149,7 @@ struct AppInputTracker {
                     else if (down && !ev.isRepeat && ev.keyCode == kKey6) toggleCsmModeRequested = true;
                     else if (down && !ev.isRepeat && ev.keyCode == kKey7) toggleSsrRequested = true;
                     else if (down && !ev.isRepeat && ev.keyCode == kKey8) toggleClusteredRequested = true;
+                    else if (down && !ev.isRepeat && ev.keyCode == kKey9) toggleVolFogRequested = true;
                     else if (down && !ev.isRepeat && ev.keyCode == kKey0) resetDebugViewRequested = true;
                     else if (down && !ev.isRepeat && (ev.keyCode == kKeyV || ev.keyCode == 'v')) {
                         cycleDebugViewRequested = true;
@@ -309,6 +315,10 @@ int main(int argc, char** argv) {
     bool cliPreferCsm = false;
     bool cliClusteredLights = false;
     bool cliSsr = false;
+    bool cliVolumetricFog = false;
+    bool cliMotionVectors = true;
+    float cliFogDensity = 0.012f;
+    float cliFogAnisotropy = 0.65f;
     bool cliEnableAnim = true;
     bool cliPauseAnim = false;
     float cliAnimSpeed = 1.0f;
@@ -372,6 +382,16 @@ int main(int argc, char** argv) {
             cliClusteredLights = true;
         } else if (arg == "--ssr") {
             cliSsr = true;
+        } else if (arg == "--volumetric-fog") {
+            cliVolumetricFog = true;
+        } else if (arg == "--fog-density" && i + 1 < argc) {
+            const float d = static_cast<float>(std::atof(argv[++i]));
+            if (d >= 0.0f && d <= 2.0f) cliFogDensity = d;
+        } else if (arg == "--fog-anisotropy" && i + 1 < argc) {
+            const float g = static_cast<float>(std::atof(argv[++i]));
+            if (g >= -0.85f && g <= 0.85f) cliFogAnisotropy = g;
+        } else if (arg == "--no-motion-vectors") {
+            cliMotionVectors = false;
         } else if (arg == "--no-anim") {
             cliEnableAnim = false;
         } else if (arg == "--pause-anim") {
@@ -382,18 +402,19 @@ int main(int argc, char** argv) {
         } else if (arg == "--ultra") {
             cliHiZ = cliIbl = cliSkybox = cliNormalMap = cliPointLights = cliSoftShadows =
                 cliBloom = cliTaa = cliSrgb = cliMipmaps = cliGtao = cliAutoExposure =
-                    cliCsm = cliClusteredLights = cliSsr = true;
+                    cliCsm = cliClusteredLights = cliSsr = cliVolumetricFog = true;
         } else if (arg == "--help" || arg == "-h") {
             std::cout << "Usage: window_app [--gltf <path>] [--hdr <path>] [--width <w>] [--height <h>] "
                          "[--orbit|--no-orbit] [--hiz] [--ibl] [--skybox] [--normal-map] "
                          "[--point-lights] [--soft-shadows] [--bloom] [--taa] "
                          "[--srgb] [--mipmaps] [--gtao] [--auto-exposure] "
                          "[--csm] [--prefer-csm] [--clustered-lights] [--ssr] "
+                         "[--volumetric-fog] [--fog-density <f>] [--fog-anisotropy <f>] [--no-motion-vectors] "
                          "[--anim-speed <f>] [--pause-anim] [--no-anim] [--ultra] "
-                         "[--debug-view <final|depth|normal|albedo|rm|shadow|ao|meshlet|ssr|clusters>] "
+                         "[--debug-view <final|depth|normal|albedo|rm|shadow|ao|meshlet|ssr|clusters|velocity|volumetric>] "
                          "[--no-profiler] [--dump-graph <dot>] [--dump-trace <json>]\n"
                          "Controls (real window): Drag/Touch=Look, WASD/QE=Move, Wheel=Zoom, "
-                         "O/Space=Toggle Auto-Orbit, 1-8=Toggle BL/RT/MESH/GTAO/AE/CSM/SSR/CLUSTER, "
+                         "O/Space=Toggle Auto-Orbit, 1-9=Toggle BL/RT/MESH/GTAO/AE/CSM/SSR/CLUSTER/FOG, "
                          "M=Pause/Resume Anim, N=Cycle Anim Speed, "
                          "V=Cycle Debug View, 0=Final View, P=Toggle GPU Profiler HUD, "
                          "G=Dump Graph/Trace, Esc=Quit\n";
@@ -558,6 +579,10 @@ int main(int argc, char** argv) {
     sceneCfg.preferCsmOverRayQuery = cliPreferCsm;
     sceneCfg.enableClusteredLighting = cliClusteredLights;
     sceneCfg.enableSsr = cliSsr;
+    sceneCfg.enableMotionVectors = cliMotionVectors;
+    sceneCfg.enableVolumetricFog = cliVolumetricFog;
+    sceneCfg.volumetricFogDensity = cliFogDensity;
+    sceneCfg.volumetricFogAnisotropy = cliFogAnisotropy;
     sceneCfg.enableAnimation = cliEnableAnim;
     sceneCfg.animationPaused = cliPauseAnim;
     sceneCfg.animationSpeed = cliAnimSpeed;
@@ -680,7 +705,8 @@ int main(int argc, char** argv) {
         if (inputTracker.toggleBindlessRequested || inputTracker.toggleRtShadowRequested ||
             inputTracker.toggleMeshletRequested || inputTracker.toggleGtaoRequested ||
             inputTracker.toggleAutoExposureRequested || inputTracker.toggleCsmModeRequested ||
-            inputTracker.toggleSsrRequested || inputTracker.toggleClusteredRequested) {
+            inputTracker.toggleSsrRequested || inputTracker.toggleClusteredRequested ||
+            inputTracker.toggleVolFogRequested) {
             const auto savedPos = sceneRenderer->GetCamera().GetPosition();
             const float savedYaw = sceneRenderer->GetCamera().GetYawRad();
             const float savedPitch = sceneRenderer->GetCamera().GetPitchRad();
@@ -715,6 +741,11 @@ int main(int argc, char** argv) {
                 sceneCfg.enableClusteredLighting = !sceneCfg.enableClusteredLighting;
                 std::cout << "[WindowApp] Clustered Forward+: "
                           << (sceneCfg.enableClusteredLighting ? "ON" : "OFF") << "\n";
+            }
+            if (inputTracker.toggleVolFogRequested) {
+                sceneCfg.enableVolumetricFog = !sceneCfg.enableVolumetricFog;
+                std::cout << "[WindowApp] Froxel Volumetric Fog: "
+                          << (sceneCfg.enableVolumetricFog ? "ON" : "OFF") << "\n";
             }
             sceneRenderer->ShutdownResources();
             sceneRenderer = std::make_unique<renderer::SceneRenderer>(*device, swapChain, sceneCfg);
@@ -801,6 +832,8 @@ int main(int argc, char** argv) {
               << ",CSM:" << (st.csmShadowsActive ? "ON" : "OFF")
               << ",SSR:" << (st.ssrActive ? "ON" : "OFF")
               << ",CL:" << st.activeClusterLightCount
+              << ",FOG:" << (st.volumetricFogActive ? (st.volumetricRayQueryActive ? "RT" : "CSM") : "OFF")
+              << ",MV:" << (st.motionVectorsActive ? "ON" : "OFF")
               << ",ANIM:" << (st.animationActive ? (st.gpuSkinningActive ? "SKIN" : "ON") : "OFF")
               << ",GLTF:" << (st.gltfLoaded ? "ON" : "OFF")
               << ",PROF:" << (st.gpuProfilerActive ? "ON" : "OFF") << "]"

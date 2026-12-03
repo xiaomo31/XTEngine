@@ -46,14 +46,16 @@ public:
                                           uint32_t srcWidth, uint32_t srcHeight, float threshold,
                                           float knee = 0.5f) const;
 
-    // 录制 TAA 时域解析（从 currHdr + prevHistory + depth 输出到 currHistory）
+    // 录制 TAA 时域解析（支持 M14 逐像素动态运动矢量补偿与 Velocity 调试视图）
     [[nodiscard]] rhi::Result RecordTaaResolve(rhi::CommandList& cmd,
                                                rhi::DescriptorCache& descriptorCache,
                                                rhi::Handle<rhi::Buffer> cameraUbo,
                                                rhi::Handle<rhi::TextureView> currHdrView,
                                                rhi::Handle<rhi::TextureView> depthView,
                                                uint32_t prevHistoryIdx, uint32_t currHistoryIdx,
-                                               bool historyValid, float blendAlpha = 0.14f) const;
+                                               bool historyValid, float blendAlpha = 0.14f,
+                                               rhi::Handle<rhi::TextureView> velocityView = {},
+                                               bool debugVelocityOnly = false) const;
 
     rhi::Handle<rhi::Texture> GetBloomTexture() const noexcept { return bloomTex_; }
     rhi::Handle<rhi::TextureView> GetBloomSampledView() const noexcept { return bloomMip0View_; }

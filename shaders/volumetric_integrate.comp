@@ -1,0 +1,79 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform CameraUBO {
+    mat4 viewProj;
+    vec4 cameraPosAndTime;
+    vec4 lightDirAndAmbient;
+    mat4 invViewProj;
+    vec4 invViewportAndFlags;
+    uvec4 bindlessSlots;
+    mat4 prevViewProj;
+    vec4 hizParams;
+    vec4 jitterAndPrevJitter;
+    uvec4 extraSlots;
+    vec4 lightingParams;
+    vec4 reserved[4];
+} uCam;
+
+layout(set = 0, binding = 1) uniform VolumetricFogUBO {
+    uvec4 gridDimsAndFlags;
+    vec4 depthParams;             // x = fogNear, y = fogFar, z = log(fogFar/fogNear), w = frameIndex
+    vec4 fogParams;
+    vec4 sunColorAndIntensity;
+    vec4 ambientColorAndStrength;
+    vec4 camForwardAndLightCount;
+    vec4 prevCamPosAndPad;
+    vec4 prevCamForwardAndPad;
+} uFog;
+
+layout(set = 0, binding = 2) uniform texture3D tScatterVol;
+layout(set = 0, binding = 3) uniform sampler sLinearClamp;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image3D uOutIntegrated;
+
+float SliceToLinearZ(float w) {
+    return uFog.depthParams.x * exp(w * uFog.depthParams.z);
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    uvec3 dims = uFog.gridDimsAndFlags.xyz;
+    if (gid.x >= dims.x || gid.y >= dims.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + vec2(0.5)) / vec2(dims.xy);
+    vec4 ndcNear = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    vec4 ndcFar = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 1.0, 1.0);
+    vec4 wNear = uCam.invViewProj * ndcNear;
+    vec4 wFar = uCam.invViewProj * ndcFar;
+    vec3 pNear = wNear.xyz / max(abs(wNear.w), 1e-6) * (wNear.w < 0.0 ? -1.0 : 1.0);
+    vec3 pFar = wFar.xyz / max(abs(wFar.w), 1e-6) * (wFar.w < 0.0 ? -1.0 : 1.0);
+    vec3 rayDir = normalize(pFar - pNear);
+    float invCosCam = 1.0 / max(dot(rayDir, normalize(uFog.camForwardAndLightCount.xyz)), 0.12);
+
+    vec3 accumScatter = vec3(0.0);
+    float accumTrans = 1.0;
+    float prevZ = uFog.depthParams.x;
+
+    for (uint z = 0u; z < dims.z; ++z) {
+        float wNext = float(z + 1u) / float(dims.z);
+        float nextZ = SliceToLinearZ(wNext);
+        float ds = max(nextZ - prevZ, 1e-4) * invCosCam;
+        prevZ = nextZ;
+
+        vec4 s = texelFetch(sampler3D(tScatterVol, sLinearClamp), ivec3(gid.x, gid.y, z), 0);
+        vec3 sliceScat = max(s.rgb, vec3(0.0));
+        float extinction = max(s.a, 0.0);
+
+        float sliceTrans = exp(-extinction * ds);
+        // Energy-conserving analytical step integral: int_0^ds exp(-ext*t) dt = (1 - sliceTrans) / ext
+        vec3 stepInt = sliceScat * ((extinction > 1e-5) ? ((1.0 - sliceTrans) / extinction) : ds);
+
+        accumScatter += accumTrans * stepInt;
+        accumTrans *= sliceTrans;
+
+        imageStore(uOutIntegrated, ivec3(gid.x, gid.y, z), vec4(accumScatter, accumTrans));
+    }
+}

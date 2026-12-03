@@ -166,13 +166,14 @@ rhi::Result PostProcessPass::Initialize(rhi::Device& device) {
             taaCs_);
         if (!r.ok()) { Shutdown(); return r; }
 
-        std::array<rhi::BindingLayoutItem, 6> taaItems{{
+        std::array<rhi::BindingLayoutItem, 7> taaItems{{
             {0, rhi::BindingType::UniformBuffer, 1, rhi::ShaderStageFlags::Compute, false, {}},
             {1, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Compute, false, {}},
             {2, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Compute, false, {}},
             {3, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Compute, false, {}},
             {4, rhi::BindingType::Sampler, 1, rhi::ShaderStageFlags::Compute, false, {}},
             {5, rhi::BindingType::StorageTexture, 1, rhi::ShaderStageFlags::Compute, false, {}},
+            {6, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Compute, false, {}},
         }};
         r = device.CreateBindingLayout({taaItems, "TaaResolveBL"}, taaBL_);
         if (!r.ok()) { Shutdown(); return r; }
@@ -618,7 +619,9 @@ rhi::Result PostProcessPass::RecordTaaResolve(rhi::CommandList& cmd,
                                               rhi::Handle<rhi::TextureView> currHdrView,
                                               rhi::Handle<rhi::TextureView> depthView,
                                               uint32_t prevHistoryIdx, uint32_t currHistoryIdx,
-                                              bool historyValid, float blendAlpha) const {
+                                              bool historyValid, float blendAlpha,
+                                              rhi::Handle<rhi::TextureView> velocityView,
+                                              bool debugVelocityOnly) const {
     if (!taaSupported_ || !taaHistory_[0].view.IsValid() || !taaHistory_[1].view.IsValid()) {
         return rhi::Result::Success();
     }
@@ -626,8 +629,10 @@ rhi::Result PostProcessPass::RecordTaaResolve(rhi::CommandList& cmd,
     const rhi::Handle<rhi::TextureView> prevHistView =
         historyValid ? taaHistory_[prevHistoryIdx & 1u].view : fallbackBlackView_;
     const rhi::Handle<rhi::TextureView> currOutView = taaHistory_[currHistoryIdx & 1u].view;
+    const bool hasVel = velocityView.IsValid();
+    const rhi::Handle<rhi::TextureView> velBindView = hasVel ? velocityView : fallbackBlackView_;
 
-    std::array<rhi::BindingItem, 6> items{};
+    std::array<rhi::BindingItem, 7> items{};
     items[0].binding = 0;
     items[0].buffer = cameraUbo;
     items[1].binding = 1;
@@ -640,13 +645,16 @@ rhi::Result PostProcessPass::RecordTaaResolve(rhi::CommandList& cmd,
     items[4].sampler = clampLinearSampler_;
     items[5].binding = 5;
     items[5].textureView = currOutView;
+    items[6].binding = 6;
+    items[6].textureView = velBindView;
 
     rhi::Handle<rhi::BindingSet> set{};
     rhi::Result r = descriptorCache.AcquireStageSplitSet(
         {taaBL_, items, "TaaResolveSet"}, {rhi::ShaderStageFlags::Compute, 0, true}, set);
     if (!r.ok()) return r;
 
-    const float pc[4] = {blendAlpha, historyValid ? 1.0f : 0.0f, 1.0f, 0.0f};
+    const float velMode = debugVelocityOnly ? 2.0f : (hasVel ? 1.0f : 0.0f);
+    const float pc[4] = {blendAlpha, historyValid ? 1.0f : 0.0f, 1.25f, velMode};
     cmd.SetPipeline(taaPipeline_);
     cmd.SetBindingSet(0, set);
     cmd.SetPushConstants(0, std::as_bytes(std::span(pc)));

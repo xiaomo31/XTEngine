@@ -21,6 +21,8 @@
 #include "renderer/passes/skinning_pass.h"
 #include "renderer/passes/skybox_pass.h"
 #include "renderer/passes/ssr_pass.h"
+#include "renderer/passes/velocity_pass.h"
+#include "renderer/passes/volumetric_fog_pass.h"
 #include "renderer/scene/fps_camera.h"
 #include "renderer/scene/gltf_animator.h"
 #include "rhi/core/rhi.h"
@@ -44,7 +46,9 @@ enum class DebugViewMode : uint32_t {
     MeshletCluster = 7,
     Ssr = 8,
     LightClusterHeatmap = 9,
-    Count = 10,
+    Velocity = 10,
+    Volumetric = 11,
+    Count = 12,
 };
 
 inline const char* DebugViewModeName(DebugViewMode mode) noexcept {
@@ -59,6 +63,8 @@ inline const char* DebugViewModeName(DebugViewMode mode) noexcept {
         case DebugViewMode::MeshletCluster: return "MESHLET";
         case DebugViewMode::Ssr: return "SSR";
         case DebugViewMode::LightClusterHeatmap: return "CLUSTERS";
+        case DebugViewMode::Velocity: return "VELOCITY";
+        case DebugViewMode::Volumetric: return "VOLUMETRIC";
         case DebugViewMode::Count: break;
     }
     return "FINAL";
@@ -134,6 +140,16 @@ struct SceneRendererConfig {
     bool enableAnimation = true;            // 载入含动画/蒙皮 glTF 时启用实时关键帧与 GPU 蒙皮
     float animationSpeed = 1.0f;            // 动画播放速率倍率
     bool animationPaused = false;           // 启动时是否暂停动画（可运行期 M 键切换）
+
+    // M14：逐像素动态运动矢量（零重影动画 TAA）+ Froxel 3D 体积雾与实时光束（God Rays）
+    bool enableMotionVectors = true;        // 开启 TAA 时同步渲染 RG16Float 逐像素动态运动矢量缓冲
+    bool enableVolumetricFog = false;       // 96x54x48 3D Froxel 体积雾与实时光束（支持 RayQuery / CSM + Clustered 聚光灯）
+    float volumetricFogDensity = 0.012f;    // 基础体积雾密度
+    float volumetricFogHeightFalloff = 0.30f;  // 高度指数衰减系数
+    float volumetricFogAnisotropy = 0.65f;  // Henyey-Greenstein 前向散射各向异性系数 g
+    float volumetricFogStrength = 1.0f;     // 体积雾合成强度倍率
+    float volumetricFogNear = 0.5f;         // Froxel 近裁面距离
+    float volumetricFogFar = 42.0f;         // Froxel 远裁面距离
 
     // 可选 glTF 2.0 / GLB 场景路径（为空时使用内置程序化立方体场景）
     std::string gltfModelPath;
@@ -231,6 +247,10 @@ struct SceneRendererStats {
     float animationSpeed = 1.0f;
     uint32_t animationBoneCount = 0;
     uint32_t dynamicBlasRebuildCount = 0;
+    // M14：逐像素动态运动矢量 + Froxel 3D 体积雾状态
+    bool motionVectorsActive = false;
+    bool volumetricFogActive = false;
+    bool volumetricRayQueryActive = false;
 };
 
 // 新一代端到端场景渲染器：
@@ -307,6 +327,12 @@ public:
     bool IsAnimationActive() const noexcept { return animationActive_; }
     bool IsGpuSkinningActive() const noexcept { return gpuSkinningActive_; }
     uint32_t GetAnimationBoneCount() const noexcept { return animator_.GetBoneCount(); }
+    bool IsMotionVectorsActive() const noexcept { return motionVectorsActive_; }
+    bool IsVolumetricFogActive() const noexcept { return volumetricFogActive_; }
+    bool IsVolumetricRayQueryActive() const noexcept {
+        return volumetricFogActive_ && volumetricFogPass_.IsRayQueryInjectSupported() &&
+               rayTracedShadowsActive_ && !config_.preferCsmOverRayQuery;
+    }
 
     SceneRendererStats GetLastFrameStats() const noexcept { return lastStats_; }
     bool IsGpuDrivenActive() const noexcept {
@@ -390,6 +416,13 @@ private:
     bool manualAnimTimePending_ = false;
     uint32_t totalSceneVertexCount_ = 0;
     uint32_t dynamicBlasRebuildCount_ = 0;
+    bool motionVectorsActive_ = false;
+    bool volumetricFogActive_ = false;
+    bool prevVertexValid_ = false;
+    bool volFogHistoryValid_ = false;
+    uint32_t currVolFogSlot_ = 0;
+    float prevCamPos_[3] = {0.0f, 3.2f, 10.5f};
+    float prevCamForward_[3] = {0.0f, 0.0f, -1.0f};
     bool autoExposureResetPending_ = true;
     bool exposureReadbackValid_ = false;
     float lastAdaptedExposure_ = 1.0f;
@@ -436,6 +469,8 @@ private:
     passes::IblBaker iblBaker_;
     passes::SkyboxPass skyboxPass_;
     passes::SkinningPass skinningPass_;
+    passes::VelocityPass velocityPass_;
+    passes::VolumetricFogPass volumetricFogPass_;
     passes::PostProcessPass postPass_;
     passes::DebugHudPass hudPass_;
     scene::GltfAnimator animator_;
@@ -474,6 +509,7 @@ private:
     std::vector<PointLightGpu> cpuPointLights_;
     std::vector<passes::ClusterLightGpu> cpuClusterLights_;
     rhi::Handle<rhi::Buffer> sceneVertexBuffer_{};
+    rhi::Handle<rhi::Buffer> prevSceneVertexBuffer_{};
     rhi::Handle<rhi::Buffer> sceneIndexBuffer_{};
     rhi::Handle<rhi::Buffer> instanceBuffer_{};
     rhi::Handle<rhi::Buffer> meshletDescBuffer_{};
@@ -576,6 +612,8 @@ private:
     std::unordered_map<uint32_t, CachedViewEntry> pooledSurfaceViews_;
     std::unordered_map<uint32_t, CachedViewEntry> pooledSsrRawViews_;
     std::unordered_map<uint32_t, CachedViewEntry> pooledHdrSsrViews_;
+    std::unordered_map<uint32_t, CachedViewEntry> pooledVelocityViews_;
+    std::unordered_map<uint32_t, CachedViewEntry> pooledHdrVolViews_;
 };
 
 }  // namespace renderer
