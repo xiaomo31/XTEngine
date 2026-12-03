@@ -1,0 +1,106 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform ClusterCullUBO {
+    mat4 viewMatrix;
+    mat4 invProjMatrix;
+    uvec4 gridDimsAndLightCount;  // x=16, y=9, z=24, w=lightCount (<=256)
+    vec4 depthParams;             // x=nearZ, y=farZ, z=maxLightsPerCluster(64), w=0
+} uCluster;
+
+struct ClusterLightGpu {
+    vec4 posAndRadius;       // xyz = world pos, w = radius
+    vec4 colorAndIntensity;  // rgb = linear color, w = intensity
+    vec4 dirAndInnerCos;     // xyz = spot dir (world, normalized), w = cos(innerAngle)
+    vec4 outerCosAndType;    // x = cos(outerAngle), y = type (0=Point, 1=Spot), z/w = reserved
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer ClusterLightBuf {
+    ClusterLightGpu lights[];
+} bLights;
+
+layout(std430, set = 0, binding = 2) writeonly buffer ClusterGridBuf {
+    uvec2 cells[];  // x = offset into bIndices, y = lightCount in this cluster
+} bGrid;
+
+layout(std430, set = 0, binding = 3) writeonly buffer ClusterIndexBuf {
+    uint indices[];
+} bIndices;
+
+vec3 UnprojectView(vec2 uv, float ndcZ) {
+    // uv.y = 0 at top -> NDC Y = +1 (matches Y-up NDC projection)
+    vec4 clip = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, ndcZ, 1.0);
+    vec4 view = uCluster.invProjMatrix * clip;
+    return view.xyz / max(abs(view.w), 1e-6) * (view.w < 0.0 ? -1.0 : 1.0);
+}
+
+vec3 IntersectZPlane(vec3 rayDir, float targetNegZ) {
+    // In RH view space, camera looks along -Z, so viewZ = -dist
+    float t = targetNegZ / min(rayDir.z, -1e-5);
+    return rayDir * t;
+}
+
+float SqDistPointAabb(vec3 p, vec3 bmin, vec3 bmax) {
+    vec3 clamped = clamp(p, bmin, bmax);
+    vec3 d = p - clamped;
+    return dot(d, d);
+}
+
+void main() {
+    uint gx = max(uCluster.gridDimsAndLightCount.x, 1u);
+    uint gy = max(uCluster.gridDimsAndLightCount.y, 1u);
+    uint gz = max(uCluster.gridDimsAndLightCount.z, 1u);
+    uint totalClusters = gx * gy * gz;
+    uint cid = gl_GlobalInvocationID.x;
+    if (cid >= totalClusters) return;
+
+    uint cx = cid % gx;
+    uint cy = (cid / gx) % gy;
+    uint cz = cid / (gx * gy);
+
+    float nearZ = max(uCluster.depthParams.x, 1e-3);
+    float farZ = max(uCluster.depthParams.y, nearZ + 1.0);
+    float sliceNear = nearZ * pow(farZ / nearZ, float(cz) / float(gz));
+    float sliceFar = nearZ * pow(farZ / nearZ, float(cz + 1u) / float(gz));
+
+    vec2 uv0 = vec2(float(cx) / float(gx), float(cy) / float(gy));
+    vec2 uv1 = vec2(float(cx + 1u) / float(gx), float(cy + 1u) / float(gy));
+
+    // 4 frustum corner rays at far plane
+    vec3 r00 = UnprojectView(vec2(uv0.x, uv0.y), 1.0);
+    vec3 r10 = UnprojectView(vec2(uv1.x, uv0.y), 1.0);
+    vec3 r01 = UnprojectView(vec2(uv0.x, uv1.y), 1.0);
+    vec3 r11 = UnprojectView(vec2(uv1.x, uv1.y), 1.0);
+
+    vec3 p0 = IntersectZPlane(r00, -sliceNear);
+    vec3 p1 = IntersectZPlane(r10, -sliceNear);
+    vec3 p2 = IntersectZPlane(r01, -sliceNear);
+    vec3 p3 = IntersectZPlane(r11, -sliceNear);
+    vec3 p4 = IntersectZPlane(r00, -sliceFar);
+    vec3 p5 = IntersectZPlane(r10, -sliceFar);
+    vec3 p6 = IntersectZPlane(r01, -sliceFar);
+    vec3 p7 = IntersectZPlane(r11, -sliceFar);
+
+    vec3 aabbMin = min(min(min(p0, p1), min(p2, p3)), min(min(p4, p5), min(p6, p7)));
+    vec3 aabbMax = max(max(max(p0, p1), max(p2, p3)), max(max(p4, p5), max(p6, p7)));
+
+    uint maxPerCluster = max(uint(uCluster.depthParams.z + 0.5), 1u);
+    uint lightCount = min(uCluster.gridDimsAndLightCount.w, 256u);
+    uint baseOffset = cid * maxPerCluster;
+    uint hitCount = 0u;
+
+    for (uint li = 0u; li < lightCount; ++li) {
+        ClusterLightGpu lt = bLights.lights[li];
+        float radius = max(lt.posAndRadius.w, 0.01);
+        vec3 viewPos = (uCluster.viewMatrix * vec4(lt.posAndRadius.xyz, 1.0)).xyz;
+        if (SqDistPointAabb(viewPos, aabbMin, aabbMax) <= radius * radius) {
+            if (hitCount < maxPerCluster) {
+                bIndices.indices[baseOffset + hitCount] = li;
+                ++hitCount;
+            }
+        }
+    }
+
+    bGrid.cells[cid] = uvec2(baseOffset, hitCount);
+}

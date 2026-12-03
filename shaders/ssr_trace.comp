@@ -1,0 +1,197 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform CameraUBO {
+    mat4 viewProj;
+    vec4 cameraPosAndTime;
+    vec4 lightDirAndAmbient;
+    mat4 invViewProj;
+    vec4 invViewportAndFlags;
+    uvec4 bindlessSlots;
+    mat4 prevViewProj;
+    vec4 hizParams;
+    vec4 jitterAndPrevJitter;
+    uvec4 extraSlots;
+    vec4 lightingParams;
+    vec4 reserved[4];
+} uCam;
+
+layout(set = 0, binding = 1) uniform texture2D tHdrScene;
+layout(set = 0, binding = 2) uniform texture2D tDepth;
+layout(set = 0, binding = 3) uniform texture2D tHiZ;
+layout(set = 0, binding = 4) uniform texture2D tSurface;  // rg = octNormal, b = roughness, a = metallic
+layout(set = 0, binding = 5) uniform sampler sLinear;
+layout(set = 0, binding = 6) uniform sampler sPoint;
+layout(set = 0, binding = 7, rgba16f) uniform writeonly image2D uOutSsrRaw;
+
+layout(push_constant) uniform SsrTracePC {
+    float maxDistance;
+    float maxRoughness;
+    float thickness;
+    float hizMaxMip;
+} pc;
+
+vec3 OctDecode(vec2 e) {
+    vec3 v = vec3(e.xy, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0) {
+        vec2 signNotZero = vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+        v.xy = (1.0 - abs(v.yx)) * signNotZero;
+    }
+    return normalize(v);
+}
+
+vec3 ReconstructWorldPos(vec2 uv, float depth) {
+    vec4 ndc = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    vec4 wp = uCam.invViewProj * ndc;
+    return wp.xyz / max(abs(wp.w), 1e-6) * (wp.w < 0.0 ? -1.0 : 1.0);
+}
+
+float LinearizeDepth(float d, float nearP, float farP) {
+    return (nearP * farP) / max(farP - d * (farP - nearP), 1e-5);
+}
+
+float InterleavedGradientNoise(vec2 pixel) {
+    return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))));
+}
+
+bool ProjectToScreen(vec3 worldPos, out vec3 outUvDepth) {
+    vec4 clip = uCam.viewProj * vec4(worldPos, 1.0);
+    if (clip.w <= 1e-4) {
+        outUvDepth = vec3(-1.0);
+        return false;
+    }
+    vec3 ndc = clip.xyz / clip.w;
+    outUvDepth = vec3(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5, ndc.z);
+    return true;
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dims = imageSize(uOutSsrRaw);
+    if (gid.x >= dims.x || gid.y >= dims.y) return;
+
+    vec2 invDims = 1.0 / vec2(dims);
+    vec2 uv = (vec2(gid) + vec2(0.5)) * invDims;
+
+    float depth = texture(sampler2D(tDepth, sPoint), uv).r;
+    if (depth >= 0.9998) {
+        imageStore(uOutSsrRaw, gid, vec4(0.0));
+        return;
+    }
+
+    vec4 surf = texture(sampler2D(tSurface, sPoint), uv);
+    float roughness = surf.b;
+    if (roughness > pc.maxRoughness || (abs(surf.r) + abs(surf.g) < 1e-5 && roughness < 1e-4)) {
+        imageStore(uOutSsrRaw, gid, vec4(0.0));
+        return;
+    }
+
+    vec3 N = OctDecode(surf.rg);
+    vec3 worldPos = ReconstructWorldPos(uv, depth);
+    vec3 V = normalize(uCam.cameraPosAndTime.xyz - worldPos);
+    vec3 R = reflect(-V, N);
+
+    // Avoid rays shooting directly behind camera view plane
+    float viewFacing = dot(R, -V);
+    if (viewFacing < -0.35) {
+        imageStore(uOutSsrRaw, gid, vec4(0.0));
+        return;
+    }
+
+    float nearP = max(uCam.reserved[0].y, 1e-3);
+    float farP = max(uCam.reserved[0].z, 1.0);
+    float maxDist = max(pc.maxDistance, 2.0);
+
+    vec3 rayStart = worldPos + N * 0.045 + R * 0.03;
+    float jitter = InterleavedGradientNoise(vec2(gid));
+    int maxMip = int(pc.hizMaxMip + 0.5);
+    bool useHiZ = (maxMip > 0);
+
+    // Adaptive hierarchical world-space raymarch accelerated by Hi-Z depth pyramid
+    const int kMaxSteps = 32;
+    float stepSize = maxDist / float(kMaxSteps);
+    float tPrev = 0.0;
+    float tCurr = stepSize * (0.35 + 0.65 * jitter);
+    int mip = useHiZ ? min(2, maxMip) : 0;
+
+    bool hit = false;
+    vec2 hitUv = vec2(0.0);
+    float hitT = maxDist;
+
+    for (int i = 0; i < kMaxSteps; ++i) {
+        if (tCurr > maxDist) break;
+
+        vec3 sampleWorld = rayStart + R * tCurr;
+        vec3 scr;
+        if (!ProjectToScreen(sampleWorld, scr)) break;
+        if (scr.x <= 0.001 || scr.x >= 0.999 || scr.y <= 0.001 || scr.y >= 0.999 ||
+            scr.z <= 0.0 || scr.z >= 1.0) {
+            break;
+        }
+
+        float sceneD = (mip > 0)
+                           ? textureLod(sampler2D(tHiZ, sPoint), scr.xy, float(mip)).r
+                           : texture(sampler2D(tDepth, sPoint), scr.xy).r;
+
+        float rayLin = LinearizeDepth(scr.z, nearP, farP);
+        float sceneLin = LinearizeDepth(sceneD, nearP, farP);
+        float delta = rayLin - sceneLin;
+
+        if (sceneD < 0.9998 && delta > 0.0) {
+            if (mip > 0) {
+                // Potential hit in coarse Hi-Z cell: descend mip and step back slightly
+                mip = max(0, mip - 1);
+                tCurr = mix(tPrev, tCurr, 0.35);
+                continue;
+            }
+            if (delta < pc.thickness * (1.0 + rayLin * 0.08)) {
+                // 4-step binary refinement for crisp contact reflections
+                float lo = tPrev;
+                float hi = tCurr;
+                vec2 bestUv = scr.xy;
+                for (int b = 0; b < 4; ++b) {
+                    float mid = 0.5 * (lo + hi);
+                    vec3 mScr;
+                    if (!ProjectToScreen(rayStart + R * mid, mScr)) break;
+                    float mSceneD = texture(sampler2D(tDepth, sPoint), mScr.xy).r;
+                    float mDelta = LinearizeDepth(mScr.z, nearP, farP) -
+                                   LinearizeDepth(mSceneD, nearP, farP);
+                    if (mSceneD < 0.9998 && mDelta > 0.0 && mDelta < pc.thickness * (1.0 + LinearizeDepth(mScr.z, nearP, farP) * 0.08)) {
+                        hi = mid;
+                        bestUv = mScr.xy;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                hit = true;
+                hitUv = bestUv;
+                hitT = hi;
+                break;
+            }
+        }
+
+        tPrev = tCurr;
+        float strideScale = (mip > 0) ? float(1 << mip) : 1.0;
+        tCurr += stepSize * (0.75 + 0.045 * float(i)) * strideScale;
+    }
+
+    if (!hit) {
+        imageStore(uOutSsrRaw, gid, vec4(0.0));
+        return;
+    }
+
+    vec3 hitColor = texture(sampler2D(tHdrScene, sLinear), hitUv).rgb;
+    // Clamp extreme specular fireflies for temporal stability
+    hitColor = min(hitColor, vec3(12.0));
+
+    // Smooth edge, distance, roughness, and camera-facing confidence attenuation
+    vec2 edgeDist = min(hitUv, vec2(1.0) - hitUv);
+    float edgeFade = smoothstep(0.0, 0.10, min(edgeDist.x, edgeDist.y));
+    float distFade = 1.0 - smoothstep(maxDist * 0.65, maxDist, hitT);
+    float roughFade = smoothstep(pc.maxRoughness, 0.06, roughness);
+    float dirFade = smoothstep(-0.35, 0.15, viewFacing);
+    float confidence = clamp(edgeFade * distFade * roughFade * dirFade, 0.0, 1.0);
+
+    imageStore(uOutSsrRaw, gid, vec4(hitColor, confidence));
+}

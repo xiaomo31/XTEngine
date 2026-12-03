@@ -16,7 +16,8 @@ rhi::Result MeshletPass::Initialize(
     rhi::Handle<rhi::BindingLayout> set0FrameBL,
     rhi::Handle<rhi::BindingLayout> set1ShadingBL,
     rhi::Handle<rhi::BindingLayout> set2BindlessBL,
-    rhi::Handle<rhi::Shader> litFragmentShader, bool forceFallback) {
+    rhi::Handle<rhi::Shader> litFragmentShader, bool forceFallback,
+    rhi::Format surfaceMrtFormat) {
     Shutdown();
     device_ = &device;
 
@@ -104,8 +105,11 @@ rhi::Result MeshletPass::Initialize(
         return r;
     }
 
-    // 2. OpaqueScene Task + Mesh + PBR Fragment PSO（只读深度 LessEqual Early-Z）
-    std::array<rhi::Format, 1> hdrFormats{hdrFormat};
+    // 2. OpaqueScene Task + Mesh + PBR Fragment PSO（只读深度 LessEqual Early-Z，支持可选 Surface MRT）
+    std::vector<rhi::Format> hdrFormats{hdrFormat};
+    if (surfaceMrtFormat != rhi::Format::Undefined) {
+        hdrFormats.push_back(surfaceMrtFormat);
+    }
     rhi::PipelineDesc opaquePso{};
     opaquePso.type = rhi::PipelineType::Mesh;
     opaquePso.taskShader = taskShader_;

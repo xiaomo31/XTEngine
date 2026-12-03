@@ -33,6 +33,9 @@ constexpr uint32_t kKey2 = '2';
 constexpr uint32_t kKey3 = '3';
 constexpr uint32_t kKey4 = '4';
 constexpr uint32_t kKey5 = '5';
+constexpr uint32_t kKey6 = '6';
+constexpr uint32_t kKey7 = '7';
+constexpr uint32_t kKey8 = '8';
 constexpr uint32_t kKeyV = 'V';
 constexpr uint32_t kKeyP = 'P';
 constexpr uint32_t kKeyG = 'G';
@@ -52,6 +55,8 @@ renderer::DebugViewMode ParseDebugViewArg(const std::string& s) {
     if (s == "shadow" || s == "shadows") return renderer::DebugViewMode::Shadow;
     if (s == "ao" || s == "gtao") return renderer::DebugViewMode::AmbientOcclusion;
     if (s == "meshlet" || s == "cluster") return renderer::DebugViewMode::MeshletCluster;
+    if (s == "ssr" || s == "reflection") return renderer::DebugViewMode::Ssr;
+    if (s == "clusters" || s == "lights") return renderer::DebugViewMode::LightClusterHeatmap;
     return renderer::DebugViewMode::Final;
 }
 
@@ -69,6 +74,9 @@ struct AppInputTracker {
     bool toggleMeshletRequested = false;
     bool toggleGtaoRequested = false;
     bool toggleAutoExposureRequested = false;
+    bool toggleCsmModeRequested = false;
+    bool toggleSsrRequested = false;
+    bool toggleClusteredRequested = false;
     bool cycleDebugViewRequested = false;
     bool resetDebugViewRequested = false;
     bool toggleProfilerHudRequested = false;
@@ -87,6 +95,9 @@ struct AppInputTracker {
         toggleMeshletRequested = false;
         toggleGtaoRequested = false;
         toggleAutoExposureRequested = false;
+        toggleCsmModeRequested = false;
+        toggleSsrRequested = false;
+        toggleClusteredRequested = false;
         cycleDebugViewRequested = false;
         resetDebugViewRequested = false;
         toggleProfilerHudRequested = false;
@@ -124,6 +135,9 @@ struct AppInputTracker {
                     else if (down && !ev.isRepeat && ev.keyCode == kKey3) toggleMeshletRequested = true;
                     else if (down && !ev.isRepeat && ev.keyCode == kKey4) toggleGtaoRequested = true;
                     else if (down && !ev.isRepeat && ev.keyCode == kKey5) toggleAutoExposureRequested = true;
+                    else if (down && !ev.isRepeat && ev.keyCode == kKey6) toggleCsmModeRequested = true;
+                    else if (down && !ev.isRepeat && ev.keyCode == kKey7) toggleSsrRequested = true;
+                    else if (down && !ev.isRepeat && ev.keyCode == kKey8) toggleClusteredRequested = true;
                     else if (down && !ev.isRepeat && ev.keyCode == kKey0) resetDebugViewRequested = true;
                     else if (down && !ev.isRepeat && (ev.keyCode == kKeyV || ev.keyCode == 'v')) {
                         cycleDebugViewRequested = true;
@@ -281,6 +295,10 @@ int main(int argc, char** argv) {
     bool cliMipmaps = false;
     bool cliGtao = false;
     bool cliAutoExposure = false;
+    bool cliCsm = false;
+    bool cliPreferCsm = false;
+    bool cliClusteredLights = false;
+    bool cliSsr = false;
     int cliOrbitOverride = 0;  // 0 = auto (ON for real window, OFF for headless), 1 = ON, -1 = OFF
     uint32_t cliWidth = 1280;
     uint32_t cliHeight = 720;
@@ -332,18 +350,29 @@ int main(int argc, char** argv) {
             cliGtao = true;
         } else if (arg == "--auto-exposure") {
             cliAutoExposure = true;
+        } else if (arg == "--csm") {
+            cliCsm = true;
+        } else if (arg == "--prefer-csm") {
+            cliCsm = true;
+            cliPreferCsm = true;
+        } else if (arg == "--clustered-lights") {
+            cliClusteredLights = true;
+        } else if (arg == "--ssr") {
+            cliSsr = true;
         } else if (arg == "--ultra") {
             cliHiZ = cliIbl = cliSkybox = cliNormalMap = cliPointLights = cliSoftShadows =
-                cliBloom = cliTaa = cliSrgb = cliMipmaps = cliGtao = cliAutoExposure = true;
+                cliBloom = cliTaa = cliSrgb = cliMipmaps = cliGtao = cliAutoExposure =
+                    cliCsm = cliClusteredLights = cliSsr = true;
         } else if (arg == "--help" || arg == "-h") {
             std::cout << "Usage: window_app [--gltf <path>] [--hdr <path>] [--width <w>] [--height <h>] "
                          "[--orbit|--no-orbit] [--hiz] [--ibl] [--skybox] [--normal-map] "
                          "[--point-lights] [--soft-shadows] [--bloom] [--taa] "
-                         "[--srgb] [--mipmaps] [--gtao] [--auto-exposure] [--ultra] "
-                         "[--debug-view <final|depth|normal|albedo|rm|shadow|ao|meshlet>] "
+                         "[--srgb] [--mipmaps] [--gtao] [--auto-exposure] "
+                         "[--csm] [--prefer-csm] [--clustered-lights] [--ssr] [--ultra] "
+                         "[--debug-view <final|depth|normal|albedo|rm|shadow|ao|meshlet|ssr|clusters>] "
                          "[--no-profiler] [--dump-graph <dot>] [--dump-trace <json>]\n"
                          "Controls (real window): Drag/Touch=Look, WASD/QE=Move, Wheel=Zoom, "
-                         "O/Space=Toggle Auto-Orbit, 1/2/3/4/5=Toggle BL/RT/MESH/GTAO/AE, "
+                         "O/Space=Toggle Auto-Orbit, 1-8=Toggle BL/RT/MESH/GTAO/AE/CSM/SSR/CLUSTER, "
                          "V=Cycle Debug View, 0=Final View, P=Toggle GPU Profiler HUD, "
                          "G=Dump Graph/Trace, Esc=Quit\n";
             return 0;
@@ -503,6 +532,10 @@ int main(int argc, char** argv) {
     sceneCfg.enableGpuProfiler = cliEnableProfiler;
     sceneCfg.showProfilerHud = cliEnableProfiler;
     sceneCfg.debugView = cliDebugView;
+    sceneCfg.enableCsmShadows = cliCsm;
+    sceneCfg.preferCsmOverRayQuery = cliPreferCsm;
+    sceneCfg.enableClusteredLighting = cliClusteredLights;
+    sceneCfg.enableSsr = cliSsr;
 
     auto sceneRenderer = std::make_unique<renderer::SceneRenderer>(*device, swapChain, sceneCfg);
     r = sceneRenderer->Initialize();
@@ -601,7 +634,8 @@ int main(int argc, char** argv) {
         }
         if (inputTracker.toggleBindlessRequested || inputTracker.toggleRtShadowRequested ||
             inputTracker.toggleMeshletRequested || inputTracker.toggleGtaoRequested ||
-            inputTracker.toggleAutoExposureRequested) {
+            inputTracker.toggleAutoExposureRequested || inputTracker.toggleCsmModeRequested ||
+            inputTracker.toggleSsrRequested || inputTracker.toggleClusteredRequested) {
             const auto savedPos = sceneRenderer->GetCamera().GetPosition();
             const float savedYaw = sceneRenderer->GetCamera().GetYawRad();
             const float savedPitch = sceneRenderer->GetCamera().GetPitchRad();
@@ -619,6 +653,22 @@ int main(int argc, char** argv) {
             }
             if (inputTracker.toggleAutoExposureRequested) {
                 sceneCfg.enableAutoExposure = !sceneCfg.enableAutoExposure;
+            }
+            if (inputTracker.toggleCsmModeRequested) {
+                sceneCfg.enableCsmShadows = true;
+                sceneCfg.preferCsmOverRayQuery = !sceneCfg.preferCsmOverRayQuery;
+                std::cout << "[WindowApp] Shadow Source: "
+                          << (sceneCfg.preferCsmOverRayQuery ? "CSM (3-Cascade PCF)" : "RayQuery")
+                          << "\n";
+            }
+            if (inputTracker.toggleSsrRequested) {
+                sceneCfg.enableSsr = !sceneCfg.enableSsr;
+                std::cout << "[WindowApp] Hi-Z SSR: " << (sceneCfg.enableSsr ? "ON" : "OFF") << "\n";
+            }
+            if (inputTracker.toggleClusteredRequested) {
+                sceneCfg.enableClusteredLighting = !sceneCfg.enableClusteredLighting;
+                std::cout << "[WindowApp] Clustered Forward+: "
+                          << (sceneCfg.enableClusteredLighting ? "ON" : "OFF") << "\n";
             }
             sceneRenderer->ShutdownResources();
             sceneRenderer = std::make_unique<renderer::SceneRenderer>(*device, swapChain, sceneCfg);
@@ -699,6 +749,9 @@ int main(int argc, char** argv) {
               << ",AE:" << (st.autoExposureActive ? "ON" : "OFF")
               << ",SRGB:" << (st.srgbTexturesActive ? "ON" : "OFF")
               << ",HDR:" << (st.externalHdrEnvActive ? "ON" : "OFF")
+              << ",CSM:" << (st.csmShadowsActive ? "ON" : "OFF")
+              << ",SSR:" << (st.ssrActive ? "ON" : "OFF")
+              << ",CL:" << st.activeClusterLightCount
               << ",GLTF:" << (st.gltfLoaded ? "ON" : "OFF")
               << ",PROF:" << (st.gpuProfilerActive ? "ON" : "OFF") << "]"
               << ", View=" << renderer::DebugViewModeName(st.debugView)

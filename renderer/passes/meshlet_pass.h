@@ -34,7 +34,8 @@ public:
         rhi::Handle<rhi::BindingLayout> set0FrameBL,
         rhi::Handle<rhi::BindingLayout> set1ShadingBL,
         rhi::Handle<rhi::BindingLayout> set2BindlessBL,
-        rhi::Handle<rhi::Shader> litFragmentShader, bool forceFallback = false);
+        rhi::Handle<rhi::Shader> litFragmentShader, bool forceFallback = false,
+        rhi::Format surfaceMrtFormat = rhi::Format::Undefined);
 
     void Shutdown();
 

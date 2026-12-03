@@ -9,6 +9,8 @@
 
 #include "renderer/graph/gpu_profiler.h"
 #include "renderer/graph/render_graph.h"
+#include "renderer/passes/clustered_light_pass.h"
+#include "renderer/passes/csm_shadow_pass.h"
 #include "renderer/passes/debug_hud_pass.h"
 #include "renderer/passes/gpu_driven_culler.h"
 #include "renderer/passes/gtao_pass.h"
@@ -17,6 +19,7 @@
 #include "renderer/passes/meshlet_pass.h"
 #include "renderer/passes/post_process_pass.h"
 #include "renderer/passes/skybox_pass.h"
+#include "renderer/passes/ssr_pass.h"
 #include "renderer/scene/fps_camera.h"
 #include "rhi/core/rhi.h"
 
@@ -37,7 +40,9 @@ enum class DebugViewMode : uint32_t {
     Shadow = 5,
     AmbientOcclusion = 6,
     MeshletCluster = 7,
-    Count = 8,
+    Ssr = 8,
+    LightClusterHeatmap = 9,
+    Count = 10,
 };
 
 inline const char* DebugViewModeName(DebugViewMode mode) noexcept {
@@ -50,6 +55,8 @@ inline const char* DebugViewModeName(DebugViewMode mode) noexcept {
         case DebugViewMode::Shadow: return "SHADOW";
         case DebugViewMode::AmbientOcclusion: return "GTAO-AO";
         case DebugViewMode::MeshletCluster: return "MESHLET";
+        case DebugViewMode::Ssr: return "SSR";
+        case DebugViewMode::LightClusterHeatmap: return "CLUSTERS";
         case DebugViewMode::Count: break;
     }
     return "FINAL";
@@ -106,6 +113,20 @@ struct SceneRendererConfig {
     bool enableGpuProfiler = true;          // 开启 RenderGraph 逐 Pass GPU 时间戳非阻塞剖析
     bool showProfilerHud = true;            // 在 DebugHudPass 右上角显示 GPU 耗时排行与帧时波形
     DebugViewMode debugView = DebugViewMode::Final;  // 实时渲染可视化诊断模式
+
+    // M12：3 级 CSM 级联阴影 + Clustered Forward+ 256 多光源（点光+聚光灯）+ Hi-Z 屏幕空间反射 (SSR)
+    bool enableCsmShadows = false;          // 3 级纹素对齐级联阴影贴图 + 9-tap IGN 旋转 PCF（无光追硬件通用）
+    bool preferCsmOverRayQuery = false;     // 同时开启 RayQuery 与 CSM 时优先以 CSM 作为主阴影源（便于实机对比）
+    uint32_t csmMapSize = 1024;             // 单级阴影贴图分辨率（256..2048）
+    float csmMaxDistance = 48.0f;           // 级联阴影最大覆盖距离
+    float csmPcfRadius = 1.75f;             // PCF 软阴影采样半径（纹素）
+    bool enableClusteredLighting = false;   // 16x9x24 3D 视锥分簇 Forward+ 光照剔除（最多 256 盏点光/聚光灯）
+    std::vector<passes::ClusterLightGpu> initialClusterLights;  // 可选初始 Clustered 光源表（空时自动生成 24 盏展示光源）
+    bool enableSsr = false;                 // Hi-Z 层级加速屏幕空间反射 + 粗糙度感知 3x3 双边合成
+    float ssrMaxDistance = 24.0f;           // SSR 最大光线步进世界距离
+    float ssrMaxRoughness = 0.65f;          // 参与 SSR 追踪的最大表面粗糙度
+    float ssrThickness = 0.45f;             // 屏幕空间深度厚度容差
+    float ssrIntensity = 0.85f;             // SSR 反射合成强度
 
     // 可选 glTF 2.0 / GLB 场景路径（为空时使用内置程序化立方体场景）
     std::string gltfModelPath;
@@ -189,6 +210,11 @@ struct SceneRendererStats {
     double gpuTotalMs = 0.0;
     double gpuSpanMs = 0.0;
     DebugViewMode debugView = DebugViewMode::Final;
+    // M12：CSM 级联阴影 + Clustered Forward+ + Hi-Z SSR 状态
+    bool csmShadowsActive = false;
+    bool clusteredLightingActive = false;
+    uint32_t activeClusterLightCount = 0;
+    bool ssrActive = false;
 };
 
 // 新一代端到端场景渲染器：
@@ -220,6 +246,9 @@ public:
 
     // 动态更新点光源列表（最多 kMaxPointLights 盏，帧内异步同步到 GPU，零 WaitIdle）
     void SetPointLights(std::span<const PointLightGpu> lights);
+
+    // M12：动态更新 Clustered Forward+ 光源列表（最多 256 盏点光/聚光灯，帧内异步同步，零 WaitIdle）
+    void SetClusterLights(std::span<const passes::ClusterLightGpu> lights);
 
     scene::FpsCamera& GetCamera() noexcept { return camera_; }
     const scene::FpsCamera& GetCamera() const noexcept { return camera_; }
@@ -274,6 +303,9 @@ public:
     bool IsGtaoActive() const noexcept { return gtaoActive_; }
     bool IsAutoExposureActive() const noexcept { return autoExposureActive_; }
     bool IsExternalHdrEnvActive() const noexcept { return externalHdrEnvActive_; }
+    bool IsCsmShadowsActive() const noexcept { return csmShadowsActive_; }
+    bool IsClusteredLightingActive() const noexcept { return clusteredLightingActive_; }
+    bool IsSsrActive() const noexcept { return ssrActive_; }
     bool IsGltfLoaded() const noexcept { return gltfLoaded_; }
     uint32_t GetTotalMeshletCount() const noexcept { return totalClusterCount_; }
     uint32_t GetTransparentInstanceCount() const noexcept {
@@ -321,6 +353,10 @@ private:
     bool gtaoActive_ = false;
     bool autoExposureActive_ = false;
     bool externalHdrEnvActive_ = false;
+    bool csmShadowsActive_ = false;
+    bool clusteredLightingActive_ = false;
+    bool ssrActive_ = false;
+    bool clusterLightsDirty_ = false;
     bool autoExposureResetPending_ = true;
     bool exposureReadbackValid_ = false;
     float lastAdaptedExposure_ = 1.0f;
@@ -361,6 +397,9 @@ private:
     passes::MeshletPass meshletPass_;
     passes::HiZPyramidPass hizPass_;
     passes::GtaoPass gtaoPass_;
+    passes::CsmShadowPass csmPass_;
+    passes::ClusteredLightPass clusteredLightPass_;
+    passes::SsrPass ssrPass_;
     passes::IblBaker iblBaker_;
     passes::SkyboxPass skyboxPass_;
     passes::PostProcessPass postPass_;
@@ -398,6 +437,7 @@ private:
     std::vector<uint32_t> alphaMaskDoubleIndices_;
     std::vector<TransparentInstanceRef> transparentInstances_;
     std::vector<PointLightGpu> cpuPointLights_;
+    std::vector<passes::ClusterLightGpu> cpuClusterLights_;
     rhi::Handle<rhi::Buffer> sceneVertexBuffer_{};
     rhi::Handle<rhi::Buffer> sceneIndexBuffer_{};
     rhi::Handle<rhi::Buffer> instanceBuffer_{};
@@ -426,6 +466,9 @@ private:
     uint32_t bindlessIblPrefilterSlot_ = 0;
     uint32_t bindlessIblBrdfSlot_ = 0;
     uint32_t bindlessPointLightBufSlot_ = 0;
+    uint32_t bindlessClusterLightSlot_ = 0;
+    uint32_t bindlessClusterGridSlot_ = 0;
+    uint32_t bindlessClusterIndexSlot_ = 0;
 
     // 默认 1x1 白色阴影/AO 回退纹理与动态 BLAS/TLAS + RayQuery 阴影资源（M9）
     rhi::Handle<rhi::Texture> defaultShadowAoTex_{};
@@ -455,6 +498,7 @@ private:
     // 高阶 PBR / Meshlet 共用绑定布局与管线（含 DoubleSided / AlphaMask / Transparent）
     rhi::Handle<rhi::Shader> highEndLitVs_{};
     rhi::Handle<rhi::Shader> highEndPbrFs_{};
+    rhi::Handle<rhi::Shader> highEndPbrMrtFs_{};
     rhi::Handle<rhi::Shader> highEndAlphaMaskDepthFs_{};
     rhi::Handle<rhi::BindingLayout> highEndFrameBL_{};    // Set 0: Camera UBO + Instance SSBO + Meshlet/HiZ SSBOs
     rhi::Handle<rhi::BindingLayout> highEndShadingBL_{};  // Set 1: ShadowAo + FallbackAlbedo + Sampler
@@ -481,6 +525,9 @@ private:
     std::unordered_map<uint32_t, CachedViewEntry> pooledDenoisedShadowViews_;
     std::unordered_map<uint32_t, CachedViewEntry> pooledRawGtaoViews_;
     std::unordered_map<uint32_t, CachedViewEntry> pooledCombinedShadowViews_;
+    std::unordered_map<uint32_t, CachedViewEntry> pooledSurfaceViews_;
+    std::unordered_map<uint32_t, CachedViewEntry> pooledSsrRawViews_;
+    std::unordered_map<uint32_t, CachedViewEntry> pooledHdrSsrViews_;
 };
 
 }  // namespace renderer

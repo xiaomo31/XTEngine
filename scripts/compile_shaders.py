@@ -46,11 +46,20 @@ SHADER_SPECS = [
     ("gtao_blur.comp", "kGtaoBlurCompSpv", "Compute", "vulkan1.2"),
     ("auto_exposure_histogram.comp", "kAutoExposureHistogramCompSpv", "Compute", "vulkan1.2"),
     ("auto_exposure_adapt.comp", "kAutoExposureAdaptCompSpv", "Compute", "vulkan1.2"),
+    ("high_end_pbr_bindless.frag", "kHighEndBindlessPbrMrtFragSpv", "Fragment", "vulkan1.2", ("ENABLE_SURFACE_MRT=1",)),
+    ("csm_depth.vert", "kCsmDepthVertSpv", "Vertex", "vulkan1.2"),
+    ("csm_resolve.comp", "kCsmResolveCompSpv", "Compute", "vulkan1.2"),
+    ("cluster_light_cull.comp", "kClusterLightCullCompSpv", "Compute", "vulkan1.2"),
+    ("ssr_trace.comp", "kSsrTraceCompSpv", "Compute", "vulkan1.2"),
+    ("ssr_composite.comp", "kSsrCompositeCompSpv", "Compute", "vulkan1.2"),
 ]
 
 
-def compile_one(glslang, spirv_val, src_path, target_env, out_spv):
-    cmd = [glslang, "-V", "--target-env", target_env, src_path, "-o", out_spv]
+def compile_one(glslang, spirv_val, src_path, target_env, out_spv, defines=()):
+    cmd = [glslang, "-V", "--target-env", target_env]
+    for d in defines:
+        cmd.append(f"-D{d}")
+    cmd.extend([src_path, "-o", out_spv])
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
         raise RuntimeError(
@@ -89,14 +98,19 @@ def generate_header(repo_root):
     shaders_dir = os.path.join(repo_root, "shaders")
     entries = []
     with tempfile.TemporaryDirectory(prefix="rhi_spv_") as tmpdir:
-        for fname, sym, stage, env in SHADER_SPECS:
+        for spec in SHADER_SPECS:
+            fname, sym, stage, env = spec[:4]
+            defines = spec[4] if len(spec) > 4 else ()
             src_path = os.path.join(shaders_dir, fname)
             if not os.path.isfile(src_path):
                 raise RuntimeError(f"Missing shader source: {src_path}")
             src_bytes = open(src_path, "rb").read()
-            sha256 = hashlib.sha256(src_bytes).hexdigest()
-            out_spv = os.path.join(tmpdir, fname + ".spv")
-            words = compile_one(glslang, spirv_val, src_path, env, out_spv)
+            h = hashlib.sha256(src_bytes)
+            for d in defines:
+                h.update(f"\0-D{d}".encode("utf-8"))
+            sha256 = h.hexdigest()
+            out_spv = os.path.join(tmpdir, sym + ".spv")
+            words = compile_one(glslang, spirv_val, src_path, env, out_spv, defines)
             entries.append((fname, sym, stage, env, sha256, words))
 
     out_lines = [
