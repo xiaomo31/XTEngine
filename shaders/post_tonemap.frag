@@ -19,6 +19,15 @@ layout(location = 0) out vec4 outColor;
 
 void main() {
     vec3 sceneHdr = texture(sampler2D(tHdrScene, sLinear), inUv).rgb;
+    // Diagnostic passthrough mode (pc.exposure < 0.0): bypass Bloom, AutoExposure, ACES & vignette
+    if (pc.exposure < 0.0) {
+        vec3 dbg = clamp(sceneHdr, 0.0, 1.0);
+        if (pc.gammaInv > 0.0) {
+            dbg = pow(dbg, vec3(pc.gammaInv));
+        }
+        outColor = vec4(dbg, 1.0);
+        return;
+    }
     if (pc.bloomIntensity > 0.0) {
         vec3 bloomHdr = texture(sampler2D(tBloom, sLinear), inUv).rgb;
         sceneHdr += bloomHdr * pc.bloomIntensity;

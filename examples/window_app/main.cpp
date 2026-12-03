@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -26,11 +27,33 @@ constexpr uint32_t kKeyShift = 340u;
 constexpr uint32_t kKeyRShift = 344u;
 constexpr uint32_t kKeyEnter = 257u;
 constexpr uint32_t kKeyEscape = 256u;
+constexpr uint32_t kKey0 = '0';
 constexpr uint32_t kKey1 = '1';
 constexpr uint32_t kKey2 = '2';
 constexpr uint32_t kKey3 = '3';
 constexpr uint32_t kKey4 = '4';
 constexpr uint32_t kKey5 = '5';
+constexpr uint32_t kKeyV = 'V';
+constexpr uint32_t kKeyP = 'P';
+constexpr uint32_t kKeyG = 'G';
+
+bool WriteTextFile(const std::string& path, const std::string& content) {
+    std::ofstream ofs(path, std::ios::out | std::ios::trunc);
+    if (!ofs.is_open()) return false;
+    ofs << content;
+    return ofs.good();
+}
+
+renderer::DebugViewMode ParseDebugViewArg(const std::string& s) {
+    if (s == "depth") return renderer::DebugViewMode::Depth;
+    if (s == "normal" || s == "normals") return renderer::DebugViewMode::WorldNormal;
+    if (s == "albedo") return renderer::DebugViewMode::Albedo;
+    if (s == "rm" || s == "roughness" || s == "metal") return renderer::DebugViewMode::RoughnessMetal;
+    if (s == "shadow" || s == "shadows") return renderer::DebugViewMode::Shadow;
+    if (s == "ao" || s == "gtao") return renderer::DebugViewMode::AmbientOcclusion;
+    if (s == "meshlet" || s == "cluster") return renderer::DebugViewMode::MeshletCluster;
+    return renderer::DebugViewMode::Final;
+}
 
 struct AppInputTracker {
     bool keyW = false;
@@ -46,6 +69,10 @@ struct AppInputTracker {
     bool toggleMeshletRequested = false;
     bool toggleGtaoRequested = false;
     bool toggleAutoExposureRequested = false;
+    bool cycleDebugViewRequested = false;
+    bool resetDebugViewRequested = false;
+    bool toggleProfilerHudRequested = false;
+    bool dumpProfileArtifactsRequested = false;
     bool toggleOrbitRequested = false;
     bool quitRequested = false;
     bool hadManualCameraInput = false;
@@ -60,6 +87,10 @@ struct AppInputTracker {
         toggleMeshletRequested = false;
         toggleGtaoRequested = false;
         toggleAutoExposureRequested = false;
+        cycleDebugViewRequested = false;
+        resetDebugViewRequested = false;
+        toggleProfilerHudRequested = false;
+        dumpProfileArtifactsRequested = false;
         toggleOrbitRequested = false;
         quitRequested = false;
         hadManualCameraInput = false;
@@ -93,7 +124,14 @@ struct AppInputTracker {
                     else if (down && !ev.isRepeat && ev.keyCode == kKey3) toggleMeshletRequested = true;
                     else if (down && !ev.isRepeat && ev.keyCode == kKey4) toggleGtaoRequested = true;
                     else if (down && !ev.isRepeat && ev.keyCode == kKey5) toggleAutoExposureRequested = true;
-                    else if (down && !ev.isRepeat &&
+                    else if (down && !ev.isRepeat && ev.keyCode == kKey0) resetDebugViewRequested = true;
+                    else if (down && !ev.isRepeat && (ev.keyCode == kKeyV || ev.keyCode == 'v')) {
+                        cycleDebugViewRequested = true;
+                    } else if (down && !ev.isRepeat && (ev.keyCode == kKeyP || ev.keyCode == 'p')) {
+                        toggleProfilerHudRequested = true;
+                    } else if (down && !ev.isRepeat && (ev.keyCode == kKeyG || ev.keyCode == 'g')) {
+                        dumpProfileArtifactsRequested = true;
+                    } else if (down && !ev.isRepeat &&
                              (ev.keyCode == kKeyO || ev.keyCode == 'o' ||
                               ev.keyCode == kKeySpace)) {
                         toggleOrbitRequested = true;
@@ -227,6 +265,10 @@ void InjectHeadlessDemoScenario(uint64_t frameIndex, rhi::platform::WindowHost& 
 int main(int argc, char** argv) {
     std::string gltfModelPath;
     std::string hdrEnvPath;
+    std::string dumpGraphPath;
+    std::string dumpTracePath;
+    renderer::DebugViewMode cliDebugView = renderer::DebugViewMode::Final;
+    bool cliEnableProfiler = true;
     bool cliHiZ = false;
     bool cliIbl = false;
     bool cliSkybox = false;
@@ -248,6 +290,14 @@ int main(int argc, char** argv) {
             gltfModelPath = argv[++i];
         } else if (arg == "--hdr" && i + 1 < argc) {
             hdrEnvPath = argv[++i];
+        } else if (arg == "--debug-view" && i + 1 < argc) {
+            cliDebugView = ParseDebugViewArg(argv[++i]);
+        } else if (arg == "--no-profiler") {
+            cliEnableProfiler = false;
+        } else if (arg == "--dump-graph" && i + 1 < argc) {
+            dumpGraphPath = argv[++i];
+        } else if (arg == "--dump-trace" && i + 1 < argc) {
+            dumpTracePath = argv[++i];
         } else if (arg == "--width" && i + 1 < argc) {
             const int v = std::atoi(argv[++i]);
             if (v >= 160 && v <= 7680) cliWidth = static_cast<uint32_t>(v);
@@ -289,9 +339,13 @@ int main(int argc, char** argv) {
             std::cout << "Usage: window_app [--gltf <path>] [--hdr <path>] [--width <w>] [--height <h>] "
                          "[--orbit|--no-orbit] [--hiz] [--ibl] [--skybox] [--normal-map] "
                          "[--point-lights] [--soft-shadows] [--bloom] [--taa] "
-                         "[--srgb] [--mipmaps] [--gtao] [--auto-exposure] [--ultra]\n"
+                         "[--srgb] [--mipmaps] [--gtao] [--auto-exposure] [--ultra] "
+                         "[--debug-view <final|depth|normal|albedo|rm|shadow|ao|meshlet>] "
+                         "[--no-profiler] [--dump-graph <dot>] [--dump-trace <json>]\n"
                          "Controls (real window): Drag/Touch=Look, WASD/QE=Move, Wheel=Zoom, "
-                         "O/Space=Toggle Auto-Orbit, 1/2/3/4/5=Toggle BL/RT/MESH/GTAO/AE, Esc=Quit\n";
+                         "O/Space=Toggle Auto-Orbit, 1/2/3/4/5=Toggle BL/RT/MESH/GTAO/AE, "
+                         "V=Cycle Debug View, 0=Final View, P=Toggle GPU Profiler HUD, "
+                         "G=Dump Graph/Trace, Esc=Quit\n";
             return 0;
         }
     }
@@ -446,6 +500,9 @@ int main(int argc, char** argv) {
     sceneCfg.enableMipmaps = cliMipmaps;
     sceneCfg.enableGtao = cliGtao;
     sceneCfg.enableAutoExposure = cliAutoExposure;
+    sceneCfg.enableGpuProfiler = cliEnableProfiler;
+    sceneCfg.showProfilerHud = cliEnableProfiler;
+    sceneCfg.debugView = cliDebugView;
 
     auto sceneRenderer = std::make_unique<renderer::SceneRenderer>(*device, swapChain, sceneCfg);
     r = sceneRenderer->Initialize();
@@ -515,6 +572,32 @@ int main(int argc, char** argv) {
         } else if (orbitEnabled && inputTracker.hadManualCameraInput) {
             orbitEnabled = false;
             std::cout << "[WindowApp] Auto-Orbit: OFF (manual control active; press O/Space to resume)\n";
+        }
+        if (inputTracker.resetDebugViewRequested) {
+            sceneRenderer->SetDebugViewMode(renderer::DebugViewMode::Final);
+            sceneCfg.debugView = renderer::DebugViewMode::Final;
+            std::cout << "[WindowApp] DebugView: FINAL\n";
+        } else if (inputTracker.cycleDebugViewRequested) {
+            sceneRenderer->CycleDebugViewMode();
+            sceneCfg.debugView = sceneRenderer->GetDebugViewMode();
+            std::cout << "[WindowApp] DebugView: "
+                      << renderer::DebugViewModeName(sceneCfg.debugView) << "\n";
+        }
+        if (inputTracker.toggleProfilerHudRequested) {
+            const bool nextShow = !sceneRenderer->GetShowProfilerHud();
+            sceneRenderer->SetShowProfilerHud(nextShow);
+            sceneCfg.showProfilerHud = nextShow;
+            std::cout << "[WindowApp] GPU Profiler HUD: " << (nextShow ? "ON" : "OFF") << "\n";
+        }
+        if (inputTracker.dumpProfileArtifactsRequested) {
+            const bool okDot = WriteTextFile("render_graph.dot", sceneRenderer->ExportRenderGraphDot());
+            const bool okMmd =
+                WriteTextFile("render_graph.mmd", sceneRenderer->ExportRenderGraphMermaid());
+            const bool okTrace =
+                WriteTextFile("gpu_trace.json", sceneRenderer->ExportChromeTraceJson());
+            std::cout << "[WindowApp] Dumped render_graph.dot(" << (okDot ? "ok" : "err")
+                      << "), render_graph.mmd(" << (okMmd ? "ok" : "err") << "), gpu_trace.json("
+                      << (okTrace ? "ok" : "err") << ")\n";
         }
         if (inputTracker.toggleBindlessRequested || inputTracker.toggleRtShadowRequested ||
             inputTracker.toggleMeshletRequested || inputTracker.toggleGtaoRequested ||
@@ -590,6 +673,17 @@ int main(int argc, char** argv) {
         ++frameIndex;
     }
 
+    if (!dumpGraphPath.empty()) {
+        if (WriteTextFile(dumpGraphPath, sceneRenderer->ExportRenderGraphDot())) {
+            std::cout << "[WindowApp] Exported RenderGraph DOT -> " << dumpGraphPath << "\n";
+        }
+    }
+    if (!dumpTracePath.empty()) {
+        if (WriteTextFile(dumpTracePath, sceneRenderer->ExportChromeTraceJson())) {
+            std::cout << "[WindowApp] Exported Chrome Trace JSON -> " << dumpTracePath << "\n";
+        }
+    }
+
     const auto st = sceneRenderer->GetLastFrameStats();
     const auto camPos = sceneRenderer->GetCamera().GetPosition();
     std::cout << "[WindowApp] Rendered " << frameIndex << " frames cleanly | "
@@ -605,7 +699,10 @@ int main(int argc, char** argv) {
               << ",AE:" << (st.autoExposureActive ? "ON" : "OFF")
               << ",SRGB:" << (st.srgbTexturesActive ? "ON" : "OFF")
               << ",HDR:" << (st.externalHdrEnvActive ? "ON" : "OFF")
-              << ",GLTF:" << (st.gltfLoaded ? "ON" : "OFF") << "]"
+              << ",GLTF:" << (st.gltfLoaded ? "ON" : "OFF")
+              << ",PROF:" << (st.gpuProfilerActive ? "ON" : "OFF") << "]"
+              << ", View=" << renderer::DebugViewModeName(st.debugView)
+              << ", GpuMs=" << st.gpuTotalMs
               << ", TLAS(Build=" << st.tlasBuildCount << ",Update=" << st.tlasUpdateCount << ")"
               << ", Visible=" << st.visibleInstances << "/" << st.totalInstances
               << " (Mask=" << st.alphaMaskedInstanceCount

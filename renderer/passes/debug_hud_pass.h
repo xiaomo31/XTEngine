@@ -8,6 +8,12 @@
 
 namespace renderer::passes {
 
+struct HudGpuPassEntry {
+    std::string name;
+    float durationMs = 0.0f;
+    bool isAsyncCompute = false;
+};
+
 struct HudOverlayData {
     uint64_t frameIndex = 0;
     float deltaTimeMs = 16.67f;
@@ -35,6 +41,16 @@ struct HudOverlayData {
     bool gtaoActive = false;
     bool autoExposureActive = false;
     float adaptedExposure = 1.0f;
+
+    // M11：当前 Debug 视图与实时 GPU Profiler 数据
+    std::string debugViewLabel = "FINAL";
+    bool showGpuProfiler = false;
+    bool gpuProfilerValid = false;
+    float totalGpuMs = 0.0f;
+    float spanGpuMs = 0.0f;
+    std::vector<HudGpuPassEntry> gpuPasses;
+    std::vector<float> cpuFrameHistoryMs;
+    std::vector<float> gpuFrameHistoryMs;
 
     // 自绘文本 / IME 输入叠加状态（由上层从 TextAndClipboardService 同步）
     bool imeActive = false;

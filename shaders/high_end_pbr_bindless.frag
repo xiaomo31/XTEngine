@@ -106,10 +106,28 @@ vec3 EvaluateGGXLight(vec3 N, vec3 V, vec3 L, vec3 radiance, vec3 baseColor, flo
     return (kD * baseColor / kPi + spec) * radiance * NdotL;
 }
 
+vec3 HashClusterColor(uint id) {
+    uint h = id * 747796405u + 2891336453u;
+    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+    h = (h >> 22u) ^ h;
+    float hue = float(h & 0xFFFu) / 4096.0;
+    vec3 k = vec3(1.0, 2.0 / 3.0, 1.0 / 3.0);
+    vec3 p = abs(fract(vec3(hue) + k) * 6.0 - 3.0);
+    return mix(vec3(1.0), clamp(p - 1.0, 0.0, 1.0), 0.78) * 0.92;
+}
+
+float ComputeLinearDepthVis(float fragDepth, float nearP, float farP) {
+    float linD = (nearP * farP) / max(farP - fragDepth * (farP - nearP), 1e-5);
+    return 1.0 - clamp(log2(1.0 + max(linD - nearP, 0.0)) / log2(1.0 + max(farP - nearP, 1.0)),
+                       0.0, 1.0);
+}
+
 void main() {
     uint matBufSlot = uCam.bindlessSlots.z;
     uint matCount = max(1u, uCam.bindlessSlots.w);
-    uint matIdx = min(inMaterialId, matCount - 1u);
+    uint matIdx = min(inMaterialId & 0xFFFFu, matCount - 1u);
+    uint clusterId = inMaterialId >> 16u;
+    uint debugMode = uint(uCam.reserved[0].x + 0.5);
 
     PbrMaterialGpu mat = uBindlessMatBuf[nonuniformEXT(matBufSlot)].materials[matIdx];
     uint albSlot = mat.slotInfo.x;
@@ -135,8 +153,8 @@ void main() {
     vec3 baseColor = albSample.rgb * mat.baseTint.rgb;
     baseColor = mix(baseColor, baseColor * inColor.rgb, clamp(mat.pbrParams.w, 0.0, 1.0));
 
-    // KHR_materials_unlit: direct albedo output without lighting
-    if ((matFlags & kMatFlagUnlit) != 0u) {
+    // KHR_materials_unlit: direct albedo output without lighting (in Final or Albedo mode)
+    if ((matFlags & kMatFlagUnlit) != 0u && (debugMode == 0u || debugMode == 3u)) {
         outHdrColor = vec4(baseColor, outAlpha);
         return;
     }
@@ -183,6 +201,35 @@ void main() {
     // glTF 2.0 doubleSided: negate perturbed shading normal on back-facing fragments
     if ((matFlags & kMatFlagDoubleSided) != 0u && !gl_FrontFacing) {
         N = -N;
+    }
+
+    if (debugMode != 0u) {
+        vec3 Ldbg = normalize(uCam.lightDirAndAmbient.xyz);
+        if (debugMode == 1u) {
+            float dVis = ComputeLinearDepthVis(gl_FragCoord.z, max(uCam.reserved[0].y, 1e-3),
+                                               max(uCam.reserved[0].z, 1.0));
+            outHdrColor = vec4(vec3(dVis), outAlpha);
+            return;
+        } else if (debugMode == 2u) {
+            outHdrColor = vec4(N * 0.5 + vec3(0.5), outAlpha);
+            return;
+        } else if (debugMode == 3u) {
+            outHdrColor = vec4(baseColor, outAlpha);
+            return;
+        } else if (debugMode == 4u) {
+            outHdrColor = vec4(metallic, roughness, ao, outAlpha);
+            return;
+        } else if (debugMode == 5u) {
+            outHdrColor = vec4(vec3(sunVis), outAlpha);
+            return;
+        } else if (debugMode == 6u) {
+            outHdrColor = vec4(vec3(ao), outAlpha);
+            return;
+        } else if (debugMode == 7u) {
+            float shade = 0.50 + 0.50 * max(dot(N, Ldbg), 0.0);
+            outHdrColor = vec4(HashClusterColor(max(clusterId, 1u)) * shade, outAlpha);
+            return;
+        }
     }
 
     vec3 V = normalize(uCam.cameraPosAndTime.xyz - inWorldPos);

@@ -332,7 +332,10 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     const bool wantBindless = config_.enableBindlessMaterials || config_.enableIbl ||
                               config_.enableNormalMapping || config_.enablePointLights;
     anyHighEndRequested_ = wantBindless || config_.enableRayTracedShadows ||
-                           config_.enableMeshletPipeline || config_.enableGtao;
+                           config_.enableMeshletPipeline || config_.enableGtao ||
+                           (config_.debugView != DebugViewMode::Final);
+    currentDebugView_ = config_.debugView;
+    showProfilerHud_ = config_.showProfilerHud;
 
     // 按后端 Caps 自动协商高阶特性，任一不支持均自动降级而不报错
     bindlessActive_ = wantBindless && caps.bindless &&
@@ -447,6 +450,11 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         r = hudPass_.Initialize(device_, initialOutFmt);
         if (!r.ok()) return r;
     }
+
+    r = gpuProfiler_.Initialize(device_);
+    if (!r.ok()) return r;
+    gpuProfiler_.SetEnabled(config_.enableGpuProfiler);
+    renderGraph_.SetGpuProfiler(gpuProfiler_.IsSupported() ? &gpuProfiler_ : nullptr);
 
     // 2. 初始化每帧槽多线程 CommandContext、次级录制上下文与异步 GPU 统计回读缓冲
     frameSlots_.resize(slots);
@@ -1900,6 +1908,23 @@ void SceneRenderer::SetPointLights(std::span<const PointLightGpu> lights) {
     pointLightsDirty_ = true;
 }
 
+void SceneRenderer::SetDebugViewMode(DebugViewMode mode) noexcept {
+    const uint32_t idx =
+        static_cast<uint32_t>(mode) % static_cast<uint32_t>(DebugViewMode::Count);
+    const DebugViewMode next = static_cast<DebugViewMode>(idx);
+    if (next != currentDebugView_) {
+        currentDebugView_ = next;
+        taaHistoryValid_ = false;
+        autoExposureResetPending_ = true;
+    }
+}
+
+void SceneRenderer::CycleDebugViewMode() noexcept {
+    const uint32_t nextIdx = (static_cast<uint32_t>(currentDebugView_) + 1u) %
+                             static_cast<uint32_t>(DebugViewMode::Count);
+    SetDebugViewMode(static_cast<DebugViewMode>(nextIdx));
+}
+
 void SceneRenderer::OnResize(uint32_t /*width*/, uint32_t /*height*/) {
     prevHiZValid_ = false;
     taaHistoryValid_ = false;
@@ -2050,6 +2075,8 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         if (!r.ok()) return r;
     }
 
+    gpuProfiler_.BeginFrame(frameIndex, static_cast<double>(dtSeconds) * 1000.0);
+
     descriptorCache_->BeginFrame(frameIndex);
     if (frameIndex > frameSlots_.size()) {
         descriptorCache_->CollectExpiredSets(frameIndex - frameSlots_.size());
@@ -2101,8 +2128,9 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     const uint32_t hizMips = hizOcclusionActive_ ? hizPass_.GetMipCount() : 1u;
     const uint32_t currTaaIdx = currTaaSlot_ & 1u;
     const uint32_t prevTaaIdx = currTaaIdx ^ 1u;
-    const bool usePrevTaa =
-        taaActive_ && taaHistoryValid_ && postPass_.IsTaaHistoryInitialized(prevTaaIdx);
+    const bool usePrevTaa = taaActive_ && taaHistoryValid_ &&
+                            (currentDebugView_ == DebugViewMode::Final) &&
+                            postPass_.IsTaaHistoryInitialized(prevTaaIdx);
     const uint32_t bloomMips = bloomActive_ ? postPass_.GetBloomMipCount() : 1u;
 
     const float aspect = static_cast<float>(width) / static_cast<float>(std::max(1u, height));
@@ -2110,7 +2138,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     const scene::Mat4 unjitteredViewProj = camera_.GetViewProjMatrix(aspect);
     float currJitterX = 0.0f;
     float currJitterY = 0.0f;
-    if (taaActive_) {
+    if (taaActive_ && currentDebugView_ == DebugViewMode::Final) {
         scene::FpsCamera::ComputeHaltonJitterNdc(frameIndex, width, height, currJitterX,
                                                  currJitterY);
     }
@@ -2224,6 +2252,10 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         camUbo.lightingParams[2] =
             (rayTracedShadowsActive_ && softShadowsActive_) ? config_.softShadowConeAngle : 0.0f;
         camUbo.lightingParams[3] = config_.iblIntensity;
+        camUbo.reserved[0] = static_cast<float>(static_cast<uint32_t>(currentDebugView_));
+        camUbo.reserved[1] = camera_.GetNearZ();
+        camUbo.reserved[2] = camera_.GetFarZ();
+        camUbo.reserved[3] = 0.0f;
 
         void* mapped = nullptr;
         r = device_.MapBuffer(pooledCameraUbo, &mapped);
@@ -2579,6 +2611,28 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         hud.gtaoActive = gtaoActive_;
         hud.autoExposureActive = autoExposureActive_;
         hud.adaptedExposure = exposureReadbackValid_ ? lastAdaptedExposure_ : 1.0f;
+        hud.debugViewLabel = DebugViewModeName(currentDebugView_);
+        hud.showGpuProfiler = showProfilerHud_ && gpuProfiler_.IsEnabled();
+        {
+            const auto& profSnap = gpuProfiler_.GetLastSnapshot();
+            hud.gpuProfilerValid = profSnap.valid;
+            hud.totalGpuMs = static_cast<float>(profSnap.smoothedTotalGpuMs);
+            hud.spanGpuMs = static_cast<float>(profSnap.spanGpuMs);
+            if (hud.showGpuProfiler) {
+                hud.gpuPasses.reserve(profSnap.passes.size());
+                for (const auto& gp : profSnap.passes) {
+                    if (!gp.valid) continue;
+                    passes::HudGpuPassEntry entry{};
+                    entry.name = gp.name;
+                    entry.durationMs =
+                        static_cast<float>(gp.smoothedMs > 0.0 ? gp.smoothedMs : gp.durationMs);
+                    entry.isAsyncCompute = (gp.queue == rhi::QueueType::Compute);
+                    hud.gpuPasses.push_back(std::move(entry));
+                }
+                hud.cpuFrameHistoryMs = gpuProfiler_.GetCpuHistoryMs();
+                hud.gpuFrameHistoryMs = gpuProfiler_.GetGpuHistoryMs();
+            }
+        }
         hud.imeActive = textState_.imeActive;
         hud.imePreedit = textState_.imePreedit;
         hud.imeCursorOffset = textState_.imeCursorOffset;
@@ -4005,8 +4059,18 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             rp.renderArea = {0, 0, width, height};
             rp.debugName = "PostProcessToneMap";
 
-            const float pc[4] = {autoExposureActive_ ? 1.0f : 1.15f, 0.55f, 1.0f / 2.2f,
-                                 bloomActive_ ? config_.bloomIntensity : 0.0f};
+            float postExposure = autoExposureActive_ ? 1.0f : 1.15f;
+            float postVignette = 0.55f;
+            float postGammaInv = 1.0f / 2.2f;
+            float postBloom = bloomActive_ ? config_.bloomIntensity : 0.0f;
+            if (currentDebugView_ != DebugViewMode::Final) {
+                postExposure = -1.0f;
+                postVignette = 0.0f;
+                postGammaInv =
+                    (currentDebugView_ == DebugViewMode::Albedo) ? (1.0f / 2.2f) : 0.0f;
+                postBloom = 0.0f;
+            }
+            const float pc[4] = {postExposure, postVignette, postGammaInv, postBloom};
             cl.BeginRenderPass(rp);
             cl.SetPipeline(postProcessPipeline_);
             cl.SetBindingSet(0, postSet);
@@ -4190,6 +4254,14 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     lastStats_.transparentInstanceCount = static_cast<uint32_t>(transparentInstances_.size());
     lastStats_.tlasBuildCount = tlasBuildCount_;
     lastStats_.tlasUpdateCount = tlasUpdateCount_;
+    {
+        const auto& profSnap = gpuProfiler_.GetLastSnapshot();
+        lastStats_.gpuProfilerActive = gpuProfiler_.IsEnabled();
+        lastStats_.gpuProfileValid = profSnap.valid;
+        lastStats_.gpuTotalMs = profSnap.totalGpuMs;
+        lastStats_.gpuSpanMs = profSnap.spanGpuMs;
+        lastStats_.debugView = currentDebugView_;
+    }
 
     if (outFinalToken) *outFinalToken = finalTok;
     return rhi::Result::Success();
@@ -4226,7 +4298,9 @@ void SceneRenderer::ShutdownResources() {
     }
     frameSlots_.clear();
 
+    renderGraph_.SetGpuProfiler(nullptr);
     renderGraph_.Shutdown(device_);
+    gpuProfiler_.Shutdown();
     hudPass_.Shutdown();
     postPass_.Shutdown();
     skyboxPass_.Shutdown();

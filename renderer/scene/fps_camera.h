@@ -51,6 +51,8 @@ public:
     float GetPitchDeg() const noexcept;
 
     void SetProjection(float fovYDeg, float nearZ, float farZ) noexcept;
+    float GetNearZ() const noexcept { return nearZ_; }
+    float GetFarZ() const noexcept { return farZ_; }
     void SetSpeeds(float moveUnitsPerSec, float sprintMultiplier,
                    float radPerRawCount) noexcept;
 

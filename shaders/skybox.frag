@@ -53,6 +53,18 @@ vec3 EvalAnalyticalSky(vec3 dir, vec3 sunDir, float sunPower) {
 }
 
 void main() {
+    uint debugMode = uint(uCam.reserved[0].x + 0.5);
+    if (debugMode != 0u) {
+        if (debugMode == 1u) {
+            outHdrColor = vec4(0.0, 0.0, 0.0, 1.0);
+        } else if (debugMode == 5u || debugMode == 6u) {
+            outHdrColor = vec4(0.10, 0.12, 0.16, 1.0);
+        } else {
+            outHdrColor = vec4(0.05, 0.06, 0.08, 1.0);
+        }
+        return;
+    }
+
     // 使用未抖动 invViewProj 从远平面 NDC 还原世界空间视线方向（Y-up NDC 对应 uv.y=0 顶部）
     vec4 ndc = vec4(inUv.x * 2.0 - 1.0, 1.0 - inUv.y * 2.0, 1.0, 1.0);
     vec4 worldH = uCam.invViewProj * ndc;

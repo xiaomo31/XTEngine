@@ -12,8 +12,8 @@ constexpr uint32_t kAtlasWidth = 128;
 constexpr uint32_t kAtlasHeight = 64;
 constexpr uint32_t kCellSize = 8;
 constexpr uint32_t kAtlasCols = kAtlasWidth / kCellSize;  // 16
-constexpr uint32_t kMaxHudVertices = 4096;
-constexpr uint64_t kPooledHudBufferBytes = kMaxHudVertices * sizeof(HudVertex);  // 128 KB 固定池桶
+constexpr uint32_t kMaxHudVertices = 16384;
+constexpr uint64_t kPooledHudBufferBytes = kMaxHudVertices * sizeof(HudVertex);  // 512 KB 固定池桶
 
 // 经 glslangValidator + spirv-val 验证的 SPIR-V 1.0 HUD 顶点着色器
 static constexpr uint32_t kHudOverlayVertSpv[] = {
@@ -503,13 +503,13 @@ rhi::Result DebugHudPass::PrepareFrameVertices(rhi::ResourcePool& resourcePool,
     }
 
     cpuVertices_.clear();
-    cpuVertices_.reserve(1536);
+    cpuVertices_.reserve(3072);
 
     const float scale = (fbWidth >= 640 && fbHeight >= 360) ? 2.0f : 1.0f;
     const float pad = 6.0f * scale;
     const float lineStep = 10.0f * scale;
     const float panelW = std::min<float>(static_cast<float>(fbWidth) - 2.0f * pad, 232.0f * scale);
-    const float panelH = std::min<float>(static_cast<float>(fbHeight) - 2.0f * pad, 76.0f * scale);
+    const float panelH = std::min<float>(static_cast<float>(fbHeight) - 2.0f * pad, 86.0f * scale);
 
     // 1. 顶部半透明深色统计面板与高亮边框条
     PushSolidRect(cpuVertices_, pad, pad, panelW, panelH, {0.05f, 0.08f, 0.14f, 0.80f});
@@ -562,6 +562,132 @@ rhi::Result DebugHudPass::PrepareFrameVertices(rhi::ResourcePool& resourcePool,
     }
     PushUtf8Text(cpuVertices_, pad + 4.0f * scale, pad + 5.0f * scale + 5.0f * lineStep, scale,
                  lineBuf, {0.42f, 0.96f, 0.88f, 1.0f});
+
+    const char* viewLabel = data.debugViewLabel.empty() ? "FINAL" : data.debugViewLabel.c_str();
+    const bool isDebugView = (data.debugViewLabel != "FINAL" && !data.debugViewLabel.empty());
+    if (data.gpuProfilerValid) {
+        std::snprintf(lineBuf, sizeof(lineBuf), "VIEW:%s | GPU:%.2fms", viewLabel,
+                      data.totalGpuMs);
+    } else {
+        std::snprintf(lineBuf, sizeof(lineBuf), "VIEW:%s | GPU:--", viewLabel);
+    }
+    PushUtf8Text(cpuVertices_, pad + 4.0f * scale, pad + 5.0f * scale + 6.0f * lineStep, scale,
+                 lineBuf,
+                 isDebugView ? RgbaColor{1.0f, 0.72f, 0.28f, 1.0f}
+                             : RgbaColor{0.76f, 0.92f, 1.0f, 1.0f});
+
+    // 2. 右上角实时 GPU Profiler 面板（逐 Pass 耗时条形图 + 60 帧耗时波形）
+    if (data.showGpuProfiler && fbWidth >= 480 && fbHeight >= 240) {
+        const float profW =
+            std::min<float>(static_cast<float>(fbWidth) - panelW - 3.0f * pad, 206.0f * scale);
+        if (profW >= 120.0f * scale) {
+            constexpr size_t kMaxShownPasses = 9;
+            std::vector<HudGpuPassEntry> sortedPasses = data.gpuPasses;
+            std::stable_sort(sortedPasses.begin(), sortedPasses.end(),
+                             [](const HudGpuPassEntry& a, const HudGpuPassEntry& b) {
+                                 return a.durationMs > b.durationMs;
+                             });
+            if (sortedPasses.size() > kMaxShownPasses) {
+                sortedPasses.resize(kMaxShownPasses);
+            }
+
+            const float rowStep = 9.0f * scale;
+            const float graphH = 26.0f * scale;
+            const size_t shownRows = std::max<size_t>(1u, sortedPasses.size());
+            const float profH = std::min<float>(
+                static_cast<float>(fbHeight) - 2.0f * pad,
+                16.0f * scale + static_cast<float>(shownRows) * rowStep + graphH + 10.0f * scale);
+            const float profX = static_cast<float>(fbWidth) - pad - profW;
+            const float profY = pad;
+
+            PushSolidRect(cpuVertices_, profX, profY, profW, profH, {0.05f, 0.08f, 0.14f, 0.82f});
+            PushSolidRect(cpuVertices_, profX, profY, profW, 2.0f * scale,
+                          {0.98f, 0.68f, 0.24f, 0.95f});
+
+            if (data.gpuProfilerValid) {
+                std::snprintf(lineBuf, sizeof(lineBuf), "GPU PROF %.2fms (SPAN %.2f)",
+                              data.totalGpuMs, data.spanGpuMs);
+            } else {
+                std::snprintf(lineBuf, sizeof(lineBuf), "GPU PROF (COLLECTING...)");
+            }
+            PushUtf8Text(cpuVertices_, profX + 4.0f * scale, profY + 5.0f * scale, scale, lineBuf,
+                         {1.0f, 0.88f, 0.55f, 1.0f});
+
+            const float denomMs = std::max(data.totalGpuMs, 0.05f);
+            const float barMaxW = profW - 8.0f * scale;
+            float rowY = profY + 15.0f * scale;
+            if (sortedPasses.empty()) {
+                PushUtf8Text(cpuVertices_, profX + 4.0f * scale, rowY, scale,
+                             "NO GPU TIMESTAMPS YET", {0.70f, 0.76f, 0.84f, 1.0f});
+                rowY += rowStep;
+            } else {
+                for (const auto& pe : sortedPasses) {
+                    const float share = std::clamp(pe.durationMs / denomMs, 0.0f, 1.0f);
+                    const RgbaColor barCol =
+                        (share > 0.35f) ? RgbaColor{0.92f, 0.34f, 0.28f, 0.44f}
+                                        : ((share > 0.15f) ? RgbaColor{0.96f, 0.72f, 0.24f, 0.40f}
+                                                           : RgbaColor{0.20f, 0.78f, 0.58f, 0.36f});
+                    PushSolidRect(cpuVertices_, profX + 4.0f * scale, rowY - 1.0f * scale,
+                                  std::max(2.0f * scale, barMaxW * share), 8.0f * scale, barCol);
+
+                    std::string shortName = pe.name;
+                    if (shortName.size() > 19) shortName.resize(19);
+                    std::snprintf(lineBuf, sizeof(lineBuf), "%c %-19s %5.2fms",
+                                  pe.isAsyncCompute ? 'C' : 'G', shortName.c_str(), pe.durationMs);
+                    const RgbaColor txtCol =
+                        pe.isAsyncCompute ? RgbaColor{1.0f, 0.84f, 0.58f, 1.0f}
+                                          : RgbaColor{0.88f, 0.95f, 1.0f, 1.0f};
+                    PushUtf8Text(cpuVertices_, profX + 5.0f * scale, rowY, scale, lineBuf, txtCol);
+                    rowY += rowStep;
+                }
+            }
+
+            // 底部 60 帧耗时柱状波形（灰蓝=CPU, 青/绿/琥珀=GPU, 水平参考线=16.67ms）
+            const float gx = profX + 4.0f * scale;
+            const float gy = rowY + 3.0f * scale;
+            const float gw = profW - 8.0f * scale;
+            if (gy + graphH <= profY + profH - 2.0f * scale) {
+                PushSolidRect(cpuVertices_, gx, gy, gw, graphH, {0.02f, 0.04f, 0.08f, 0.90f});
+
+                float peakMs = 20.0f;
+                for (float v : data.cpuFrameHistoryMs) peakMs = std::max(peakMs, v);
+                for (float v : data.gpuFrameHistoryMs) peakMs = std::max(peakMs, v);
+                peakMs = std::min(peakMs, 66.7f);
+
+                // 16.67ms (60 FPS) 参考线
+                const float refFrac = std::clamp(16.67f / peakMs, 0.0f, 1.0f);
+                const float refY = gy + graphH * (1.0f - refFrac);
+                PushSolidRect(cpuVertices_, gx, refY, gw, std::max(1.0f, 0.6f * scale),
+                              {0.35f, 0.85f, 0.45f, 0.55f});
+
+                const size_t nBars =
+                    std::max(data.cpuFrameHistoryMs.size(), data.gpuFrameHistoryMs.size());
+                if (nBars > 0) {
+                    const float barW = std::max(1.0f, gw / static_cast<float>(std::max<size_t>(nBars, 32u)));
+                    const float xStart = gx + gw - barW * static_cast<float>(nBars);
+                    for (size_t i = 0; i < nBars; ++i) {
+                        const float bx = xStart + static_cast<float>(i) * barW;
+                        if (i < data.cpuFrameHistoryMs.size() && data.cpuFrameHistoryMs[i] > 0.01f) {
+                            const float h =
+                                graphH * std::clamp(data.cpuFrameHistoryMs[i] / peakMs, 0.02f, 1.0f);
+                            PushSolidRect(cpuVertices_, bx, gy + graphH - h,
+                                          std::max(1.0f, barW - 0.5f), h,
+                                          {0.38f, 0.52f, 0.72f, 0.45f});
+                        }
+                        if (i < data.gpuFrameHistoryMs.size() && data.gpuFrameHistoryMs[i] > 0.001f) {
+                            const float gv = data.gpuFrameHistoryMs[i];
+                            const float h = graphH * std::clamp(gv / peakMs, 0.04f, 1.0f);
+                            const RgbaColor gc =
+                                (gv > 16.67f) ? RgbaColor{0.96f, 0.45f, 0.25f, 0.92f}
+                                              : RgbaColor{0.22f, 0.92f, 0.82f, 0.90f};
+                            PushSolidRect(cpuVertices_, bx, gy + graphH - h,
+                                          std::max(1.0f, barW - 0.5f), h, gc);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // 2. 自绘文本与 IME 组合串输入框（验证窗口文档 C-08 自绘 UI 融合）
     const float imeY = pad + panelH + 4.0f * scale;

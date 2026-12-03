@@ -93,7 +93,8 @@ void main() {
         uint matId = (inst.color.a >= 1.5)
                          ? (uint(inst.color.a - 2.0 + 0.5) % matCount)
                          : (inst.firstInstance % matCount);
-        outMaterialId[lid] = matId;
+        uint clusterId = (item.y + 1u) & 0xFFFFu;
+        outMaterialId[lid] = (matId & 0xFFFFu) | (clusterId << 16u);
         vec3 tv = vec3(v.tx, v.ty, v.tz);
         float tLen = length(tv);
         outTangent[lid] = vec4((tLen > 1e-5) ? (tv / tLen) : vec3(1.0, 0.0, 0.0),

@@ -53,6 +53,7 @@ RENDERER_SRCS := \
 	renderer/assets/meshlet_builder.cpp \
 	renderer/assets/gltf_loader.cpp \
 	renderer/assets/hdr_loader.cpp \
+	renderer/graph/gpu_profiler.cpp \
 	renderer/graph/render_graph.cpp \
 	renderer/passes/gpu_driven_culler.cpp \
 	renderer/passes/hiz_pyramid_pass.cpp \
@@ -80,7 +81,8 @@ TEST_BINS := \
 	build/test_asset_pipeline \
 	build/test_hiz_occlusion_culling \
 	build/test_lighting_postprocess \
-	build/test_m10_photoreal_quality
+	build/test_m10_photoreal_quality \
+	build/test_m11_profiler_debug_views
 
 .PHONY: all shaders test ci clean
 
