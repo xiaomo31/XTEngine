@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "renderer/assets/hdr_loader.h"
 #include "rhi/core/rhi.h"
 
 namespace renderer::passes {
@@ -21,12 +22,15 @@ public:
     IblBaker() = default;
     ~IblBaker();
 
-    [[nodiscard]] rhi::Result Initialize(rhi::Device& device);
+    [[nodiscard]] rhi::Result Initialize(rhi::Device& device,
+                                         const assets::LoadedHdrImage* externalHdr = nullptr);
     void Shutdown();
 
     bool IsSupported() const noexcept { return supported_; }
+    bool UsesExternalHdr() const noexcept { return usesExternalHdr_; }
 
     // 在初始化期 CommandList（手动屏障模式）中录制一次性 IBL 烘焙并转换至 ShaderRead
+    // 若 Initialize 传入了外部 .hdr 环境贴图，则直接以 Flush 上传该贴图替代程序化天空生成
     [[nodiscard]] rhi::Result RecordBake(rhi::CommandList& cmd,
                                          rhi::DescriptorCache& descriptorCache,
                                          const float sunDir[3], float sunIntensity = 2.6f);
@@ -40,6 +44,10 @@ public:
 private:
     rhi::Device* device_ = nullptr;
     bool supported_ = false;
+    bool usesExternalHdr_ = false;
+    uint32_t skyW_ = 512;
+    uint32_t skyH_ = 256;
+    std::vector<uint16_t> pendingHdrHalfPixels_;
 
     rhi::Handle<rhi::Sampler> envSampler_{};
 

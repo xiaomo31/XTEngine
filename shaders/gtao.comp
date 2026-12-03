@@ -1,0 +1,155 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform CameraUBO {
+    mat4 viewProj;
+    vec4 cameraPosAndTime;
+    vec4 lightDirAndAmbient;
+    mat4 invViewProj;
+    vec4 invViewportAndFlags;
+    uvec4 bindlessSlots;
+    mat4 prevViewProj;
+    vec4 hizParams;
+    vec4 jitterAndPrevJitter;
+    uvec4 extraSlots;
+    vec4 lightingParams;
+    vec4 reserved[4];
+} uCam;
+
+layout(set = 0, binding = 1) uniform texture2D tDepth;
+layout(set = 0, binding = 2) uniform sampler sClamp;
+layout(set = 0, binding = 3, rgba8) uniform writeonly image2D uOutRawGtao;
+
+layout(push_constant) uniform GtaoPC {
+    float radiusWorld;
+    float intensity;
+    float bias;
+    float pad;
+} pc;
+
+const float kPi = 3.14159265359;
+
+vec3 ReconstructWorldPos(vec2 uv, float depth) {
+    // RHI Vulkan 后端使用负视口高度：uv.y = 0 对应 NDC +Y 顶部
+    vec4 ndc = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    vec4 worldH = uCam.invViewProj * ndc;
+    return worldH.xyz / max(abs(worldH.w), 1e-6) * (worldH.w < 0.0 ? -1.0 : 1.0);
+}
+
+float InterleavedGradientNoise(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dims = imageSize(uOutRawGtao);
+    if (gid.x >= dims.x || gid.y >= dims.y) {
+        return;
+    }
+
+    vec2 invDims = 1.0 / vec2(dims);
+    vec2 centerUv = (vec2(gid) + vec2(0.5)) * invDims;
+    float centerDepth = texture(sampler2D(tDepth, sClamp), centerUv).r;
+    if (centerDepth >= 0.9998) {
+        imageStore(uOutRawGtao, gid, vec4(1.0, 1.0, 1.0, 1.0));
+        return;
+    }
+
+    vec3 P = ReconstructWorldPos(centerUv, centerDepth);
+    vec3 V = normalize(uCam.cameraPosAndTime.xyz - P);
+    float camDist = max(length(uCam.cameraPosAndTime.xyz - P), 0.25);
+
+    // 从邻域深度差分稳健重建世界法线（选择深度跃变较小的一侧避免边缘假法线）
+    vec2 uvL = clamp(centerUv - vec2(invDims.x, 0.0), vec2(0.0), vec2(1.0));
+    vec2 uvR = clamp(centerUv + vec2(invDims.x, 0.0), vec2(0.0), vec2(1.0));
+    vec2 uvU = clamp(centerUv - vec2(0.0, invDims.y), vec2(0.0), vec2(1.0));
+    vec2 uvD = clamp(centerUv + vec2(0.0, invDims.y), vec2(0.0), vec2(1.0));
+
+    float dL = texture(sampler2D(tDepth, sClamp), uvL).r;
+    float dR = texture(sampler2D(tDepth, sClamp), uvR).r;
+    float dU = texture(sampler2D(tDepth, sClamp), uvU).r;
+    float dD = texture(sampler2D(tDepth, sClamp), uvD).r;
+
+    vec3 pL = ReconstructWorldPos(uvL, dL);
+    vec3 pR = ReconstructWorldPos(uvR, dR);
+    vec3 pU = ReconstructWorldPos(uvU, dU);
+    vec3 pD = ReconstructWorldPos(uvD, dD);
+
+    vec3 dPdx = (abs(dR - centerDepth) < abs(centerDepth - dL)) ? (pR - P) : (P - pL);
+    vec3 dPdy = (abs(dD - centerDepth) < abs(centerDepth - dU)) ? (pD - P) : (P - pU);
+    vec3 N = cross(dPdy, dPdx);
+    float nLen = length(N);
+    if (nLen < 1e-6) {
+        imageStore(uOutRawGtao, gid, vec4(1.0, 1.0, 1.0, 1.0));
+        return;
+    }
+    N /= nLen;
+    if (dot(N, V) < 0.0) {
+        N = -N;
+    }
+
+    float radiusW = max(pc.radiusWorld, 0.1);
+    float maxDist = radiusW * 2.0;
+    float screenRadiusPx = clamp((radiusW / camDist) * float(dims.y) * 0.75, 4.0, 44.0);
+    float noise = InterleavedGradientNoise(vec2(gid));
+    float baseAngle = noise * kPi;
+    float stepJitter = fract(noise * 7.31);
+
+    const int kNumDirs = 4;
+    const int kNumSteps = 4;
+    float occSum = 0.0;
+
+    for (int d = 0; d < kNumDirs; ++d) {
+        float angle = baseAngle + (float(d) / float(kNumDirs)) * kPi;
+        vec2 dirUv = vec2(cos(angle), sin(angle)) * invDims;
+
+        float maxSinPos = 0.0;
+        float maxSinNeg = 0.0;
+
+        for (int s = 1; s <= kNumSteps; ++s) {
+            float frac = (float(s) - 0.5 + stepJitter * 0.5) / float(kNumSteps);
+            float stepPx = max(1.0, frac * screenRadiusPx);
+
+            // 正方向步进
+            vec2 suvP = centerUv + dirUv * stepPx;
+            if (suvP.x >= 0.0 && suvP.x <= 1.0 && suvP.y >= 0.0 && suvP.y <= 1.0) {
+                float sd = texture(sampler2D(tDepth, sClamp), suvP).r;
+                if (sd < 0.9998) {
+                    vec3 sP = ReconstructWorldPos(suvP, sd);
+                    vec3 diff = sP - P;
+                    float dist = length(diff);
+                    if (dist > 1e-4 && dist < maxDist) {
+                        float nDot = dot(N, diff / dist) - pc.bias;
+                        float falloff = clamp(1.0 - (dist / maxDist), 0.0, 1.0);
+                        maxSinPos = max(maxSinPos, clamp(nDot, 0.0, 1.0) * falloff);
+                    }
+                }
+            }
+
+            // 反方向步进
+            vec2 suvN = centerUv - dirUv * stepPx;
+            if (suvN.x >= 0.0 && suvN.x <= 1.0 && suvN.y >= 0.0 && suvN.y <= 1.0) {
+                float sd = texture(sampler2D(tDepth, sClamp), suvN).r;
+                if (sd < 0.9998) {
+                    vec3 sP = ReconstructWorldPos(suvN, sd);
+                    vec3 diff = sP - P;
+                    float dist = length(diff);
+                    if (dist > 1e-4 && dist < maxDist) {
+                        float nDot = dot(N, diff / dist) - pc.bias;
+                        float falloff = clamp(1.0 - (dist / maxDist), 0.0, 1.0);
+                        maxSinNeg = max(maxSinNeg, clamp(nDot, 0.0, 1.0) * falloff);
+                    }
+                }
+            }
+        }
+
+        // GTAO 切片遮蔽积分：合并双侧地平线角高度
+        occSum += clamp(0.5 * (maxSinPos + maxSinNeg), 0.0, 1.0);
+    }
+
+    float meanOcc = occSum / float(kNumDirs);
+    float rawAo = clamp(1.0 - meanOcc * 1.45, 0.0, 1.0);
+    float shapedAo = clamp(pow(rawAo, max(pc.intensity, 0.25)), 0.06, 1.0);
+    imageStore(uOutRawGtao, gid, vec4(shapedAo, shapedAo, shapedAo, 1.0));
+}

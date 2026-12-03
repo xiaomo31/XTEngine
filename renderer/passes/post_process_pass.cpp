@@ -55,6 +55,21 @@ rhi::Result PostProcessPass::Initialize(rhi::Device& device) {
     r = device.GetUploadManager()->UploadTexture(utd);
     if (!r.ok()) { Shutdown(); return r; }
 
+    // 恒定 1.0 曝光回退 SSBO（Auto-Exposure 禁用时绑定至 PostProcessToneMap Set 0 Binding 3）
+    {
+        const float initExp[4] = {1.0f, 0.18f, 1.0f, 0.0f};
+        rhi::BufferDesc ebd{};
+        ebd.size = sizeof(initExp);
+        ebd.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::CopyDst;
+        ebd.memory = rhi::MemoryType::GpuOnly;
+        ebd.debugName = "PostFallbackExposureBuf";
+        r = device.CreateBuffer(ebd, fallbackExposureBuf_);
+        if (!r.ok()) { Shutdown(); return r; }
+        r = device.GetUploadManager()->UploadBuffer({fallbackExposureBuf_, 0, sizeof(initExp)},
+                                                    std::as_bytes(std::span(initExp)));
+        if (!r.ok()) { Shutdown(); return r; }
+    }
+
     if (!caps.computeShader) {
         return rhi::Result::Success();
     }
@@ -174,6 +189,84 @@ rhi::Result PostProcessPass::Initialize(rhi::Device& device) {
         taaSupported_ = true;
     }
 
+    // 3. Compute Auto-Exposure (256-bin log2 luminance histogram + temporal eye adaptation)
+    {
+        const float initExp[4] = {1.0f, 0.18f, 1.0f, 0.0f};
+        rhi::BufferDesc ebd{};
+        ebd.size = sizeof(initExp);
+        ebd.usage =
+            rhi::BufferUsage::Storage | rhi::BufferUsage::CopyDst | rhi::BufferUsage::CopySrc;
+        ebd.memory = rhi::MemoryType::GpuOnly;
+        ebd.debugName = "AutoExposureStateBuf";
+        r = device.CreateBuffer(ebd, exposureBuf_);
+        if (!r.ok()) { Shutdown(); return r; }
+        r = device.GetUploadManager()->UploadBuffer({exposureBuf_, 0, sizeof(initExp)},
+                                                    std::as_bytes(std::span(initExp)));
+        if (!r.ok()) { Shutdown(); return r; }
+
+        std::array<uint32_t, 256> zeroHist{};
+        rhi::BufferDesc hbd{};
+        hbd.size = sizeof(zeroHist);
+        hbd.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::CopyDst;
+        hbd.memory = rhi::MemoryType::GpuOnly;
+        hbd.debugName = "AutoExposureHistogramBuf";
+        r = device.CreateBuffer(hbd, histogramBuf_);
+        if (!r.ok()) { Shutdown(); return r; }
+        r = device.GetUploadManager()->UploadBuffer({histogramBuf_, 0, sizeof(zeroHist)},
+                                                    std::as_bytes(std::span(zeroHist)));
+        if (!r.ok()) { Shutdown(); return r; }
+
+        r = device.CreateShader(
+            {rhi::ShaderStage::Compute, lang,
+             compiled_shaders::SpvBytes(compiled_shaders::kAutoExposureHistogramCompSpv), "main",
+             "AutoExpHistCS"},
+            aeHistCs_);
+        if (!r.ok()) { Shutdown(); return r; }
+        r = device.CreateShader(
+            {rhi::ShaderStage::Compute, lang,
+             compiled_shaders::SpvBytes(compiled_shaders::kAutoExposureAdaptCompSpv), "main",
+             "AutoExpAdaptCS"},
+            aeAdaptCs_);
+        if (!r.ok()) { Shutdown(); return r; }
+
+        std::array<rhi::BindingLayoutItem, 3> hItems{{
+            {0, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Compute, false, {}},
+            {1, rhi::BindingType::Sampler, 1, rhi::ShaderStageFlags::Compute, false, {}},
+            {2, rhi::BindingType::StorageBuffer, 1, rhi::ShaderStageFlags::Compute, false, {}},
+        }};
+        r = device.CreateBindingLayout({hItems, "AutoExpHistBL"}, aeHistBL_);
+        if (!r.ok()) { Shutdown(); return r; }
+        std::array<rhi::Handle<rhi::BindingLayout>, 1> hLs{aeHistBL_};
+        r = device.CreatePipelineLayout({hLs, 16, "AutoExpHistPL"}, aeHistPL_);
+        if (!r.ok()) { Shutdown(); return r; }
+        rhi::PipelineDesc hPso{};
+        hPso.type = rhi::PipelineType::Compute;
+        hPso.computeShader = aeHistCs_;
+        hPso.layout = aeHistPL_;
+        hPso.debugName = "AutoExpHistPSO";
+        r = device.CreatePipeline(hPso, aeHistPipeline_);
+        if (!r.ok()) { Shutdown(); return r; }
+
+        std::array<rhi::BindingLayoutItem, 2> aItems{{
+            {0, rhi::BindingType::StorageBuffer, 1, rhi::ShaderStageFlags::Compute, false, {}},
+            {1, rhi::BindingType::StorageBuffer, 1, rhi::ShaderStageFlags::Compute, false, {}},
+        }};
+        r = device.CreateBindingLayout({aItems, "AutoExpAdaptBL"}, aeAdaptBL_);
+        if (!r.ok()) { Shutdown(); return r; }
+        std::array<rhi::Handle<rhi::BindingLayout>, 1> aLs{aeAdaptBL_};
+        r = device.CreatePipelineLayout({aLs, 32, "AutoExpAdaptPL"}, aeAdaptPL_);
+        if (!r.ok()) { Shutdown(); return r; }
+        rhi::PipelineDesc aPso{};
+        aPso.type = rhi::PipelineType::Compute;
+        aPso.computeShader = aeAdaptCs_;
+        aPso.layout = aeAdaptPL_;
+        aPso.debugName = "AutoExpAdaptPSO";
+        r = device.CreatePipeline(aPso, aeAdaptPipeline_);
+        if (!r.ok()) { Shutdown(); return r; }
+
+        autoExposureSupported_ = true;
+    }
+
     return rhi::Result::Success();
 }
 
@@ -224,6 +317,18 @@ void PostProcessPass::Shutdown() {
             h = {};
         }
     };
+    destroyH(aeAdaptPipeline_);
+    destroyH(aeHistPipeline_);
+    destroyH(aeAdaptPL_);
+    destroyH(aeHistPL_);
+    destroyH(aeAdaptBL_);
+    destroyH(aeHistBL_);
+    destroyH(aeAdaptCs_);
+    destroyH(aeHistCs_);
+    destroyH(exposureBuf_);
+    destroyH(histogramBuf_);
+    destroyH(fallbackExposureBuf_);
+
     destroyH(taaPipeline_);
     destroyH(taaPL_);
     destroyH(taaBL_);
@@ -250,6 +355,7 @@ void PostProcessPass::Shutdown() {
     shadowDenoiseSupported_ = false;
     bloomSupported_ = false;
     taaSupported_ = false;
+    autoExposureSupported_ = false;
     device_ = nullptr;
 }
 
@@ -545,6 +651,91 @@ rhi::Result PostProcessPass::RecordTaaResolve(rhi::CommandList& cmd,
     cmd.SetBindingSet(0, set);
     cmd.SetPushConstants(0, std::as_bytes(std::span(pc)));
     cmd.Dispatch((taaW_ + 7u) / 8u, (taaH_ + 7u) / 8u, 1u);
+    return rhi::Result::Success();
+}
+
+rhi::Result PostProcessPass::RecordAutoExposure(rhi::CommandList& cmd,
+                                                rhi::DescriptorCache& descriptorCache,
+                                                rhi::Handle<rhi::TextureView> hdrInputView,
+                                                uint32_t width, uint32_t height, float dtSeconds,
+                                                float keyValue, float minExposure,
+                                                float maxExposure, float adaptSpeed,
+                                                bool resetAdaptation) const {
+    if (!autoExposureSupported_ || !hdrInputView.IsValid() || !histogramBuf_.IsValid() ||
+        !exposureBuf_.IsValid() || width == 0 || height == 0) {
+        return rhi::Result::Success();
+    }
+
+    constexpr float kMinLogLum = -8.0f;
+    constexpr float kLogLumRange = 14.0f;
+    constexpr float kInvLogLumRange = 1.0f / kLogLumRange;
+
+    // 1. 256-bin log2 亮度直方图统计
+    {
+        std::array<rhi::BindingItem, 3> items{};
+        items[0].binding = 0;
+        items[0].textureView = hdrInputView;
+        items[1].binding = 1;
+        items[1].sampler = clampLinearSampler_;
+        items[2].binding = 2;
+        items[2].buffer = histogramBuf_;
+
+        rhi::Handle<rhi::BindingSet> set{};
+        rhi::Result r = descriptorCache.AcquireStageSplitSet(
+            {aeHistBL_, items, "AutoExpHistSet"}, {rhi::ShaderStageFlags::Compute, 0, true}, set);
+        if (!r.ok()) return r;
+
+        struct HistPc {
+            uint32_t width, height;
+            float minLogLum, invLogLumRange;
+        } pc{width, height, kMinLogLum, kInvLogLumRange};
+
+        cmd.SetPipeline(aeHistPipeline_);
+        cmd.SetBindingSet(0, set);
+        cmd.SetPushConstants(0, std::as_bytes(std::span(&pc, 1)));
+        cmd.Dispatch((width + 15u) / 16u, (height + 15u) / 16u, 1u);
+    }
+
+    // 显式屏障：Histogram 原子写 -> Adapt 读并就地清零
+    {
+        rhi::BarrierDesc hb{};
+        hb.buffer = histogramBuf_;
+        hb.before = rhi::ResourceState::StorageReadWrite;
+        hb.after = rhi::ResourceState::StorageReadWrite;
+        cmd.ResourceBarrier(hb);
+    }
+
+    // 2. 单工作组百分位裁剪 + 目标曝光计算 + 时域平滑适应
+    {
+        std::array<rhi::BindingItem, 2> items{};
+        items[0].binding = 0;
+        items[0].buffer = histogramBuf_;
+        items[1].binding = 1;
+        items[1].buffer = exposureBuf_;
+
+        rhi::Handle<rhi::BindingSet> set{};
+        rhi::Result r = descriptorCache.AcquireStageSplitSet(
+            {aeAdaptBL_, items, "AutoExpAdaptSet"}, {rhi::ShaderStageFlags::Compute, 0, true}, set);
+        if (!r.ok()) return r;
+
+        struct AdaptPc {
+            float minLogLum, logLumRange, dtSeconds, adaptSpeed;
+            float keyValue, minExposure, maxExposure, resetFlag;
+        } pc{kMinLogLum,
+             kLogLumRange,
+             std::clamp(dtSeconds, 1e-4f, 0.25f),
+             adaptSpeed,
+             keyValue,
+             minExposure,
+             maxExposure,
+             resetAdaptation ? 1.0f : 0.0f};
+
+        cmd.SetPipeline(aeAdaptPipeline_);
+        cmd.SetBindingSet(0, set);
+        cmd.SetPushConstants(0, std::as_bytes(std::span(&pc, 1)));
+        cmd.Dispatch(1u, 1u, 1u);
+    }
+
     return rhi::Result::Success();
 }
 

@@ -42,6 +42,10 @@ SHADER_SPECS = [
     ("skybox.vert", "kSkyboxVertSpv", "Vertex", "vulkan1.2"),
     ("skybox.frag", "kSkyboxFragSpv", "Fragment", "vulkan1.2"),
     ("high_end_alpha_mask_depth.frag", "kHighEndAlphaMaskDepthFragSpv", "Fragment", "vulkan1.2"),
+    ("gtao.comp", "kGtaoCompSpv", "Compute", "vulkan1.2"),
+    ("gtao_blur.comp", "kGtaoBlurCompSpv", "Compute", "vulkan1.2"),
+    ("auto_exposure_histogram.comp", "kAutoExposureHistogramCompSpv", "Compute", "vulkan1.2"),
+    ("auto_exposure_adapt.comp", "kAutoExposureAdaptCompSpv", "Compute", "vulkan1.2"),
 ]
 
 

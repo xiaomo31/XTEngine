@@ -25,6 +25,7 @@ public:
     bool IsShadowDenoiseSupported() const noexcept { return shadowDenoiseSupported_; }
     bool IsBloomSupported() const noexcept { return bloomSupported_; }
     bool IsTaaSupported() const noexcept { return taaSupported_; }
+    bool IsAutoExposureSupported() const noexcept { return autoExposureSupported_; }
 
     // 确保指定分辨率的 Bloom 金字塔与 TAA 双份乒乓历史纹理就绪；分辨率变更时自动重建
     [[nodiscard]] rhi::Result EnsureTargets(uint32_t width, uint32_t height, bool needBloom,
@@ -71,6 +72,21 @@ public:
         taaHistory_[idx & 1u].initializedOnce = true;
     }
 
+    // 录制 Compute 自动曝光（256-bin Log2 亮度直方图 + 百分位裁剪 + 时域人眼适应）
+    [[nodiscard]] rhi::Result RecordAutoExposure(rhi::CommandList& cmd,
+                                                 rhi::DescriptorCache& descriptorCache,
+                                                 rhi::Handle<rhi::TextureView> hdrInputView,
+                                                 uint32_t width, uint32_t height, float dtSeconds,
+                                                 float keyValue, float minExposure,
+                                                 float maxExposure, float adaptSpeed,
+                                                 bool resetAdaptation) const;
+
+    rhi::Handle<rhi::Buffer> GetExposureBuffer() const noexcept { return exposureBuf_; }
+    rhi::Handle<rhi::Buffer> GetHistogramBuffer() const noexcept { return histogramBuf_; }
+    rhi::Handle<rhi::Buffer> GetFallbackExposureBuffer() const noexcept {
+        return fallbackExposureBuf_;
+    }
+
     // 1x1 恒定纯黑纹理，供 Bloom 禁用时绑定至 PostProcessToneMap Set 0 Binding 2
     rhi::Handle<rhi::Texture> GetFallbackBlackTexture() const noexcept { return fallbackBlackTex_; }
     rhi::Handle<rhi::TextureView> GetFallbackBlackView() const noexcept {
@@ -91,6 +107,7 @@ private:
     bool shadowDenoiseSupported_ = false;
     bool bloomSupported_ = false;
     bool taaSupported_ = false;
+    bool autoExposureSupported_ = false;
 
     uint32_t bloomBaseW_ = 0;
     uint32_t bloomBaseH_ = 0;
@@ -101,6 +118,19 @@ private:
     rhi::Handle<rhi::Sampler> clampLinearSampler_{};
     rhi::Handle<rhi::Texture> fallbackBlackTex_{};
     rhi::Handle<rhi::TextureView> fallbackBlackView_{};
+    rhi::Handle<rhi::Buffer> fallbackExposureBuf_{};
+    rhi::Handle<rhi::Buffer> histogramBuf_{};
+    rhi::Handle<rhi::Buffer> exposureBuf_{};
+
+    // Auto-Exposure
+    rhi::Handle<rhi::Shader> aeHistCs_{};
+    rhi::Handle<rhi::Shader> aeAdaptCs_{};
+    rhi::Handle<rhi::BindingLayout> aeHistBL_{};
+    rhi::Handle<rhi::BindingLayout> aeAdaptBL_{};
+    rhi::Handle<rhi::PipelineLayout> aeHistPL_{};
+    rhi::Handle<rhi::PipelineLayout> aeAdaptPL_{};
+    rhi::Handle<rhi::Pipeline> aeHistPipeline_{};
+    rhi::Handle<rhi::Pipeline> aeAdaptPipeline_{};
 
     // Shadow Denoise
     rhi::Handle<rhi::Shader> shadowDenoiseCs_{};

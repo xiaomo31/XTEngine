@@ -29,6 +29,8 @@ constexpr uint32_t kKeyEscape = 256u;
 constexpr uint32_t kKey1 = '1';
 constexpr uint32_t kKey2 = '2';
 constexpr uint32_t kKey3 = '3';
+constexpr uint32_t kKey4 = '4';
+constexpr uint32_t kKey5 = '5';
 
 struct AppInputTracker {
     bool keyW = false;
@@ -42,6 +44,8 @@ struct AppInputTracker {
     bool toggleBindlessRequested = false;
     bool toggleRtShadowRequested = false;
     bool toggleMeshletRequested = false;
+    bool toggleGtaoRequested = false;
+    bool toggleAutoExposureRequested = false;
     bool toggleOrbitRequested = false;
     bool quitRequested = false;
     bool hadManualCameraInput = false;
@@ -54,6 +58,8 @@ struct AppInputTracker {
         toggleBindlessRequested = false;
         toggleRtShadowRequested = false;
         toggleMeshletRequested = false;
+        toggleGtaoRequested = false;
+        toggleAutoExposureRequested = false;
         toggleOrbitRequested = false;
         quitRequested = false;
         hadManualCameraInput = false;
@@ -85,6 +91,8 @@ struct AppInputTracker {
                     else if (down && !ev.isRepeat && ev.keyCode == kKey1) toggleBindlessRequested = true;
                     else if (down && !ev.isRepeat && ev.keyCode == kKey2) toggleRtShadowRequested = true;
                     else if (down && !ev.isRepeat && ev.keyCode == kKey3) toggleMeshletRequested = true;
+                    else if (down && !ev.isRepeat && ev.keyCode == kKey4) toggleGtaoRequested = true;
+                    else if (down && !ev.isRepeat && ev.keyCode == kKey5) toggleAutoExposureRequested = true;
                     else if (down && !ev.isRepeat &&
                              (ev.keyCode == kKeyO || ev.keyCode == 'o' ||
                               ev.keyCode == kKeySpace)) {
@@ -218,6 +226,7 @@ void InjectHeadlessDemoScenario(uint64_t frameIndex, rhi::platform::WindowHost& 
 
 int main(int argc, char** argv) {
     std::string gltfModelPath;
+    std::string hdrEnvPath;
     bool cliHiZ = false;
     bool cliIbl = false;
     bool cliSkybox = false;
@@ -226,6 +235,10 @@ int main(int argc, char** argv) {
     bool cliSoftShadows = false;
     bool cliBloom = false;
     bool cliTaa = false;
+    bool cliSrgb = false;
+    bool cliMipmaps = false;
+    bool cliGtao = false;
+    bool cliAutoExposure = false;
     int cliOrbitOverride = 0;  // 0 = auto (ON for real window, OFF for headless), 1 = ON, -1 = OFF
     uint32_t cliWidth = 1280;
     uint32_t cliHeight = 720;
@@ -233,6 +246,8 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         if (arg == "--gltf" && i + 1 < argc) {
             gltfModelPath = argv[++i];
+        } else if (arg == "--hdr" && i + 1 < argc) {
+            hdrEnvPath = argv[++i];
         } else if (arg == "--width" && i + 1 < argc) {
             const int v = std::atoi(argv[++i]);
             if (v >= 160 && v <= 7680) cliWidth = static_cast<uint32_t>(v);
@@ -259,15 +274,24 @@ int main(int argc, char** argv) {
             cliBloom = true;
         } else if (arg == "--taa") {
             cliTaa = true;
+        } else if (arg == "--srgb") {
+            cliSrgb = true;
+        } else if (arg == "--mipmaps") {
+            cliMipmaps = true;
+        } else if (arg == "--gtao") {
+            cliGtao = true;
+        } else if (arg == "--auto-exposure") {
+            cliAutoExposure = true;
         } else if (arg == "--ultra") {
             cliHiZ = cliIbl = cliSkybox = cliNormalMap = cliPointLights = cliSoftShadows =
-                cliBloom = cliTaa = true;
+                cliBloom = cliTaa = cliSrgb = cliMipmaps = cliGtao = cliAutoExposure = true;
         } else if (arg == "--help" || arg == "-h") {
-            std::cout << "Usage: window_app [--gltf <path>] [--width <w>] [--height <h>] "
+            std::cout << "Usage: window_app [--gltf <path>] [--hdr <path>] [--width <w>] [--height <h>] "
                          "[--orbit|--no-orbit] [--hiz] [--ibl] [--skybox] [--normal-map] "
-                         "[--point-lights] [--soft-shadows] [--bloom] [--taa] [--ultra]\n"
+                         "[--point-lights] [--soft-shadows] [--bloom] [--taa] "
+                         "[--srgb] [--mipmaps] [--gtao] [--auto-exposure] [--ultra]\n"
                          "Controls (real window): Drag/Touch=Look, WASD/QE=Move, Wheel=Zoom, "
-                         "O/Space=Toggle Auto-Orbit, 1/2/3=Toggle BL/RT/MESH, Esc=Quit\n";
+                         "O/Space=Toggle Auto-Orbit, 1/2/3/4/5=Toggle BL/RT/MESH/GTAO/AE, Esc=Quit\n";
             return 0;
         }
     }
@@ -407,6 +431,7 @@ int main(int argc, char** argv) {
     sceneCfg.enableHudOverlay = true;
     sceneCfg.enableCulledDiagnosticPass = true;
     sceneCfg.gltfModelPath = gltfModelPath;
+    sceneCfg.hdrEnvironmentPath = hdrEnvPath;
     sceneCfg.enableHiZOcclusionCulling = cliHiZ;
     sceneCfg.enableTwoPhaseHiZ = cliHiZ;
     sceneCfg.enableGpuStatsReadback = cliHiZ;
@@ -417,6 +442,10 @@ int main(int argc, char** argv) {
     sceneCfg.enableSoftShadows = cliSoftShadows;
     sceneCfg.enableBloom = cliBloom;
     sceneCfg.enableTaa = cliTaa;
+    sceneCfg.enableSrgbTextures = cliSrgb;
+    sceneCfg.enableMipmaps = cliMipmaps;
+    sceneCfg.enableGtao = cliGtao;
+    sceneCfg.enableAutoExposure = cliAutoExposure;
 
     auto sceneRenderer = std::make_unique<renderer::SceneRenderer>(*device, swapChain, sceneCfg);
     r = sceneRenderer->Initialize();
@@ -488,7 +517,8 @@ int main(int argc, char** argv) {
             std::cout << "[WindowApp] Auto-Orbit: OFF (manual control active; press O/Space to resume)\n";
         }
         if (inputTracker.toggleBindlessRequested || inputTracker.toggleRtShadowRequested ||
-            inputTracker.toggleMeshletRequested) {
+            inputTracker.toggleMeshletRequested || inputTracker.toggleGtaoRequested ||
+            inputTracker.toggleAutoExposureRequested) {
             const auto savedPos = sceneRenderer->GetCamera().GetPosition();
             const float savedYaw = sceneRenderer->GetCamera().GetYawRad();
             const float savedPitch = sceneRenderer->GetCamera().GetPitchRad();
@@ -500,6 +530,12 @@ int main(int argc, char** argv) {
             }
             if (inputTracker.toggleMeshletRequested) {
                 sceneCfg.enableMeshletPipeline = !sceneCfg.enableMeshletPipeline;
+            }
+            if (inputTracker.toggleGtaoRequested) {
+                sceneCfg.enableGtao = !sceneCfg.enableGtao;
+            }
+            if (inputTracker.toggleAutoExposureRequested) {
+                sceneCfg.enableAutoExposure = !sceneCfg.enableAutoExposure;
             }
             sceneRenderer->ShutdownResources();
             sceneRenderer = std::make_unique<renderer::SceneRenderer>(*device, swapChain, sceneCfg);
@@ -565,6 +601,10 @@ int main(int argc, char** argv) {
               << ",RT:" << (st.rayTracedShadowsActive ? "ON" : "OFF")
               << ",MESH:" << (st.meshletActive ? "ON" : "OFF")
               << ",SKY:" << (st.skyboxActive ? "ON" : "OFF")
+              << ",GTAO:" << (st.gtaoActive ? "ON" : "OFF")
+              << ",AE:" << (st.autoExposureActive ? "ON" : "OFF")
+              << ",SRGB:" << (st.srgbTexturesActive ? "ON" : "OFF")
+              << ",HDR:" << (st.externalHdrEnvActive ? "ON" : "OFF")
               << ",GLTF:" << (st.gltfLoaded ? "ON" : "OFF") << "]"
               << ", TLAS(Build=" << st.tlasBuildCount << ",Update=" << st.tlasUpdateCount << ")"
               << ", Visible=" << st.visibleInstances << "/" << st.totalInstances

@@ -548,10 +548,18 @@ rhi::Result DebugHudPass::PrepareFrameVertices(rhi::ResourcePool& resourcePool,
     PushUtf8Text(cpuVertices_, pad + 4.0f * scale, pad + 5.0f * scale + 4.0f * lineStep, scale,
                  lineBuf, {0.82f, 0.78f, 0.96f, 1.0f});
 
-    std::snprintf(lineBuf, sizeof(lineBuf), "FEAT BL:%s RT-SHD:%s MESH:%s",
-                  data.bindlessActive ? "ON" : "--",
-                  data.rayTracedShadowsActive ? "ON" : "--",
-                  data.meshletActive ? "ON" : "--");
+    if (data.autoExposureActive) {
+        std::snprintf(lineBuf, sizeof(lineBuf), "FEAT BL:%s RT:%s AO:%s AE:%.2f",
+                      data.bindlessActive ? "ON" : "--",
+                      data.rayTracedShadowsActive ? "ON" : "--",
+                      data.gtaoActive ? "ON" : "--", data.adaptedExposure);
+    } else {
+        std::snprintf(lineBuf, sizeof(lineBuf), "FEAT BL:%s RT:%s AO:%s MS:%s",
+                      data.bindlessActive ? "ON" : "--",
+                      data.rayTracedShadowsActive ? "ON" : "--",
+                      data.gtaoActive ? "ON" : "--",
+                      data.meshletActive ? "ON" : "--");
+    }
     PushUtf8Text(cpuVertices_, pad + 4.0f * scale, pad + 5.0f * scale + 5.0f * lineStep, scale,
                  lineBuf, {0.42f, 0.96f, 0.88f, 1.0f});
 

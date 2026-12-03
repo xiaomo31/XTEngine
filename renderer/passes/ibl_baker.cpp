@@ -20,7 +20,7 @@ constexpr uint32_t kBrdfSize = 64;
 
 IblBaker::~IblBaker() { Shutdown(); }
 
-rhi::Result IblBaker::Initialize(rhi::Device& device) {
+rhi::Result IblBaker::Initialize(rhi::Device& device, const assets::LoadedHdrImage* externalHdr) {
     Shutdown();
     device_ = &device;
 
@@ -31,6 +31,13 @@ rhi::Result IblBaker::Initialize(rhi::Device& device) {
         supported_ = false;
         return rhi::Result::Success();
     }
+
+    usesExternalHdr_ =
+        (externalHdr != nullptr && externalHdr->width > 0 && externalHdr->height > 0 &&
+         externalHdr->rgba32f.size() >=
+             static_cast<size_t>(externalHdr->width) * externalHdr->height * 4u);
+    skyW_ = usesExternalHdr_ ? externalHdr->width : kSkyW;
+    skyH_ = usesExternalHdr_ ? externalHdr->height : kSkyH;
 
     rhi::SamplerDesc sd{};
     sd.minFilter = rhi::Filter::Linear;
@@ -45,15 +52,15 @@ rhi::Result IblBaker::Initialize(rhi::Device& device) {
         return r;
     }
 
-    auto createTex2D = [&](uint32_t w, uint32_t h, uint32_t mips, const char* name,
-                           rhi::Handle<rhi::Texture>& outTex,
+    auto createTex2D = [&](uint32_t w, uint32_t h, uint32_t mips, rhi::TextureUsage extraUsage,
+                           const char* name, rhi::Handle<rhi::Texture>& outTex,
                            rhi::Handle<rhi::TextureView>& outView) -> rhi::Result {
         rhi::TextureDesc td{};
         td.type = rhi::TextureType::Texture2D;
         td.format = rhi::Format::RGBA16Float;
         td.extent = {w, h, 1};
         td.mipLevels = mips;
-        td.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage;
+        td.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage | extraUsage;
         td.memory = rhi::MemoryType::GpuOnly;
         td.debugName = name;
         rhi::Result cr = device.CreateTexture(td, outTex);
@@ -68,14 +75,21 @@ rhi::Result IblBaker::Initialize(rhi::Device& device) {
         return device.CreateTextureView(tvd, outView);
     };
 
-    r = createTex2D(kSkyW, kSkyH, 1, "IblSkyEnv", skyEnvTex_, skyEnvView_);
+    r = createTex2D(skyW_, skyH_, 1,
+                    usesExternalHdr_ ? rhi::TextureUsage::CopyDst : rhi::TextureUsage::None,
+                    "IblSkyEnv", skyEnvTex_, skyEnvView_);
     if (!r.ok()) { Shutdown(); return r; }
-    r = createTex2D(kIrrW, kIrrH, 1, "IblIrradiance", irradianceTex_, irradianceView_);
+    if (usesExternalHdr_) {
+        pendingHdrHalfPixels_ = assets::PackRgba32fToRgba16f(*externalHdr);
+    }
+    r = createTex2D(kIrrW, kIrrH, 1, rhi::TextureUsage::None, "IblIrradiance", irradianceTex_,
+                    irradianceView_);
     if (!r.ok()) { Shutdown(); return r; }
-    r = createTex2D(kPreW, kPreH, kPrefilterMipLevels, "IblPrefilter", prefilterTex_,
-                    prefilterFullView_);
+    r = createTex2D(kPreW, kPreH, kPrefilterMipLevels, rhi::TextureUsage::None, "IblPrefilter",
+                    prefilterTex_, prefilterFullView_);
     if (!r.ok()) { Shutdown(); return r; }
-    r = createTex2D(kBrdfSize, kBrdfSize, 1, "IblBrdfLut", brdfLutTex_, brdfLutView_);
+    r = createTex2D(kBrdfSize, kBrdfSize, 1, rhi::TextureUsage::None, "IblBrdfLut", brdfLutTex_,
+                    brdfLutView_);
     if (!r.ok()) { Shutdown(); return r; }
 
     prefilterMipViews_.resize(kPrefilterMipLevels);
@@ -203,6 +217,10 @@ void IblBaker::Shutdown() {
     destroyH(envSampler_);
 
     supported_ = false;
+    usesExternalHdr_ = false;
+    skyW_ = kSkyW;
+    skyH_ = kSkyH;
+    pendingHdrHalfPixels_.clear();
     device_ = nullptr;
 }
 
@@ -215,7 +233,8 @@ rhi::Result IblBaker::RecordBake(rhi::CommandList& cmd, rhi::DescriptorCache& de
     initBarriers[0].texture = skyEnvTex_;
     initBarriers[0].range = {0, 1, 0, 1};
     initBarriers[0].before = rhi::ResourceState::Undefined;
-    initBarriers[0].after = rhi::ResourceState::StorageWrite;
+    initBarriers[0].after =
+        usesExternalHdr_ ? rhi::ResourceState::CopyDst : rhi::ResourceState::StorageWrite;
 
     initBarriers[1].texture = irradianceTex_;
     initBarriers[1].range = {0, 1, 0, 1};
@@ -233,8 +252,20 @@ rhi::Result IblBaker::RecordBake(rhi::CommandList& cmd, rhi::DescriptorCache& de
     initBarriers[3].after = rhi::ResourceState::StorageWrite;
     cmd.ResourceBarriers(initBarriers);
 
-    // 2. Pass 1: 生成程序化物理天空环境贴图
-    {
+    // 2. Pass 1: 外部 HDR 贴图在 CopyDst 屏障后立即上传并 Flush，否则运行程序化物理天空 Compute
+    if (usesExternalHdr_) {
+        rhi::UploadTextureDesc upHdr{};
+        upHdr.texture = skyEnvTex_;
+        upHdr.extent = {skyW_, skyH_, 1};
+        upHdr.data = pendingHdrHalfPixels_.data();
+        upHdr.dataSize = pendingHdrHalfPixels_.size() * sizeof(uint16_t);
+        rhi::Result ur = device_->GetUploadManager()->UploadTexture(upHdr);
+        if (!ur.ok()) return ur;
+        rhi::Result fr = device_->GetUploadManager()->Flush(cmd);
+        if (!fr.ok()) return fr;
+        pendingHdrHalfPixels_.clear();
+        pendingHdrHalfPixels_.shrink_to_fit();
+    } else {
         std::array<rhi::BindingItem, 1> items{};
         items[0].binding = 0;
         items[0].textureView = skyEnvView_;
@@ -247,15 +278,16 @@ rhi::Result IblBaker::RecordBake(rhi::CommandList& cmd, rhi::DescriptorCache& de
         cmd.SetPipeline(skyPipeline_);
         cmd.SetBindingSet(0, set);
         cmd.SetPushConstants(0, std::as_bytes(std::span(pc)));
-        cmd.Dispatch((kSkyW + 7u) / 8u, (kSkyH + 7u) / 8u, 1u);
+        cmd.Dispatch((skyW_ + 7u) / 8u, (skyH_ + 7u) / 8u, 1u);
     }
 
-    // 转换 SkyEnv: StorageWrite -> ShaderRead
+    // 转换 SkyEnv: (CopyDst | StorageWrite) -> ShaderRead
     {
         rhi::BarrierDesc b{};
         b.texture = skyEnvTex_;
         b.range = {0, 1, 0, 1};
-        b.before = rhi::ResourceState::StorageWrite;
+        b.before =
+            usesExternalHdr_ ? rhi::ResourceState::CopyDst : rhi::ResourceState::StorageWrite;
         b.after = rhi::ResourceState::ShaderRead;
         cmd.ResourceBarrier(b);
     }
