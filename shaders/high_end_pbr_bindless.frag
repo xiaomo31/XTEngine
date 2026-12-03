@@ -34,6 +34,13 @@ struct PointLightGpu {
     vec4 colorAndIntensity;  // rgb = linear color, w = intensity
 };
 
+struct ClusterLightGpu {
+    vec4 posAndRadius;       // xyz = world pos, w = radius
+    vec4 colorAndIntensity;  // rgb = linear color, w = intensity
+    vec4 dirAndInnerCos;     // xyz = spot direction (normalized), w = cos(innerAngle)
+    vec4 outerCosAndType;    // x = cos(outerAngle), y = type (0=Point, 1=Spot), z/w = reserved
+};
+
 layout(set = 2, binding = 0) uniform texture2D uBindlessTex[];
 layout(set = 2, binding = 2) uniform sampler uBindlessSamplers[];
 layout(std430, set = 2, binding = 3) readonly buffer MaterialTableBuf {
@@ -42,6 +49,15 @@ layout(std430, set = 2, binding = 3) readonly buffer MaterialTableBuf {
 layout(std430, set = 2, binding = 3) readonly buffer PointLightTableBuf {
     PointLightGpu lights[];
 } uBindlessLightBuf[];
+layout(std430, set = 2, binding = 3) readonly buffer ClusterLightTableBuf {
+    ClusterLightGpu lights[];
+} uBindlessClusterLights[];
+layout(std430, set = 2, binding = 3) readonly buffer ClusterGridTableBuf {
+    uvec2 cells[];
+} uBindlessClusterGrid[];
+layout(std430, set = 2, binding = 3) readonly buffer ClusterIndexTableBuf {
+    uint indices[];
+} uBindlessClusterIndices[];
 
 layout(location = 0) in vec3 inWorldPos;
 layout(location = 1) in vec3 inNormal;
@@ -51,6 +67,9 @@ layout(location = 4) flat in uint inMaterialId;
 layout(location = 5) in vec4 inTangent;
 
 layout(location = 0) out vec4 outHdrColor;
+#ifdef ENABLE_SURFACE_MRT
+layout(location = 1) out vec4 outSurface;  // rg = OctEncode(N), b = roughness, a = metallic
+#endif
 
 const float kPi = 3.14159265359;
 const uint kMatFlagLegacyMrEmissive = 1u;
@@ -122,6 +141,29 @@ float ComputeLinearDepthVis(float fragDepth, float nearP, float farP) {
                        0.0, 1.0);
 }
 
+vec2 OctEncode(vec3 n) {
+    n /= max(abs(n.x) + abs(n.y) + abs(n.z), 1e-5);
+    if (n.z < 0.0) {
+        vec2 signNotZero = vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+        n.xy = (1.0 - abs(n.yx)) * signNotZero;
+    }
+    return n.xy;
+}
+
+vec3 ClusterHeatmapColor(float t) {
+    t = clamp(t, 0.0, 1.0);
+    if (t < 0.25) return mix(vec3(0.05, 0.08, 0.22), vec3(0.08, 0.58, 0.88), t * 4.0);
+    if (t < 0.50) return mix(vec3(0.08, 0.58, 0.88), vec3(0.18, 0.85, 0.36), (t - 0.25) * 4.0);
+    if (t < 0.75) return mix(vec3(0.18, 0.85, 0.36), vec3(0.98, 0.82, 0.16), (t - 0.50) * 4.0);
+    return mix(vec3(0.98, 0.82, 0.16), vec3(0.96, 0.18, 0.14), (t - 0.75) * 4.0);
+}
+
+void WriteSurfaceMrt(vec3 N, float roughness, float metallic) {
+#ifdef ENABLE_SURFACE_MRT
+    outSurface = vec4(OctEncode(N), roughness, metallic);
+#endif
+}
+
 void main() {
     uint matBufSlot = uCam.bindlessSlots.z;
     uint matCount = max(1u, uCam.bindlessSlots.w);
@@ -153,9 +195,11 @@ void main() {
     vec3 baseColor = albSample.rgb * mat.baseTint.rgb;
     baseColor = mix(baseColor, baseColor * inColor.rgb, clamp(mat.pbrParams.w, 0.0, 1.0));
 
-    // KHR_materials_unlit: direct albedo output without lighting (in Final or Albedo mode)
-    if ((matFlags & kMatFlagUnlit) != 0u && (debugMode == 0u || debugMode == 3u)) {
+    // KHR_materials_unlit: direct albedo output without lighting (in Final, Albedo, or SSR source)
+    if ((matFlags & kMatFlagUnlit) != 0u &&
+        (debugMode == 0u || debugMode == 3u || debugMode == 8u)) {
         outHdrColor = vec4(baseColor, outAlpha);
+        WriteSurfaceMrt(normalize(inNormal), 1.0, 0.0);
         return;
     }
 
@@ -203,8 +247,10 @@ void main() {
         N = -N;
     }
 
-    if (debugMode != 0u) {
+    // Note: debugMode == 8u (SSR) runs normal PBR + Surface MRT so SsrTrace/SsrComposite can isolate reflections
+    if (debugMode != 0u && debugMode != 8u) {
         vec3 Ldbg = normalize(uCam.lightDirAndAmbient.xyz);
+        WriteSurfaceMrt(N, roughness, metallic);
         if (debugMode == 1u) {
             float dVis = ComputeLinearDepthVis(gl_FragCoord.z, max(uCam.reserved[0].y, 1e-3),
                                                max(uCam.reserved[0].z, 1.0));
@@ -229,6 +275,27 @@ void main() {
             float shade = 0.50 + 0.50 * max(dot(N, Ldbg), 0.0);
             outHdrColor = vec4(HashClusterColor(max(clusterId, 1u)) * shade, outAlpha);
             return;
+        } else if (debugMode == 9u) {
+            uint cGridSlot = uint(uCam.reserved[1].y + 0.5);
+            uint clusterHits = 0u;
+            if (cGridSlot != 0u) {
+                uint gx = max(uint(uCam.reserved[2].z + 0.5), 1u);
+                uint gy = max(uint(uCam.reserved[2].w + 0.5), 1u);
+                uint gz = max(uint(uCam.reserved[3].w + 0.5), 1u);
+                uint cx = min(uint(screenUv.x * float(gx)), gx - 1u);
+                uint cy = min(uint(screenUv.y * float(gy)), gy - 1u);
+                float nearP = max(uCam.reserved[0].y, 1e-3);
+                float farP = max(uCam.reserved[0].z, 1.0);
+                float linZ = (nearP * farP) / max(farP - gl_FragCoord.z * (farP - nearP), 1e-5);
+                int sliceI = int(log2(max(linZ, nearP)) * uCam.reserved[2].x + uCam.reserved[2].y);
+                uint cz = uint(clamp(sliceI, 0, int(gz) - 1));
+                uint cellIdx = cx + cy * gx + cz * (gx * gy);
+                clusterHits = uBindlessClusterGrid[nonuniformEXT(cGridSlot)].cells[cellIdx].y;
+            }
+            float shade = 0.55 + 0.45 * max(dot(N, Ldbg), 0.0);
+            vec3 heat = ClusterHeatmapColor(float(clusterHits) / 12.0);
+            outHdrColor = vec4(heat * shade, outAlpha);
+            return;
         }
     }
 
@@ -240,15 +307,33 @@ void main() {
     vec3 sunRadiance = vec3(2.85, 2.75, 2.55);
     vec3 direct = EvaluateGGXLight(N, V, L, sunRadiance, baseColor, roughness, metallic, F0) * sunVis;
 
-    // 2. Dynamic multi-point-light GGX direct lighting (up to 16 lights via Bindless SSBO)
-    uint lightBufSlot = uCam.extraSlots.z;
-    uint lightCount = min(uCam.extraSlots.w, 16u);
-    if (lightBufSlot != 0u && lightCount > 0u) {
-        for (uint li = 0u; li < lightCount; ++li) {
-            PointLightGpu pl = uBindlessLightBuf[nonuniformEXT(lightBufSlot)].lights[li];
-            vec3 toLight = pl.posAndRadius.xyz - inWorldPos;
+    // 2. Dynamic multi-light GGX direct lighting:
+    //    - M12 Clustered Forward+ (up to 256 Point + Spot lights via 16x9x24 3D frustum clusters)
+    //    - Fallback to M8 flat 16-point-light SSBO when Clustered Forward+ is disabled
+    uint clusterLightSlot = uint(uCam.reserved[1].x + 0.5);
+    uint clusterGridSlot = uint(uCam.reserved[1].y + 0.5);
+    uint clusterIndexSlot = uint(uCam.reserved[1].z + 0.5);
+    if (clusterLightSlot != 0u && clusterGridSlot != 0u && clusterIndexSlot != 0u) {
+        uint gx = max(uint(uCam.reserved[2].z + 0.5), 1u);
+        uint gy = max(uint(uCam.reserved[2].w + 0.5), 1u);
+        uint gz = max(uint(uCam.reserved[3].w + 0.5), 1u);
+        uint cx = min(uint(screenUv.x * float(gx)), gx - 1u);
+        uint cy = min(uint(screenUv.y * float(gy)), gy - 1u);
+        float nearP = max(uCam.reserved[0].y, 1e-3);
+        float farP = max(uCam.reserved[0].z, 1.0);
+        float linZ = (nearP * farP) / max(farP - gl_FragCoord.z * (farP - nearP), 1e-5);
+        int sliceI = int(log2(max(linZ, nearP)) * uCam.reserved[2].x + uCam.reserved[2].y);
+        uint cz = uint(clamp(sliceI, 0, int(gz) - 1));
+        uint cellIdx = cx + cy * gx + cz * (gx * gy);
+        uvec2 cell = uBindlessClusterGrid[nonuniformEXT(clusterGridSlot)].cells[cellIdx];
+        uint offset = cell.x;
+        uint cCount = min(cell.y, 64u);
+        for (uint k = 0u; k < cCount; ++k) {
+            uint li = uBindlessClusterIndices[nonuniformEXT(clusterIndexSlot)].indices[offset + k];
+            ClusterLightGpu cl = uBindlessClusterLights[nonuniformEXT(clusterLightSlot)].lights[li];
+            vec3 toLight = cl.posAndRadius.xyz - inWorldPos;
             float distSq = dot(toLight, toLight);
-            float radius = max(pl.posAndRadius.w, 0.01);
+            float radius = max(cl.posAndRadius.w, 0.01);
             if (distSq < radius * radius) {
                 float dist = sqrt(max(distSq, 1e-4));
                 vec3 pL = toLight / dist;
@@ -256,8 +341,39 @@ void main() {
                 float r2 = ratio * ratio;
                 float smoothWin = clamp(1.0 - r2 * r2, 0.0, 1.0);
                 float atten = (smoothWin * smoothWin) / (distSq + 0.25);
-                vec3 pRad = pl.colorAndIntensity.rgb * pl.colorAndIntensity.w * atten;
-                direct += EvaluateGGXLight(N, V, pL, pRad, baseColor, roughness, metallic, F0);
+                if (cl.outerCosAndType.y > 0.5) {
+                    // SpotLight angular cone attenuation
+                    float cosTheta = dot(-pL, normalize(cl.dirAndInnerCos.xyz));
+                    float outerC = cl.outerCosAndType.x;
+                    float innerC = max(cl.dirAndInnerCos.w, outerC + 0.005);
+                    float spotFade = clamp((cosTheta - outerC) / (innerC - outerC), 0.0, 1.0);
+                    atten *= spotFade * spotFade;
+                }
+                if (atten > 1e-5) {
+                    vec3 pRad = cl.colorAndIntensity.rgb * cl.colorAndIntensity.w * atten;
+                    direct += EvaluateGGXLight(N, V, pL, pRad, baseColor, roughness, metallic, F0);
+                }
+            }
+        }
+    } else {
+        uint lightBufSlot = uCam.extraSlots.z;
+        uint lightCount = min(uCam.extraSlots.w, 16u);
+        if (lightBufSlot != 0u && lightCount > 0u) {
+            for (uint li = 0u; li < lightCount; ++li) {
+                PointLightGpu pl = uBindlessLightBuf[nonuniformEXT(lightBufSlot)].lights[li];
+                vec3 toLight = pl.posAndRadius.xyz - inWorldPos;
+                float distSq = dot(toLight, toLight);
+                float radius = max(pl.posAndRadius.w, 0.01);
+                if (distSq < radius * radius) {
+                    float dist = sqrt(max(distSq, 1e-4));
+                    vec3 pL = toLight / dist;
+                    float ratio = dist / radius;
+                    float r2 = ratio * ratio;
+                    float smoothWin = clamp(1.0 - r2 * r2, 0.0, 1.0);
+                    float atten = (smoothWin * smoothWin) / (distSq + 0.25);
+                    vec3 pRad = pl.colorAndIntensity.rgb * pl.colorAndIntensity.w * atten;
+                    direct += EvaluateGGXLight(N, V, pL, pRad, baseColor, roughness, metallic, F0);
+                }
             }
         }
     }
@@ -315,4 +431,5 @@ void main() {
     }
 
     outHdrColor = vec4(direct + ambient + envSpec + emissive, outAlpha);
+    WriteSurfaceMrt(N, roughness, metallic);
 }

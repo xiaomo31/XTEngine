@@ -54,7 +54,8 @@ vec3 EvalAnalyticalSky(vec3 dir, vec3 sunDir, float sunPower) {
 
 void main() {
     uint debugMode = uint(uCam.reserved[0].x + 0.5);
-    if (debugMode != 0u) {
+    // debugMode == 8u (SSR) needs real skybox in HDR source so reflections see sky; SsrComposite handles isolated view
+    if (debugMode != 0u && debugMode != 8u) {
         if (debugMode == 1u) {
             outHdrColor = vec4(0.0, 0.0, 0.0, 1.0);
         } else if (debugMode == 5u || debugMode == 6u) {

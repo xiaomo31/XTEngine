@@ -72,6 +72,9 @@ add_library(minimal_renderer STATIC
     renderer/passes/gpu_driven_culler.cpp
     renderer/passes/hiz_pyramid_pass.cpp
     renderer/passes/gtao_pass.cpp
+    renderer/passes/csm_shadow_pass.cpp
+    renderer/passes/clustered_light_pass.cpp
+    renderer/passes/ssr_pass.cpp
     renderer/passes/ibl_baker.cpp
     renderer/passes/skybox_pass.cpp
     renderer/passes/post_process_pass.cpp
@@ -96,7 +99,8 @@ foreach(test_name
     test_hiz_occlusion_culling
     test_lighting_postprocess
     test_m10_photoreal_quality
-    test_m11_profiler_debug_views)
+    test_m11_profiler_debug_views
+    test_m12_ssr_csm_clustered)
     add_executable(${test_name} tests/${test_name}.cpp)
     target_link_libraries(${test_name} PRIVATE rhi_backends minimal_renderer)
     add_test(NAME ${test_name} COMMAND ${test_name} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

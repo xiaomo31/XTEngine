@@ -41,6 +41,10 @@ struct HudOverlayData {
     bool gtaoActive = false;
     bool autoExposureActive = false;
     float adaptedExposure = 1.0f;
+    bool csmActive = false;
+    bool ssrActive = false;
+    bool clusteredLightsActive = false;
+    uint32_t activeClusterLights = 0;
 
     // M11：当前 Debug 视图与实时 GPU Profiler 数据
     std::string debugViewLabel = "FINAL";

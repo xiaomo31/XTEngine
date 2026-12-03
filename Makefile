@@ -58,6 +58,9 @@ RENDERER_SRCS := \
 	renderer/passes/gpu_driven_culler.cpp \
 	renderer/passes/hiz_pyramid_pass.cpp \
 	renderer/passes/gtao_pass.cpp \
+	renderer/passes/csm_shadow_pass.cpp \
+	renderer/passes/clustered_light_pass.cpp \
+	renderer/passes/ssr_pass.cpp \
 	renderer/passes/ibl_baker.cpp \
 	renderer/passes/skybox_pass.cpp \
 	renderer/passes/post_process_pass.cpp \
@@ -82,7 +85,8 @@ TEST_BINS := \
 	build/test_hiz_occlusion_culling \
 	build/test_lighting_postprocess \
 	build/test_m10_photoreal_quality \
-	build/test_m11_profiler_debug_views
+	build/test_m11_profiler_debug_views \
+	build/test_m12_ssr_csm_clustered
 
 .PHONY: all shaders test ci clean
 
