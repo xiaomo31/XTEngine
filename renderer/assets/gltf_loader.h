@@ -33,6 +33,11 @@ struct LoadedMaterial {
     float normalScale = 1.0f;
     float occlusionStrength = 1.0f;
     float alphaCutoff = 0.5f;
+    // M15：KHR_materials_clearcoat / KHR_materials_transmission / KHR_materials_ior
+    float clearcoatFactor = 0.0f;
+    float clearcoatRoughness = 0.0f;
+    float transmissionFactor = 0.0f;
+    float ior = 1.5f;
     AlphaMode alphaMode = AlphaMode::Opaque;
     bool doubleSided = false;
     bool unlit = false;

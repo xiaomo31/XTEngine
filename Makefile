@@ -66,6 +66,7 @@ RENDERER_SRCS := \
 	renderer/passes/skinning_pass.cpp \
 	renderer/passes/velocity_pass.cpp \
 	renderer/passes/volumetric_fog_pass.cpp \
+	renderer/passes/gi_pass.cpp \
 	renderer/passes/post_process_pass.cpp \
 	renderer/passes/meshlet_pass.cpp \
 	renderer/passes/debug_hud_pass.cpp \
@@ -92,7 +93,8 @@ TEST_BINS := \
 	build/test_m11_profiler_debug_views \
 	build/test_m12_ssr_csm_clustered \
 	build/test_m13_animation_skinning \
-	build/test_m14_volumetric_motion_vectors
+	build/test_m14_volumetric_motion_vectors \
+	build/test_m15_gi_clearcoat_transmission
 
 .PHONY: all shaders test ci clean
 

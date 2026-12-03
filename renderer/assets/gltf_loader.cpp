@@ -1201,6 +1201,30 @@ rhi::Result LoadGltfFromMemory(std::span<const uint8_t> bytes, const std::string
                 if (exts->Find("KHR_materials_unlit") != nullptr) {
                     mat.unlit = true;
                 }
+                if (const JsonValue* cc = exts->Find("KHR_materials_clearcoat");
+                    cc && cc->IsObject()) {
+                    if (const JsonValue* cf = cc->Find("clearcoatFactor")) {
+                        mat.clearcoatFactor =
+                            std::clamp(static_cast<float>(cf->AsNumber(0.0)), 0.0f, 1.0f);
+                    }
+                    if (const JsonValue* cr = cc->Find("clearcoatRoughnessFactor")) {
+                        mat.clearcoatRoughness =
+                            std::clamp(static_cast<float>(cr->AsNumber(0.0)), 0.0f, 1.0f);
+                    }
+                }
+                if (const JsonValue* tr = exts->Find("KHR_materials_transmission");
+                    tr && tr->IsObject()) {
+                    if (const JsonValue* tf = tr->Find("transmissionFactor")) {
+                        mat.transmissionFactor =
+                            std::clamp(static_cast<float>(tf->AsNumber(0.0)), 0.0f, 1.0f);
+                    }
+                }
+                if (const JsonValue* iorExt = exts->Find("KHR_materials_ior");
+                    iorExt && iorExt->IsObject()) {
+                    if (const JsonValue* iv = iorExt->Find("ior")) {
+                        mat.ior = std::clamp(static_cast<float>(iv->AsNumber(1.5)), 1.0f, 2.5f);
+                    }
+                }
             }
             outAsset.materials.push_back(std::move(mat));
         }

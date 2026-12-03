@@ -17,6 +17,7 @@ struct PbrMaterialGpu {
     vec4 pbrParams;             // [roughnessScale, metallicScale, legacyEmissiveScale, instTintMix]
     vec4 emissiveAndScales;     // rgb = emissiveFactor * strength, w = normalScale
     vec4 occlusionAndAlpha;     // x = occlusionStrength, y = alphaCutoff, z = reserved, w = reserved
+    vec4 clearcoatAndTransmission;  // x = clearcoatFactor, y = clearcoatRoughness, z = transmissionFactor, w = ior
 };
 
 layout(set = 1, binding = 0) uniform texture2D uBindlessTex[];

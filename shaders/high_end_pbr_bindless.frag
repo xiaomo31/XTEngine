@@ -27,6 +27,7 @@ struct PbrMaterialGpu {
     vec4 pbrParams;             // [roughnessScale, metallicScale, legacyEmissiveScale, instTintMix]
     vec4 emissiveAndScales;     // rgb = emissiveFactor * emissiveStrength, w = normalScale
     vec4 occlusionAndAlpha;     // x = occlusionStrength, y = alphaCutoff, z = reserved, w = reserved
+    vec4 clearcoatAndTransmission;  // x = clearcoatFactor, y = clearcoatRoughness, z = transmissionFactor, w = ior
 };
 
 struct PointLightGpu {
@@ -430,6 +431,81 @@ void main() {
         emissive = mat.emissiveAndScales.rgb;
     }
 
-    outHdrColor = vec4(direct + ambient + envSpec + emissive, outAlpha);
+    vec3 baseLit = direct + ambient + envSpec;
+
+    // 5. M15 KHR_materials_clearcoat: physical dual-lobe dielectric top coat (F0 = 0.04)
+    float clearcoatFactor = clamp(mat.clearcoatAndTransmission.x, 0.0, 1.0);
+    vec3 clearcoatContrib = vec3(0.0);
+    if (clearcoatFactor > 0.001) {
+        float ccRough = clamp(mat.clearcoatAndTransmission.y, 0.04, 1.0);
+        vec3 F_cc_view = FresnelSchlickRoughness(NdotV, vec3(0.04), ccRough);
+        float NdotL_sun = max(dot(N, L), 0.0);
+        vec3 ccDirect = vec3(0.0);
+        if (NdotL_sun > 0.0) {
+            vec3 H_cc = normalize(V + L);
+            float D_cc = DistributionGGX(N, H_cc, ccRough);
+            float G_cc = GeometrySmith(N, V, L, ccRough);
+            vec3 F_cc_l = FresnelSchlick(max(dot(H_cc, V), 0.0), vec3(0.04));
+            ccDirect = (D_cc * G_cc * F_cc_l) / max(4.0 * NdotV * NdotL_sun, 1e-4) *
+                       (sunRadiance * sunVis) * NdotL_sun;
+        }
+        vec3 ccEnv = vec3(0.0);
+        if (uCam.lightingParams.x > 0.5 && uCam.extraSlots.x != 0u && uCam.extraSlots.y != 0u) {
+            vec3 ccPre = textureLod(
+                sampler2D(uBindlessTex[nonuniformEXT(uCam.extraSlots.x)], sLinear),
+                DirToEquirectUv(R), ccRough * 4.0).rgb;
+            vec2 ccBrdf = texture(
+                sampler2D(uBindlessTex[nonuniformEXT(uCam.extraSlots.y)], sLinear),
+                vec2(clamp(NdotV, 0.01, 0.99), clamp(ccRough, 0.02, 0.99))).rg;
+            ccEnv = ccPre * (F_cc_view * ccBrdf.x + vec3(ccBrdf.y)) *
+                    max(uCam.lightingParams.w, 0.1) * ao;
+        } else {
+            vec3 skyC = vec3(0.32, 0.44, 0.65);
+            vec3 gndC = vec3(0.14, 0.12, 0.10);
+            ccEnv = mix(gndC, skyC * 1.5, R.y * 0.5 + 0.5) * F_cc_view * (1.0 - ccRough * 0.6) * ao;
+        }
+        clearcoatContrib = clearcoatFactor * (ccDirect + ccEnv);
+        baseLit = baseLit * (1.0 - clearcoatFactor * F_cc_view.r) + clearcoatContrib;
+    }
+
+    vec3 finalColor = baseLit + emissive;
+    float finalAlpha = outAlpha;
+
+    // 6. M15 KHR_materials_transmission: Snell's law screen-space refraction + chromatic dispersion
+    float transmissionFactor = clamp(mat.clearcoatAndTransmission.z, 0.0, 1.0);
+    if (transmissionFactor > 0.01) {
+        float ior = clamp(mat.clearcoatAndTransmission.w, 1.01, 2.5);
+        float f0Ior = (ior - 1.0) / (ior + 1.0);
+        f0Ior = f0Ior * f0Ior;
+        vec3 F_tr = FresnelSchlickRoughness(NdotV, vec3(f0Ior), roughness);
+
+        // Refract ray through dielectric volume and project into background HDR copy (tFallbackAlbedo)
+        vec3 refrDir = refract(-V, N, 1.0 / ior);
+        if (dot(refrDir, refrDir) < 1e-4) {
+            refrDir = -V;
+        }
+        vec4 refrClip = uCam.viewProj * vec4(inWorldPos + refrDir * 0.85, 1.0);
+        vec2 refrNdc = refrClip.xy / max(abs(refrClip.w), 1e-5);
+        vec2 refrUv = vec2(refrNdc.x * 0.5 + 0.5, 0.5 - refrNdc.y * 0.5);
+        vec2 uvDelta = clamp(refrUv - screenUv, vec2(-0.18), vec2(0.18));
+        vec2 baseUv = clamp(screenUv + uvDelta, vec2(0.002), vec2(0.998));
+
+        // Subtle physical RGB dispersion for crystal clarity
+        vec2 disp = uvDelta * 0.10;
+        float bgR = texture(sampler2D(tFallbackAlbedo, sLinear),
+                            clamp(baseUv + disp, vec2(0.002), vec2(0.998))).r;
+        float bgG = texture(sampler2D(tFallbackAlbedo, sLinear), baseUv).g;
+        float bgB = texture(sampler2D(tFallbackAlbedo, sLinear),
+                            clamp(baseUv - disp, vec2(0.002), vec2(0.998))).b;
+        vec3 refractedBg = vec3(bgR, bgG, bgB) * baseColor;
+
+        // Combine refracted background with sharp glass Fresnel reflection + direct specular
+        vec3 glassSpec = direct + envSpec + clearcoatContrib;
+        vec3 transResult = mix(refractedBg, glassSpec, clamp(F_tr.r * 1.15 + 0.05, 0.0, 0.95)) + emissive;
+        finalColor = mix(finalColor, transResult, transmissionFactor);
+        finalAlpha = mix(finalAlpha, 1.0, transmissionFactor);
+    }
+
+    outHdrColor = vec4(finalColor, finalAlpha);
     WriteSurfaceMrt(N, roughness, metallic);
 }
