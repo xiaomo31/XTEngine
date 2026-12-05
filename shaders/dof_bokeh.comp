@@ -1,0 +1,91 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D tHdrInput;
+layout(set = 0, binding = 1) uniform texture2D tCoc;
+layout(set = 0, binding = 2) uniform sampler sLinear;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D uOutBokeh;
+
+layout(push_constant) uniform DofBokehPC {
+    float maxRadiusPx;
+    float bokehBoost;
+    float framePhase;
+    float pad0;
+} pc;
+
+const float kGoldenAngle = 2.399963229728653;
+
+float InterleavedGradientNoise(vec2 pixel) {
+    return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))));
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dims = imageSize(uOutBokeh);
+    if (gid.x >= dims.x || gid.y >= dims.y) {
+        return;
+    }
+
+    vec2 invDims = 1.0 / vec2(dims);
+    vec2 uv = (vec2(gid) + vec2(0.5)) * invDims;
+
+    vec3 centerColor = texture(sampler2D(tHdrInput, sLinear), uv).rgb;
+    float centerCoc = texture(sampler2D(tCoc, sLinear), uv).r;
+
+    // Gather dilated near-field CoC and background-masked far-field bokeh on a 16-tap Vogel disk
+    float radiusPx = max(pc.maxRadiusPx, 1.0) * 0.5;  // half-res radius
+    float rot = InterleavedGradientNoise(vec2(gid) + vec2(pc.framePhase * 3.71, pc.framePhase * 6.13)) * 6.2831853;
+
+    vec3 nearSum = vec3(0.0);
+    float nearWeight = 0.0;
+    float maxNearCoc = max(-centerCoc, 0.0);
+
+    vec3 farSum = centerColor * 0.25;
+    float farWeight = 0.25;
+    float farRadius = max(centerCoc, 0.0) * radiusPx;
+
+    const int kTaps = 16;
+    for (int i = 0; i < kTaps; ++i) {
+        float fi = (float(i) + 0.5) / float(kTaps);
+        float rNorm = sqrt(fi);
+        float ang = float(i) * kGoldenAngle + rot;
+        vec2 diskDir = vec2(cos(ang), sin(ang));
+
+        // Near-field bleed pass (allows defocused foreground to bleed smoothly over sharp midground)
+        vec2 nearUv = clamp(uv + diskDir * (rNorm * radiusPx) * invDims, vec2(0.0), vec2(1.0));
+        float sCocNear = texture(sampler2D(tCoc, sLinear), nearUv).r;
+        float sNear = max(-sCocNear, 0.0);
+        if (sNear > 0.02) {
+            maxNearCoc = max(maxNearCoc, sNear * (1.0 - rNorm * 0.55));
+            vec3 sCol = texture(sampler2D(tHdrInput, sLinear), nearUv).rgb;
+            float luma = dot(sCol, vec3(0.2126, 0.7152, 0.0722));
+            float w = sNear * (1.0 + min(luma, 8.0) * pc.bokehBoost);
+            nearSum += sCol * w;
+            nearWeight += w;
+        }
+
+        // Far-field gather pass (strictly rejects sharper foreground samples to prevent halos)
+        if (farRadius > 0.25) {
+            vec2 farUv = clamp(uv + diskDir * (rNorm * farRadius) * invDims, vec2(0.0), vec2(1.0));
+            float sCocFar = texture(sampler2D(tCoc, sLinear), farUv).r;
+            float sFar = max(sCocFar, 0.0);
+            if (sFar > 0.02 && sFar >= centerCoc * 0.5) {
+                vec3 sCol = texture(sampler2D(tHdrInput, sLinear), farUv).rgb;
+                float luma = dot(sCol, vec3(0.2126, 0.7152, 0.0722));
+                float w = sFar * (1.0 + min(luma, 8.0) * pc.bokehBoost);
+                farSum += sCol * w;
+                farWeight += w;
+            }
+        }
+    }
+
+    vec3 farBokeh = farSum / max(farWeight, 1e-4);
+    vec3 nearBokeh = (nearWeight > 1e-4) ? (nearSum / nearWeight) : centerColor;
+
+    // Blend near over far using dilated near CoC; pack dilated nearCoC into alpha for composite
+    float nearAlpha = clamp(maxNearCoc * 1.15, 0.0, 1.0);
+    vec3 outBokeh = mix(farBokeh, nearBokeh, nearAlpha);
+    float outCocMix = max(nearAlpha, max(centerCoc, 0.0));
+    imageStore(uOutBokeh, gid, vec4(max(outBokeh, vec3(0.0)), outCocMix));
+}

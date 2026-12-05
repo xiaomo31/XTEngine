@@ -423,6 +423,9 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     r = postPass_.Initialize(device_);
     if (!r.ok()) return r;
 
+    r = cinematicPass_.Initialize(device_);
+    if (!r.ok()) return r;
+
     assets::LoadedHdrImage extHdr{};
     bool hasExtHdr = false;
     if (!config_.hdrEnvironmentPath.empty()) {
@@ -485,8 +488,16 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     ssrActive_ = config_.enableSsr && bindlessActive_ && ssrPass_.IsSupported();
     giActive_ = config_.enableGi && bindlessActive_ && giPass_.IsSupported() && depthSampledOk;
     useSurfaceMrt_ = ssrActive_ || giActive_;
+    motionBlurActive_ =
+        config_.enableMotionBlur && cinematicPass_.IsMotionBlurSupported() && depthSampledOk;
+    dofActive_ = config_.enableDof && cinematicPass_.IsDofSupported() && depthSampledOk;
+    currentRenderScale_ = std::clamp(config_.renderScale, 0.5f, 1.0f);
+    dofFocusDistance_ = std::max(0.25f, config_.dofFocusDistance);
+    dofFocusRange_ = std::max(0.15f, config_.dofFocusRange);
+    toneMapOperator_ = config_.toneMapOperator;
+    colorGradingPreset_ = config_.colorGradingPreset;
     motionVectorsActive_ = config_.enableMotionVectors && velocityPass_.IsSupported() &&
-                           taaActive_;
+                           (taaActive_ || motionBlurActive_);
     volumetricFogActive_ =
         config_.enableVolumetricFog && volumetricFogPass_.IsSupported() && depthSampledOk;
     autoExposureResetPending_ = true;
@@ -1864,12 +1875,14 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         if (!r.ok()) return r;
     }
 
-    // PostProcess ToneMap 布局与管线（binding 0=HDR, 1=Sampler, 2=Bloom, 3=ExposureBuf）
-    std::array<rhi::BindingLayoutItem, 4> postLayoutItems{{
+    // PostProcess ToneMap 布局与管线（binding 0=HDR, 1=Sampler, 2=Bloom, 3=ExposureBuf, 4=ColorLUT3D, 5=GradingUBO）
+    std::array<rhi::BindingLayoutItem, 6> postLayoutItems{{
         {0, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Fragment, false, {}},
         {1, rhi::BindingType::Sampler, 1, rhi::ShaderStageFlags::Fragment, false, {}},
         {2, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Fragment, false, {}},
         {3, rhi::BindingType::ReadOnlyStorageBuffer, 1, rhi::ShaderStageFlags::Fragment, false, {}},
+        {4, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Fragment, false, {}},
+        {5, rhi::BindingType::UniformBuffer, 1, rhi::ShaderStageFlags::Fragment, false, {}},
     }};
     r = device_.CreateBindingLayout({postLayoutItems, "PostProcessBL"}, postProcessBL_);
     if (!r.ok()) return r;
@@ -1911,6 +1924,12 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         addPreTexUpload(albedoTexture_);
         addPreTexUpload(hizPass_.GetFallbackTexture());
         addPreTexUpload(postPass_.GetFallbackBlackTexture());
+        if (cinematicPass_.IsLutSupported()) {
+            for (uint32_t li = 0; li < passes::CinematicPostPass::kLutCount; ++li) {
+                addPreTexUpload(
+                    cinematicPass_.GetLutTexture(static_cast<passes::ColorGradingPreset>(li)));
+            }
+        }
         if (volumetricFogActive_) {
             addPreTexUpload(volumetricFogPass_.GetFallbackDepth2D());
         }
@@ -1969,6 +1988,12 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         };
         addPostTexRead(hizPass_.GetFallbackTexture());
         addPostTexRead(postPass_.GetFallbackBlackTexture());
+        if (cinematicPass_.IsLutSupported()) {
+            for (uint32_t li = 0; li < passes::CinematicPostPass::kLutCount; ++li) {
+                addPostTexRead(
+                    cinematicPass_.GetLutTexture(static_cast<passes::ColorGradingPreset>(li)));
+            }
+        }
         if (volumetricFogActive_) {
             addPostTexRead(volumetricFogPass_.GetFallbackDepth2D());
             for (uint32_t s = 0; s < 2u; ++s) {
@@ -2274,6 +2299,65 @@ bool SceneRenderer::SetVolumetricFogEnabled(bool enabled) noexcept {
     return true;
 }
 
+bool SceneRenderer::SetMotionBlurEnabled(bool enabled) noexcept {
+    if (!initialized_) return false;
+    if (enabled == motionBlurActive_) return true;
+    if (enabled && !cinematicPass_.IsMotionBlurSupported()) {
+        return false;
+    }
+    motionBlurActive_ = enabled;
+    config_.enableMotionBlur = enabled;
+    motionVectorsActive_ = config_.enableMotionVectors && velocityPass_.IsSupported() &&
+                           (taaActive_ || motionBlurActive_);
+    return true;
+}
+
+bool SceneRenderer::SetDofEnabled(bool enabled) noexcept {
+    if (!initialized_) return false;
+    if (enabled == dofActive_) return true;
+    if (enabled && !cinematicPass_.IsDofSupported()) {
+        return false;
+    }
+    dofActive_ = enabled;
+    config_.enableDof = enabled;
+    return true;
+}
+
+void SceneRenderer::SetDofFocus(float focusDistance, float focusRange) noexcept {
+    dofFocusDistance_ = std::max(0.25f, focusDistance);
+    dofFocusRange_ = std::max(0.15f, focusRange);
+    config_.dofFocusDistance = dofFocusDistance_;
+    config_.dofFocusRange = dofFocusRange_;
+}
+
+void SceneRenderer::SetRenderScale(float scale) noexcept {
+    currentRenderScale_ = std::clamp(scale, 0.5f, 1.0f);
+    config_.renderScale = currentRenderScale_;
+    prevHiZValid_ = false;
+}
+
+void SceneRenderer::SetToneMapOperator(passes::ToneMapOperator op) noexcept {
+    toneMapOperator_ = op;
+    config_.toneMapOperator = op;
+}
+
+void SceneRenderer::CycleToneMapOperator() noexcept {
+    const uint32_t next = (static_cast<uint32_t>(toneMapOperator_) + 1u) %
+                          static_cast<uint32_t>(passes::ToneMapOperator::Count);
+    SetToneMapOperator(static_cast<passes::ToneMapOperator>(next));
+}
+
+void SceneRenderer::SetColorGradingPreset(passes::ColorGradingPreset preset) noexcept {
+    colorGradingPreset_ = preset;
+    config_.colorGradingPreset = preset;
+}
+
+void SceneRenderer::CycleColorGradingPreset() noexcept {
+    const uint32_t next = (static_cast<uint32_t>(colorGradingPreset_) + 1u) %
+                          static_cast<uint32_t>(passes::ColorGradingPreset::Count);
+    SetColorGradingPreset(static_cast<passes::ColorGradingPreset>(next));
+}
+
 void SceneRenderer::OnResize(uint32_t /*width*/, uint32_t /*height*/) {
     prevHiZValid_ = false;
     taaHistoryValid_ = false;
@@ -2407,7 +2491,7 @@ rhi::Result SceneRenderer::RenderToTexture(uint64_t frameIndex, float dtSeconds,
 }
 
 rhi::Result SceneRenderer::ExecuteFrameGraph(
-    uint64_t frameIndex, float dtSeconds, uint32_t width, uint32_t height,
+    uint64_t frameIndex, float dtSeconds, uint32_t displayWidth, uint32_t displayHeight,
     rhi::Format outputFormat, bool isSwapChainTarget, uint32_t swapImageIndex,
     const rhi::SubmissionToken& swapImageReady, rhi::Handle<rhi::Texture> targetTex,
     rhi::ResourceState targetFinalState, rhi::SubmissionToken* outFinalToken) {
@@ -2440,7 +2524,33 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     const bool meshletActive = meshletPass_.IsMeshletActive() && totalClusterCount_ > 0u;
     const bool meshletIndirectActive = meshletActive && meshletPass_.IsIndirectMeshActive();
 
-    // 1. 计算相机矩阵、TAA Halton 抖动与视锥裁剪面，并从 ResourcePool 借出本帧动态缓冲与附件
+    // 1. M16 动态分辨率缩放 (DRS) 与 TAAU 内部渲染分辨率协商
+    const bool taauAllowed = taaActive_ && (currentDebugView_ == DebugViewMode::Final);
+    if (config_.enableDynamicResolution && taauAllowed && gpuProfiler_.IsEnabled()) {
+        const auto& snap = gpuProfiler_.GetLastSnapshot();
+        if (snap.valid && snap.smoothedTotalGpuMs > 0.0) {
+            const float targetMs = std::max(4.0f, config_.drsTargetFrameMs);
+            const float minScale = std::clamp(config_.drsMinScale, 0.5f, 1.0f);
+            const float gpuMs = static_cast<float>(snap.smoothedTotalGpuMs);
+            if (gpuMs > targetMs * 1.08f) {
+                currentRenderScale_ = std::max(minScale, currentRenderScale_ - 0.04f);
+            } else if (gpuMs < targetMs * 0.82f) {
+                currentRenderScale_ = std::min(1.0f, currentRenderScale_ + 0.02f);
+            }
+        }
+    }
+    const float activeScale = taauAllowed ? std::clamp(currentRenderScale_, 0.5f, 1.0f) : 1.0f;
+    const uint32_t width =
+        (activeScale < 0.999f)
+            ? std::max(32u, static_cast<uint32_t>(std::lround(displayWidth * activeScale)) & ~1u)
+            : displayWidth;
+    const uint32_t height =
+        (activeScale < 0.999f)
+            ? std::max(32u, static_cast<uint32_t>(std::lround(displayHeight * activeScale)) & ~1u)
+            : displayHeight;
+    const bool taauUpscalingThisFrame = (width < displayWidth) || (height < displayHeight);
+
+    // 计算相机矩阵、TAA/TAAU Halton 抖动与视锥裁剪面，并从 ResourcePool 借出本帧动态缓冲与附件
     if (hizOcclusionActive_) {
         bool hizResized = false;
         r = hizPass_.EnsurePyramids(width, height, hizResized);
@@ -2452,16 +2562,29 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     const bool wantVelocityDebug = (currentDebugView_ == DebugViewMode::Velocity);
     const bool wantVolumetricDebug = (currentDebugView_ == DebugViewMode::Volumetric);
     const bool wantGiDebug = (currentDebugView_ == DebugViewMode::GlobalIllumination);
+    const bool wantDofDebug = (currentDebugView_ == DebugViewMode::DepthOfField);
+    const bool runMotionBlurThisFrame =
+        motionBlurActive_ && (currentDebugView_ == DebugViewMode::Final);
+    const bool runDofThisFrame = (dofActive_ && currentDebugView_ == DebugViewMode::Final) ||
+                                 (wantDofDebug && cinematicPass_.IsDofSupported());
     const bool runVelocityThisFrame =
-        velocityPass_.IsSupported() && ((taaActive_ && config_.enableMotionVectors) || wantVelocityDebug);
+        velocityPass_.IsSupported() &&
+        (((taaActive_ || runMotionBlurThisFrame) && config_.enableMotionVectors) ||
+         wantVelocityDebug);
     const bool runTaaOrVelDebug = taaActive_ || (wantVelocityDebug && postPass_.IsTaaSupported());
     if (bloomActive_ || runTaaOrVelDebug) {
         bool postResized = false;
-        r = postPass_.EnsureTargets(width, height, bloomActive_, runTaaOrVelDebug, postResized);
+        r = postPass_.EnsureTargets(displayWidth, displayHeight, bloomActive_, runTaaOrVelDebug,
+                                    postResized);
         if (!r.ok()) return r;
         if (postResized) {
             taaHistoryValid_ = false;
         }
+    }
+    if (runMotionBlurThisFrame || runDofThisFrame) {
+        r = cinematicPass_.EnsureTargets(displayWidth, displayHeight, runMotionBlurThisFrame,
+                                         runDofThisFrame);
+        if (!r.ok()) return r;
     }
     if (giActive_) {
         bool giResized = false;
@@ -2564,6 +2687,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     rhi::Handle<rhi::Buffer> pooledBonePaletteBuf{};
     rhi::Handle<rhi::Buffer> pooledVelocityUbo{};
     rhi::Handle<rhi::Buffer> pooledVolFogUbo{};
+    rhi::Handle<rhi::Buffer> pooledPostGradingUbo{};
     rhi::Handle<rhi::Texture> pooledHdrTex{};
     rhi::Handle<rhi::Texture> pooledSurfaceTex{};
     rhi::Handle<rhi::Texture> pooledSsrRawTex{};
@@ -2572,6 +2696,8 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     rhi::Handle<rhi::Texture> pooledOpaqueBgTex{};
     rhi::Handle<rhi::Texture> pooledVelocityTex{};
     rhi::Handle<rhi::Texture> pooledHdrVolTex{};
+    rhi::Handle<rhi::Texture> pooledHdrMotionBlurTex{};
+    rhi::Handle<rhi::Texture> pooledHdrDofTex{};
     rhi::Handle<rhi::Texture> pooledDepthTex{};
     rhi::Handle<rhi::Texture> pooledShadowAoTex{};
     rhi::Handle<rhi::Texture> pooledDenoisedShadowTex{};
@@ -2595,11 +2721,20 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         if (pooledHdrSsrTex.IsValid()) resourcePool_->ReleaseTexture(pooledHdrSsrTex, toks);
         if (pooledHdrGiTex.IsValid()) resourcePool_->ReleaseTexture(pooledHdrGiTex, toks);
         if (pooledOpaqueBgTex.IsValid()) resourcePool_->ReleaseTexture(pooledOpaqueBgTex, toks);
+        if (pooledHdrDofTex.IsValid()) {
+            resourcePool_->ReleaseTexture(pooledHdrDofTex, toks);
+        }
+        if (pooledHdrMotionBlurTex.IsValid()) {
+            resourcePool_->ReleaseTexture(pooledHdrMotionBlurTex, toks);
+        }
         if (pooledHdrVolTex.IsValid()) resourcePool_->ReleaseTexture(pooledHdrVolTex, toks);
         if (pooledVelocityTex.IsValid()) resourcePool_->ReleaseTexture(pooledVelocityTex, toks);
         if (pooledSsrRawTex.IsValid()) resourcePool_->ReleaseTexture(pooledSsrRawTex, toks);
         if (pooledSurfaceTex.IsValid()) resourcePool_->ReleaseTexture(pooledSurfaceTex, toks);
         if (pooledHdrTex.IsValid()) resourcePool_->ReleaseTexture(pooledHdrTex, toks);
+        if (pooledPostGradingUbo.IsValid()) {
+            resourcePool_->ReleaseBuffer(pooledPostGradingUbo, toks);
+        }
         if (pooledVolFogUbo.IsValid()) resourcePool_->ReleaseBuffer(pooledVolFogUbo, toks);
         if (pooledVelocityUbo.IsValid()) resourcePool_->ReleaseBuffer(pooledVelocityUbo, toks);
         if (pooledBonePaletteBuf.IsValid()) {
@@ -3296,6 +3431,90 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         }
     }
 
+    // M16：PostGrading UBO（AgX/ACES 色调映射、3D LUT 权重、白平衡、饱和度/对比度、镜头色散与胶片颗粒）
+    {
+        rhi::BufferDesc pgDesc{};
+        pgDesc.size = sizeof(passes::PostGradingUboData);
+        pgDesc.usage = rhi::BufferUsage::Uniform;
+        pgDesc.memory = rhi::MemoryType::Upload;
+        pgDesc.debugName = "PooledPostGradingUBO";
+        r = resourcePool_->AcquireBuffer(pgDesc, pooledPostGradingUbo);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        passes::PostGradingUboData pg{};
+        pg.toneAndLut[0] = static_cast<float>(static_cast<uint32_t>(toneMapOperator_));
+        const bool useLut =
+            cinematicPass_.IsLutSupported() &&
+            (colorGradingPreset_ != passes::ColorGradingPreset::Neutral);
+        pg.toneAndLut[1] = useLut ? std::clamp(config_.colorLutStrength, 0.0f, 1.0f) : 0.0f;
+        pg.toneAndLut[2] = static_cast<float>(passes::CinematicPostPass::kLutDim);
+        pg.toneAndLut[3] = static_cast<float>(frameIndex) * dtSeconds;
+        pg.colorBalance[0] = std::clamp(config_.colorTemperature, -1.0f, 1.0f);
+        pg.colorBalance[1] = std::clamp(config_.colorTint, -1.0f, 1.0f);
+        pg.colorBalance[2] = std::clamp(config_.colorSaturation, 0.0f, 2.0f);
+        pg.colorBalance[3] = std::clamp(config_.colorContrast, 0.5f, 2.0f);
+        pg.lensEffects[0] = std::max(0.0f, config_.chromaticAberration);
+        pg.lensEffects[1] = std::clamp(config_.filmGrainStrength, 0.0f, 0.25f);
+
+        void* mapped = nullptr;
+        r = device_.MapBuffer(pooledPostGradingUbo, &mapped);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        std::memcpy(mapped, &pg, sizeof(pg));
+        device_.UnmapBuffer(pooledPostGradingUbo);
+    }
+
+    rhi::Handle<rhi::TextureView> pooledHdrMotionBlurView{};
+    if (runMotionBlurThisFrame) {
+        rhi::TextureDesc mbDesc{};
+        mbDesc.type = rhi::TextureType::Texture2D;
+        mbDesc.format = hdrFormat_;
+        mbDesc.extent = {displayWidth, displayHeight, 1};
+        mbDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled;
+        mbDesc.memory = rhi::MemoryType::GpuOnly;
+        mbDesc.debugName = "PooledSceneHdrMotionBlur";
+        r = resourcePool_->AcquireTexture(mbDesc, pooledHdrMotionBlurTex);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        pooledHdrMotionBlurView = GetOrCreatePooledView(
+            pooledHdrMotionBlurViews_, pooledHdrMotionBlurTex, hdrFormat_,
+            "PooledSceneHdrMotionBlurView");
+        if (!pooledHdrMotionBlurView.IsValid()) {
+            releaseFramePooled({});
+            return rhi::Result::Failure(rhi::ErrorCode::InternalError,
+                                        "Failed to create HDR MotionBlur view");
+        }
+    }
+
+    rhi::Handle<rhi::TextureView> pooledHdrDofView{};
+    if (runDofThisFrame) {
+        rhi::TextureDesc dofDesc{};
+        dofDesc.type = rhi::TextureType::Texture2D;
+        dofDesc.format = hdrFormat_;
+        dofDesc.extent = {displayWidth, displayHeight, 1};
+        dofDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled;
+        dofDesc.memory = rhi::MemoryType::GpuOnly;
+        dofDesc.debugName = "PooledSceneHdrDof";
+        r = resourcePool_->AcquireTexture(dofDesc, pooledHdrDofTex);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        pooledHdrDofView = GetOrCreatePooledView(pooledHdrDofViews_, pooledHdrDofTex, hdrFormat_,
+                                                 "PooledSceneHdrDofView");
+        if (!pooledHdrDofView.IsValid()) {
+            releaseFramePooled({});
+            return rhi::Result::Failure(rhi::ErrorCode::InternalError,
+                                        "Failed to create HDR DOF view");
+        }
+    }
+
     rhi::Handle<rhi::TextureView> pooledDepthView{};
     rhi::Handle<rhi::TextureView> pooledShadowAoView{};
     rhi::Handle<rhi::TextureView> pooledDenoisedShadowView{};
@@ -3303,7 +3522,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     rhi::Handle<rhi::TextureView> pooledCombinedShadowView{};
     const bool needSampledDepth = hasDynamicShadows || hizOcclusionActive_ || taaActive_ ||
                                   gtaoActive_ || ssrActive_ || giActive_ || runVelocityThisFrame ||
-                                  runVolFogThisFrame;
+                                  runVolFogThisFrame || runMotionBlurThisFrame || runDofThisFrame;
     if (needSampledDepth) {
         rhi::TextureDesc dDesc{};
         dDesc.type = rhi::TextureType::Texture2D;
@@ -3437,6 +3656,11 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         hud.volumetricFogActive = volumetricFogActive_;
         hud.motionVectorsActive = runVelocityThisFrame;
         hud.giActive = giActive_;
+        hud.motionBlurActive = runMotionBlurThisFrame;
+        hud.dofActive = dofActive_;
+        hud.renderScale = activeScale;
+        hud.toneMapLabel = passes::ToneMapOperatorName(toneMapOperator_);
+        hud.lutLabel = passes::ColorGradingPresetName(colorGradingPreset_);
         hud.meshletActive = meshletActive;
         hud.gtaoActive = gtaoActive_;
         hud.autoExposureActive = autoExposureActive_;
@@ -3470,7 +3694,8 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         hud.committedText = textState_.committedText;
         hud.droppedFileCount = textState_.droppedFileCount;
 
-        r = hudPass_.PrepareFrameVertices(*resourcePool_, width, height, hud, pooledHudVb);
+        r = hudPass_.PrepareFrameVertices(*resourcePool_, displayWidth, displayHeight, hud,
+                                          pooledHudVb);
         if (!r.ok()) {
             releaseFramePooled({});
             return r;
@@ -3653,12 +3878,17 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         runGiThisFrame ? pooledHdrGiView : preGiHdrView;
     const rhi::Handle<rhi::TextureView> postVolHdrView =
         runVolFogThisFrame ? pooledHdrVolView : litHdrView;
+    const rhi::Handle<rhi::TextureView> postTaaHdrView =
+        runTaaOrVelDebug ? postPass_.GetTaaHistoryView(currTaaIdx) : postVolHdrView;
+    const rhi::Handle<rhi::TextureView> postMbHdrView =
+        runMotionBlurThisFrame ? pooledHdrMotionBlurView : postTaaHdrView;
     const bool disabledFeatureDebugView =
         (wantGiDebug && !runGiThisFrame) ||
         (currentDebugView_ == DebugViewMode::Ssr && !runSsrThisFrame) ||
-        (wantVolumetricDebug && !runVolFogThisFrame);
+        (wantVolumetricDebug && !runVolFogThisFrame) ||
+        (wantDofDebug && !runDofThisFrame);
     const rhi::Handle<rhi::TextureView> finalHdrSampledView =
-        runTaaOrVelDebug ? postPass_.GetTaaHistoryView(currTaaIdx) : postVolHdrView;
+        runDofThisFrame ? pooledHdrDofView : postMbHdrView;
     const rhi::Handle<rhi::TextureView> postInputView =
         (disabledFeatureDebugView && postPass_.GetFallbackBlackView().IsValid())
             ? postPass_.GetFallbackBlackView()
@@ -3668,16 +3898,25 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     const rhi::Handle<rhi::Buffer> activeExposureBuf =
         autoExposureActive_ ? postPass_.GetExposureBuffer()
                             : postPass_.GetFallbackExposureBuffer();
+    const rhi::Handle<rhi::TextureView> activeLutView =
+        cinematicPass_.GetLutView(colorGradingPreset_);
+    const rhi::Handle<rhi::Sampler> postSampler =
+        cinematicPass_.GetLinearClampSampler().IsValid() ? cinematicPass_.GetLinearClampSampler()
+                                                         : linearSampler_;
     {
-        std::array<rhi::BindingItem, 4> postItems{};
+        std::array<rhi::BindingItem, 6> postItems{};
         postItems[0].binding = 0;
         postItems[0].textureView = postInputView;
         postItems[1].binding = 1;
-        postItems[1].sampler = linearSampler_;
+        postItems[1].sampler = postSampler;
         postItems[2].binding = 2;
         postItems[2].textureView = activeBloomView;
         postItems[3].binding = 3;
         postItems[3].buffer = activeExposureBuf;
+        postItems[4].binding = 4;
+        postItems[4].textureView = activeLutView;
+        postItems[5].binding = 5;
+        postItems[5].buffer = pooledPostGradingUbo;
         r = descriptorCache_->AcquireStageSplitSet(
             {postProcessBL_, postItems, "PostProcessSet0"},
             {rhi::ShaderStageFlags::Fragment, 0, true}, postSet);
@@ -3804,6 +4043,35 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         vBloomTex = renderGraph_.ImportExternalTexture(
             postPass_.GetBloomTexture(), rhi::ResourceState::Undefined,
             rhi::ResourceState::ShaderRead);
+    }
+
+    uint32_t vMbTileMax = 0;
+    uint32_t vMbNeighborMax = 0;
+    uint32_t vHdrMotionBlur = 0;
+    if (runMotionBlurThisFrame) {
+        vMbTileMax = renderGraph_.ImportExternalTexture(
+            cinematicPass_.GetTileMaxTexture(), rhi::ResourceState::Undefined,
+            rhi::ResourceState::ShaderRead);
+        vMbNeighborMax = renderGraph_.ImportExternalTexture(
+            cinematicPass_.GetNeighborMaxTexture(), rhi::ResourceState::Undefined,
+            rhi::ResourceState::ShaderRead);
+        vHdrMotionBlur = renderGraph_.ImportExternalTexture(
+            pooledHdrMotionBlurTex, rhi::ResourceState::Undefined,
+            rhi::ResourceState::ShaderRead);
+    }
+
+    uint32_t vDofCoc = 0;
+    uint32_t vDofBokeh = 0;
+    uint32_t vHdrDof = 0;
+    if (runDofThisFrame) {
+        vDofCoc = renderGraph_.ImportExternalTexture(
+            cinematicPass_.GetCocTexture(), rhi::ResourceState::Undefined,
+            rhi::ResourceState::ShaderRead);
+        vDofBokeh = renderGraph_.ImportExternalTexture(
+            cinematicPass_.GetBokehHalfTexture(), rhi::ResourceState::Undefined,
+            rhi::ResourceState::ShaderRead);
+        vHdrDof = renderGraph_.ImportExternalTexture(
+            pooledHdrDofTex, rhi::ResourceState::Undefined, rhi::ResourceState::ShaderRead);
     }
 
     uint32_t vExposureBuf = 0;
@@ -5438,7 +5706,124 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             });
     }
 
-    const uint32_t vFinalHdr = runTaaOrVelDebug ? vCurrTaa : vPostVolHdr;
+    const uint32_t vPostTaaHdr = runTaaOrVelDebug ? vCurrTaa : vPostVolHdr;
+
+    // Pass 3C-2 (M16 逐像素动态运动模糊): 16x16 TileMax -> 3x3 NeighborMax -> McGuire 深度感知双向收集
+    if (runMotionBlurThisFrame) {
+        std::vector<graph::PassResourceUsage> mbTileUsages{
+            {vSceneDepth, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vMbTileMax, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
+        };
+        if (runVelocityThisFrame) {
+            mbTileUsages.push_back(
+                {vVelocityTex, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+        }
+        renderGraph_.AddPass(
+            "MotionBlurTileMaxPass", rhi::QueueType::Graphics, mbTileUsages,
+            [this, pooledCameraUbo, pooledVelocityView, pooledDepthView, runVelocityThisFrame,
+             displayWidth, displayHeight, &postRecordErr](
+                rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
+                rhi::Result mr = cinematicPass_.RecordMotionBlurTileMax(
+                    cl, *descriptorCache_, pooledCameraUbo, pooledVelocityView, pooledDepthView,
+                    postPass_.GetFallbackBlackView(), runVelocityThisFrame,
+                    config_.motionBlurShutter, config_.motionBlurMaxPixels, displayWidth,
+                    displayHeight);
+                if (!mr.ok() && postRecordErr.ok()) postRecordErr = mr;
+            });
+
+        std::array<graph::PassResourceUsage, 3> mbNbrUsages{{
+            {vMbTileMax, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vSceneDepth, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vMbNeighborMax, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
+        }};
+        renderGraph_.AddPass(
+            "MotionBlurNeighborMaxPass", rhi::QueueType::Graphics, mbNbrUsages,
+            [this, pooledCameraUbo, pooledDepthView, displayWidth, displayHeight, &postRecordErr](
+                rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
+                rhi::Result mr = cinematicPass_.RecordMotionBlurNeighborMax(
+                    cl, *descriptorCache_, pooledCameraUbo, pooledDepthView,
+                    config_.motionBlurShutter, config_.motionBlurMaxPixels, displayWidth,
+                    displayHeight);
+                if (!mr.ok() && postRecordErr.ok()) postRecordErr = mr;
+            });
+
+        std::vector<graph::PassResourceUsage> mbGatherUsages{
+            {vPostTaaHdr, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vMbNeighborMax, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vSceneDepth, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vHdrMotionBlur, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
+        };
+        if (runVelocityThisFrame) {
+            mbGatherUsages.push_back(
+                {vVelocityTex, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+        }
+        const float mbPhase = static_cast<float>(frameIndex % 64ull);
+        renderGraph_.AddPass(
+            "MotionBlurPass", rhi::QueueType::Graphics, mbGatherUsages,
+            [this, pooledCameraUbo, postTaaHdrView, pooledVelocityView, pooledDepthView,
+             pooledHdrMotionBlurView, runVelocityThisFrame, mbPhase, displayWidth, displayHeight,
+             &postRecordErr](rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
+                rhi::Result mr = cinematicPass_.RecordMotionBlurGather(
+                    cl, *descriptorCache_, pooledCameraUbo, postTaaHdrView, pooledVelocityView,
+                    pooledDepthView, postPass_.GetFallbackBlackView(), pooledHdrMotionBlurView,
+                    runVelocityThisFrame, config_.motionBlurShutter, config_.motionBlurMaxPixels,
+                    mbPhase, displayWidth, displayHeight);
+                if (!mr.ok() && postRecordErr.ok()) postRecordErr = mr;
+            });
+    }
+
+    const uint32_t vPostMbHdr = runMotionBlurThisFrame ? vHdrMotionBlur : vPostTaaHdr;
+
+    // Pass 3C-3 (M16 物理散景景深 DOF): 全分辨率 CoC -> 半分辨率 16-tap Vogel Bokeh -> 全分辨率合成
+    if (runDofThisFrame) {
+        std::array<graph::PassResourceUsage, 2> cocUsages{{
+            {vSceneDepth, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vDofCoc, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
+        }};
+        renderGraph_.AddPass(
+            "DofCocPass", rhi::QueueType::Graphics, cocUsages,
+            [this, pooledCameraUbo, pooledDepthView, &postRecordErr](
+                rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
+                rhi::Result dr = cinematicPass_.RecordDofCoc(
+                    cl, *descriptorCache_, pooledCameraUbo, pooledDepthView, dofFocusDistance_,
+                    dofFocusRange_, 0.65f, 1.0f);
+                if (!dr.ok() && postRecordErr.ok()) postRecordErr = dr;
+            });
+
+        std::array<graph::PassResourceUsage, 3> bokehUsages{{
+            {vPostMbHdr, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vDofCoc, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vDofBokeh, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
+        }};
+        const float dofPhase = static_cast<float>(frameIndex % 64ull);
+        renderGraph_.AddPass(
+            "DofBokehPass", rhi::QueueType::Graphics, bokehUsages,
+            [this, postMbHdrView, dofPhase, &postRecordErr](
+                rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
+                rhi::Result dr = cinematicPass_.RecordDofBokeh(
+                    cl, *descriptorCache_, postMbHdrView, config_.dofMaxBokehRadius,
+                    config_.dofBokehBoost, dofPhase);
+                if (!dr.ok() && postRecordErr.ok()) postRecordErr = dr;
+            });
+
+        std::array<graph::PassResourceUsage, 4> compUsages{{
+            {vPostMbHdr, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vDofBokeh, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vDofCoc, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vHdrDof, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
+        }};
+        renderGraph_.AddPass(
+            "DofCompositePass", rhi::QueueType::Graphics, compUsages,
+            [this, postMbHdrView, pooledHdrDofView, wantDofDebug, &postRecordErr](
+                rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
+                rhi::Result dr = cinematicPass_.RecordDofComposite(
+                    cl, *descriptorCache_, postMbHdrView, pooledHdrDofView, config_.dofStrength,
+                    wantDofDebug);
+                if (!dr.ok() && postRecordErr.ok()) postRecordErr = dr;
+            });
+    }
+
+    const uint32_t vFinalHdr = runDofThisFrame ? vHdrDof : vPostMbHdr;
 
     // Pass 3D (方向一 Bloom): 5 级半分辨率 Karis 亮部提取 + 降采样 + Tent 升采样泛光
     if (bloomActive_) {
@@ -5448,10 +5833,10 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         }};
         renderGraph_.AddPass(
             "BloomMipChainPass", rhi::QueueType::Graphics, bloomUsages,
-            [this, finalHdrSampledView, width, height, &postRecordErr](
+            [this, finalHdrSampledView, displayWidth, displayHeight, &postRecordErr](
                 rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
                 rhi::Result pr = postPass_.RecordBloom(
-                    cl, *descriptorCache_, finalHdrSampledView, width, height,
+                    cl, *descriptorCache_, finalHdrSampledView, displayWidth, displayHeight,
                     config_.bloomThreshold, 0.5f);
                 if (!pr.ok() && postRecordErr.ok()) postRecordErr = pr;
             });
@@ -5469,12 +5854,12 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         const bool doAeReset = autoExposureResetPending_;
         renderGraph_.AddPass(
             "AutoExposurePass", rhi::QueueType::Graphics, aeUsages,
-            [this, finalHdrSampledView, width, height, dtSeconds, doAeReset, &postRecordErr](
-                rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
+            [this, finalHdrSampledView, displayWidth, displayHeight, dtSeconds, doAeReset,
+             &postRecordErr](rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
                 rhi::Result pr = postPass_.RecordAutoExposure(
-                    cl, *descriptorCache_, finalHdrSampledView, width, height, dtSeconds,
-                    config_.autoExposureKeyValue, config_.autoExposureMin, config_.autoExposureMax,
-                    config_.autoExposureSpeed, doAeReset);
+                    cl, *descriptorCache_, finalHdrSampledView, displayWidth, displayHeight,
+                    dtSeconds, config_.autoExposureKeyValue, config_.autoExposureMin,
+                    config_.autoExposureMax, config_.autoExposureSpeed, doAeReset);
                 if (!pr.ok() && postRecordErr.ok()) postRecordErr = pr;
             });
 
@@ -5515,7 +5900,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     }
     renderGraph_.AddPass(
         "PostProcessToneMap", rhi::QueueType::Graphics, postUsages,
-        [this, vPostScratch, vOutput, postSet, width, height](
+        [this, vPostScratch, vOutput, postSet, displayWidth, displayHeight](
             rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
             cl.ClearBuffer(res.GetBuffer(vPostScratch), 0, 16, 0x3F800000u);
 
@@ -5529,7 +5914,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
 
             rhi::RenderPassDesc rp{};
             rp.colorAttachments = colors;
-            rp.renderArea = {0, 0, width, height};
+            rp.renderArea = {0, 0, displayWidth, displayHeight};
             rp.debugName = "PostProcessToneMap";
 
             float postExposure = autoExposureActive_ ? 1.0f : 1.15f;
@@ -5562,10 +5947,11 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         }};
         renderGraph_.AddPass(
             "DebugHudOverlay", rhi::QueueType::Graphics, hudUsages,
-            [this, vOutput, width, height, pooledHudVb, &hudRecordErr](
+            [this, vOutput, displayWidth, displayHeight, pooledHudVb, &hudRecordErr](
                 rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
                 hudRecordErr = hudPass_.RecordOverlay(
-                    cl, *descriptorCache_, res.GetTextureView(vOutput), width, height, pooledHudVb);
+                    cl, *descriptorCache_, res.GetTextureView(vOutput), displayWidth, displayHeight,
+                    pooledHudVb);
             });
     }
 
@@ -5781,6 +6167,14 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     lastStats_.giRayQueryActive = useGiRayQuery;
     lastStats_.clearcoatMaterialCount = clearcoatMaterialCount_;
     lastStats_.transmissiveInstanceCount = transmissiveInstanceCount_;
+    lastStats_.motionBlurActive = runMotionBlurThisFrame;
+    lastStats_.dofActive = runDofThisFrame;
+    lastStats_.taauUpscalingActive = taauUpscalingThisFrame;
+    lastStats_.activeRenderScale = activeScale;
+    lastStats_.internalRenderWidth = width;
+    lastStats_.internalRenderHeight = height;
+    lastStats_.toneMapOperator = toneMapOperator_;
+    lastStats_.colorGradingPreset = colorGradingPreset_;
 
     if (outFinalToken) *outFinalToken = finalTok;
     return rhi::Result::Success();
@@ -5822,6 +6216,7 @@ void SceneRenderer::ShutdownResources() {
     gpuProfiler_.Shutdown();
     hudPass_.Shutdown();
     postPass_.Shutdown();
+    cinematicPass_.Shutdown();
     giPass_.Shutdown();
     volumetricFogPass_.Shutdown();
     velocityPass_.Shutdown();
@@ -5862,6 +6257,8 @@ void SceneRenderer::ShutdownResources() {
     destroyCachedViews(pooledHdrVolViews_);
     destroyCachedViews(pooledHdrGiViews_);
     destroyCachedViews(pooledOpaqueBgViews_);
+    destroyCachedViews(pooledHdrMotionBlurViews_);
+    destroyCachedViews(pooledHdrDofViews_);
 
     if (resourcePool_) {
         resourcePool_->Shutdown();
@@ -6010,6 +6407,13 @@ void SceneRenderer::ShutdownResources() {
     motionVectorsActive_ = false;
     volumetricFogActive_ = false;
     giActive_ = false;
+    motionBlurActive_ = false;
+    dofActive_ = false;
+    currentRenderScale_ = 1.0f;
+    dofFocusDistance_ = 10.5f;
+    dofFocusRange_ = 3.5f;
+    toneMapOperator_ = passes::ToneMapOperator::Aces;
+    colorGradingPreset_ = passes::ColorGradingPreset::Neutral;
     useSurfaceMrt_ = false;
     giHistoryValid_ = false;
     currGiSlot_ = 0;

@@ -51,6 +51,12 @@ struct HudOverlayData {
     bool volumetricFogActive = false;
     bool motionVectorsActive = false;
     bool giActive = false;
+    // M16：电影级后处理与 TAAU 状态
+    bool motionBlurActive = false;
+    bool dofActive = false;
+    float renderScale = 1.0f;
+    std::string toneMapLabel = "ACES";
+    std::string lutLabel = "NEUTRAL";
 
     // M11：当前 Debug 视图与实时 GPU Profiler 数据
     std::string debugViewLabel = "FINAL";

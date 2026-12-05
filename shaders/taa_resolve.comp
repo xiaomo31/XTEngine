@@ -56,6 +56,36 @@ vec3 VelocityToDebugColor(vec2 vel) {
     return mix(vec3(0.04, 0.05, 0.08), k * (0.25 + 1.35 * mag), clamp(speed * 45.0, 0.0, 1.0));
 }
 
+// 5-tap Catmull-Rom bicubic filter for sharp TAAU history resampling (Jimenez / Karis)
+vec3 SampleCatmullRom5(texture2D tex, sampler samp, vec2 uv, vec2 texSize) {
+    vec2 samplePos = uv * texSize;
+    vec2 texPos1 = floor(samplePos - 0.5) + 0.5;
+    vec2 f = samplePos - texPos1;
+
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    vec2 w3 = f * f * (-0.5 + 0.5 * f);
+
+    vec2 w12 = w1 + w2;
+    vec2 offset12 = w2 / max(w12, vec2(1e-5));
+
+    vec2 invSize = 1.0 / texSize;
+    vec2 tc0 = clamp((texPos1 - 1.0) * invSize, vec2(0.0), vec2(1.0));
+    vec2 tc3 = clamp((texPos1 + 2.0) * invSize, vec2(0.0), vec2(1.0));
+    vec2 tc12 = clamp((texPos1 + offset12) * invSize, vec2(0.0), vec2(1.0));
+
+    vec3 result = vec3(0.0);
+    result += texture(sampler2D(tex, samp), vec2(tc12.x, tc0.y)).rgb * (w12.x * w0.y);
+    result += texture(sampler2D(tex, samp), vec2(tc0.x, tc12.y)).rgb * (w0.x * w12.y);
+    result += texture(sampler2D(tex, samp), vec2(tc12.x, tc12.y)).rgb * (w12.x * w12.y);
+    result += texture(sampler2D(tex, samp), vec2(tc3.x, tc12.y)).rgb * (w3.x * w12.y);
+    result += texture(sampler2D(tex, samp), vec2(tc12.x, tc3.y)).rgb * (w12.x * w3.y);
+
+    float weightSum = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    return max(result / max(weightSum, 1e-5), vec3(0.0));
+}
+
 void main() {
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
     ivec2 dims = imageSize(uOutResolved);
@@ -63,9 +93,16 @@ void main() {
         return;
     }
 
-    vec2 invDims = 1.0 / vec2(dims);
-    vec2 uv = (vec2(gid) + vec2(0.5)) * invDims;
-    vec3 curr = texture(sampler2D(tCurrHdr, sLinear), uv).rgb;
+    ivec2 currDims = textureSize(sampler2D(tCurrHdr, sLinear), 0);
+    vec2 invOutDims = 1.0 / vec2(dims);
+    vec2 invCurrDims = 1.0 / vec2(max(currDims, ivec2(1)));
+    bool isUpscaling = (currDims.x < dims.x) || (currDims.y < dims.y);
+
+    vec2 uv = (vec2(gid) + vec2(0.5)) * invOutDims;
+    // Unjittered current-frame sample for sharper spatial reconstruction under TAAU
+    vec2 jitterUvOffset = uCam.jitterAndPrevJitter.xy * vec2(-0.5, 0.5);
+    vec2 currSampleUv = isUpscaling ? clamp(uv + jitterUvOffset, vec2(0.0), vec2(1.0)) : uv;
+    vec3 curr = texture(sampler2D(tCurrHdr, sLinear), currSampleUv).rgb;
 
     // DebugViewMode::Velocity visualization mode
     if (pc.useVelocityBuffer > 1.5) {
@@ -79,7 +116,7 @@ void main() {
         return;
     }
 
-    // 3x3 closest-depth velocity dilation to eliminate silhouette ghosting on moving skinned edges
+    // 3x3 closest-depth velocity dilation (in render texel space) to eliminate moving edge ghosting
     float centerDepth = texture(sampler2D(tDepth, sLinear), uv).r;
     float bestDepth = centerDepth;
     vec2 bestUv = uv;
@@ -87,7 +124,7 @@ void main() {
         for (int dy = -1; dy <= 1; ++dy) {
             for (int dx = -1; dx <= 1; ++dx) {
                 if (dx == 0 && dy == 0) continue;
-                vec2 sUv = clamp(uv + vec2(float(dx), float(dy)) * invDims, vec2(0.0), vec2(1.0));
+                vec2 sUv = clamp(uv + vec2(float(dx), float(dy)) * invCurrDims, vec2(0.0), vec2(1.0));
                 float sd = texture(sampler2D(tDepth, sLinear), sUv).r;
                 if (sd < bestDepth) {
                     bestDepth = sd;
@@ -127,14 +164,14 @@ void main() {
         return;
     }
 
-    // 3x3 neighborhood YCoCg variance clipping + min/max AABB clamping
+    // 3x3 neighborhood YCoCg variance clipping + min/max AABB clamping in render-resolution texels
     vec3 m1 = vec3(0.0);
     vec3 m2 = vec3(0.0);
     vec3 minC = curr;
     vec3 maxC = curr;
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
-            vec2 sUv = clamp(uv + vec2(float(dx), float(dy)) * invDims, vec2(0.0), vec2(1.0));
+            vec2 sUv = clamp(currSampleUv + vec2(float(dx), float(dy)) * invCurrDims, vec2(0.0), vec2(1.0));
             vec3 s = texture(sampler2D(tCurrHdr, sLinear), sUv).rgb;
             minC = min(minC, s);
             maxC = max(maxC, s);
@@ -149,13 +186,34 @@ void main() {
     vec3 vMinYcc = meanYcc - sigmaYcc * gamma;
     vec3 vMaxYcc = meanYcc + sigmaYcc * gamma;
 
-    vec3 history = texture(sampler2D(tHistoryHdr, sLinear), prevUv).rgb;
+    // TAAU uses Catmull-Rom 5-tap history resampling to preserve fine detail across upscaling
+    vec3 history = isUpscaling
+                       ? SampleCatmullRom5(tHistoryHdr, sLinear, prevUv, vec2(dims))
+                       : texture(sampler2D(tHistoryHdr, sLinear), prevUv).rgb;
     vec3 histYcc = clamp(RgbToYCoCg(history), vMinYcc, vMaxYcc);
     vec3 clampedHistory = clamp(YCoCgToRgb(histYcc), minC, maxC);
 
+    // Under TAAU upscaling, weight current sample by subpixel proximity to render texel center
+    float baseAlpha = pc.blendAlpha;
+    if (isUpscaling) {
+        vec2 currCoord = currSampleUv * vec2(currDims);
+        vec2 subDist = abs(fract(currCoord) - vec2(0.5));
+        float prox = clamp(1.0 - max(subDist.x, subDist.y) * 1.4, 0.35, 1.0);
+        baseAlpha = clamp(pc.blendAlpha * (0.65 + 0.65 * prox), 0.05, 0.28);
+    }
+
     // Boost current-frame weight smoothly on high-velocity pixels to eliminate residual smear
     float velBoost = clamp(motionMag * 32.0, 0.0, 1.0);
-    float alpha = clamp(mix(pc.blendAlpha, max(pc.blendAlpha, 0.34), velBoost), 0.02, 1.0);
+    float alpha = clamp(mix(baseAlpha, max(baseAlpha, 0.34), velBoost), 0.02, 1.0);
     vec3 resolved = mix(clampedHistory, curr, alpha);
+
+    // Subtle contrast-adaptive sharpening under TAAU upscaling to restore micro-detail
+    if (isUpscaling) {
+        vec3 avgCurr = YCoCgToRgb(meanYcc);
+        vec3 detail = resolved - avgCurr;
+        float sharpen = 0.22 * (1.0 - velBoost * 0.65);
+        resolved = clamp(resolved + detail * sharpen, minC * 0.85, maxC * 1.15);
+    }
+
     imageStore(uOutResolved, gid, vec4(max(resolved, vec3(0.0)), 1.0));
 }

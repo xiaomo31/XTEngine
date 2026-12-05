@@ -81,6 +81,7 @@ add_library(minimal_renderer STATIC
     renderer/passes/velocity_pass.cpp
     renderer/passes/volumetric_fog_pass.cpp
     renderer/passes/gi_pass.cpp
+    renderer/passes/cinematic_post_pass.cpp
     renderer/passes/post_process_pass.cpp
     renderer/passes/meshlet_pass.cpp
     renderer/passes/debug_hud_pass.cpp
@@ -108,7 +109,8 @@ foreach(test_name
     test_m12_ssr_csm_clustered
     test_m13_animation_skinning
     test_m14_volumetric_motion_vectors
-    test_m15_gi_clearcoat_transmission)
+    test_m15_gi_clearcoat_transmission
+    test_m16_cinematic_postprocess)
     add_executable(${test_name} tests/${test_name}.cpp)
     target_link_libraries(${test_name} PRIVATE rhi_backends minimal_renderer)
     add_test(NAME ${test_name} COMMAND ${test_name} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
