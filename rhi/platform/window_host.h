@@ -4,6 +4,7 @@
 #include <functional>
 #include <memory>
 #include <span>
+#include <string>
 
 #include "rhi/core/device.h"
 #include "rhi/platform/vulkan_wsi.h"
@@ -98,6 +99,8 @@ public:
     virtual void RegisterPollCallback(std::function<void()> cb) = 0;
     virtual void RegisterFocusLostCallback(std::function<void()> cb) = 0;
     virtual void RegisterInputCallbacks(WindowInputCallbacks callbacks) = 0;
+    virtual void RegisterFileDropCallback(
+        std::function<void(std::span<const std::string>)> cb) = 0;
     virtual void SetPointerLockState(bool locked) = 0;
     virtual void SetRawMouseState(bool active) = 0;
     virtual void SetHdrActiveState(bool active) = 0;

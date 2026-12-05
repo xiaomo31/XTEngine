@@ -25,6 +25,9 @@ public:
             currentFrameDrops_.clear();
             currentFrameDrops_.swap(stagedDrops_);
         });
+        window.RegisterFileDropCallback([this, &window](std::span<const std::string> paths) {
+            SimulateFileDrop(window, paths);
+        });
     }
 
     Result GetClipboardText(std::string& outUtf8) const override {

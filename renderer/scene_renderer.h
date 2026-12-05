@@ -195,6 +195,10 @@ struct SceneRendererConfig {
     bool enableLocalLightShadows = false;   // 为 Clustered Forward+ 最亮 4 盏聚光灯/点光源启用实时阴影（同步接入体积雾）
     bool preferLocalShadowAtlas = false;    // 即使支持 RayQuery 也强制使用 2x2 1024x1024 透视阴影图集（便于对比验证）
 
+    // M18：动态太阳方向（默认 45° 方位角 / 53.4° 高度角，等价原 {0.42, 0.80, 0.42}）供交互式调试 UI 实时扫光
+    float sunAzimuthDeg = 45.0f;
+    float sunElevationDeg = 53.4f;
+
     // 可选 glTF 2.0 / GLB 场景路径（为空时使用内置程序化立方体场景）
     std::string gltfModelPath;
 
@@ -430,6 +434,25 @@ public:
     bool SetLocalLightShadowsEnabled(bool enabled) noexcept;
     bool IsRtReflectionsActive() const noexcept { return rtReflectionsActive_; }
     bool IsLocalLightShadowsActive() const noexcept { return localLightShadowsActive_; }
+
+    // M18：运行期零重建实时参数调节器（供交互式调试 UI 与 JSON 预设热应用使用）
+    void SetSunAngles(float azimuthDeg, float elevationDeg) noexcept;
+    void SetIblIntensity(float intensity) noexcept;
+    void SetGtaoStrength(float strength) noexcept;
+    void SetGiIntensity(float intensity) noexcept;
+    void SetSsrIntensity(float intensity) noexcept;
+    void SetVolumetricFogParams(float density, float anisotropy, float strength) noexcept;
+    void SetMotionBlurParams(float shutter, float maxPixels) noexcept;
+    void SetDofParams(float focusDistance, float focusRange, float maxBokehRadius,
+                      float strength) noexcept;
+    void SetBloomParams(float threshold, float intensity) noexcept;
+    void SetAutoExposureKey(float keyValue) noexcept;
+    void SetDynamicResolutionEnabled(bool enabled) noexcept;
+    void SetColorGradingParams(float lutStrength, float temperature, float tint, float saturation,
+                               float contrast) noexcept;
+    void SetLensEffects(float chromaticAberration, float filmGrain) noexcept;
+    void ApplyLivePresetConfig(const SceneRendererConfig& preset) noexcept;
+    void SetCustomOverlayVertices(std::span<const passes::HudVertex> verts);
 
     SceneRendererStats GetLastFrameStats() const noexcept { return lastStats_; }
     bool IsGpuDrivenActive() const noexcept {
@@ -737,6 +760,9 @@ private:
     std::unordered_map<uint32_t, CachedViewEntry> pooledOpaqueBgViews_;
     std::unordered_map<uint32_t, CachedViewEntry> pooledHdrMotionBlurViews_;
     std::unordered_map<uint32_t, CachedViewEntry> pooledHdrDofViews_;
+
+    // M18：附加交互式调试 UI 顶点缓存（零拷贝合批至 DebugHudPass 单 DrawCall）
+    std::vector<passes::HudVertex> customOverlayVertices_;
 };
 
 }  // namespace renderer

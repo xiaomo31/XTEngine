@@ -64,6 +64,8 @@ endif()
 add_library(minimal_renderer STATIC
     renderer/minimal_renderer.cpp
     renderer/scene_renderer.cpp
+    renderer/scene_preset.cpp
+    renderer/ui/debug_ui.cpp
     renderer/assets/meshlet_builder.cpp
     renderer/assets/gltf_loader.cpp
     renderer/assets/hdr_loader.cpp
@@ -120,7 +122,8 @@ endforeach()
 
 foreach(plat_test_name
     test_vulkan_backend
-    test_window_platform)
+    test_window_platform
+    test_m18_interactive_debug_ui)
     add_executable(${plat_test_name} tests/${plat_test_name}.cpp)
     target_link_libraries(${plat_test_name} PRIVATE rhi_backends rhi_platform minimal_renderer)
     add_test(NAME ${plat_test_name} COMMAND ${plat_test_name} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

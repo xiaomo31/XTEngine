@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -106,11 +107,11 @@ public:
     void MarkAtlasUploaded() noexcept { atlasNeedsInitialBarrier_ = false; }
     uint32_t GetLastVertexCount() const noexcept { return lastVertexCount_; }
 
-    // 生成本帧 2D 面板与 5x7 位图字符顶点，并从 ResourcePool 获取并填充 Upload 顶点缓冲
-    [[nodiscard]] rhi::Result PrepareFrameVertices(rhi::ResourcePool& resourcePool,
-                                                   uint32_t fbWidth, uint32_t fbHeight,
-                                                   const HudOverlayData& data,
-                                                   rhi::Handle<rhi::Buffer>& outPooledVb);
+    // 生成本帧 2D 面板与 5x7 位图字符顶点（可附加外部交互 UI 顶点合批），并从 ResourcePool 获取并填充 Upload 顶点缓冲
+    [[nodiscard]] rhi::Result PrepareFrameVertices(
+        rhi::ResourcePool& resourcePool, uint32_t fbWidth, uint32_t fbHeight,
+        const HudOverlayData& data, rhi::Handle<rhi::Buffer>& outPooledVb,
+        std::span<const HudVertex> extraVertices = {});
 
     // 在目标颜色附件视图上以 Alpha 混合叠加绘制自绘调试面板与 IME 文本框
     [[nodiscard]] rhi::Result RecordOverlay(rhi::CommandList& cmd,

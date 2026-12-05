@@ -50,6 +50,8 @@ PLATFORM_SRCS := \
 RENDERER_SRCS := \
 	renderer/minimal_renderer.cpp \
 	renderer/scene_renderer.cpp \
+	renderer/scene_preset.cpp \
+	renderer/ui/debug_ui.cpp \
 	renderer/assets/meshlet_builder.cpp \
 	renderer/assets/gltf_loader.cpp \
 	renderer/assets/hdr_loader.cpp \
@@ -98,7 +100,8 @@ TEST_BINS := \
 	build/test_m14_volumetric_motion_vectors \
 	build/test_m15_gi_clearcoat_transmission \
 	build/test_m16_cinematic_postprocess \
-	build/test_m17_hybrid_rt_reflections_local_shadows
+	build/test_m17_hybrid_rt_reflections_local_shadows \
+	build/test_m18_interactive_debug_ui
 
 .PHONY: all shaders test ci clean
 
