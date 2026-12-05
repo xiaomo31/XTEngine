@@ -353,6 +353,12 @@ public:
                !config_.preferCsmOverRayQuery;
     }
 
+    // 运行期零重建即时开关（避免销毁/重建 SceneRenderer 引起卡顿与历史重置闪屏；
+    // 若对应 Pass/Surface MRT 未在初始化期建立则返回 false，由调用方按需回退重建）
+    bool SetGiEnabled(bool enabled) noexcept;
+    bool SetSsrEnabled(bool enabled) noexcept;
+    bool SetVolumetricFogEnabled(bool enabled) noexcept;
+
     SceneRendererStats GetLastFrameStats() const noexcept { return lastStats_; }
     bool IsGpuDrivenActive() const noexcept {
         return meshletPass_.IsMeshletActive() || culler_.IsGpuDrivenActive();

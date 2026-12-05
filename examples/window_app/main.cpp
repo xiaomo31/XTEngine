@@ -718,6 +718,29 @@ int main(int argc, char** argv) {
             sceneCfg.animationSpeed = nextSp;
             std::cout << "[WindowApp] Animation Speed: " << nextSp << "x\n";
         }
+        if (inputTracker.toggleSsrRequested) {
+            sceneCfg.enableSsr = !sceneCfg.enableSsr;
+            std::cout << "[WindowApp] Hi-Z SSR: " << (sceneCfg.enableSsr ? "ON" : "OFF") << "\n";
+            if (sceneRenderer->SetSsrEnabled(sceneCfg.enableSsr)) {
+                inputTracker.toggleSsrRequested = false;
+            }
+        }
+        if (inputTracker.toggleVolFogRequested) {
+            sceneCfg.enableVolumetricFog = !sceneCfg.enableVolumetricFog;
+            std::cout << "[WindowApp] Froxel Volumetric Fog: "
+                      << (sceneCfg.enableVolumetricFog ? "ON" : "OFF") << "\n";
+            if (sceneRenderer->SetVolumetricFogEnabled(sceneCfg.enableVolumetricFog)) {
+                inputTracker.toggleVolFogRequested = false;
+            }
+        }
+        if (inputTracker.toggleGiRequested) {
+            sceneCfg.enableGi = !sceneCfg.enableGi;
+            std::cout << "[WindowApp] Real-Time GI: " << (sceneCfg.enableGi ? "ON" : "OFF")
+                      << "\n";
+            if (sceneRenderer->SetGiEnabled(sceneCfg.enableGi)) {
+                inputTracker.toggleGiRequested = false;
+            }
+        }
         if (inputTracker.toggleBindlessRequested || inputTracker.toggleRtShadowRequested ||
             inputTracker.toggleMeshletRequested || inputTracker.toggleGtaoRequested ||
             inputTracker.toggleAutoExposureRequested || inputTracker.toggleCsmModeRequested ||
@@ -749,25 +772,12 @@ int main(int argc, char** argv) {
                           << (sceneCfg.preferCsmOverRayQuery ? "CSM (3-Cascade PCF)" : "RayQuery")
                           << "\n";
             }
-            if (inputTracker.toggleSsrRequested) {
-                sceneCfg.enableSsr = !sceneCfg.enableSsr;
-                std::cout << "[WindowApp] Hi-Z SSR: " << (sceneCfg.enableSsr ? "ON" : "OFF") << "\n";
-            }
             if (inputTracker.toggleClusteredRequested) {
                 sceneCfg.enableClusteredLighting = !sceneCfg.enableClusteredLighting;
                 std::cout << "[WindowApp] Clustered Forward+: "
                           << (sceneCfg.enableClusteredLighting ? "ON" : "OFF") << "\n";
             }
-            if (inputTracker.toggleVolFogRequested) {
-                sceneCfg.enableVolumetricFog = !sceneCfg.enableVolumetricFog;
-                std::cout << "[WindowApp] Froxel Volumetric Fog: "
-                          << (sceneCfg.enableVolumetricFog ? "ON" : "OFF") << "\n";
-            }
-            if (inputTracker.toggleGiRequested) {
-                sceneCfg.enableGi = !sceneCfg.enableGi;
-                std::cout << "[WindowApp] Real-Time GI: " << (sceneCfg.enableGi ? "ON" : "OFF")
-                          << "\n";
-            }
+            (void)device->WaitIdle();
             sceneRenderer->ShutdownResources();
             sceneRenderer = std::make_unique<renderer::SceneRenderer>(*device, swapChain, sceneCfg);
             if (!sceneRenderer->Initialize().ok()) break;

@@ -1630,7 +1630,7 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
                 rhi::AccelerationStructureDesc blasDesc{};
                 blasDesc.type = rhi::AccelerationStructureType::BottomLevel;
                 blasDesc.geometries = geoms;
-                blasDesc.allowUpdate = false;
+                blasDesc.allowUpdate = rng.isAnimated && caps.rayTracingUpdate;
                 blasDesc.debugName = gltfLoaded_ ? "GltfPrimitiveBLAS" : "SceneUnitCubeBLAS";
                 r = device_.CreateAccelerationStructure(blasDesc, primitiveBlases_[b]);
                 if (!r.ok()) return r;
@@ -2234,6 +2234,44 @@ void SceneRenderer::SetAnimationTime(float seconds) noexcept {
     animator_.SetTime(seconds);
     manualAnimTimePending_ = true;
     taaHistoryValid_ = false;
+}
+
+bool SceneRenderer::SetGiEnabled(bool enabled) noexcept {
+    if (!initialized_) return false;
+    if (enabled == giActive_) return true;
+    if (enabled && (!giPass_.IsSupported() || !bindlessActive_ || !useSurfaceMrt_)) {
+        return false;
+    }
+    giActive_ = enabled;
+    config_.enableGi = enabled;
+    giHistoryValid_ = false;
+    taaHistoryValid_ = false;
+    return true;
+}
+
+bool SceneRenderer::SetSsrEnabled(bool enabled) noexcept {
+    if (!initialized_) return false;
+    if (enabled == ssrActive_) return true;
+    if (enabled && (!ssrPass_.IsSupported() || !useSurfaceMrt_)) {
+        return false;
+    }
+    ssrActive_ = enabled;
+    config_.enableSsr = enabled;
+    taaHistoryValid_ = false;
+    return true;
+}
+
+bool SceneRenderer::SetVolumetricFogEnabled(bool enabled) noexcept {
+    if (!initialized_) return false;
+    if (enabled == volumetricFogActive_) return true;
+    if (enabled && !volumetricFogPass_.IsSupported()) {
+        return false;
+    }
+    volumetricFogActive_ = enabled;
+    config_.enableVolumetricFog = enabled;
+    volFogHistoryValid_ = false;
+    taaHistoryValid_ = false;
+    return true;
 }
 
 void SceneRenderer::OnResize(uint32_t /*width*/, uint32_t /*height*/) {
@@ -3615,8 +3653,16 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         runGiThisFrame ? pooledHdrGiView : preGiHdrView;
     const rhi::Handle<rhi::TextureView> postVolHdrView =
         runVolFogThisFrame ? pooledHdrVolView : litHdrView;
+    const bool disabledFeatureDebugView =
+        (wantGiDebug && !runGiThisFrame) ||
+        (currentDebugView_ == DebugViewMode::Ssr && !runSsrThisFrame) ||
+        (wantVolumetricDebug && !runVolFogThisFrame);
     const rhi::Handle<rhi::TextureView> finalHdrSampledView =
         runTaaOrVelDebug ? postPass_.GetTaaHistoryView(currTaaIdx) : postVolHdrView;
+    const rhi::Handle<rhi::TextureView> postInputView =
+        (disabledFeatureDebugView && postPass_.GetFallbackBlackView().IsValid())
+            ? postPass_.GetFallbackBlackView()
+            : finalHdrSampledView;
     const rhi::Handle<rhi::TextureView> activeBloomView =
         bloomActive_ ? postPass_.GetBloomSampledView() : postPass_.GetFallbackBlackView();
     const rhi::Handle<rhi::Buffer> activeExposureBuf =
@@ -3625,7 +3671,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     {
         std::array<rhi::BindingItem, 4> postItems{};
         postItems[0].binding = 0;
-        postItems[0].textureView = finalHdrSampledView;
+        postItems[0].textureView = postInputView;
         postItems[1].binding = 1;
         postItems[1].sampler = linearSampler_;
         postItems[2].binding = 2;
@@ -3893,9 +3939,12 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     uint32_t vDenoisedShadowAo = 0;
     uint32_t vRawGtao = 0;
     uint32_t vCombinedShadowAo = 0;
-    // 动态 BLAS 重建帧使用 TLAS Full Build 保证 Vulkan 规范严格一致，静态场景走增量 Update
+    // 动态 BLAS 每 60 帧全量重建防止 BVH 退化，其余帧执行原地 Refit（Update）降低光追构建开销
+    const bool periodicAsRebuild = hasDynamicBlasRebuild && ((frameIndex % 60ull) == 0ull);
+    const bool blasUseUpdate =
+        hasDynamicBlasRebuild && device_.GetCaps().rayTracingUpdate && !periodicAsRebuild;
     const bool tlasUseUpdate = useRtShadowSource && tlasBuiltOnce_ &&
-                               device_.GetCaps().rayTracingUpdate && !hasDynamicBlasRebuild;
+                               device_.GetCaps().rayTracingUpdate && !periodicAsRebuild;
     if (useRtShadowSource) {
         const rhi::ResourceState tlasInitState =
             tlasBuiltOnce_ ? rhi::ResourceState::AccelerationStructureRead
@@ -4066,8 +4115,8 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             }
             renderGraph_.AddPass(
                 "DynamicBlasUpdatePass", rhi::QueueType::Graphics, blasUsages,
-                [this, animatedBlasIndices](rhi::CommandList& cl,
-                                            const graph::RenderGraphPassResources&) {
+                [this, animatedBlasIndices, blasUseUpdate](rhi::CommandList& cl,
+                                                           const graph::RenderGraphPassResources&) {
                     // 将 BLAS 顶点缓冲从 StorageRead 提升至 Common，使 ACCELERATION_STRUCTURE_BUILD 阶段可见
                     rhi::BarrierDesc posReady{};
                     posReady.buffer = blasPositionBuffer_;
@@ -4094,7 +4143,8 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
 
                         rhi::AccelerationStructureBuildDesc blasBuild{};
                         blasBuild.dst = primitiveBlases_[b];
-                        blasBuild.mode = rhi::AccelerationStructureBuildMode::Build;
+                        blasBuild.mode = blasUseUpdate ? rhi::AccelerationStructureBuildMode::Update
+                                                       : rhi::AccelerationStructureBuildMode::Build;
                         blasBuild.flags = rhi::AccelerationStructureBuildFlags::PreferFastBuild;
                         blasBuild.geometries = geoms;
                         cl.BuildAccelerationStructure(blasBuild);
