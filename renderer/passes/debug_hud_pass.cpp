@@ -509,7 +509,7 @@ rhi::Result DebugHudPass::PrepareFrameVertices(rhi::ResourcePool& resourcePool,
     const float pad = 6.0f * scale;
     const float lineStep = 10.0f * scale;
     const float panelW = std::min<float>(static_cast<float>(fbWidth) - 2.0f * pad, 232.0f * scale);
-    const float panelH = std::min<float>(static_cast<float>(fbHeight) - 2.0f * pad, 86.0f * scale);
+    const float panelH = std::min<float>(static_cast<float>(fbHeight) - 2.0f * pad, 96.0f * scale);
 
     // 1. 顶部半透明深色统计面板与高亮边框条
     PushSolidRect(cpuVertices_, pad, pad, panelW, panelH, {0.05f, 0.08f, 0.14f, 0.80f});
@@ -587,6 +587,13 @@ rhi::Result DebugHudPass::PrepareFrameVertices(rhi::ResourcePool& resourcePool,
                  lineBuf,
                  isDebugView ? RgbaColor{1.0f, 0.72f, 0.28f, 1.0f}
                              : RgbaColor{0.76f, 0.92f, 1.0f, 1.0f});
+
+    const char* tmLabel = data.toneMapLabel.empty() ? "ACES" : data.toneMapLabel.c_str();
+    const int scalePct = static_cast<int>(data.renderScale * 100.0f + 0.5f);
+    std::snprintf(lineBuf, sizeof(lineBuf), "POST TM:%s RS:%d%% MB:%s DOF:%s", tmLabel, scalePct,
+                  data.motionBlurActive ? "ON" : "--", data.dofActive ? "ON" : "--");
+    PushUtf8Text(cpuVertices_, pad + 4.0f * scale, pad + 5.0f * scale + 7.0f * lineStep, scale,
+                 lineBuf, {0.96f, 0.78f, 0.92f, 1.0f});
 
     // 2. 右上角实时 GPU Profiler 面板（逐 Pass 耗时条形图 + 60 帧耗时波形）
     if (data.showGpuProfiler && fbWidth >= 480 && fbHeight >= 240) {

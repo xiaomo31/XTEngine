@@ -43,6 +43,11 @@ constexpr uint32_t kKeyG = 'G';
 constexpr uint32_t kKeyM = 'M';
 constexpr uint32_t kKeyN = 'N';
 constexpr uint32_t kKeyI = 'I';
+constexpr uint32_t kKeyB = 'B';
+constexpr uint32_t kKeyF = 'F';
+constexpr uint32_t kKeyT = 'T';
+constexpr uint32_t kKeyC = 'C';
+constexpr uint32_t kKeyU = 'U';
 
 bool WriteTextFile(const std::string& path, const std::string& content) {
     std::ofstream ofs(path, std::ios::out | std::ios::trunc);
@@ -64,7 +69,25 @@ renderer::DebugViewMode ParseDebugViewArg(const std::string& s) {
     if (s == "velocity" || s == "motion" || s == "mv") return renderer::DebugViewMode::Velocity;
     if (s == "volumetric" || s == "fog" || s == "godrays") return renderer::DebugViewMode::Volumetric;
     if (s == "gi" || s == "ssgi" || s == "indirect") return renderer::DebugViewMode::GlobalIllumination;
+    if (s == "dof" || s == "coc" || s == "bokeh") return renderer::DebugViewMode::DepthOfField;
     return renderer::DebugViewMode::Final;
+}
+
+renderer::passes::ToneMapOperator ParseToneMapArg(const std::string& s) {
+    if (s == "agx") return renderer::passes::ToneMapOperator::AgX;
+    if (s == "agx-punchy" || s == "punchy") return renderer::passes::ToneMapOperator::AgXPunchy;
+    return renderer::passes::ToneMapOperator::Aces;
+}
+
+renderer::passes::ColorGradingPreset ParseLutArg(const std::string& s) {
+    if (s == "warm" || s == "filmic-warm") return renderer::passes::ColorGradingPreset::FilmicWarm;
+    if (s == "teal-orange" || s == "cyber") {
+        return renderer::passes::ColorGradingPreset::CyberTealOrange;
+    }
+    if (s == "noir" || s == "mono" || s == "bw") {
+        return renderer::passes::ColorGradingPreset::NoirMonochrome;
+    }
+    return renderer::passes::ColorGradingPreset::Neutral;
 }
 
 struct AppInputTracker {
@@ -86,6 +109,11 @@ struct AppInputTracker {
     bool toggleClusteredRequested = false;
     bool toggleVolFogRequested = false;
     bool toggleGiRequested = false;
+    bool toggleMotionBlurRequested = false;
+    bool toggleDofRequested = false;
+    bool cycleToneMapRequested = false;
+    bool cycleLutRequested = false;
+    bool cycleRenderScaleRequested = false;
     bool cycleDebugViewRequested = false;
     bool resetDebugViewRequested = false;
     bool toggleProfilerHudRequested = false;
@@ -111,6 +139,11 @@ struct AppInputTracker {
         toggleClusteredRequested = false;
         toggleVolFogRequested = false;
         toggleGiRequested = false;
+        toggleMotionBlurRequested = false;
+        toggleDofRequested = false;
+        cycleToneMapRequested = false;
+        cycleLutRequested = false;
+        cycleRenderScaleRequested = false;
         cycleDebugViewRequested = false;
         resetDebugViewRequested = false;
         toggleProfilerHudRequested = false;
@@ -156,6 +189,16 @@ struct AppInputTracker {
                     else if (down && !ev.isRepeat && ev.keyCode == kKey9) toggleVolFogRequested = true;
                     else if (down && !ev.isRepeat && (ev.keyCode == kKeyI || ev.keyCode == 'i')) {
                         toggleGiRequested = true;
+                    } else if (down && !ev.isRepeat && (ev.keyCode == kKeyB || ev.keyCode == 'b')) {
+                        toggleMotionBlurRequested = true;
+                    } else if (down && !ev.isRepeat && (ev.keyCode == kKeyF || ev.keyCode == 'f')) {
+                        toggleDofRequested = true;
+                    } else if (down && !ev.isRepeat && (ev.keyCode == kKeyT || ev.keyCode == 't')) {
+                        cycleToneMapRequested = true;
+                    } else if (down && !ev.isRepeat && (ev.keyCode == kKeyC || ev.keyCode == 'c')) {
+                        cycleLutRequested = true;
+                    } else if (down && !ev.isRepeat && (ev.keyCode == kKeyU || ev.keyCode == 'u')) {
+                        cycleRenderScaleRequested = true;
                     }
                     else if (down && !ev.isRepeat && ev.keyCode == kKey0) resetDebugViewRequested = true;
                     else if (down && !ev.isRepeat && (ev.keyCode == kKeyV || ev.keyCode == 'v')) {
@@ -325,6 +368,16 @@ int main(int argc, char** argv) {
     bool cliVolumetricFog = false;
     bool cliGi = false;
     float cliGiIntensity = 1.15f;
+    bool cliMotionBlur = false;
+    bool cliDof = false;
+    float cliDofFocus = 10.5f;
+    float cliDofRange = 3.5f;
+    float cliRenderScale = 1.0f;
+    bool cliDrs = false;
+    renderer::passes::ToneMapOperator cliToneMap = renderer::passes::ToneMapOperator::Aces;
+    renderer::passes::ColorGradingPreset cliLut = renderer::passes::ColorGradingPreset::Neutral;
+    float cliChromatic = 0.0f;
+    float cliFilmGrain = 0.0f;
     bool cliMotionVectors = true;
     float cliFogDensity = 0.012f;
     float cliFogAnisotropy = 0.65f;
@@ -398,6 +451,39 @@ int main(int argc, char** argv) {
         } else if (arg == "--gi-intensity" && i + 1 < argc) {
             const float gi = static_cast<float>(std::atof(argv[++i]));
             if (gi >= 0.0f && gi <= 5.0f) cliGiIntensity = gi;
+        } else if (arg == "--motion-blur") {
+            cliMotionBlur = true;
+        } else if (arg == "--dof") {
+            cliDof = true;
+        } else if (arg == "--dof-focus" && i + 1 < argc) {
+            const float fd = static_cast<float>(std::atof(argv[++i]));
+            if (fd >= 0.25f && fd <= 200.0f) cliDofFocus = fd;
+        } else if (arg == "--dof-range" && i + 1 < argc) {
+            const float fr = static_cast<float>(std::atof(argv[++i]));
+            if (fr >= 0.15f && fr <= 100.0f) cliDofRange = fr;
+        } else if (arg == "--render-scale" && i + 1 < argc) {
+            const float rs = static_cast<float>(std::atof(argv[++i]));
+            if (rs >= 0.5f && rs <= 1.0f) cliRenderScale = rs;
+        } else if (arg == "--drs") {
+            cliDrs = true;
+        } else if (arg == "--tonemap" && i + 1 < argc) {
+            cliToneMap = ParseToneMapArg(argv[++i]);
+        } else if (arg == "--lut" && i + 1 < argc) {
+            cliLut = ParseLutArg(argv[++i]);
+        } else if (arg == "--chromatic" && i + 1 < argc) {
+            const float ca = static_cast<float>(std::atof(argv[++i]));
+            if (ca >= 0.0f && ca <= 2.0f) cliChromatic = ca;
+        } else if (arg == "--film-grain" && i + 1 < argc) {
+            const float fg = static_cast<float>(std::atof(argv[++i]));
+            if (fg >= 0.0f && fg <= 0.25f) cliFilmGrain = fg;
+        } else if (arg == "--cinematic") {
+            cliHiZ = cliIbl = cliSkybox = cliNormalMap = cliPointLights = cliSoftShadows =
+                cliBloom = cliTaa = cliSrgb = cliMipmaps = cliGtao = cliAutoExposure =
+                    cliCsm = cliClusteredLights = cliSsr = cliVolumetricFog = cliGi =
+                        cliMotionBlur = cliDof = true;
+            cliToneMap = renderer::passes::ToneMapOperator::AgX;
+            cliChromatic = 0.25f;
+            cliFilmGrain = 0.015f;
         } else if (arg == "--fog-density" && i + 1 < argc) {
             const float d = static_cast<float>(std::atof(argv[++i]));
             if (d >= 0.0f && d <= 2.0f) cliFogDensity = d;
@@ -424,12 +510,16 @@ int main(int argc, char** argv) {
                          "[--srgb] [--mipmaps] [--gtao] [--auto-exposure] "
                          "[--csm] [--prefer-csm] [--clustered-lights] [--ssr] "
                          "[--volumetric-fog] [--fog-density <f>] [--fog-anisotropy <f>] [--no-motion-vectors] "
-                         "[--gi] [--gi-intensity <f>] [--anim-speed <f>] [--pause-anim] [--no-anim] [--ultra] "
-                         "[--debug-view <final|depth|normal|albedo|rm|shadow|ao|meshlet|ssr|clusters|velocity|volumetric|gi>] "
+                         "[--gi] [--gi-intensity <f>] [--motion-blur] [--dof] [--dof-focus <m>] [--dof-range <m>] "
+                         "[--render-scale <0.5..1.0>] [--drs] [--tonemap <aces|agx|agx-punchy>] "
+                         "[--lut <neutral|warm|teal-orange|noir>] [--chromatic <f>] [--film-grain <f>] "
+                         "[--anim-speed <f>] [--pause-anim] [--no-anim] [--ultra] [--cinematic] "
+                         "[--debug-view <final|depth|normal|albedo|rm|shadow|ao|meshlet|ssr|clusters|velocity|volumetric|gi|dof>] "
                          "[--no-profiler] [--dump-graph <dot>] [--dump-trace <json>]\n"
                          "Controls (real window): Drag/Touch=Look, WASD/QE=Move, Wheel=Zoom, "
                          "O/Space=Toggle Auto-Orbit, 1-9=Toggle BL/RT/MESH/GTAO/AE/CSM/SSR/CLUSTER/FOG, "
-                         "I=Toggle Real-Time GI, M=Pause/Resume Anim, N=Cycle Anim Speed, "
+                         "I=Toggle GI, B=Toggle MotionBlur, F=Toggle DOF, T=Cycle ToneMap, C=Cycle 3D LUT, "
+                         "U=Cycle TAAU Scale, M=Pause/Resume Anim, N=Cycle Anim Speed, "
                          "V=Cycle Debug View, 0=Final View, P=Toggle GPU Profiler HUD, "
                          "G=Dump Graph/Trace, Esc=Quit\n";
             return 0;
@@ -599,6 +689,16 @@ int main(int argc, char** argv) {
     sceneCfg.volumetricFogAnisotropy = cliFogAnisotropy;
     sceneCfg.enableGi = cliGi;
     sceneCfg.giIntensity = cliGiIntensity;
+    sceneCfg.enableMotionBlur = cliMotionBlur;
+    sceneCfg.enableDof = cliDof;
+    sceneCfg.dofFocusDistance = cliDofFocus;
+    sceneCfg.dofFocusRange = cliDofRange;
+    sceneCfg.renderScale = cliRenderScale;
+    sceneCfg.enableDynamicResolution = cliDrs;
+    sceneCfg.toneMapOperator = cliToneMap;
+    sceneCfg.colorGradingPreset = cliLut;
+    sceneCfg.chromaticAberration = cliChromatic;
+    sceneCfg.filmGrainStrength = cliFilmGrain;
     sceneCfg.enableAnimation = cliEnableAnim;
     sceneCfg.animationPaused = cliPauseAnim;
     sceneCfg.animationSpeed = cliAnimSpeed;
@@ -718,6 +818,63 @@ int main(int argc, char** argv) {
             sceneCfg.animationSpeed = nextSp;
             std::cout << "[WindowApp] Animation Speed: " << nextSp << "x\n";
         }
+        if (inputTracker.toggleSsrRequested) {
+            sceneCfg.enableSsr = !sceneCfg.enableSsr;
+            std::cout << "[WindowApp] Hi-Z SSR: " << (sceneCfg.enableSsr ? "ON" : "OFF") << "\n";
+            if (sceneRenderer->SetSsrEnabled(sceneCfg.enableSsr)) {
+                inputTracker.toggleSsrRequested = false;
+            }
+        }
+        if (inputTracker.toggleVolFogRequested) {
+            sceneCfg.enableVolumetricFog = !sceneCfg.enableVolumetricFog;
+            std::cout << "[WindowApp] Froxel Volumetric Fog: "
+                      << (sceneCfg.enableVolumetricFog ? "ON" : "OFF") << "\n";
+            if (sceneRenderer->SetVolumetricFogEnabled(sceneCfg.enableVolumetricFog)) {
+                inputTracker.toggleVolFogRequested = false;
+            }
+        }
+        if (inputTracker.toggleGiRequested) {
+            sceneCfg.enableGi = !sceneCfg.enableGi;
+            std::cout << "[WindowApp] Real-Time GI: " << (sceneCfg.enableGi ? "ON" : "OFF")
+                      << "\n";
+            if (sceneRenderer->SetGiEnabled(sceneCfg.enableGi)) {
+                inputTracker.toggleGiRequested = false;
+            }
+        }
+        if (inputTracker.toggleMotionBlurRequested) {
+            sceneCfg.enableMotionBlur = !sceneCfg.enableMotionBlur;
+            (void)sceneRenderer->SetMotionBlurEnabled(sceneCfg.enableMotionBlur);
+            std::cout << "[WindowApp] Motion Blur: "
+                      << (sceneRenderer->IsMotionBlurActive() ? "ON" : "OFF") << "\n";
+        }
+        if (inputTracker.toggleDofRequested) {
+            sceneCfg.enableDof = !sceneCfg.enableDof;
+            (void)sceneRenderer->SetDofEnabled(sceneCfg.enableDof);
+            std::cout << "[WindowApp] Bokeh DOF: "
+                      << (sceneRenderer->IsDofActive() ? "ON" : "OFF") << "\n";
+        }
+        if (inputTracker.cycleToneMapRequested) {
+            sceneRenderer->CycleToneMapOperator();
+            sceneCfg.toneMapOperator = sceneRenderer->GetToneMapOperator();
+            std::cout << "[WindowApp] ToneMap: "
+                      << renderer::passes::ToneMapOperatorName(sceneCfg.toneMapOperator) << "\n";
+        }
+        if (inputTracker.cycleLutRequested) {
+            sceneRenderer->CycleColorGradingPreset();
+            sceneCfg.colorGradingPreset = sceneRenderer->GetColorGradingPreset();
+            std::cout << "[WindowApp] 3D LUT Preset: "
+                      << renderer::passes::ColorGradingPresetName(sceneCfg.colorGradingPreset)
+                      << "\n";
+        }
+        if (inputTracker.cycleRenderScaleRequested) {
+            const float curRs = sceneRenderer->GetRenderScale();
+            const float nextRs = (curRs > 0.90f) ? 0.75f
+                                 : (curRs > 0.70f ? 0.67f : (curRs > 0.58f ? 0.50f : 1.0f));
+            sceneRenderer->SetRenderScale(nextRs);
+            sceneCfg.renderScale = nextRs;
+            std::cout << "[WindowApp] TAAU Render Scale: "
+                      << static_cast<int>(nextRs * 100.0f + 0.5f) << "%\n";
+        }
         if (inputTracker.toggleBindlessRequested || inputTracker.toggleRtShadowRequested ||
             inputTracker.toggleMeshletRequested || inputTracker.toggleGtaoRequested ||
             inputTracker.toggleAutoExposureRequested || inputTracker.toggleCsmModeRequested ||
@@ -749,25 +906,12 @@ int main(int argc, char** argv) {
                           << (sceneCfg.preferCsmOverRayQuery ? "CSM (3-Cascade PCF)" : "RayQuery")
                           << "\n";
             }
-            if (inputTracker.toggleSsrRequested) {
-                sceneCfg.enableSsr = !sceneCfg.enableSsr;
-                std::cout << "[WindowApp] Hi-Z SSR: " << (sceneCfg.enableSsr ? "ON" : "OFF") << "\n";
-            }
             if (inputTracker.toggleClusteredRequested) {
                 sceneCfg.enableClusteredLighting = !sceneCfg.enableClusteredLighting;
                 std::cout << "[WindowApp] Clustered Forward+: "
                           << (sceneCfg.enableClusteredLighting ? "ON" : "OFF") << "\n";
             }
-            if (inputTracker.toggleVolFogRequested) {
-                sceneCfg.enableVolumetricFog = !sceneCfg.enableVolumetricFog;
-                std::cout << "[WindowApp] Froxel Volumetric Fog: "
-                          << (sceneCfg.enableVolumetricFog ? "ON" : "OFF") << "\n";
-            }
-            if (inputTracker.toggleGiRequested) {
-                sceneCfg.enableGi = !sceneCfg.enableGi;
-                std::cout << "[WindowApp] Real-Time GI: " << (sceneCfg.enableGi ? "ON" : "OFF")
-                          << "\n";
-            }
+            (void)device->WaitIdle();
             sceneRenderer->ShutdownResources();
             sceneRenderer = std::make_unique<renderer::SceneRenderer>(*device, swapChain, sceneCfg);
             if (!sceneRenderer->Initialize().ok()) break;
@@ -855,6 +999,11 @@ int main(int argc, char** argv) {
               << ",CL:" << st.activeClusterLightCount
               << ",FOG:" << (st.volumetricFogActive ? (st.volumetricRayQueryActive ? "RT" : "CSM") : "OFF")
               << ",GI:" << (st.giActive ? (st.giRayQueryActive ? "RT" : "SSGI") : "OFF")
+              << ",MB:" << (st.motionBlurActive ? "ON" : "OFF")
+              << ",DOF:" << (st.dofActive ? "ON" : "OFF")
+              << ",TM:" << renderer::passes::ToneMapOperatorName(st.toneMapOperator)
+              << ",LUT:" << renderer::passes::ColorGradingPresetName(st.colorGradingPreset)
+              << ",RS:" << static_cast<int>(st.activeRenderScale * 100.0f + 0.5f) << "%"
               << ",MV:" << (st.motionVectorsActive ? "ON" : "OFF")
               << ",ANIM:" << (st.animationActive ? (st.gpuSkinningActive ? "SKIN" : "ON") : "OFF")
               << ",GLTF:" << (st.gltfLoaded ? "ON" : "OFF")

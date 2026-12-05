@@ -9,6 +9,7 @@
 
 #include "renderer/graph/gpu_profiler.h"
 #include "renderer/graph/render_graph.h"
+#include "renderer/passes/cinematic_post_pass.h"
 #include "renderer/passes/clustered_light_pass.h"
 #include "renderer/passes/csm_shadow_pass.h"
 #include "renderer/passes/debug_hud_pass.h"
@@ -50,7 +51,8 @@ enum class DebugViewMode : uint32_t {
     Velocity = 10,
     Volumetric = 11,
     GlobalIllumination = 12,
-    Count = 13,
+    DepthOfField = 13,
+    Count = 14,
 };
 
 inline const char* DebugViewModeName(DebugViewMode mode) noexcept {
@@ -68,6 +70,7 @@ inline const char* DebugViewModeName(DebugViewMode mode) noexcept {
         case DebugViewMode::Velocity: return "VELOCITY";
         case DebugViewMode::Volumetric: return "VOLUMETRIC";
         case DebugViewMode::GlobalIllumination: return "GI";
+        case DebugViewMode::DepthOfField: return "DOF-COC";
         case DebugViewMode::Count: break;
     }
     return "FINAL";
@@ -159,6 +162,30 @@ struct SceneRendererConfig {
     float giIntensity = 1.15f;              // GI 间接光叠加强度
     float giMaxDistance = 8.0f;             // GI 追踪最大世界距离
     float giThickness = 0.55f;              // 屏幕空间深度厚度容差
+
+    // M16：电影级相机后处理（Tile-based 动态运动模糊 + 物理散景景深 DOF + TAAU 时域超分/DRS + AgX & 3D LUT Color Grading）
+    bool enableMotionBlur = false;          // TileMax+NeighborMax+McGuire 深度感知双向动态运动模糊
+    float motionBlurShutter = 0.75f;        // 运动模糊快门倍率
+    float motionBlurMaxPixels = 24.0f;      // 运动模糊最大像素半径
+    bool enableDof = false;                 // 物理薄透镜 CoC + 半分辨率 16-tap Vogel Disk 散景景深
+    float dofFocusDistance = 10.5f;         // 对焦距离（米）
+    float dofFocusRange = 3.5f;             // 景深过渡范围（米）
+    float dofMaxBokehRadius = 10.0f;        // 最大散景光圈半径（全分辨率像素）
+    float dofBokehBoost = 0.28f;            // 高亮光斑散景权重增益
+    float dofStrength = 1.0f;               // 景深合成强度 [0..1]
+    float renderScale = 1.0f;               // 内部渲染比例 [0.5..1.0]，<1.0 且开启 TAA 时激活 TAAU 时域超分
+    bool enableDynamicResolution = false;   // 基于 GPU Profiler 耗时自动调节渲染比例的动态分辨率缩放 (DRS)
+    float drsTargetFrameMs = 10.0f;         // DRS 目标 GPU 帧预算（毫秒）
+    float drsMinScale = 0.60f;              // DRS 最小渲染比例下限
+    passes::ToneMapOperator toneMapOperator = passes::ToneMapOperator::Aces;
+    passes::ColorGradingPreset colorGradingPreset = passes::ColorGradingPreset::Neutral;
+    float colorLutStrength = 1.0f;          // 非 Neutral LUT 预设时的 3D LUT 混合强度 [0..1]
+    float colorTemperature = 0.0f;          // 白平衡色温偏移 [-1..1]
+    float colorTint = 0.0f;                 // 白平衡色调偏移 [-1..1]
+    float colorSaturation = 1.0f;           // 饱和度 [0..2]
+    float colorContrast = 1.0f;             // 对比度 [0.5..2]
+    float chromaticAberration = 0.0f;       // 镜头边缘径向色散强度 [0..2]
+    float filmGrainStrength = 0.0f;         // 时域胶片颗粒强度 [0..0.2]
 
     // 可选 glTF 2.0 / GLB 场景路径（为空时使用内置程序化立方体场景）
     std::string gltfModelPath;
@@ -265,6 +292,15 @@ struct SceneRendererStats {
     bool giRayQueryActive = false;
     uint32_t clearcoatMaterialCount = 0;
     uint32_t transmissiveInstanceCount = 0;
+    // M16：电影级后处理、TAAU 时域超分与色彩管理统计
+    bool motionBlurActive = false;
+    bool dofActive = false;
+    bool taauUpscalingActive = false;
+    float activeRenderScale = 1.0f;
+    uint32_t internalRenderWidth = 0;
+    uint32_t internalRenderHeight = 0;
+    passes::ToneMapOperator toneMapOperator = passes::ToneMapOperator::Aces;
+    passes::ColorGradingPreset colorGradingPreset = passes::ColorGradingPreset::Neutral;
 };
 
 // 新一代端到端场景渲染器：
@@ -353,6 +389,29 @@ public:
                !config_.preferCsmOverRayQuery;
     }
 
+    // 运行期零重建即时开关（避免销毁/重建 SceneRenderer 引起卡顿与历史重置闪屏；
+    // 若对应 Pass/Surface MRT 未在初始化期建立则返回 false，由调用方按需回退重建）
+    bool SetGiEnabled(bool enabled) noexcept;
+    bool SetSsrEnabled(bool enabled) noexcept;
+    bool SetVolumetricFogEnabled(bool enabled) noexcept;
+
+    // M16：运行期零重建即时调节电影级后处理、TAAU 渲染比例、色调映射与 3D LUT 风格
+    bool SetMotionBlurEnabled(bool enabled) noexcept;
+    bool SetDofEnabled(bool enabled) noexcept;
+    void SetDofFocus(float focusDistance, float focusRange) noexcept;
+    void SetRenderScale(float scale) noexcept;
+    float GetRenderScale() const noexcept { return currentRenderScale_; }
+    void SetToneMapOperator(passes::ToneMapOperator op) noexcept;
+    passes::ToneMapOperator GetToneMapOperator() const noexcept { return toneMapOperator_; }
+    void CycleToneMapOperator() noexcept;
+    void SetColorGradingPreset(passes::ColorGradingPreset preset) noexcept;
+    passes::ColorGradingPreset GetColorGradingPreset() const noexcept {
+        return colorGradingPreset_;
+    }
+    void CycleColorGradingPreset() noexcept;
+    bool IsMotionBlurActive() const noexcept { return motionBlurActive_; }
+    bool IsDofActive() const noexcept { return dofActive_; }
+
     SceneRendererStats GetLastFrameStats() const noexcept { return lastStats_; }
     bool IsGpuDrivenActive() const noexcept {
         return meshletPass_.IsMeshletActive() || culler_.IsGpuDrivenActive();
@@ -438,6 +497,13 @@ private:
     bool motionVectorsActive_ = false;
     bool volumetricFogActive_ = false;
     bool giActive_ = false;
+    bool motionBlurActive_ = false;
+    bool dofActive_ = false;
+    float currentRenderScale_ = 1.0f;
+    float dofFocusDistance_ = 10.5f;
+    float dofFocusRange_ = 3.5f;
+    passes::ToneMapOperator toneMapOperator_ = passes::ToneMapOperator::Aces;
+    passes::ColorGradingPreset colorGradingPreset_ = passes::ColorGradingPreset::Neutral;
     bool useSurfaceMrt_ = false;
     bool giHistoryValid_ = false;
     uint32_t currGiSlot_ = 0;
@@ -498,6 +564,7 @@ private:
     passes::VelocityPass velocityPass_;
     passes::VolumetricFogPass volumetricFogPass_;
     passes::GiPass giPass_;
+    passes::CinematicPostPass cinematicPass_;
     passes::PostProcessPass postPass_;
     passes::DebugHudPass hudPass_;
     scene::GltfAnimator animator_;
@@ -643,6 +710,8 @@ private:
     std::unordered_map<uint32_t, CachedViewEntry> pooledHdrVolViews_;
     std::unordered_map<uint32_t, CachedViewEntry> pooledHdrGiViews_;
     std::unordered_map<uint32_t, CachedViewEntry> pooledOpaqueBgViews_;
+    std::unordered_map<uint32_t, CachedViewEntry> pooledHdrMotionBlurViews_;
+    std::unordered_map<uint32_t, CachedViewEntry> pooledHdrDofViews_;
 };
 
 }  // namespace renderer

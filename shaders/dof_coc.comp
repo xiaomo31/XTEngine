@@ -1,0 +1,69 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform CameraUBO {
+    mat4 viewProj;
+    vec4 cameraPosAndTime;
+    vec4 lightDirAndAmbient;
+    mat4 invViewProj;
+    vec4 invViewportAndFlags;
+    uvec4 bindlessSlots;
+    mat4 prevViewProj;
+    vec4 hizParams;
+    vec4 jitterAndPrevJitter;
+    uvec4 extraSlots;
+    vec4 lightingParams;
+    vec4 reserved[4];
+} uCam;
+
+layout(set = 0, binding = 1) uniform texture2D tDepth;
+layout(set = 0, binding = 2) uniform sampler sPoint;
+layout(set = 0, binding = 3, r16f) uniform writeonly image2D uOutCoc;
+
+layout(push_constant) uniform DofCocPC {
+    float focusDistance;
+    float focusRange;
+    float nearRangeScale;
+    float maxCoc;
+} pc;
+
+float LinearizeDepth(float d) {
+    float nearP = max(uCam.reserved[0].y, 1e-3);
+    float farP = max(uCam.reserved[0].z, 1.0);
+    return (nearP * farP) / max(farP - d * (farP - nearP), 1e-5);
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dims = imageSize(uOutCoc);
+    if (gid.x >= dims.x || gid.y >= dims.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + vec2(0.5)) / vec2(dims);
+    float d = texture(sampler2D(tDepth, sPoint), uv).r;
+    float linZ = LinearizeDepth(d);
+
+    float focusDist = max(pc.focusDistance, 0.25);
+    float focusRange = max(pc.focusRange, 0.15);
+
+    // Physical thin-lens signed Circle of Confusion:
+    //   CoC < 0 : near-field (in front of focal plane)
+    //   CoC = 0 : crisp in-focus plane
+    //   CoC > 0 : far-field (behind focal plane / sky)
+    float signedCoc = 0.0;
+    if (d >= 0.9998) {
+        signedCoc = 1.0;
+    } else {
+        float diff = linZ - focusDist;
+        float denom = (diff < 0.0) ? (focusRange * max(pc.nearRangeScale, 0.25))
+                                   : (focusRange * (0.5 + 0.5 * linZ / focusDist));
+        signedCoc = clamp(diff / max(denom, 0.1), -1.0, 1.0);
+        // Subtle deadzone right around the focal plane keeps in-focus subjects razor-sharp
+        float absC = abs(signedCoc);
+        signedCoc = sign(signedCoc) * smoothstep(0.08, 1.0, absC);
+    }
+
+    imageStore(uOutCoc, gid, vec4(signedCoc * clamp(pc.maxCoc, 0.1, 1.0), 0.0, 0.0, 0.0));
+}

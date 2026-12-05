@@ -63,6 +63,11 @@ SHADER_SPECS = [
     ("gi_trace.comp", "kGiTraceRtCompSpv", "Compute", "vulkan1.2", ("ENABLE_GI_RAYQUERY=1",)),
     ("gi_denoise.comp", "kGiDenoiseCompSpv", "Compute", "vulkan1.2"),
     ("gi_composite.comp", "kGiCompositeCompSpv", "Compute", "vulkan1.2"),
+    ("motion_blur_tile.comp", "kMotionBlurTileCompSpv", "Compute", "vulkan1.2"),
+    ("motion_blur.comp", "kMotionBlurCompSpv", "Compute", "vulkan1.2"),
+    ("dof_coc.comp", "kDofCocCompSpv", "Compute", "vulkan1.2"),
+    ("dof_bokeh.comp", "kDofBokehCompSpv", "Compute", "vulkan1.2"),
+    ("dof_composite.comp", "kDofCompositeCompSpv", "Compute", "vulkan1.2"),
 ]
 
 

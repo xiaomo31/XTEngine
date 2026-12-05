@@ -392,10 +392,30 @@ void RunVulkanM15Tests(const std::string& dumpDir) {
             std::cout << "  Dumped 1280x720 M15 frames to " << dumpDir << "/m15_*.ppm\n";
         }
 
+        // 运行期零重建即时开关 GI 验证（关闭后无残余闪烁、GI 调试视图干净输出黑屏、重开立即恢复）
+        EXPECT(sr.SetGiEnabled(false), "SetGiEnabled(false) must succeed in-place without rebuild");
+        EXPECT(!sr.IsGiActive(), "GI must be inactive after SetGiEnabled(false)");
+        std::vector<uint8_t> fOffA, fOffB, fOffGiView;
+        sr.SetAnimationPaused(true);
+        EXPECT(RenderAndReadbackRgba(*device, sr, 4, 0.016f, capW, capH, fOffA), "GI OFF f4");
+        EXPECT(RenderAndReadbackRgba(*device, sr, 5, 0.016f, capW, capH, fOffB), "GI OFF f5");
+        const double offFrameDiff = MeanAbsRgbDiff(fOffA, fOffB);
+        EXPECT(offFrameDiff < 1.5, "Static consecutive frames after GI OFF must not flicker");
+        sr.SetDebugViewMode(renderer::DebugViewMode::GlobalIllumination);
+        EXPECT(RenderAndReadbackRgba(*device, sr, 6, 0.016f, capW, capH, fOffGiView),
+               "GI OFF debug view");
+        const double offGiViewLuma = RegionAvg(fOffGiView, capW, capH, 0, 0, capW, capH).luma;
+        EXPECT(offGiViewLuma < 8.0,
+               "GlobalIllumination debug view with GI disabled must be cleanly dark");
+        sr.SetDebugViewMode(renderer::DebugViewMode::Final);
+        EXPECT(sr.SetGiEnabled(true), "SetGiEnabled(true) must re-enable in-place");
+        EXPECT(sr.IsGiActive(), "GI must be active after SetGiEnabled(true)");
+        sr.SetAnimationPaused(false);
+
         // 动态 Resize 稳定性验证
         sr.OnResize(256, 192);
         std::vector<uint8_t> resized;
-        EXPECT(RenderAndReadbackRgba(*device, sr, 4, 0.04f, 256, 192, resized),
+        EXPECT(RenderAndReadbackRgba(*device, sr, 7, 0.04f, 256, 192, resized),
                "Full M15 --ultra after OnResize");
 
         sr.ShutdownResources();

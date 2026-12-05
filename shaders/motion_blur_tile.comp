@@ -1,0 +1,97 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform CameraUBO {
+    mat4 viewProj;
+    vec4 cameraPosAndTime;
+    vec4 lightDirAndAmbient;
+    mat4 invViewProj;
+    vec4 invViewportAndFlags;
+    uvec4 bindlessSlots;
+    mat4 prevViewProj;
+    vec4 hizParams;
+    vec4 jitterAndPrevJitter;
+    uvec4 extraSlots;
+    vec4 lightingParams;
+    vec4 reserved[4];
+} uCam;
+
+layout(set = 0, binding = 1) uniform texture2D tInput;      // passMode=0: tVelocity, passMode=1: tTileMax
+layout(set = 0, binding = 2) uniform texture2D tDepth;      // used when velocity unavailable
+layout(set = 0, binding = 3) uniform sampler sPoint;
+layout(set = 0, binding = 4, rg16f) uniform writeonly image2D uOutTile;
+
+layout(push_constant) uniform MotionTilePC {
+    uint passMode;        // 0 = TileMax (16x16 downsample), 1 = NeighborMax (3x3 dilation)
+    uint useVelocityTex;  // 1 = read tVelocity, 0 = reconstruct camera motion from depth
+    float maxVelUv;       // clamp ceiling in UV units
+    float shutterScale;
+} pc;
+
+vec2 SamplePixelVelocity(vec2 uv) {
+    float d = texture(sampler2D(tDepth, sPoint), uv).r;
+    if (pc.useVelocityTex != 0u && d < 0.9995) {
+        return texture(sampler2D(tInput, sPoint), uv).rg;
+    }
+    vec4 ndc = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
+    vec4 worldH = uCam.invViewProj * ndc;
+    vec3 worldPos = worldH.xyz / max(abs(worldH.w), 1e-6) * (worldH.w < 0.0 ? -1.0 : 1.0);
+    vec4 prevClip = uCam.prevViewProj * vec4(worldPos, 1.0);
+    if (prevClip.w <= 1e-5) {
+        return vec2(0.0);
+    }
+    vec2 prevNdc = prevClip.xy / prevClip.w;
+    vec2 prevUv = vec2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+    return uv - prevUv;
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 outDims = imageSize(uOutTile);
+    if (gid.x >= outDims.x || gid.y >= outDims.y) {
+        return;
+    }
+
+    vec2 bestVel = vec2(0.0);
+    float bestLenSq = 0.0;
+
+    if (pc.passMode == 0u) {
+        // Sample 4x4 stratified taps across each 16x16 display tile for fast mobile TileMax
+        vec2 tileUvMin = vec2(gid) / vec2(outDims);
+        vec2 tileUvStep = 1.0 / (vec2(outDims) * 4.0);
+        for (int sy = 0; sy < 4; ++sy) {
+            for (int sx = 0; sx < 4; ++sx) {
+                vec2 uv = clamp(tileUvMin + (vec2(float(sx), float(sy)) + vec2(0.5)) * tileUvStep,
+                                vec2(0.0), vec2(1.0));
+                vec2 v = SamplePixelVelocity(uv) * pc.shutterScale;
+                float lenSq = dot(v, v);
+                if (lenSq > bestLenSq) {
+                    bestLenSq = lenSq;
+                    bestVel = v;
+                }
+            }
+        }
+        float maxV = max(pc.maxVelUv, 1e-4);
+        if (bestLenSq > maxV * maxV) {
+            bestVel *= maxV / sqrt(bestLenSq);
+        }
+    } else {
+        // 3x3 NeighborMax dilation so fast-moving silhouettes smear cleanly over static backgrounds
+        vec2 invDims = 1.0 / vec2(outDims);
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                vec2 uv = clamp((vec2(gid + ivec2(dx, dy)) + vec2(0.5)) * invDims,
+                                vec2(0.0), vec2(1.0));
+                vec2 v = texture(sampler2D(tInput, sPoint), uv).rg;
+                float lenSq = dot(v, v);
+                if (lenSq > bestLenSq) {
+                    bestLenSq = lenSq;
+                    bestVel = v;
+                }
+            }
+        }
+    }
+
+    imageStore(uOutTile, gid, vec4(bestVel, 0.0, 0.0));
+}
