@@ -32,6 +32,16 @@ struct alignas(16) CameraUniformBlock {
 };
 static_assert(sizeof(CameraUniformBlock) == 384, "CameraUniformBlock fits in 384B UBO");
 
+void ComputeSunDirection(float azimuthDeg, float elevationDeg, float outDir[3]) noexcept {
+    constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+    const float az = azimuthDeg * kDegToRad;
+    const float el = std::clamp(elevationDeg, 5.0f, 85.0f) * kDegToRad;
+    const float cosEl = std::cos(el);
+    outDir[0] = cosEl * std::sin(az);
+    outDir[1] = std::sin(el);
+    outDir[2] = cosEl * std::cos(az);
+}
+
 constexpr uint32_t kMatFlagLegacyMrEmissive = 1u;
 constexpr uint32_t kMatFlagDoubleSided = 2u;
 constexpr uint32_t kMatFlagUnlit = 4u;
@@ -2104,7 +2114,8 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         upCl->ResourceBarriers(initBarriers);
 
         if ((iblActive_ || skyboxActive_) && iblBaker_.IsSupported()) {
-            const float sunDir[3] = {0.42f, 0.80f, 0.42f};
+            float sunDir[3] = {0.42f, 0.80f, 0.42f};
+            ComputeSunDirection(config_.sunAzimuthDeg, config_.sunElevationDeg, sunDir);
             r = iblBaker_.RecordBake(*upCl, *descriptorCache_, sunDir, 2.6f);
             if (!r.ok()) return r;
         }
@@ -2401,6 +2412,116 @@ bool SceneRenderer::SetLocalLightShadowsEnabled(bool enabled) noexcept {
     volFogHistoryValid_ = false;
     taaHistoryValid_ = false;
     return true;
+}
+
+void SceneRenderer::SetSunAngles(float azimuthDeg, float elevationDeg) noexcept {
+    float az = std::fmod(azimuthDeg, 360.0f);
+    if (az < 0.0f) az += 360.0f;
+    config_.sunAzimuthDeg = az;
+    config_.sunElevationDeg = std::clamp(elevationDeg, 5.0f, 85.0f);
+    volFogHistoryValid_ = false;
+}
+
+void SceneRenderer::SetIblIntensity(float intensity) noexcept {
+    config_.iblIntensity = std::clamp(intensity, 0.0f, 4.0f);
+}
+
+void SceneRenderer::SetGtaoStrength(float strength) noexcept {
+    config_.gtaoStrength = std::clamp(strength, 0.0f, 1.0f);
+}
+
+void SceneRenderer::SetGiIntensity(float intensity) noexcept {
+    config_.giIntensity = std::clamp(intensity, 0.0f, 4.0f);
+}
+
+void SceneRenderer::SetSsrIntensity(float intensity) noexcept {
+    config_.ssrIntensity = std::clamp(intensity, 0.0f, 2.5f);
+}
+
+void SceneRenderer::SetVolumetricFogParams(float density, float anisotropy,
+                                           float strength) noexcept {
+    config_.volumetricFogDensity = std::clamp(density, 0.0f, 0.25f);
+    config_.volumetricFogAnisotropy = std::clamp(anisotropy, -0.85f, 0.85f);
+    config_.volumetricFogStrength = std::clamp(strength, 0.0f, 3.0f);
+}
+
+void SceneRenderer::SetMotionBlurParams(float shutter, float maxPixels) noexcept {
+    config_.motionBlurShutter = std::clamp(shutter, 0.0f, 2.0f);
+    config_.motionBlurMaxPixels = std::clamp(maxPixels, 4.0f, 64.0f);
+}
+
+void SceneRenderer::SetDofParams(float focusDistance, float focusRange, float maxBokehRadius,
+                                 float strength) noexcept {
+    dofFocusDistance_ = std::max(0.25f, focusDistance);
+    dofFocusRange_ = std::max(0.15f, focusRange);
+    config_.dofFocusDistance = dofFocusDistance_;
+    config_.dofFocusRange = dofFocusRange_;
+    config_.dofMaxBokehRadius = std::clamp(maxBokehRadius, 1.0f, 24.0f);
+    config_.dofStrength = std::clamp(strength, 0.0f, 1.0f);
+}
+
+void SceneRenderer::SetBloomParams(float threshold, float intensity) noexcept {
+    config_.bloomThreshold = std::clamp(threshold, 0.1f, 8.0f);
+    config_.bloomIntensity = std::clamp(intensity, 0.0f, 2.0f);
+}
+
+void SceneRenderer::SetAutoExposureKey(float keyValue) noexcept {
+    config_.autoExposureKeyValue = std::clamp(keyValue, 0.04f, 1.0f);
+}
+
+void SceneRenderer::SetDynamicResolutionEnabled(bool enabled) noexcept {
+    config_.enableDynamicResolution = enabled;
+}
+
+void SceneRenderer::SetColorGradingParams(float lutStrength, float temperature, float tint,
+                                          float saturation, float contrast) noexcept {
+    config_.colorLutStrength = std::clamp(lutStrength, 0.0f, 1.0f);
+    config_.colorTemperature = std::clamp(temperature, -1.0f, 1.0f);
+    config_.colorTint = std::clamp(tint, -1.0f, 1.0f);
+    config_.colorSaturation = std::clamp(saturation, 0.0f, 2.0f);
+    config_.colorContrast = std::clamp(contrast, 0.5f, 2.0f);
+}
+
+void SceneRenderer::SetLensEffects(float chromaticAberration, float filmGrain) noexcept {
+    config_.chromaticAberration = std::clamp(chromaticAberration, 0.0f, 2.0f);
+    config_.filmGrainStrength = std::clamp(filmGrain, 0.0f, 0.25f);
+}
+
+void SceneRenderer::ApplyLivePresetConfig(const SceneRendererConfig& preset) noexcept {
+    SetSunAngles(preset.sunAzimuthDeg, preset.sunElevationDeg);
+    SetIblIntensity(preset.iblIntensity);
+    SetGtaoStrength(preset.gtaoStrength);
+    SetAutoExposureKey(preset.autoExposureKeyValue);
+    SetBloomParams(preset.bloomThreshold, preset.bloomIntensity);
+    (void)SetSsrEnabled(preset.enableSsr);
+    SetSsrIntensity(preset.ssrIntensity);
+    (void)SetRtReflectionsEnabled(preset.enableRtReflections);
+    (void)SetLocalLightShadowsEnabled(preset.enableLocalLightShadows);
+    (void)SetGiEnabled(preset.enableGi);
+    SetGiIntensity(preset.giIntensity);
+    (void)SetVolumetricFogEnabled(preset.enableVolumetricFog);
+    SetVolumetricFogParams(preset.volumetricFogDensity, preset.volumetricFogAnisotropy,
+                           preset.volumetricFogStrength);
+    (void)SetMotionBlurEnabled(preset.enableMotionBlur);
+    SetMotionBlurParams(preset.motionBlurShutter, preset.motionBlurMaxPixels);
+    (void)SetDofEnabled(preset.enableDof);
+    SetDofParams(preset.dofFocusDistance, preset.dofFocusRange, preset.dofMaxBokehRadius,
+                 preset.dofStrength);
+    SetRenderScale(preset.renderScale);
+    SetDynamicResolutionEnabled(preset.enableDynamicResolution);
+    SetToneMapOperator(preset.toneMapOperator);
+    SetColorGradingPreset(preset.colorGradingPreset);
+    SetColorGradingParams(preset.colorLutStrength, preset.colorTemperature, preset.colorTint,
+                          preset.colorSaturation, preset.colorContrast);
+    SetLensEffects(preset.chromaticAberration, preset.filmGrainStrength);
+    SetAnimationPaused(preset.animationPaused);
+    SetAnimationSpeed(preset.animationSpeed);
+    SetDebugViewMode(preset.debugView);
+    SetShowProfilerHud(preset.showProfilerHud);
+}
+
+void SceneRenderer::SetCustomOverlayVertices(std::span<const passes::HudVertex> verts) {
+    customOverlayVertices_.assign(verts.begin(), verts.end());
 }
 
 void SceneRenderer::OnResize(uint32_t /*width*/, uint32_t /*height*/) {
@@ -2867,9 +2988,11 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         camUbo.cameraPosAndTime[1] = camPos.y;
         camUbo.cameraPosAndTime[2] = camPos.z;
         camUbo.cameraPosAndTime[3] = static_cast<float>(frameIndex) * dtSeconds;
-        camUbo.lightDirAndAmbient[0] = 0.42f;
-        camUbo.lightDirAndAmbient[1] = 0.80f;
-        camUbo.lightDirAndAmbient[2] = 0.42f;
+        float sunDir[3] = {0.42f, 0.80f, 0.42f};
+        ComputeSunDirection(config_.sunAzimuthDeg, config_.sunElevationDeg, sunDir);
+        camUbo.lightDirAndAmbient[0] = sunDir[0];
+        camUbo.lightDirAndAmbient[1] = sunDir[1];
+        camUbo.lightDirAndAmbient[2] = sunDir[2];
         camUbo.lightDirAndAmbient[3] = 0.28f;
         camUbo.invViewportAndFlags[0] = 1.0f / static_cast<float>(std::max(1u, width));
         camUbo.invViewportAndFlags[1] = 1.0f / static_cast<float>(std::max(1u, height));
@@ -3132,7 +3255,8 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             releaseFramePooled({});
             return r;
         }
-        const float sunDir[3] = {0.42f, 0.80f, 0.42f};
+        float sunDir[3] = {0.42f, 0.80f, 0.42f};
+        ComputeSunDirection(config_.sunAzimuthDeg, config_.sunElevationDeg, sunDir);
         const passes::CsmUniformBlock csmUbo = csmPass_.ComputeUniforms(
             camera_, aspect, sunDir, config_.csmMaxDistance, config_.csmPcfRadius);
         void* mapped = nullptr;
@@ -3808,7 +3932,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         hud.droppedFileCount = textState_.droppedFileCount;
 
         r = hudPass_.PrepareFrameVertices(*resourcePool_, displayWidth, displayHeight, hud,
-                                          pooledHudVb);
+                                          pooledHudVb, customOverlayVertices_);
         if (!r.ok()) {
             releaseFramePooled({});
             return r;

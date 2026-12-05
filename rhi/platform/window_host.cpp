@@ -136,6 +136,12 @@ public:
         inputCallbacks_ = std::move(callbacks);
     }
 
+    void RegisterFileDropCallback(
+        std::function<void(std::span<const std::string>)> cb) override {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (cb) fileDropCallbacks_.push_back(std::move(cb));
+    }
+
     void SetPointerLockState(bool locked) override {
         std::lock_guard<std::mutex> lock(stateMutex_);
         flags_.pointerLocked = locked;
@@ -253,6 +259,16 @@ protected:
         if (cb) cb(dx, dy);
     }
 
+    void NotifyFileDrop(std::span<const std::string> paths) {
+        if (paths.empty()) return;
+        std::vector<std::function<void(std::span<const std::string>)>> cbs;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            cbs = fileDropCallbacks_;
+        }
+        for (auto& cb : cbs) cb(paths);
+    }
+
     Result ApplyModeCommon(WindowMode requested, uint32_t dispIdx) {
         WindowMode target = requested;
         // C-11: 请求 ExclusiveFullscreen 被合成器/平台拒绝时自动安全降级为 BorderlessFullscreen
@@ -299,6 +315,7 @@ protected:
     WindowStateFlags flags_{};
     std::vector<std::function<void()>> pollCallbacks_;
     std::vector<std::function<void()>> focusLostCallbacks_;
+    std::vector<std::function<void(std::span<const std::string>)>> fileDropCallbacks_;
     WindowInputCallbacks inputCallbacks_{};
 };
 
@@ -410,6 +427,18 @@ public:
         glfwSetScrollCallback(window_, [](GLFWwindow* w, double xoffset, double yoffset) {
             if (auto* self = static_cast<GlfwWindowHost*>(glfwGetWindowUserPointer(w))) {
                 self->NotifyMouseWheel(static_cast<float>(xoffset), static_cast<float>(yoffset));
+            }
+        });
+        glfwSetDropCallback(window_, [](GLFWwindow* w, int pathCount, const char* paths[]) {
+            if (auto* self = static_cast<GlfwWindowHost*>(glfwGetWindowUserPointer(w))) {
+                if (pathCount > 0 && paths) {
+                    std::vector<std::string> dropped;
+                    dropped.reserve(static_cast<size_t>(pathCount));
+                    for (int i = 0; i < pathCount; ++i) {
+                        if (paths[i]) dropped.emplace_back(paths[i]);
+                    }
+                    self->NotifyFileDrop(dropped);
+                }
             }
         });
         float xscale = 1.0f, yscale = 1.0f;
@@ -544,6 +573,7 @@ public:
             if (k >= 'a' && k <= 'z') return static_cast<uint32_t>(k - 'a' + 'A');
             if (k == SDLK_ESCAPE) return 256u;
             if (k == SDLK_RETURN || k == SDLK_KP_ENTER) return 257u;
+            if (k == SDLK_TAB) return 258u;
             if (k == SDLK_LSHIFT) return 340u;
             if (k == SDLK_RSHIFT) return 344u;
             return static_cast<uint32_t>(k);
@@ -592,6 +622,10 @@ public:
                 }
             } else if (ev.type == SDL_MOUSEWHEEL) {
                 NotifyMouseWheel(static_cast<float>(ev.wheel.x), static_cast<float>(ev.wheel.y));
+            } else if (ev.type == SDL_DROPFILE && ev.drop.file) {
+                std::vector<std::string> dropped{std::string(ev.drop.file)};
+                SDL_free(ev.drop.file);
+                NotifyFileDrop(dropped);
             }
         }
         NotifyPollCallbacks();

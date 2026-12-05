@@ -1,6 +1,6 @@
-# RHI v1.5 与渲染/窗口平台参考实现（Null / Vulkan 1.4 / RenderGraph + GPU Profiler / 两阶段 Hi-Z / Bindless PBR+IBL+Clearcoat+Glass Transmission / 实时动态 GI / 混合硬件光追反射 SSR→RayQuery / 局部聚光灯与点光源实时阴影 / glTF 骨骼动画 & GPU Compute 蒙皮 + 动态 BLAS Refit / Froxel 3D 体积雾光束 / 动态运动矢量 TAAU 超分 & DRS / 电影级运动模糊・物理散景景深 DOF・AgX & 3D LUT Color Grading / RayQuery & 3 级 CSM 软阴影 / Clustered Forward+ 256 多光源 / GTAO / Compute 自动曝光 / `.hdr` IBL / 15 视图调试器 / Meshlet / Bloom / WSI 平台层）
+# RHI v1.5 与渲染/窗口平台参考实现（Null / Vulkan 1.4 / RenderGraph + GPU Profiler / 两阶段 Hi-Z / Bindless PBR+IBL+Clearcoat+Glass Transmission / 实时动态 GI / 混合硬件光追反射 SSR→RayQuery / 局部聚光灯与点光源实时阴影 / glTF 骨骼动画 & GPU Compute 蒙皮 + 动态 BLAS Refit / Froxel 3D 体积雾光束 / 动态运动矢量 TAAU 超分 & DRS / 电影级运动模糊・物理散景景深 DOF・AgX & 3D LUT Color Grading / 内置零依赖交互式调试 UI & JSON 预设・拖放热重载 / RayQuery & 3 级 CSM 软阴影 / Clustered Forward+ 256 多光源 / GTAO / Compute 自动曝光 / `.hdr` IBL / 15 视图调试器 / Meshlet / Bloom / WSI 平台层）
 
-依据 [docs/README.md](docs/README.md) 索引下的 [RHI设计文档.md](docs/RHI设计文档.md)（v1.5）、[渲染架构设计文档.md](docs/渲染架构设计文档.md)（v1.19）与 [平台与窗口设计文档.md](docs/平台与窗口设计文档.md)（v1.3）实现的现代 C++20 跨平台渲染硬件接口（RHI）、高层声明式帧图（`RenderGraph` + GPU Pass 级时间戳剖析器）、GPU 驱动两阶段 Hi-Z / Meshlet 渲染、完整 glTF 2.0（含 `KHR_materials_clearcoat` 清漆与 `KHR_materials_transmission` 物理折射材质 + 节点层级/骨骼关键帧动画与 GPU Compute 蒙皮）+ Radiance `.hdr` 资产与真实感 PBR 光照及电影级后处理链（实时动态 SSGI+RayQuery 全局光照 / 混合 SSR→RayQuery 硬件反射 / 局部聚光灯与点光源实时阴影 / Froxel 3D 体积雾光束 / 逐像素运动矢量 TAAU 时域超分 & DRS / Tile-based 运动模糊 / 物理散景景深 DOF / AgX & 3D LUT 色彩分级 / 3 级 CSM / 动态 BLAS Refit RayQuery / Clustered Forward+）、15 视图调试器及游戏引擎窗口/输入/显示/电源平台层套件。
+依据 [docs/README.md](docs/README.md) 索引下的 [RHI设计文档.md](docs/RHI设计文档.md)（v1.5）、[渲染架构设计文档.md](docs/渲染架构设计文档.md)（v1.20）与 [平台与窗口设计文档.md](docs/平台与窗口设计文档.md)（v1.3）实现的现代 C++20 跨平台渲染硬件接口（RHI）、高层声明式帧图（`RenderGraph` + GPU Pass 级时间戳剖析器）、GPU 驱动两阶段 Hi-Z / Meshlet 渲染、完整 glTF 2.0（含 `KHR_materials_clearcoat` 清漆与 `KHR_materials_transmission` 物理折射材质 + 节点层级/骨骼关键帧动画与 GPU Compute 蒙皮）+ Radiance `.hdr` 资产与真实感 PBR 光照及电影级后处理链（实时动态 SSGI+RayQuery 全局光照 / 混合 SSR→RayQuery 硬件反射 / 局部聚光灯与点光源实时阴影 / Froxel 3D 体积雾光束 / 逐像素运动矢量 TAAU 时域超分 & DRS / Tile-based 运动模糊 / 物理散景景深 DOF / AgX & 3D LUT 色彩分级 / 3 级 CSM / 动态 BLAS Refit RayQuery / Clustered Forward+）、内置零依赖即时模式交互调试 UI（实时滑块调参・JSON 预设保存/加载・`.glb`/`.hdr`/`.json` 文件拖放热重载）、15 视图调试器及游戏引擎窗口/输入/显示/电源平台层套件。
 
 ## 目录结构
 
@@ -37,7 +37,9 @@
   - `renderer/passes/skybox_pass.{h,cpp}`：全屏远平面（`z=1.0`，只读深度 Early-Z 零过绘）天空盒背景渲染通道，优先采样 `IblBaker` `SkyEnv` 并在无 Compute 能力时自动回退解析大气天空
   - `renderer/passes/post_process_pass.{h,cpp}`：后处理与降噪通道集合（3×3 深度感知双边阴影降噪、5 级半分辨率 Karis + Tent Mip-Chain Bloom、深度重投影 + 3×3 AABB 钳位 TAA 解析）
   - `renderer/passes/meshlet_pass.{h,cpp}`：`R-03` 数据驱动 Task + Mesh Shader 两级 GPU-Driven 剔除与渲染一体化通道（Async Compute 粗粒度分片剔除产出 `DispatchMeshIndirect` + Task 32 线程逐实例/逐 Meshlet 视锥/法线锥/两阶段 Hi-Z 遮挡剔除 + Mesh 64 线程从 SSBO 读取 48B 顶点含切线输出几何）
-  - `renderer/passes/debug_hud_pass.{h,cpp}`：程序化 5x7 ASCII/CJK 标记字库与 Alpha 混合自绘调试统计 / 高阶特性指示（`BL` / `RT` / `AO` / `AE` / `VIEW`）/ 右上角实时 GPU Pass 耗时条形图与 60 帧耗时波形（含 16.67ms 60FPS 参考线）/ IME 预编辑文本框叠加通道
+  - `renderer/passes/debug_hud_pass.{h,cpp}`：程序化 5x7 ASCII/CJK 标记字库与 Alpha 混合自绘调试统计 / 高阶特性指示（`BL` / `RT` / `AO` / `AE` / `VIEW`）/ 右上角实时 GPU Pass 耗时条形图与 60 帧耗时波形（含 16.67ms 60FPS 参考线）/ IME 预编辑文本框叠加通道，并支持零拷贝合批 `DebugUiContext` 交互 UI 顶点（单 DrawCall 渲染）
+  - `renderer/ui/debug_ui.{h,cpp}`：M18 内置零外部依赖即时模式交互调试 UI（可拖动/可折叠/可滚动悬浮面板、折叠分组、Checkbox、连续拖拽滑块、枚举选择器、双列按钮、操作 Toast 与鼠标/滚轮输入捕获隔离）
+  - `renderer/scene_preset.{h,cpp}`：M18 零外部依赖渲染预设 JSON 序列化/反序列化与文件存取（支持全部光照/光追/体积雾/DOF/调色/资产路径参数与越界安全钳制）
   - `renderer/scene/fps_camera.{h,cpp}`：平台无关 3D FPS 漫游相机、`[0, 1]` 深度透视/逆透视矩阵、TAA Halton(2,3) 抖动投影与 Gribb-Hartmann 世界视锥平面提取
 - `examples/window_app/main.cpp`：端到端高阶场景窗口主循环示例（默认启用 `SceneRendererConfig::HighEnd()`，支持 `--gltf <path>`、`--hdr <path>`、`--width <w>`、`--height <h>`、`--orbit` / `--no-orbit`、`--hiz`、`--ibl`、`--skybox`、`--normal-map`、`--point-lights`、`--soft-shadows`、`--bloom`、`--taa`、`--srgb`、`--mipmaps`、`--gtao`、`--auto-exposure`、`--csm`、`--prefer-csm`、`--clustered-lights`、`--ssr`、`--volumetric-fog`、`--fog-density <f>`、`--fog-anisotropy <f>`、`--gi`、`--gi-intensity <f>`、`--no-motion-vectors`、`--anim-speed <f>`、`--pause-anim`、`--no-anim`、`--ultra`、`--debug-view <final|depth|normal|albedo|rm|shadow|ao|meshlet|ssr|clusters|velocity|volumetric|gi>`、`--no-profiler`、`--dump-graph <dot>`、`--dump-trace <json>` 参数；真窗口模式默认开启自动环绕，支持左键/触屏拖拽旋转视角、`WASD`/`QE`/滚轮漫游、`O`/`Space` 开关自动环绕、`1`～`9` 切换 BL/RT/MESH/GTAO/AE/CSM/SSR/CLUSTER/FOG、`I` 开关实时 GI、`M`/`N` 暂停与切换动画倍速、`V`/`0` 切换/重置 13 种调试视图、`P` 开关 GPU 剖析面板、`G` 导出拓扑/Trace 与 `Esc` 退出）
 - `scripts/ci_check.py`：`T-01` 原生类型与 `WaitIdle` CI 静态契约扫描脚本
@@ -58,10 +60,11 @@
   - `test_m15_gi_clearcoat_transmission`：M15 glTF 2.0 清漆/折射解析单测、SSGI+RayQuery 实时动态冷暖彩色间接光渗色与动态响应、双层 Clearcoat 高光与 Snell 物理玻璃折射验证及 35-Pass `--ultra`（含 Lavapipe Mesh Shader）双端 Resize 零验证错误实测
   - `test_m16_cinematic_postprocess`：M16 AgX/AgX-Punchy/ACES 色调映射与 4 套 3D Color Grading LUT、Tile-based 逐像素动态运动模糊（含静态快路径）、物理散景景深 DOF 与 CoC 热力图、TAAU 67%/50% 时域超分与 40-Pass `--cinematic` 全栈双端 Resize 零验证错误实测
   - `test_m17_hybrid_rt_reflections_local_shadows`：M17 混合 SSR→RayQuery 硬件光追反射（含 `RT-REFL` 来源诊断视图）、RayQuery 与 2×2 透视阴影图集双路径局部光源实时阴影、Froxel 3D 体积雾局部聚光灯阴影光束及 43-Pass `--cinematic` 全栈双端 Resize 零验证错误实测
+  - `test_m18_interactive_debug_ui`：M18 零依赖即时模式 `DebugUiContext` 交互/拖拽/折叠/滚动/输入捕获契约、`ScenePreset` JSON 往返序列化与文件 I/O、Vulkan 零重建实时调参（太阳角/调色/雾）与交互 UI 合批绘制像素验证及平台 FileDrop 热重载回调链路验证
 
 ## 构建与运行
 
-默认构建并运行全部 19 套契约/Vulkan 端到端测试与 `window_app`：
+默认构建并运行全部 20 套契约/Vulkan 端到端测试与 `window_app`：
 
 ```bash
 make test
@@ -79,9 +82,9 @@ make shaders
 
 ```bash
 ./build/window_app --gltf assets/models/gi_clearcoat_glass_showcase.glb --hdr assets/env/studio_sunset.hdr --ultra
-# 开启桌面 / Termux:X11 原生窗口（真窗口默认开启自动环绕，可拖拽/按键接管，1-9/I/R/L/B/F/T/C/U 零重建切换渲染与光追/电影级后处理特性，M/N 控制动画，V 切 15 种调试视图）：
+# 开启桌面 / Termux:X11 原生窗口（真窗口默认开启自动环绕与交互式调试 UI 面板，Tab/H 显隐面板，支持拖放 .glb/.hdr/.json 热重载与一键保存/加载预设，1-9/I/R/L/B/F/T/C/U 零重建切换特性，M/N 控制动画，V 切 15 种调试视图）：
 make USE_GLFW=1 build/window_app
-DISPLAY=:0 ./build/window_app --gltf assets/models/gi_clearcoat_glass_showcase.glb --hdr assets/env/studio_sunset.hdr --cinematic --render-scale 0.75
+DISPLAY=:0 ./build/window_app --gltf assets/models/gi_clearcoat_glass_showcase.glb --hdr assets/env/studio_sunset.hdr --cinematic --render-scale 0.75 --ui
 ```
 
 使用 CMake（自动探测本机 GLFW / SDL2）：

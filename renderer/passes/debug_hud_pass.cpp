@@ -12,8 +12,8 @@ constexpr uint32_t kAtlasWidth = 128;
 constexpr uint32_t kAtlasHeight = 64;
 constexpr uint32_t kCellSize = 8;
 constexpr uint32_t kAtlasCols = kAtlasWidth / kCellSize;  // 16
-constexpr uint32_t kMaxHudVertices = 16384;
-constexpr uint64_t kPooledHudBufferBytes = kMaxHudVertices * sizeof(HudVertex);  // 512 KB 固定池桶
+constexpr uint32_t kMaxHudVertices = 65536;
+constexpr uint64_t kPooledHudBufferBytes = kMaxHudVertices * sizeof(HudVertex);  // 2 MB 固定池桶（兼容交互 UI 合批）
 
 // 经 glslangValidator + spirv-val 验证的 SPIR-V 1.0 HUD 顶点着色器
 static constexpr uint32_t kHudOverlayVertSpv[] = {
@@ -496,7 +496,8 @@ void DebugHudPass::Shutdown() {
 rhi::Result DebugHudPass::PrepareFrameVertices(rhi::ResourcePool& resourcePool,
                                                uint32_t fbWidth, uint32_t fbHeight,
                                                const HudOverlayData& data,
-                                               rhi::Handle<rhi::Buffer>& outPooledVb) {
+                                               rhi::Handle<rhi::Buffer>& outPooledVb,
+                                               std::span<const HudVertex> extraVertices) {
     outPooledVb = {};
     if (!device_) {
         return rhi::Result::Failure(rhi::ErrorCode::InvalidState, "DebugHudPass not initialized");
@@ -745,6 +746,13 @@ rhi::Result DebugHudPass::PrepareFrameVertices(rhi::ResourcePool& resourcePool,
             PushSolidRect(cpuVertices_, cursorX, imeY + 3.0f * scale, 1.2f * scale,
                           9.0f * scale, {1.0f, 0.92f, 0.25f, 1.0f});
         }
+    }
+
+    if (!extraVertices.empty() && cpuVertices_.size() < kMaxHudVertices) {
+        const size_t avail = kMaxHudVertices - cpuVertices_.size();
+        const size_t take = std::min(avail, extraVertices.size());
+        cpuVertices_.insert(cpuVertices_.end(), extraVertices.begin(),
+                            extraVertices.begin() + static_cast<std::ptrdiff_t>(take));
     }
 
     lastVertexCount_ = static_cast<uint32_t>(cpuVertices_.size());

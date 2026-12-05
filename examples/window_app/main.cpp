@@ -8,7 +8,9 @@
 #include <memory>
 #include <string>
 
+#include "renderer/scene_preset.h"
 #include "renderer/scene_renderer.h"
+#include "renderer/ui/debug_ui.h"
 #include "rhi/core/rhi.h"
 #include "rhi/platform/platform.h"
 
@@ -26,6 +28,7 @@ constexpr uint32_t kKeySpace = 32u;
 constexpr uint32_t kKeyShift = 340u;
 constexpr uint32_t kKeyRShift = 344u;
 constexpr uint32_t kKeyEnter = 257u;
+constexpr uint32_t kKeyTab = 258u;
 constexpr uint32_t kKeyEscape = 256u;
 constexpr uint32_t kKey0 = '0';
 constexpr uint32_t kKey1 = '1';
@@ -50,6 +53,32 @@ constexpr uint32_t kKeyC = 'C';
 constexpr uint32_t kKeyU = 'U';
 constexpr uint32_t kKeyR = 'R';
 constexpr uint32_t kKeyL = 'L';
+constexpr uint32_t kKeyH = 'H';
+
+bool FileExistsReadable(const std::string& path) {
+    if (path.empty()) return false;
+    std::ifstream ifs(path, std::ios::in | std::ios::binary);
+    return ifs.good();
+}
+
+std::string PathBasename(const std::string& path) {
+    const size_t pos = path.find_last_of("/\\");
+    return (pos == std::string::npos) ? path : path.substr(pos + 1);
+}
+
+bool EndsWithIgnoreCase(const std::string& s, const char* suffix) {
+    const std::string suf(suffix);
+    if (s.size() < suf.size()) return false;
+    const size_t off = s.size() - suf.size();
+    for (size_t i = 0; i < suf.size(); ++i) {
+        char a = s[off + i];
+        char b = suf[i];
+        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
 
 bool WriteTextFile(const std::string& path, const std::string& content) {
     std::ofstream ofs(path, std::ios::out | std::ios::trunc);
@@ -128,8 +157,16 @@ struct AppInputTracker {
     bool toggleAnimPauseRequested = false;
     bool cycleAnimSpeedRequested = false;
     bool toggleOrbitRequested = false;
+    bool toggleUiRequested = false;
     bool quitRequested = false;
     bool hadManualCameraInput = false;
+    bool hadKeyboardOrGamepadMove = false;
+    float wheelDeltaY = 0.0f;
+    float mouseLogicalX = 0.0f;
+    float mouseLogicalY = 0.0f;
+    bool mouseLeftDown = false;
+    bool mouseLeftPressed = false;
+    bool mouseLeftReleased = false;
 
     renderer::scene::CameraInputState ConsumeFrameInput(
         rhi::platform::WindowHost& window, rhi::platform::InputController& input,
@@ -160,14 +197,20 @@ struct AppInputTracker {
         toggleAnimPauseRequested = false;
         cycleAnimSpeedRequested = false;
         toggleOrbitRequested = false;
+        toggleUiRequested = false;
         quitRequested = false;
         hadManualCameraInput = false;
+        hadKeyboardOrGamepadMove = false;
+        wheelDeltaY = 0.0f;
+        mouseLeftPressed = false;
+        mouseLeftReleased = false;
 
         for (const auto& ev : input.GetEvents()) {
             switch (ev.type) {
                 case rhi::platform::InputEventType::FocusLost:
                     windowFocused = false;
                     keyW = keyS = keyA = keyD = keyE = keyQ = keyShift = false;
+                    mouseLeftDown = false;
                     break;
                 case rhi::platform::InputEventType::FocusGained:
                     windowFocused = true;
@@ -228,6 +271,10 @@ struct AppInputTracker {
                              (ev.keyCode == kKeyO || ev.keyCode == 'o' ||
                               ev.keyCode == kKeySpace)) {
                         toggleOrbitRequested = true;
+                    } else if (down && !ev.isRepeat &&
+                               (ev.keyCode == kKeyTab || ev.keyCode == kKeyH ||
+                                ev.keyCode == 'h')) {
+                        toggleUiRequested = true;
                     } else if (down && !ev.isRepeat && ev.keyCode == kKeyEnter) {
                         if (textSvc.IsTextInputActive()) {
                             textSvc.EndTextInput(window);
@@ -247,6 +294,26 @@ struct AppInputTracker {
                     }
                     break;
                 }
+                case rhi::platform::InputEventType::MouseMove:
+                    mouseLogicalX = ev.x;
+                    mouseLogicalY = ev.y;
+                    break;
+                case rhi::platform::InputEventType::MouseButtonDown:
+                    mouseLogicalX = ev.x;
+                    mouseLogicalY = ev.y;
+                    if (ev.keyCode == 0u) {
+                        if (!mouseLeftDown) mouseLeftPressed = true;
+                        mouseLeftDown = true;
+                    }
+                    break;
+                case rhi::platform::InputEventType::MouseButtonUp:
+                    mouseLogicalX = ev.x;
+                    mouseLogicalY = ev.y;
+                    if (ev.keyCode == 0u) {
+                        if (mouseLeftDown) mouseLeftReleased = true;
+                        mouseLeftDown = false;
+                    }
+                    break;
                 case rhi::platform::InputEventType::MouseRawDelta:
                     if (!textSvc.IsTextInputActive()) {
                         state.rawMouseDx += ev.x;
@@ -257,6 +324,7 @@ struct AppInputTracker {
                     }
                     break;
                 case rhi::platform::InputEventType::MouseWheel:
+                    wheelDeltaY += ev.y;
                     if (!textSvc.IsTextInputActive() && ev.y != 0.0f) {
                         state.moveForward += ev.y * 2.5f;
                         hadManualCameraInput = true;
@@ -276,6 +344,7 @@ struct AppInputTracker {
         state.sprint = keyShift;
         if (keyW || keyS || keyA || keyD || keyE || keyQ) {
             hadManualCameraInput = true;
+            hadKeyboardOrGamepadMove = true;
         }
 
         rhi::platform::GamepadState gp{};
@@ -289,6 +358,7 @@ struct AppInputTracker {
             if (std::abs(gp.leftStickX) > 0.05f || std::abs(gp.leftStickY) > 0.05f ||
                 std::abs(gp.rightStickX) > 0.05f || std::abs(gp.rightStickY) > 0.05f) {
                 hadManualCameraInput = true;
+                hadKeyboardOrGamepadMove = true;
             }
         }
         return state;
@@ -358,8 +428,10 @@ void InjectHeadlessDemoScenario(uint64_t frameIndex, rhi::platform::WindowHost& 
 int main(int argc, char** argv) {
     std::string gltfModelPath;
     std::string hdrEnvPath;
+    std::string cliPresetPath;
     std::string dumpGraphPath;
     std::string dumpTracePath;
+    int cliUiOverride = 0;  // 0 = auto (ON for real window, OFF for headless), 1 = ON, -1 = OFF
     renderer::DebugViewMode cliDebugView = renderer::DebugViewMode::Final;
     bool cliEnableProfiler = true;
     bool cliHiZ = false;
@@ -409,6 +481,12 @@ int main(int argc, char** argv) {
             gltfModelPath = argv[++i];
         } else if (arg == "--hdr" && i + 1 < argc) {
             hdrEnvPath = argv[++i];
+        } else if (arg == "--preset" && i + 1 < argc) {
+            cliPresetPath = argv[++i];
+        } else if (arg == "--ui") {
+            cliUiOverride = 1;
+        } else if (arg == "--no-ui") {
+            cliUiOverride = -1;
         } else if (arg == "--debug-view" && i + 1 < argc) {
             cliDebugView = ParseDebugViewArg(argv[++i]);
         } else if (arg == "--no-profiler") {
@@ -540,15 +618,17 @@ int main(int argc, char** argv) {
                          "[--render-scale <0.5..1.0>] [--drs] [--tonemap <aces|agx|agx-punchy>] "
                          "[--lut <neutral|warm|teal-orange|noir>] [--chromatic <f>] [--film-grain <f>] "
                          "[--rt-reflections] [--local-shadows] [--prefer-local-atlas] "
+                         "[--preset <json>] [--ui|--no-ui] "
                          "[--anim-speed <f>] [--pause-anim] [--no-anim] [--ultra] [--cinematic] "
                          "[--debug-view <final|depth|normal|albedo|rm|shadow|ao|meshlet|ssr|clusters|velocity|volumetric|gi|dof|rt-refl>] "
                          "[--no-profiler] [--dump-graph <dot>] [--dump-trace <json>]\n"
                          "Controls (real window): Drag/Touch=Look, WASD/QE=Move, Wheel=Zoom, "
-                         "O/Space=Toggle Auto-Orbit, 1-9=Toggle BL/RT/MESH/GTAO/AE/CSM/SSR/CLUSTER/FOG, "
+                         "Tab/H=Toggle Interactive Debug UI, O/Space=Toggle Auto-Orbit, "
+                         "1-9=Toggle BL/RT/MESH/GTAO/AE/CSM/SSR/CLUSTER/FOG, "
                          "I=Toggle GI, R=Toggle RT-Reflections, L=Toggle LocalShadows, B=Toggle MotionBlur, "
                          "F=Toggle DOF, T=Cycle ToneMap, C=Cycle 3D LUT, U=Cycle TAAU Scale, "
                          "V=Cycle Debug View, 0=Final View, P=Toggle GPU Profiler HUD, "
-                         "G=Dump Graph/Trace, Esc=Quit\n";
+                         "G=Dump Graph/Trace, Esc=Quit (Drop .glb/.gltf/.hdr/.json to hot-reload)\n";
             return 0;
         }
     }
@@ -733,6 +813,19 @@ int main(int argc, char** argv) {
     sceneCfg.animationPaused = cliPauseAnim;
     sceneCfg.animationSpeed = cliAnimSpeed;
 
+    const std::string presetFilePath =
+        cliPresetPath.empty() ? std::string("render_preset.json") : cliPresetPath;
+    if (!cliPresetPath.empty()) {
+        std::string loadErr;
+        if (renderer::LoadRenderPresetFile(cliPresetPath, sceneCfg, &loadErr)) {
+            std::cout << "[WindowApp] Loaded render preset: " << cliPresetPath << "\n";
+        } else {
+            std::cerr << "[WindowApp] Warning: failed to load preset '" << cliPresetPath
+                      << "': " << loadErr << "\n";
+        }
+    }
+    const renderer::SceneRendererConfig defaultSceneCfg = sceneCfg;
+
     auto sceneRenderer = std::make_unique<renderer::SceneRenderer>(*device, swapChain, sceneCfg);
     r = sceneRenderer->Initialize();
     if (!r.ok()) {
@@ -752,8 +845,10 @@ int main(int argc, char** argv) {
         std::cout << "\n";
     }
 
-    // 5. 端到端主循环（输入采样 -> 1/2/3 高阶开关切换 -> 自动环绕/FPS 相机推进 -> IME 叠加 -> RenderGraph 渲染）
+    // 5. 端到端主循环（输入采样 -> 交互式调试 UI / 文件拖放热重载 -> 相机推进 -> IME 叠加 -> RenderGraph 渲染）
     AppInputTracker inputTracker{};
+    renderer::ui::DebugUiContext debugUi{};
+    bool uiVisible = (cliUiOverride != 0) ? (cliUiOverride > 0) : hasRealWindow;
     bool orbitEnabled = (cliOrbitOverride != 0) ? (cliOrbitOverride > 0) : hasRealWindow;
     float orbitAngleRad = 0.0f;
     float orbitRadius = 10.5f;
@@ -761,8 +856,26 @@ int main(int argc, char** argv) {
     constexpr float kOrbitSpeedRadPerSec = 0.35f;
     if (hasRealWindow) {
         std::cout << "[WindowApp] Auto-Orbit: " << (orbitEnabled ? "ON" : "OFF")
-                  << " (Drag/Touch or WASD to take manual control, O/Space to toggle orbit, Esc to quit)\n";
+                  << " | Debug UI: " << (uiVisible ? "ON" : "OFF")
+                  << " (Tab/H=Toggle UI, Drag/Touch or WASD=Camera, O/Space=Orbit, Esc=Quit)\n";
     }
+
+    auto rebuildRendererPreservingCamera = [&]() -> bool {
+        const auto savedPos = sceneRenderer->GetCamera().GetPosition();
+        const float savedYaw = sceneRenderer->GetCamera().GetYawRad();
+        const float savedPitch = sceneRenderer->GetCamera().GetPitchRad();
+        const float savedAnimTime = sceneRenderer->GetAnimationTime();
+        (void)device->WaitIdle();
+        sceneRenderer->ShutdownResources();
+        sceneRenderer = std::make_unique<renderer::SceneRenderer>(*device, swapChain, sceneCfg);
+        if (!sceneRenderer->Initialize().ok()) return false;
+        sceneRenderer->GetCamera().SetPosition(savedPos.x, savedPos.y, savedPos.z);
+        sceneRenderer->GetCamera().SetAngles(savedYaw, savedPitch);
+        if (sceneRenderer->IsAnimationActive()) {
+            sceneRenderer->SetAnimationTime(savedAnimTime);
+        }
+        return true;
+    };
 
     uint64_t frameIndex = 0;
     auto prevTime = std::chrono::steady_clock::now();
@@ -792,11 +905,431 @@ int main(int argc, char** argv) {
             continue;
         }
 
-        const auto camInput = inputTracker.ConsumeFrameInput(*host, *inputCtrl, *textSvc,
-                                                             *gamepadSub, hasRealWindow);
+        auto camInput = inputTracker.ConsumeFrameInput(*host, *inputCtrl, *textSvc,
+                                                       *gamepadSub, hasRealWindow);
         if (inputTracker.quitRequested) {
             break;
         }
+        if (inputTracker.toggleUiRequested) {
+            uiVisible = !uiVisible;
+            if (!uiVisible) {
+                sceneRenderer->SetCustomOverlayVertices({});
+            }
+            std::cout << "[WindowApp] Interactive Debug UI: " << (uiVisible ? "ON" : "OFF")
+                      << "\n";
+        }
+
+        bool rebuildRequested = false;
+
+        // 处理文件拖放热重载（.glb/.gltf 模型、.hdr 环境贴图、.json 渲染预设）
+        const auto droppedFiles = textSvc->GetDroppedFiles();
+        if (!droppedFiles.empty()) {
+            for (const auto& path : droppedFiles) {
+                if (!FileExistsReadable(path)) continue;
+                if (EndsWithIgnoreCase(path, ".glb") || EndsWithIgnoreCase(path, ".gltf")) {
+                    sceneCfg.gltfModelPath = path;
+                    rebuildRequested = true;
+                    debugUi.ShowToast("LOADED GLTF: " + PathBasename(path));
+                    std::cout << "[WindowApp] FileDrop hot-reload glTF: " << path << "\n";
+                } else if (EndsWithIgnoreCase(path, ".hdr")) {
+                    sceneCfg.hdrEnvironmentPath = path;
+                    sceneCfg.enableIbl = true;
+                    sceneCfg.enableSkybox = true;
+                    rebuildRequested = true;
+                    debugUi.ShowToast("LOADED HDR: " + PathBasename(path));
+                    std::cout << "[WindowApp] FileDrop hot-reload HDR: " << path << "\n";
+                } else if (EndsWithIgnoreCase(path, ".json")) {
+                    const std::string prevGltf = sceneCfg.gltfModelPath;
+                    const std::string prevHdr = sceneCfg.hdrEnvironmentPath;
+                    std::string err;
+                    if (renderer::LoadRenderPresetFile(path, sceneCfg, &err)) {
+                        sceneRenderer->ApplyLivePresetConfig(sceneCfg);
+                        if ((sceneCfg.gltfModelPath != prevGltf &&
+                             (sceneCfg.gltfModelPath.empty() ||
+                              FileExistsReadable(sceneCfg.gltfModelPath))) ||
+                            (sceneCfg.hdrEnvironmentPath != prevHdr &&
+                             (sceneCfg.hdrEnvironmentPath.empty() ||
+                              FileExistsReadable(sceneCfg.hdrEnvironmentPath)))) {
+                            rebuildRequested = true;
+                        }
+                        debugUi.ShowToast("LOADED PRESET: " + PathBasename(path));
+                        std::cout << "[WindowApp] FileDrop loaded preset: " << path << "\n";
+                    } else {
+                        debugUi.ShowToast("PRESET ERR: " + err, 4.0f, true);
+                    }
+                }
+            }
+        }
+
+        // 构建零外部依赖交互式调试 UI 面板（早于相机更新，确保面板交互隔离镜头拖拽/滚轮）
+        bool uiCapturedMouse = false;
+        if (uiVisible) {
+            const rhi::Extent2D fbExtent = sc->GetExtent();
+            const rhi::Extent2D logExtent = host->GetLogicalSize();
+            const float coordScaleX =
+                (logExtent.width > 0)
+                    ? static_cast<float>(fbExtent.width) / static_cast<float>(logExtent.width)
+                    : 1.0f;
+            const float coordScaleY =
+                (logExtent.height > 0)
+                    ? static_cast<float>(fbExtent.height) / static_cast<float>(logExtent.height)
+                    : 1.0f;
+
+            renderer::ui::UiInputState uiIn{};
+            uiIn.mouseX = inputTracker.mouseLogicalX * coordScaleX;
+            uiIn.mouseY = inputTracker.mouseLogicalY * coordScaleY;
+            uiIn.mouseDown = inputTracker.mouseLeftDown;
+            uiIn.mousePressed = inputTracker.mouseLeftPressed;
+            uiIn.mouseReleased = inputTracker.mouseLeftReleased;
+            uiIn.wheelDeltaY = inputTracker.wheelDeltaY;
+            uiIn.fbWidth = fbExtent.width;
+            uiIn.fbHeight = fbExtent.height;
+            uiIn.dtSeconds = dtSeconds;
+
+            debugUi.BeginFrame(uiIn);
+            const float hudScale = (fbExtent.width >= 640 && fbExtent.height >= 360) ? 2.0f : 1.0f;
+            const float panelDefaultX = 6.0f * hudScale;
+            const float panelDefaultY = 125.0f * hudScale;
+            const float panelW = std::min(336.0f, static_cast<float>(fbExtent.width) * 0.32f);
+            const float panelMaxH =
+                std::max(160.0f, static_cast<float>(fbExtent.height) - panelDefaultY - 12.0f);
+            if (debugUi.BeginPanel("inspector", "RHI INSPECTOR [TAB/H]", panelDefaultX,
+                                   panelDefaultY, panelW, panelMaxH)) {
+                if (debugUi.Section("sec_scene", "SCENE & ASSETS", false)) {
+                    const int assetRow1 = debugUi.ButtonRow2(
+                        "btn_gi_glass", "GI+GLASS",
+                        sceneCfg.gltfModelPath.find("gi_clearcoat") != std::string::npos,
+                        "btn_robot", "ANIM ROBOT",
+                        sceneCfg.gltfModelPath.find("animated_robot") != std::string::npos);
+                    if (assetRow1 == 1 &&
+                        FileExistsReadable("assets/models/gi_clearcoat_glass_showcase.glb")) {
+                        sceneCfg.gltfModelPath = "assets/models/gi_clearcoat_glass_showcase.glb";
+                        rebuildRequested = true;
+                        debugUi.ShowToast("SCENE: GI+GLASS SHOWCASE");
+                    } else if (assetRow1 == 2 &&
+                               FileExistsReadable("assets/models/animated_robot_showcase.glb")) {
+                        sceneCfg.gltfModelPath = "assets/models/animated_robot_showcase.glb";
+                        rebuildRequested = true;
+                        debugUi.ShowToast("SCENE: ANIMATED ROBOT");
+                    }
+
+                    const int assetRow2 = debugUi.ButtonRow2(
+                        "btn_pbr", "PBR SCENE",
+                        sceneCfg.gltfModelPath.find("pbr_showcase") != std::string::npos,
+                        "btn_proc", "PROCEDURAL", sceneCfg.gltfModelPath.empty());
+                    if (assetRow2 == 1 &&
+                        FileExistsReadable("assets/models/pbr_showcase.glb")) {
+                        sceneCfg.gltfModelPath = "assets/models/pbr_showcase.glb";
+                        rebuildRequested = true;
+                        debugUi.ShowToast("SCENE: PBR SHOWCASE");
+                    } else if (assetRow2 == 2) {
+                        sceneCfg.gltfModelPath.clear();
+                        rebuildRequested = true;
+                        debugUi.ShowToast("SCENE: PROCEDURAL CUBES");
+                    }
+
+                    const int envRow = debugUi.ButtonRow2(
+                        "btn_hdr_sunset", "HDR SUNSET", !sceneCfg.hdrEnvironmentPath.empty(),
+                        "btn_sky_proc", "PROC SKY", sceneCfg.hdrEnvironmentPath.empty());
+                    if (envRow == 1 && FileExistsReadable("assets/env/studio_sunset.hdr")) {
+                        sceneCfg.hdrEnvironmentPath = "assets/env/studio_sunset.hdr";
+                        sceneCfg.enableIbl = true;
+                        sceneCfg.enableSkybox = true;
+                        rebuildRequested = true;
+                        debugUi.ShowToast("ENV: studio_sunset.hdr");
+                    } else if (envRow == 2) {
+                        sceneCfg.hdrEnvironmentPath.clear();
+                        rebuildRequested = true;
+                        debugUi.ShowToast("ENV: PROCEDURAL SKY");
+                    }
+
+                    if (debugUi.Checkbox("chk_orbit", "Auto-Orbit Camera", &orbitEnabled)) {
+                        if (orbitEnabled) {
+                            const auto p = sceneRenderer->GetCamera().GetPosition();
+                            orbitRadius = std::clamp(std::sqrt(p.x * p.x + p.z * p.z), 4.0f, 24.0f);
+                            orbitAngleRad = std::atan2(p.x, p.z);
+                        }
+                    }
+                    if (sceneRenderer->IsAnimationActive()) {
+                        bool animPaused = sceneRenderer->IsAnimationPaused();
+                        if (debugUi.Checkbox("chk_anim_pause", "Pause Animation", &animPaused)) {
+                            sceneRenderer->SetAnimationPaused(animPaused);
+                            sceneCfg.animationPaused = animPaused;
+                        }
+                        float animSpeed = sceneRenderer->GetAnimationSpeed();
+                        if (debugUi.SliderFloat("sld_anim_spd", "Anim Speed", &animSpeed, 0.1f,
+                                                3.0f, "%.2fx")) {
+                            sceneRenderer->SetAnimationSpeed(animSpeed);
+                            sceneCfg.animationSpeed = animSpeed;
+                        }
+                    }
+                }
+
+                if (debugUi.Section("sec_lighting", "LIGHTING & RAYTRACING", true)) {
+                    bool sunChanged = false;
+                    sunChanged |= debugUi.SliderFloat("sld_sun_az", "Sun Azimuth",
+                                                      &sceneCfg.sunAzimuthDeg, 0.0f, 360.0f,
+                                                      "%.0f deg");
+                    sunChanged |= debugUi.SliderFloat("sld_sun_el", "Sun Elevation",
+                                                      &sceneCfg.sunElevationDeg, 8.0f, 82.0f,
+                                                      "%.0f deg");
+                    if (sunChanged) {
+                        sceneRenderer->SetSunAngles(sceneCfg.sunAzimuthDeg,
+                                                    sceneCfg.sunElevationDeg);
+                    }
+                    if (debugUi.SliderFloat("sld_ibl", "IBL Intensity", &sceneCfg.iblIntensity,
+                                            0.0f, 3.0f, "%.2f")) {
+                        sceneRenderer->SetIblIntensity(sceneCfg.iblIntensity);
+                    }
+                    if (debugUi.SliderFloat("sld_gtao", "GTAO Strength", &sceneCfg.gtaoStrength,
+                                            0.0f, 1.0f, "%.2f")) {
+                        sceneRenderer->SetGtaoStrength(sceneCfg.gtaoStrength);
+                    }
+                    bool giOn = sceneRenderer->IsGiActive();
+                    if (debugUi.Checkbox("chk_gi", "Real-Time GI", &giOn)) {
+                        sceneCfg.enableGi = giOn;
+                        if (!sceneRenderer->SetGiEnabled(giOn)) rebuildRequested = true;
+                    }
+                    if (debugUi.SliderFloat("sld_gi_int", "GI Intensity", &sceneCfg.giIntensity,
+                                            0.0f, 3.0f, "%.2f")) {
+                        sceneRenderer->SetGiIntensity(sceneCfg.giIntensity);
+                    }
+                    bool ssrOn = sceneRenderer->IsSsrActive();
+                    if (debugUi.Checkbox("chk_ssr", "Hi-Z SSR", &ssrOn)) {
+                        sceneCfg.enableSsr = ssrOn;
+                        if (!sceneRenderer->SetSsrEnabled(ssrOn)) rebuildRequested = true;
+                    }
+                    bool rtReflOn = sceneRenderer->IsRtReflectionsActive();
+                    if (debugUi.Checkbox("chk_rtrefl", "Hybrid RT Refl", &rtReflOn)) {
+                        sceneCfg.enableRtReflections = rtReflOn;
+                        if (!sceneRenderer->SetRtReflectionsEnabled(rtReflOn)) {
+                            rebuildRequested = true;
+                        }
+                    }
+                    if (debugUi.SliderFloat("sld_ssr_int", "Refl Intensity", &sceneCfg.ssrIntensity,
+                                            0.0f, 2.0f, "%.2f")) {
+                        sceneRenderer->SetSsrIntensity(sceneCfg.ssrIntensity);
+                    }
+                    bool locShdOn = sceneRenderer->IsLocalLightShadowsActive();
+                    if (debugUi.Checkbox("chk_locshd", "Local Light Shadows", &locShdOn)) {
+                        sceneCfg.enableLocalLightShadows = locShdOn;
+                        if (!sceneRenderer->SetLocalLightShadowsEnabled(locShdOn)) {
+                            rebuildRequested = true;
+                        }
+                    }
+                }
+
+                if (debugUi.Section("sec_fog", "VOLUMETRIC FOG", false)) {
+                    bool fogOn = sceneRenderer->IsVolumetricFogActive();
+                    if (debugUi.Checkbox("chk_fog", "Froxel 3D Fog", &fogOn)) {
+                        sceneCfg.enableVolumetricFog = fogOn;
+                        if (!sceneRenderer->SetVolumetricFogEnabled(fogOn)) {
+                            rebuildRequested = true;
+                        }
+                    }
+                    bool fogChanged = false;
+                    fogChanged |= debugUi.SliderFloat("sld_fog_den", "Fog Density",
+                                                      &sceneCfg.volumetricFogDensity, 0.0f, 0.08f,
+                                                      "%.3f");
+                    fogChanged |= debugUi.SliderFloat("sld_fog_g", "Anisotropy (g)",
+                                                      &sceneCfg.volumetricFogAnisotropy, -0.5f,
+                                                      0.85f, "%.2f");
+                    fogChanged |= debugUi.SliderFloat("sld_fog_str", "Fog Strength",
+                                                      &sceneCfg.volumetricFogStrength, 0.0f, 2.5f,
+                                                      "%.2f");
+                    if (fogChanged) {
+                        sceneRenderer->SetVolumetricFogParams(sceneCfg.volumetricFogDensity,
+                                                              sceneCfg.volumetricFogAnisotropy,
+                                                              sceneCfg.volumetricFogStrength);
+                    }
+                }
+
+                if (debugUi.Section("sec_post", "CAMERA & POST", false)) {
+                    float rs = sceneRenderer->GetRenderScale();
+                    if (debugUi.SliderFloat("sld_rs", "TAAU Render Scale", &rs, 0.50f, 1.00f,
+                                            "%.2f")) {
+                        sceneRenderer->SetRenderScale(rs);
+                        sceneCfg.renderScale = rs;
+                    }
+                    if (debugUi.Checkbox("chk_drs", "Dynamic Res (DRS)",
+                                         &sceneCfg.enableDynamicResolution)) {
+                        sceneRenderer->SetDynamicResolutionEnabled(
+                            sceneCfg.enableDynamicResolution);
+                    }
+                    bool mbOn = sceneRenderer->IsMotionBlurActive();
+                    if (debugUi.Checkbox("chk_mb", "Motion Blur", &mbOn)) {
+                        sceneCfg.enableMotionBlur = mbOn;
+                        (void)sceneRenderer->SetMotionBlurEnabled(mbOn);
+                    }
+                    if (debugUi.SliderFloat("sld_mb_sh", "MB Shutter", &sceneCfg.motionBlurShutter,
+                                            0.0f, 1.5f, "%.2f")) {
+                        sceneRenderer->SetMotionBlurParams(sceneCfg.motionBlurShutter,
+                                                           sceneCfg.motionBlurMaxPixels);
+                    }
+                    bool dofOn = sceneRenderer->IsDofActive();
+                    if (debugUi.Checkbox("chk_dof", "Bokeh DOF", &dofOn)) {
+                        sceneCfg.enableDof = dofOn;
+                        (void)sceneRenderer->SetDofEnabled(dofOn);
+                    }
+                    bool dofChanged = false;
+                    dofChanged |= debugUi.SliderFloat("sld_dof_f", "DOF Focus (m)",
+                                                      &sceneCfg.dofFocusDistance, 1.0f, 30.0f,
+                                                      "%.1f");
+                    dofChanged |= debugUi.SliderFloat("sld_dof_r", "DOF Range (m)",
+                                                      &sceneCfg.dofFocusRange, 0.5f, 15.0f, "%.1f");
+                    dofChanged |= debugUi.SliderFloat("sld_dof_s", "DOF Strength",
+                                                      &sceneCfg.dofStrength, 0.0f, 1.0f, "%.2f");
+                    if (dofChanged) {
+                        sceneRenderer->SetDofParams(sceneCfg.dofFocusDistance,
+                                                    sceneCfg.dofFocusRange,
+                                                    sceneCfg.dofMaxBokehRadius,
+                                                    sceneCfg.dofStrength);
+                    }
+                    if (debugUi.SliderFloat("sld_bloom", "Bloom Intensity",
+                                            &sceneCfg.bloomIntensity, 0.0f, 1.5f, "%.2f")) {
+                        sceneRenderer->SetBloomParams(sceneCfg.bloomThreshold,
+                                                      sceneCfg.bloomIntensity);
+                    }
+                    if (debugUi.SliderFloat("sld_aekey", "Exposure Key",
+                                            &sceneCfg.autoExposureKeyValue, 0.06f, 0.60f, "%.2f")) {
+                        sceneRenderer->SetAutoExposureKey(sceneCfg.autoExposureKeyValue);
+                    }
+                }
+
+                if (debugUi.Section("sec_color", "COLOR & TONE", true)) {
+                    const int tmDelta = debugUi.CycleSelector(
+                        "cyc_tm", "ToneMap",
+                        renderer::passes::ToneMapOperatorName(sceneRenderer->GetToneMapOperator()));
+                    if (tmDelta != 0) {
+                        constexpr uint32_t kCnt =
+                            static_cast<uint32_t>(renderer::passes::ToneMapOperator::Count);
+                        uint32_t cur = static_cast<uint32_t>(sceneRenderer->GetToneMapOperator());
+                        cur = (cur + kCnt + static_cast<uint32_t>(tmDelta)) % kCnt;
+                        sceneCfg.toneMapOperator =
+                            static_cast<renderer::passes::ToneMapOperator>(cur);
+                        sceneRenderer->SetToneMapOperator(sceneCfg.toneMapOperator);
+                    }
+
+                    const int lutDelta = debugUi.CycleSelector(
+                        "cyc_lut", "3D LUT",
+                        renderer::passes::ColorGradingPresetName(
+                            sceneRenderer->GetColorGradingPreset()));
+                    if (lutDelta != 0) {
+                        constexpr uint32_t kCnt =
+                            static_cast<uint32_t>(renderer::passes::ColorGradingPreset::Count);
+                        uint32_t cur =
+                            static_cast<uint32_t>(sceneRenderer->GetColorGradingPreset());
+                        cur = (cur + kCnt + static_cast<uint32_t>(lutDelta)) % kCnt;
+                        sceneCfg.colorGradingPreset =
+                            static_cast<renderer::passes::ColorGradingPreset>(cur);
+                        sceneRenderer->SetColorGradingPreset(sceneCfg.colorGradingPreset);
+                    }
+
+                    bool cgChanged = false;
+                    cgChanged |= debugUi.SliderFloat("sld_temp", "Temperature",
+                                                     &sceneCfg.colorTemperature, -1.0f, 1.0f,
+                                                     "%.2f");
+                    cgChanged |= debugUi.SliderFloat("sld_sat", "Saturation",
+                                                     &sceneCfg.colorSaturation, 0.0f, 2.0f, "%.2f");
+                    cgChanged |= debugUi.SliderFloat("sld_con", "Contrast",
+                                                     &sceneCfg.colorContrast, 0.5f, 2.0f, "%.2f");
+                    if (cgChanged) {
+                        sceneRenderer->SetColorGradingParams(
+                            sceneCfg.colorLutStrength, sceneCfg.colorTemperature,
+                            sceneCfg.colorTint, sceneCfg.colorSaturation, sceneCfg.colorContrast);
+                    }
+
+                    bool lensChanged = false;
+                    lensChanged |= debugUi.SliderFloat("sld_ca", "Chromatic Aberr",
+                                                       &sceneCfg.chromaticAberration, 0.0f, 2.0f,
+                                                       "%.2f");
+                    lensChanged |= debugUi.SliderFloat("sld_grain", "Film Grain",
+                                                       &sceneCfg.filmGrainStrength, 0.0f, 0.15f,
+                                                       "%.3f");
+                    if (lensChanged) {
+                        sceneRenderer->SetLensEffects(sceneCfg.chromaticAberration,
+                                                      sceneCfg.filmGrainStrength);
+                    }
+                }
+
+                if (debugUi.Section("sec_debug", "DEBUG & PRESETS", true)) {
+                    const int dvDelta = debugUi.CycleSelector(
+                        "cyc_view", "Debug View",
+                        renderer::DebugViewModeName(sceneRenderer->GetDebugViewMode()));
+                    if (dvDelta != 0) {
+                        constexpr uint32_t kCnt =
+                            static_cast<uint32_t>(renderer::DebugViewMode::Count);
+                        uint32_t cur = static_cast<uint32_t>(sceneRenderer->GetDebugViewMode());
+                        cur = (cur + kCnt + static_cast<uint32_t>(dvDelta)) % kCnt;
+                        sceneCfg.debugView = static_cast<renderer::DebugViewMode>(cur);
+                        sceneRenderer->SetDebugViewMode(sceneCfg.debugView);
+                    }
+
+                    bool showProf = sceneRenderer->GetShowProfilerHud();
+                    if (debugUi.Checkbox("chk_prof", "GPU Profiler HUD", &showProf)) {
+                        sceneRenderer->SetShowProfilerHud(showProf);
+                        sceneCfg.showProfilerHud = showProf;
+                    }
+
+                    const int presetAct =
+                        debugUi.ButtonRow2("btn_save", "SAVE JSON", false, "btn_load", "LOAD JSON",
+                                           false);
+                    if (presetAct == 1) {
+                        std::string err;
+                        if (renderer::SaveRenderPresetFile(presetFilePath, sceneCfg, &err)) {
+                            debugUi.ShowToast("SAVED: " + PathBasename(presetFilePath));
+                            std::cout << "[WindowApp] Saved preset -> " << presetFilePath << "\n";
+                        } else {
+                            debugUi.ShowToast("SAVE ERR: " + err, 4.0f, true);
+                        }
+                    } else if (presetAct == 2) {
+                        const std::string prevGltf = sceneCfg.gltfModelPath;
+                        const std::string prevHdr = sceneCfg.hdrEnvironmentPath;
+                        std::string err;
+                        if (renderer::LoadRenderPresetFile(presetFilePath, sceneCfg, &err)) {
+                            sceneRenderer->ApplyLivePresetConfig(sceneCfg);
+                            if ((sceneCfg.gltfModelPath != prevGltf &&
+                                 (sceneCfg.gltfModelPath.empty() ||
+                                  FileExistsReadable(sceneCfg.gltfModelPath))) ||
+                                (sceneCfg.hdrEnvironmentPath != prevHdr &&
+                                 (sceneCfg.hdrEnvironmentPath.empty() ||
+                                  FileExistsReadable(sceneCfg.hdrEnvironmentPath)))) {
+                                rebuildRequested = true;
+                            }
+                            debugUi.ShowToast("LOADED: " + PathBasename(presetFilePath));
+                            std::cout << "[WindowApp] Loaded preset <- " << presetFilePath << "\n";
+                        } else {
+                            debugUi.ShowToast("LOAD ERR: " + err, 4.0f, true);
+                        }
+                    }
+
+                    const int utilAct = debugUi.ButtonRow2(
+                        "btn_reset", "RESET DEF", false, "btn_dump", "DUMP TRACE", false);
+                    if (utilAct == 1) {
+                        sceneCfg = defaultSceneCfg;
+                        sceneRenderer->ApplyLivePresetConfig(sceneCfg);
+                        debugUi.ShowToast("RESET TO DEFAULTS");
+                    } else if (utilAct == 2) {
+                        inputTracker.dumpProfileArtifactsRequested = true;
+                        debugUi.ShowToast("DUMPED DOT / CHROME TRACE");
+                    }
+                }
+            }
+            debugUi.EndPanel();
+            debugUi.EndFrame();
+            sceneRenderer->SetCustomOverlayVertices(debugUi.GetVertices());
+            uiCapturedMouse = debugUi.WantsCaptureMouse();
+        }
+
+        if (uiCapturedMouse) {
+            camInput.rawMouseDx = 0.0f;
+            camInput.rawMouseDy = 0.0f;
+            if (std::abs(inputTracker.wheelDeltaY) > 1e-4f) {
+                camInput.moveForward -= inputTracker.wheelDeltaY * 2.5f;
+            }
+            inputTracker.hadManualCameraInput = inputTracker.hadKeyboardOrGamepadMove;
+        }
+
         if (inputTracker.toggleOrbitRequested) {
             orbitEnabled = !orbitEnabled;
             if (orbitEnabled) {
@@ -917,15 +1450,12 @@ int main(int argc, char** argv) {
             std::cout << "[WindowApp] Local Light Shadows: "
                       << (sceneRenderer->IsLocalLightShadowsActive() ? "ON" : "OFF") << "\n";
         }
-        if (inputTracker.toggleBindlessRequested || inputTracker.toggleRtShadowRequested ||
-            inputTracker.toggleMeshletRequested || inputTracker.toggleGtaoRequested ||
-            inputTracker.toggleAutoExposureRequested || inputTracker.toggleCsmModeRequested ||
-            inputTracker.toggleSsrRequested || inputTracker.toggleClusteredRequested ||
-            inputTracker.toggleVolFogRequested || inputTracker.toggleGiRequested) {
-            const auto savedPos = sceneRenderer->GetCamera().GetPosition();
-            const float savedYaw = sceneRenderer->GetCamera().GetYawRad();
-            const float savedPitch = sceneRenderer->GetCamera().GetPitchRad();
-            const float savedAnimTime = sceneRenderer->GetAnimationTime();
+        if (rebuildRequested || inputTracker.toggleBindlessRequested ||
+            inputTracker.toggleRtShadowRequested || inputTracker.toggleMeshletRequested ||
+            inputTracker.toggleGtaoRequested || inputTracker.toggleAutoExposureRequested ||
+            inputTracker.toggleCsmModeRequested || inputTracker.toggleSsrRequested ||
+            inputTracker.toggleClusteredRequested || inputTracker.toggleVolFogRequested ||
+            inputTracker.toggleGiRequested) {
             if (inputTracker.toggleBindlessRequested) {
                 sceneCfg.enableBindlessMaterials = !sceneCfg.enableBindlessMaterials;
             }
@@ -953,14 +1483,9 @@ int main(int argc, char** argv) {
                 std::cout << "[WindowApp] Clustered Forward+: "
                           << (sceneCfg.enableClusteredLighting ? "ON" : "OFF") << "\n";
             }
-            (void)device->WaitIdle();
-            sceneRenderer->ShutdownResources();
-            sceneRenderer = std::make_unique<renderer::SceneRenderer>(*device, swapChain, sceneCfg);
-            if (!sceneRenderer->Initialize().ok()) break;
-            sceneRenderer->GetCamera().SetPosition(savedPos.x, savedPos.y, savedPos.z);
-            sceneRenderer->GetCamera().SetAngles(savedYaw, savedPitch);
-            if (sceneRenderer->IsAnimationActive()) {
-                sceneRenderer->SetAnimationTime(savedAnimTime);
+            if (!rebuildRendererPreservingCamera()) break;
+            if (uiVisible) {
+                sceneRenderer->SetCustomOverlayVertices(debugUi.GetVertices());
             }
         }
         if (orbitEnabled) {
