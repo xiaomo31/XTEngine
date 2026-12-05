@@ -410,6 +410,9 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         if (!r.ok()) return r;
     }
 
+    r = localShadowPass_.Initialize(device_, depthFormat_);
+    if (!r.ok()) return r;
+
     if (config_.enableClusteredLighting && bindlessActive_) {
         r = clusteredLightPass_.Initialize(device_);
         if (!r.ok()) return r;
@@ -486,6 +489,10 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     clusteredLightingActive_ =
         config_.enableClusteredLighting && bindlessActive_ && clusteredLightPass_.IsSupported();
     ssrActive_ = config_.enableSsr && bindlessActive_ && ssrPass_.IsSupported();
+    rtReflectionsActive_ = config_.enableRtReflections && ssrActive_ &&
+                           ssrPass_.IsRtReflectionSupported() && rayTracedShadowsActive_;
+    localLightShadowsActive_ = config_.enableLocalLightShadows && clusteredLightingActive_ &&
+                               bindlessActive_ && localShadowPass_.IsSupported() && depthSampledOk;
     giActive_ = config_.enableGi && bindlessActive_ && giPass_.IsSupported() && depthSampledOk;
     useSurfaceMrt_ = ssrActive_ || giActive_;
     motionBlurActive_ =
@@ -834,7 +841,7 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
 
     rhi::BufferDesc ibDesc{};
     ibDesc.size = sceneIndices.size() * sizeof(uint32_t);
-    ibDesc.usage = rhi::BufferUsage::Index | rhi::BufferUsage::CopyDst;
+    ibDesc.usage = rhi::BufferUsage::Index | rhi::BufferUsage::Storage | rhi::BufferUsage::CopyDst;
     ibDesc.memory = rhi::MemoryType::GpuOnly;
     ibDesc.debugName = gltfLoaded_ ? "GltfSceneIB" : "SceneCubeIB";
     r = device_.CreateBuffer(ibDesc, sceneIndexBuffer_);
@@ -1577,6 +1584,14 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
                 if (!r.ok()) return r;
             }
 
+            if (localShadowPass_.IsSupported()) {
+                r = heap->Allocate(rhi::BindlessType::SampledTexture, &localShadowBindlessIdx_);
+                if (!r.ok()) return r;
+                allocatedBindlessIndices_.push_back(localShadowBindlessIdx_);
+                r = heap->WriteTexture(localShadowBindlessIdx_, albedoView_);
+                if (!r.ok()) return r;
+            }
+
             std::array<rhi::BindingLayoutItem, 1> blTableItem{{
                 {0, rhi::BindingType::BindlessTable, 0, rhi::ShaderStageFlags::Fragment, false, {}},
             }};
@@ -1962,13 +1977,16 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         initBarriers[0].before = rhi::ResourceState::CopyDst;
         // 若启用 GPU 蒙皮，或 Meshlet 与特殊材质顶点路径并存，转至 Common 供 RenderGraph 精确管理
         initBarriers[0].after =
-            (gpuSkinningActive_ || (meshletPass_.IsMeshletActive() && hasSpecialMaterials_))
+            (gpuSkinningActive_ || ssrPass_.IsRtReflectionSupported() ||
+             (meshletPass_.IsMeshletActive() && hasSpecialMaterials_))
                 ? rhi::ResourceState::Common
                 : (meshletPass_.IsMeshletActive() ? rhi::ResourceState::StorageRead
                                                   : rhi::ResourceState::VertexBuffer);
         initBarriers[1].buffer = sceneIndexBuffer_;
         initBarriers[1].before = rhi::ResourceState::CopyDst;
-        initBarriers[1].after = rhi::ResourceState::IndexBuffer;
+        initBarriers[1].after = ssrPass_.IsRtReflectionSupported()
+                                    ? rhi::ResourceState::Common
+                                    : rhi::ResourceState::IndexBuffer;
         initBarriers[2].buffer = instanceBuffer_;
         initBarriers[2].before = rhi::ResourceState::CopyDst;
         initBarriers[2].after = rhi::ResourceState::StorageRead;
@@ -2358,6 +2376,33 @@ void SceneRenderer::CycleColorGradingPreset() noexcept {
     SetColorGradingPreset(static_cast<passes::ColorGradingPreset>(next));
 }
 
+bool SceneRenderer::SetRtReflectionsEnabled(bool enabled) noexcept {
+    if (!initialized_) return false;
+    if (enabled == rtReflectionsActive_) return true;
+    if (enabled && (!ssrActive_ || !ssrPass_.IsRtReflectionSupported() ||
+                    !rayTracedShadowsActive_ || !bindlessActive_)) {
+        return false;
+    }
+    rtReflectionsActive_ = enabled;
+    config_.enableRtReflections = enabled;
+    taaHistoryValid_ = false;
+    return true;
+}
+
+bool SceneRenderer::SetLocalLightShadowsEnabled(bool enabled) noexcept {
+    if (!initialized_) return false;
+    if (enabled == localLightShadowsActive_) return true;
+    if (enabled && (!clusteredLightingActive_ || !bindlessActive_ ||
+                    !localShadowPass_.IsSupported() || localShadowBindlessIdx_.slot == 0u)) {
+        return false;
+    }
+    localLightShadowsActive_ = enabled;
+    config_.enableLocalLightShadows = enabled;
+    volFogHistoryValid_ = false;
+    taaHistoryValid_ = false;
+    return true;
+}
+
 void SceneRenderer::OnResize(uint32_t /*width*/, uint32_t /*height*/) {
     prevHiZValid_ = false;
     taaHistoryValid_ = false;
@@ -2563,6 +2608,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     const bool wantVolumetricDebug = (currentDebugView_ == DebugViewMode::Volumetric);
     const bool wantGiDebug = (currentDebugView_ == DebugViewMode::GlobalIllumination);
     const bool wantDofDebug = (currentDebugView_ == DebugViewMode::DepthOfField);
+    const bool wantRtReflDebug = (currentDebugView_ == DebugViewMode::RtReflections);
     const bool runMotionBlurThisFrame =
         motionBlurActive_ && (currentDebugView_ == DebugViewMode::Final);
     const bool runDofThisFrame = (dofActive_ && currentDebugView_ == DebugViewMode::Final) ||
@@ -2613,14 +2659,49 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     const bool hasInstanceUpload = instancesDirty_ && !cpuInstances_.empty();
     const bool hasPointLightUpload =
         pointLightsActive_ && pointLightsDirty_ && pointLightBuffer_.IsValid();
-    const bool hasClusterLightUpload = clusteredLightingActive_ && clusterLightsDirty_;
     const bool useCsmShadowSource =
         csmShadowsActive_ && (!rayTracedShadowsActive_ || config_.preferCsmOverRayQuery);
     const bool useRtShadowSource = rayTracedShadowsActive_ && !useCsmShadowSource;
     const bool hasDynamicShadows = useRtShadowSource || useCsmShadowSource;
+    const bool runLocalShadowsThisFrame =
+        localLightShadowsActive_ && clusteredLightingActive_ && !cpuClusterLights_.empty() &&
+        localShadowPass_.IsSupported() && bindlessActive_ && localShadowBindlessIdx_.slot != 0u;
+    const bool useLocalShadowRt = runLocalShadowsThisFrame &&
+                                  localShadowPass_.IsRayQuerySupported() && useRtShadowSource &&
+                                  !config_.preferLocalShadowAtlas;
+    passes::LocalShadowUniformBlock localShadowUbo{};
+    uint32_t activeLocalShadowCount = 0u;
+    if (runLocalShadowsThisFrame) {
+        bool localMaskResized = false;
+        r = localShadowPass_.EnsureMaskTarget(width, height, localMaskResized);
+        if (!r.ok()) return r;
+        if (localMaskResized && bindlessHeap_.IsValid()) {
+            if (rhi::BindlessHeap* heap = device_.GetBindlessHeap(bindlessHeap_)) {
+                r = heap->WriteTexture(localShadowBindlessIdx_, localShadowPass_.GetMaskView());
+                if (!r.ok()) return r;
+            }
+        }
+        std::vector<float> prevSlots;
+        prevSlots.reserve(cpuClusterLights_.size());
+        for (const auto& cl : cpuClusterLights_) prevSlots.push_back(cl.outerCosAndType[2]);
+        activeLocalShadowCount = passes::LocalShadowPass::SelectShadowLights(
+            cpuClusterLights_, useLocalShadowRt, localShadowUbo);
+        bool slotChanged = (localShadowModeWasRt_ != useLocalShadowRt);
+        for (size_t i = 0; i < prevSlots.size() && !slotChanged; ++i) {
+            if (prevSlots[i] != cpuClusterLights_[i].outerCosAndType[2]) slotChanged = true;
+        }
+        if (slotChanged) {
+            clusterLightsDirty_ = true;
+            localShadowModeWasRt_ = useLocalShadowRt;
+        }
+    }
+    const bool hasClusterLightUpload = clusteredLightingActive_ && clusterLightsDirty_;
     const bool runSsrThisFrame =
-        ssrActive_ &&
-        (currentDebugView_ == DebugViewMode::Final || currentDebugView_ == DebugViewMode::Ssr);
+        ssrActive_ && (currentDebugView_ == DebugViewMode::Final ||
+                       currentDebugView_ == DebugViewMode::Ssr || wantRtReflDebug);
+    const bool useRtReflThisFrame = runSsrThisFrame && rtReflectionsActive_ &&
+                                    ssrPass_.IsRtReflectionSupported() && useRtShadowSource &&
+                                    bindlessActive_;
     const bool runGiThisFrame =
         giActive_ && (currentDebugView_ == DebugViewMode::Final || wantGiDebug);
     const bool useGiRayQuery =
@@ -2631,7 +2712,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                            giPass_.IsHistorySlotInitialized(prevGiIdx);
     const bool runTransmissionCopy =
         hasTransmissiveMaterials_ && !transparentInstances_.empty() && useHighEndShading_ &&
-        currentDebugView_ != DebugViewMode::Ssr && !wantGiDebug;
+        currentDebugView_ != DebugViewMode::Ssr && !wantRtReflDebug && !wantGiDebug;
     const bool runVolFogThisFrame =
         volumetricFogActive_ &&
         (currentDebugView_ == DebugViewMode::Final || wantVolumetricDebug);
@@ -2681,6 +2762,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     rhi::Handle<rhi::Buffer> pooledClusterLightUploadBuf{};
     rhi::Handle<rhi::Buffer> pooledClusterCullUbo{};
     rhi::Handle<rhi::Buffer> pooledCsmUbo{};
+    rhi::Handle<rhi::Buffer> pooledLocalShadowUbo{};
     rhi::Handle<rhi::Buffer> pooledFrustumUbo{};
     rhi::Handle<rhi::Buffer> pooledMeshIndirectArgs{};
     rhi::Handle<rhi::Buffer> pooledTlasInstBuf{};
@@ -2745,6 +2827,9 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             resourcePool_->ReleaseBuffer(pooledMeshIndirectArgs, toks);
         }
         if (pooledFrustumUbo.IsValid()) resourcePool_->ReleaseBuffer(pooledFrustumUbo, toks);
+        if (pooledLocalShadowUbo.IsValid()) {
+            resourcePool_->ReleaseBuffer(pooledLocalShadowUbo, toks);
+        }
         if (pooledCsmUbo.IsValid()) resourcePool_->ReleaseBuffer(pooledCsmUbo, toks);
         if (pooledClusterCullUbo.IsValid()) {
             resourcePool_->ReleaseBuffer(pooledClusterCullUbo, toks);
@@ -2816,7 +2901,9 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         camUbo.reserved[0] = static_cast<float>(static_cast<uint32_t>(currentDebugView_));
         camUbo.reserved[1] = camera_.GetNearZ();
         camUbo.reserved[2] = camera_.GetFarZ();
-        camUbo.reserved[3] = 0.0f;
+        camUbo.reserved[3] = (runLocalShadowsThisFrame && activeLocalShadowCount > 0u)
+                                 ? static_cast<float>(localShadowBindlessIdx_.slot)
+                                 : 0.0f;
         if (clusteredLightingActive_) {
             float logZScale = 1.0f;
             float logZBias = 0.0f;
@@ -3058,6 +3145,27 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         device_.UnmapBuffer(pooledCsmUbo);
     }
 
+    if (runLocalShadowsThisFrame) {
+        rhi::BufferDesc lsUboDesc{};
+        lsUboDesc.size = sizeof(passes::LocalShadowUniformBlock);
+        lsUboDesc.usage = rhi::BufferUsage::Uniform;
+        lsUboDesc.memory = rhi::MemoryType::Upload;
+        lsUboDesc.debugName = "PooledLocalShadowUBO";
+        r = resourcePool_->AcquireBuffer(lsUboDesc, pooledLocalShadowUbo);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        void* mapped = nullptr;
+        r = device_.MapBuffer(pooledLocalShadowUbo, &mapped);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        std::memcpy(mapped, &localShadowUbo, sizeof(localShadowUbo));
+        device_.UnmapBuffer(pooledLocalShadowUbo);
+    }
+
     if (meshletActive && meshletIndirectActive) {
         rhi::BufferDesc fUboDesc{};
         fUboDesc.size = 256;
@@ -3174,6 +3282,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         if (usePrevVolFog) vfFlags |= 1u;
         if (useCsmShadowSource) vfFlags |= 2u;
         if (clusteredLightingActive_ && !cpuClusterLights_.empty()) vfFlags |= 4u;
+        if (runLocalShadowsThisFrame && activeLocalShadowCount > 0u) vfFlags |= 8u;
         vfu.gridDimsAndFlags[3] = vfFlags;
         vfu.depthParams[0] = fogNear;
         vfu.depthParams[1] = fogFar;
@@ -3522,7 +3631,8 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     rhi::Handle<rhi::TextureView> pooledCombinedShadowView{};
     const bool needSampledDepth = hasDynamicShadows || hizOcclusionActive_ || taaActive_ ||
                                   gtaoActive_ || ssrActive_ || giActive_ || runVelocityThisFrame ||
-                                  runVolFogThisFrame || runMotionBlurThisFrame || runDofThisFrame;
+                                  runVolFogThisFrame || runMotionBlurThisFrame || runDofThisFrame ||
+                                  runLocalShadowsThisFrame;
     if (needSampledDepth) {
         rhi::TextureDesc dDesc{};
         dDesc.type = rhi::TextureType::Texture2D;
@@ -3661,6 +3771,9 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         hud.renderScale = activeScale;
         hud.toneMapLabel = passes::ToneMapOperatorName(toneMapOperator_);
         hud.lutLabel = passes::ColorGradingPresetName(colorGradingPreset_);
+        hud.rtReflectionsActive = useRtReflThisFrame;
+        hud.localLightShadowsActive = runLocalShadowsThisFrame && activeLocalShadowCount > 0u;
+        hud.activeLocalShadowLights = activeLocalShadowCount;
         hud.meshletActive = meshletActive;
         hud.gtaoActive = gtaoActive_;
         hud.autoExposureActive = autoExposureActive_;
@@ -3885,6 +3998,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     const bool disabledFeatureDebugView =
         (wantGiDebug && !runGiThisFrame) ||
         (currentDebugView_ == DebugViewMode::Ssr && !runSsrThisFrame) ||
+        (wantRtReflDebug && !runSsrThisFrame) ||
         (wantVolumetricDebug && !runVolFogThisFrame) ||
         (wantDofDebug && !runDofThisFrame);
     const rhi::Handle<rhi::TextureView> finalHdrSampledView =
@@ -3966,6 +4080,19 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                 csmPass_.GetCascadeTexture(c), rhi::ResourceState::Undefined,
                 rhi::ResourceState::ShaderRead);
         }
+    }
+
+    uint32_t vLocalShadowAtlas = 0;
+    uint32_t vLocalShadowMask = 0;
+    if (runLocalShadowsThisFrame) {
+        if (!useLocalShadowRt) {
+            vLocalShadowAtlas = renderGraph_.ImportExternalTexture(
+                localShadowPass_.GetAtlasTexture(), rhi::ResourceState::Undefined,
+                rhi::ResourceState::ShaderRead);
+        }
+        vLocalShadowMask = renderGraph_.ImportExternalTexture(
+            localShadowPass_.GetMaskTexture(), rhi::ResourceState::Undefined,
+            rhi::ResourceState::ShaderRead);
     }
 
     uint32_t vSceneDepth = 0;
@@ -4810,6 +4937,55 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             });
     }
 
+    // M17 Pass (可选): 局部聚光灯/点光源实时阴影（Atlas 透视深度渲染 + RayQuery/PCF 4 通道屏幕掩码解析）
+    if (runLocalShadowsThisFrame) {
+        if (!useLocalShadowRt) {
+            std::vector<graph::PassResourceUsage> lsDepthUsages{
+                {vLocalShadowAtlas, graph::ResourceAccess::WriteDepthStencil, {0, 1, 0, 1}},
+            };
+            if (hasInstanceUpload) {
+                lsDepthUsages.push_back({vInstanceBuffer, graph::ResourceAccess::ReadStorage, {}});
+            }
+            if (gpuSkinningActive_) {
+                lsDepthUsages.push_back({vSceneVertexBuf, graph::ResourceAccess::ReadVertex, {}});
+            }
+            renderGraph_.AddPass(
+                "LocalShadowAtlasDepthPass", rhi::QueueType::Graphics, lsDepthUsages,
+                [this, pooledLocalShadowUbo, activeLocalShadowCount, localShadowUbo,
+                 &postRecordErr](rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
+                    rhi::Result lr = localShadowPass_.RecordAtlasDepth(
+                        cl, *descriptorCache_, pooledLocalShadowUbo, instanceBuffer_,
+                        sceneVertexBuffer_, sceneIndexBuffer_, cpuInstances_,
+                        instanceIsTransparent_, activeLocalShadowCount, localShadowUbo);
+                    if (!lr.ok() && postRecordErr.ok()) postRecordErr = lr;
+                });
+        }
+
+        std::vector<graph::PassResourceUsage> lsResolveUsages{
+            {vSceneDepth, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vClusterLightBuf, graph::ResourceAccess::ReadStorage, {}},
+            {vLocalShadowMask, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
+        };
+        if (useLocalShadowRt) {
+            lsResolveUsages.push_back(
+                {vSceneTlas, graph::ResourceAccess::ReadAccelerationStructure, {}});
+        } else {
+            lsResolveUsages.push_back(
+                {vLocalShadowAtlas, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+        }
+        renderGraph_.AddPass(
+            "LocalShadowResolvePass", rhi::QueueType::Graphics, lsResolveUsages,
+            [this, pooledCameraUbo, pooledLocalShadowUbo, pooledDepthView, useLocalShadowRt, width,
+             height, &postRecordErr](rhi::CommandList& cl,
+                                     const graph::RenderGraphPassResources&) {
+                rhi::Result lr = localShadowPass_.RecordResolve(
+                    cl, *descriptorCache_, pooledCameraUbo, pooledLocalShadowUbo,
+                    clusteredLightPass_.GetLightBuffer(), pooledDepthView, sceneTlas_,
+                    useLocalShadowRt, width, height);
+                if (!lr.ok() && postRecordErr.ok()) postRecordErr = lr;
+            });
+    }
+
     // M12 Pass (可选): 3 级 CSM 级联阴影深度渲染（无光追硬件通用软阴影）
     if (useCsmShadowSource) {
         std::vector<graph::PassResourceUsage> csmDepthUsages{
@@ -4882,6 +5058,10 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         if (clusteredLightingActive_) {
             volInjUsages.push_back({vClusterLightBuf, graph::ResourceAccess::ReadStorage, {}});
         }
+        if (!useVolumetricRayQuery && runLocalShadowsThisFrame && !useLocalShadowRt) {
+            volInjUsages.push_back(
+                {vLocalShadowAtlas, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+        }
         std::array<rhi::Handle<rhi::TextureView>, 3> csmViews{};
         if (useCsmShadowSource) {
             for (uint32_t c = 0; c < 3u; ++c) csmViews[c] = csmPass_.GetCascadeView(c);
@@ -4889,15 +5069,19 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         const rhi::Handle<rhi::Buffer> clBuf =
             clusteredLightingActive_ ? clusteredLightPass_.GetLightBuffer()
                                      : rhi::Handle<rhi::Buffer>{};
+        const rhi::Handle<rhi::TextureView> volLocalAtlas =
+            (!useVolumetricRayQuery && runLocalShadowsThisFrame && !useLocalShadowRt)
+                ? localShadowPass_.GetAtlasView()
+                : rhi::Handle<rhi::TextureView>{};
         renderGraph_.AddPass(
             "VolumetricInjectPass", rhi::QueueType::Graphics, volInjUsages,
             [this, pooledCameraUbo, pooledVolFogUbo, pooledCsmUbo, clBuf, prevVolIdx, currVolIdx,
-             usePrevVolFog, csmViews, useVolumetricRayQuery, &postRecordErr](
-                rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
+             usePrevVolFog, csmViews, useVolumetricRayQuery, volLocalAtlas, pooledLocalShadowUbo,
+             &postRecordErr](rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
                 rhi::Result vr = volumetricFogPass_.RecordInject(
                     cl, *descriptorCache_, pooledCameraUbo, pooledVolFogUbo, pooledCsmUbo, clBuf,
                     prevVolIdx, currVolIdx, usePrevVolFog, csmViews, sceneTlas_,
-                    useVolumetricRayQuery);
+                    useVolumetricRayQuery, volLocalAtlas, pooledLocalShadowUbo);
                 if (!vr.ok() && postRecordErr.ok()) postRecordErr = vr;
             });
 
@@ -5124,6 +5308,10 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         opaqueUsages.push_back({vClusterLightBuf, graph::ResourceAccess::ReadStorage, {}});
         opaqueUsages.push_back({vClusterGridBuf, graph::ResourceAccess::ReadStorage, {}});
         opaqueUsages.push_back({vClusterIndexBuf, graph::ResourceAccess::ReadStorage, {}});
+    }
+    if (runLocalShadowsThisFrame) {
+        opaqueUsages.push_back(
+            {vLocalShadowMask, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
     }
     if (meshletActive && hizOcclusionActive_) {
         opaqueUsages.push_back({vClusterVis, graph::ResourceAccess::ReadStorage, {}});
@@ -5397,21 +5585,43 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             ssrTraceUsages.push_back(
                 {vCurrHiZ, graph::ResourceAccess::ReadSampled, {0, hizMips, 0, 1}});
         }
+        if (useRtReflThisFrame) {
+            ssrTraceUsages.push_back(
+                {vSceneTlas, graph::ResourceAccess::ReadAccelerationStructure, {}});
+            if (gpuSkinningActive_) {
+                ssrTraceUsages.push_back({vSceneVertexBuf, graph::ResourceAccess::ReadStorage, {}});
+            }
+            if (hasInstanceUpload) {
+                ssrTraceUsages.push_back({vInstanceBuffer, graph::ResourceAccess::ReadStorage, {}});
+            }
+        }
         const rhi::Handle<rhi::TextureView> ssrHiZView =
             hizOcclusionActive_ ? hizPass_.GetPyramidSampledView(currHiZIdx)
                                 : hizPass_.GetFallbackView();
         const uint32_t ssrHiZMaxMip =
             (hizOcclusionActive_ && hizMips > 1u) ? (hizMips - 1u) : 0u;
+        passes::SsrRtTraceInputs ssrRtIn{};
+        ssrRtIn.sceneTlas = sceneTlas_;
+        ssrRtIn.instanceBuffer = instanceBuffer_;
+        ssrRtIn.materialBuffer = pbrMaterialBuffer_;
+        ssrRtIn.vertexBuffer = sceneVertexBuffer_;
+        ssrRtIn.indexBuffer = sceneIndexBuffer_;
+        ssrRtIn.hasSkyEnv = iblBaker_.GetSkyEnvView().IsValid();
+        ssrRtIn.skyEnvView = ssrRtIn.hasSkyEnv ? iblBaker_.GetSkyEnvView() : albedoView_;
+        ssrRtIn.enableRtFallback = useRtReflThisFrame;
+        ssrRtIn.debugRtSourceMode = wantRtReflDebug;
+        ssrRtIn.framePhase = static_cast<float>(frameIndex % 64ull);
         renderGraph_.AddPass(
-            "SsrTracePass", rhi::QueueType::Graphics, ssrTraceUsages,
+            useRtReflThisFrame ? "SsrRtTracePass" : "SsrTracePass", rhi::QueueType::Graphics,
+            ssrTraceUsages,
             [this, pooledCameraUbo, pooledHdrView, pooledDepthView, ssrHiZView, pooledSurfaceView,
-             pooledSsrRawView, width, height, ssrHiZMaxMip, &postRecordErr](
+             pooledSsrRawView, width, height, ssrHiZMaxMip, ssrRtIn, &postRecordErr](
                 rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
                 rhi::Result sr = ssrPass_.RecordTrace(
                     cl, *descriptorCache_, pooledCameraUbo, pooledHdrView, pooledDepthView,
                     ssrHiZView, pooledSurfaceView, pooledSsrRawView, width, height,
                     config_.ssrMaxDistance, config_.ssrMaxRoughness, config_.ssrThickness,
-                    ssrHiZMaxMip);
+                    ssrHiZMaxMip, &ssrRtIn);
                 if (!sr.ok() && postRecordErr.ok()) postRecordErr = sr;
             });
 
@@ -5422,7 +5632,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             {vSceneDepth, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
             {vHdrSsr, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
         }};
-        const bool debugSsrOnly = (currentDebugView_ == DebugViewMode::Ssr);
+        const bool debugSsrOnly = (currentDebugView_ == DebugViewMode::Ssr || wantRtReflDebug);
         renderGraph_.AddPass(
             "SsrCompositePass", rhi::QueueType::Graphics, ssrCompUsages,
             [this, pooledCameraUbo, pooledHdrView, pooledSsrRawView, pooledSurfaceView,
@@ -5530,7 +5740,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
 
     // Pass 3A-2 (可选): TransparentPass —— glTF BLEND 半透明与 KHR_materials_transmission 物理折射材质由远及近排序绘制
     if (!transparentInstances_.empty() && useHighEndShading_ &&
-        currentDebugView_ != DebugViewMode::Ssr && !wantGiDebug) {
+        currentDebugView_ != DebugViewMode::Ssr && !wantRtReflDebug && !wantGiDebug) {
         std::vector<TransparentInstanceRef> sortedTrans = transparentInstances_;
         std::sort(sortedTrans.begin(), sortedTrans.end(),
                   [this, camPos](const TransparentInstanceRef& a,
@@ -5566,6 +5776,10 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             transUsages.push_back({vClusterLightBuf, graph::ResourceAccess::ReadStorage, {}});
             transUsages.push_back({vClusterGridBuf, graph::ResourceAccess::ReadStorage, {}});
             transUsages.push_back({vClusterIndexBuf, graph::ResourceAccess::ReadStorage, {}});
+        }
+        if (runLocalShadowsThisFrame) {
+            transUsages.push_back(
+                {vLocalShadowMask, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
         }
         if (gtaoActive_) {
             transUsages.push_back(
@@ -6175,6 +6389,12 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     lastStats_.internalRenderHeight = height;
     lastStats_.toneMapOperator = toneMapOperator_;
     lastStats_.colorGradingPreset = colorGradingPreset_;
+    lastStats_.rtReflectionsActive = useRtReflThisFrame;
+    lastStats_.localLightShadowsActive = runLocalShadowsThisFrame && activeLocalShadowCount > 0u;
+    lastStats_.localLightShadowRayQueryActive =
+        lastStats_.localLightShadowsActive && useLocalShadowRt;
+    lastStats_.activeLocalShadowLightCount = activeLocalShadowCount;
+    activeLocalShadowLightCount_ = activeLocalShadowCount;
 
     if (outFinalToken) *outFinalToken = finalTok;
     return rhi::Result::Success();
@@ -6225,6 +6445,7 @@ void SceneRenderer::ShutdownResources() {
     iblBaker_.Shutdown();
     ssrPass_.Shutdown();
     clusteredLightPass_.Shutdown();
+    localShadowPass_.Shutdown();
     csmPass_.Shutdown();
     gtaoPass_.Shutdown();
     hizPass_.Shutdown();
@@ -6409,6 +6630,11 @@ void SceneRenderer::ShutdownResources() {
     giActive_ = false;
     motionBlurActive_ = false;
     dofActive_ = false;
+    rtReflectionsActive_ = false;
+    localLightShadowsActive_ = false;
+    activeLocalShadowLightCount_ = 0;
+    localShadowModeWasRt_ = false;
+    localShadowBindlessIdx_ = {};
     currentRenderScale_ = 1.0f;
     dofFocusDistance_ = 10.5f;
     dofFocusRange_ = 3.5f;

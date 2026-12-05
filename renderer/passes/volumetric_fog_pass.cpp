@@ -85,7 +85,7 @@ rhi::Result VolumetricFogPass::Initialize(rhi::Device& device) {
 
     // 2. 创建回退缓冲/纹理（允许在无 CSM 或无 Clustered 光源模式下独立运行体积雾）
     {
-        std::array<float, 64> zeroUbo{};
+        std::array<float, 96> zeroUbo{};
         rhi::BufferDesc cbd{};
         cbd.size = sizeof(zeroUbo);
         cbd.usage = rhi::BufferUsage::Uniform | rhi::BufferUsage::CopyDst;
@@ -164,7 +164,7 @@ rhi::Result VolumetricFogPass::Initialize(rhi::Device& device) {
             return r;
         }
 
-        std::array<rhi::BindingLayoutItem, 10> items{{
+        std::array<rhi::BindingLayoutItem, 12> items{{
             {0, rhi::BindingType::UniformBuffer, 1, rhi::ShaderStageFlags::Compute, false, {}},
             {1, rhi::BindingType::UniformBuffer, 1, rhi::ShaderStageFlags::Compute, false, {}},
             {2, rhi::BindingType::UniformBuffer, 1, rhi::ShaderStageFlags::Compute, false, {}},
@@ -176,6 +176,8 @@ rhi::Result VolumetricFogPass::Initialize(rhi::Device& device) {
             {7, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Compute, false, {}},
             {8, rhi::BindingType::Sampler, 1, rhi::ShaderStageFlags::Compute, false, {}},
             {9, rhi::BindingType::StorageTexture, 1, rhi::ShaderStageFlags::Compute, false, {}},
+            {10, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Compute, false, {}},
+            {11, rhi::BindingType::UniformBuffer, 1, rhi::ShaderStageFlags::Compute, false, {}},
         }};
         r = device.CreateBindingLayout({items, "VolumetricInjectCsmBL"}, injectCsmBL_);
         if (!r.ok()) {
@@ -388,7 +390,9 @@ rhi::Result VolumetricFogPass::RecordInject(
     rhi::Handle<rhi::Buffer> csmUbo, rhi::Handle<rhi::Buffer> clusterLightBuf, uint32_t prevSlot,
     uint32_t currSlot, bool historyValid,
     const std::array<rhi::Handle<rhi::TextureView>, 3>& csmCascadeViews,
-    rhi::Handle<rhi::AccelerationStructure> sceneTlas, bool useRayQuery) const {
+    rhi::Handle<rhi::AccelerationStructure> sceneTlas, bool useRayQuery,
+    rhi::Handle<rhi::TextureView> localShadowAtlasView,
+    rhi::Handle<rhi::Buffer> localShadowUbo) const {
     if (!supported_) return rhi::Result::Success();
 
     const bool runRt = useRayQuery && rtInjectSupported_ && sceneTlas.IsValid();
@@ -437,7 +441,11 @@ rhi::Result VolumetricFogPass::RecordInject(
         if (!r.ok()) return r;
         cmd.SetPipeline(injectRtPipeline_);
     } else {
-        std::array<rhi::BindingItem, 10> items{};
+        const rhi::Handle<rhi::TextureView> activeLocalAtlas =
+            localShadowAtlasView.IsValid() ? localShadowAtlasView : fallbackDepth2DView_;
+        const rhi::Handle<rhi::Buffer> activeLocalUbo =
+            localShadowUbo.IsValid() ? localShadowUbo : fallbackCsmUbo_;
+        std::array<rhi::BindingItem, 12> items{};
         items[0].binding = 0;
         items[0].buffer = cameraUbo;
         items[1].binding = 1;
@@ -458,6 +466,10 @@ rhi::Result VolumetricFogPass::RecordInject(
         items[8].sampler = linearClampSampler_;
         items[9].binding = 9;
         items[9].textureView = scatterVol_[currSlot & 1u].view;
+        items[10].binding = 10;
+        items[10].textureView = activeLocalAtlas;
+        items[11].binding = 11;
+        items[11].buffer = activeLocalUbo;
 
         rhi::Result r = descriptorCache.AcquireStageSplitSet(
             {injectCsmBL_, items, "VolumetricInjectCsmSet"},

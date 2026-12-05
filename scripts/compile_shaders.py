@@ -51,6 +51,7 @@ SHADER_SPECS = [
     ("csm_resolve.comp", "kCsmResolveCompSpv", "Compute", "vulkan1.2"),
     ("cluster_light_cull.comp", "kClusterLightCullCompSpv", "Compute", "vulkan1.2"),
     ("ssr_trace.comp", "kSsrTraceCompSpv", "Compute", "vulkan1.2"),
+    ("ssr_trace.comp", "kSsrTraceRtCompSpv", "Compute", "vulkan1.2", ("ENABLE_SSR_RAYQUERY=1",)),
     ("ssr_composite.comp", "kSsrCompositeCompSpv", "Compute", "vulkan1.2"),
     ("skinning.comp", "kSkinningCompSpv", "Compute", "vulkan1.2"),
     ("velocity.vert", "kVelocityVertSpv", "Vertex", "vulkan1.2"),
@@ -68,6 +69,9 @@ SHADER_SPECS = [
     ("dof_coc.comp", "kDofCocCompSpv", "Compute", "vulkan1.2"),
     ("dof_bokeh.comp", "kDofBokehCompSpv", "Compute", "vulkan1.2"),
     ("dof_composite.comp", "kDofCompositeCompSpv", "Compute", "vulkan1.2"),
+    ("local_light_shadow_depth.vert", "kLocalLightShadowDepthVertSpv", "Vertex", "vulkan1.2"),
+    ("local_light_shadow.comp", "kLocalLightShadowAtlasCompSpv", "Compute", "vulkan1.2"),
+    ("local_light_shadow.comp", "kLocalLightShadowRtCompSpv", "Compute", "vulkan1.2", ("ENABLE_LOCAL_SHADOW_RAYQUERY=1",)),
 ]
 
 

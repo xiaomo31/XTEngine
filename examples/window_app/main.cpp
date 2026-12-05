@@ -48,6 +48,8 @@ constexpr uint32_t kKeyF = 'F';
 constexpr uint32_t kKeyT = 'T';
 constexpr uint32_t kKeyC = 'C';
 constexpr uint32_t kKeyU = 'U';
+constexpr uint32_t kKeyR = 'R';
+constexpr uint32_t kKeyL = 'L';
 
 bool WriteTextFile(const std::string& path, const std::string& content) {
     std::ofstream ofs(path, std::ios::out | std::ios::trunc);
@@ -70,6 +72,9 @@ renderer::DebugViewMode ParseDebugViewArg(const std::string& s) {
     if (s == "volumetric" || s == "fog" || s == "godrays") return renderer::DebugViewMode::Volumetric;
     if (s == "gi" || s == "ssgi" || s == "indirect") return renderer::DebugViewMode::GlobalIllumination;
     if (s == "dof" || s == "coc" || s == "bokeh") return renderer::DebugViewMode::DepthOfField;
+    if (s == "rt-refl" || s == "rtrefl" || s == "rtr") {
+        return renderer::DebugViewMode::RtReflections;
+    }
     return renderer::DebugViewMode::Final;
 }
 
@@ -114,6 +119,8 @@ struct AppInputTracker {
     bool cycleToneMapRequested = false;
     bool cycleLutRequested = false;
     bool cycleRenderScaleRequested = false;
+    bool toggleRtReflRequested = false;
+    bool toggleLocalShadowRequested = false;
     bool cycleDebugViewRequested = false;
     bool resetDebugViewRequested = false;
     bool toggleProfilerHudRequested = false;
@@ -144,6 +151,8 @@ struct AppInputTracker {
         cycleToneMapRequested = false;
         cycleLutRequested = false;
         cycleRenderScaleRequested = false;
+        toggleRtReflRequested = false;
+        toggleLocalShadowRequested = false;
         cycleDebugViewRequested = false;
         resetDebugViewRequested = false;
         toggleProfilerHudRequested = false;
@@ -199,6 +208,10 @@ struct AppInputTracker {
                         cycleLutRequested = true;
                     } else if (down && !ev.isRepeat && (ev.keyCode == kKeyU || ev.keyCode == 'u')) {
                         cycleRenderScaleRequested = true;
+                    } else if (down && !ev.isRepeat && (ev.keyCode == kKeyR || ev.keyCode == 'r')) {
+                        toggleRtReflRequested = true;
+                    } else if (down && !ev.isRepeat && (ev.keyCode == kKeyL || ev.keyCode == 'l')) {
+                        toggleLocalShadowRequested = true;
                     }
                     else if (down && !ev.isRepeat && ev.keyCode == kKey0) resetDebugViewRequested = true;
                     else if (down && !ev.isRepeat && (ev.keyCode == kKeyV || ev.keyCode == 'v')) {
@@ -378,6 +391,9 @@ int main(int argc, char** argv) {
     renderer::passes::ColorGradingPreset cliLut = renderer::passes::ColorGradingPreset::Neutral;
     float cliChromatic = 0.0f;
     float cliFilmGrain = 0.0f;
+    bool cliRtReflections = false;
+    bool cliLocalShadows = false;
+    bool cliPreferLocalAtlas = false;
     bool cliMotionVectors = true;
     float cliFogDensity = 0.012f;
     float cliFogAnisotropy = 0.65f;
@@ -476,11 +492,21 @@ int main(int argc, char** argv) {
         } else if (arg == "--film-grain" && i + 1 < argc) {
             const float fg = static_cast<float>(std::atof(argv[++i]));
             if (fg >= 0.0f && fg <= 0.25f) cliFilmGrain = fg;
+        } else if (arg == "--rt-reflections") {
+            cliSsr = true;
+            cliRtReflections = true;
+        } else if (arg == "--local-shadows") {
+            cliClusteredLights = true;
+            cliLocalShadows = true;
+        } else if (arg == "--prefer-local-atlas") {
+            cliClusteredLights = true;
+            cliLocalShadows = true;
+            cliPreferLocalAtlas = true;
         } else if (arg == "--cinematic") {
             cliHiZ = cliIbl = cliSkybox = cliNormalMap = cliPointLights = cliSoftShadows =
                 cliBloom = cliTaa = cliSrgb = cliMipmaps = cliGtao = cliAutoExposure =
                     cliCsm = cliClusteredLights = cliSsr = cliVolumetricFog = cliGi =
-                        cliMotionBlur = cliDof = true;
+                        cliMotionBlur = cliDof = cliRtReflections = cliLocalShadows = true;
             cliToneMap = renderer::passes::ToneMapOperator::AgX;
             cliChromatic = 0.25f;
             cliFilmGrain = 0.015f;
@@ -513,13 +539,14 @@ int main(int argc, char** argv) {
                          "[--gi] [--gi-intensity <f>] [--motion-blur] [--dof] [--dof-focus <m>] [--dof-range <m>] "
                          "[--render-scale <0.5..1.0>] [--drs] [--tonemap <aces|agx|agx-punchy>] "
                          "[--lut <neutral|warm|teal-orange|noir>] [--chromatic <f>] [--film-grain <f>] "
+                         "[--rt-reflections] [--local-shadows] [--prefer-local-atlas] "
                          "[--anim-speed <f>] [--pause-anim] [--no-anim] [--ultra] [--cinematic] "
-                         "[--debug-view <final|depth|normal|albedo|rm|shadow|ao|meshlet|ssr|clusters|velocity|volumetric|gi|dof>] "
+                         "[--debug-view <final|depth|normal|albedo|rm|shadow|ao|meshlet|ssr|clusters|velocity|volumetric|gi|dof|rt-refl>] "
                          "[--no-profiler] [--dump-graph <dot>] [--dump-trace <json>]\n"
                          "Controls (real window): Drag/Touch=Look, WASD/QE=Move, Wheel=Zoom, "
                          "O/Space=Toggle Auto-Orbit, 1-9=Toggle BL/RT/MESH/GTAO/AE/CSM/SSR/CLUSTER/FOG, "
-                         "I=Toggle GI, B=Toggle MotionBlur, F=Toggle DOF, T=Cycle ToneMap, C=Cycle 3D LUT, "
-                         "U=Cycle TAAU Scale, M=Pause/Resume Anim, N=Cycle Anim Speed, "
+                         "I=Toggle GI, R=Toggle RT-Reflections, L=Toggle LocalShadows, B=Toggle MotionBlur, "
+                         "F=Toggle DOF, T=Cycle ToneMap, C=Cycle 3D LUT, U=Cycle TAAU Scale, "
                          "V=Cycle Debug View, 0=Final View, P=Toggle GPU Profiler HUD, "
                          "G=Dump Graph/Trace, Esc=Quit\n";
             return 0;
@@ -699,6 +726,9 @@ int main(int argc, char** argv) {
     sceneCfg.colorGradingPreset = cliLut;
     sceneCfg.chromaticAberration = cliChromatic;
     sceneCfg.filmGrainStrength = cliFilmGrain;
+    sceneCfg.enableRtReflections = cliRtReflections;
+    sceneCfg.enableLocalLightShadows = cliLocalShadows;
+    sceneCfg.preferLocalShadowAtlas = cliPreferLocalAtlas;
     sceneCfg.enableAnimation = cliEnableAnim;
     sceneCfg.animationPaused = cliPauseAnim;
     sceneCfg.animationSpeed = cliAnimSpeed;
@@ -875,6 +905,18 @@ int main(int argc, char** argv) {
             std::cout << "[WindowApp] TAAU Render Scale: "
                       << static_cast<int>(nextRs * 100.0f + 0.5f) << "%\n";
         }
+        if (inputTracker.toggleRtReflRequested) {
+            sceneCfg.enableRtReflections = !sceneCfg.enableRtReflections;
+            (void)sceneRenderer->SetRtReflectionsEnabled(sceneCfg.enableRtReflections);
+            std::cout << "[WindowApp] Hybrid RT Reflections: "
+                      << (sceneRenderer->IsRtReflectionsActive() ? "ON" : "OFF") << "\n";
+        }
+        if (inputTracker.toggleLocalShadowRequested) {
+            sceneCfg.enableLocalLightShadows = !sceneCfg.enableLocalLightShadows;
+            (void)sceneRenderer->SetLocalLightShadowsEnabled(sceneCfg.enableLocalLightShadows);
+            std::cout << "[WindowApp] Local Light Shadows: "
+                      << (sceneRenderer->IsLocalLightShadowsActive() ? "ON" : "OFF") << "\n";
+        }
         if (inputTracker.toggleBindlessRequested || inputTracker.toggleRtShadowRequested ||
             inputTracker.toggleMeshletRequested || inputTracker.toggleGtaoRequested ||
             inputTracker.toggleAutoExposureRequested || inputTracker.toggleCsmModeRequested ||
@@ -995,8 +1037,11 @@ int main(int argc, char** argv) {
               << ",SRGB:" << (st.srgbTexturesActive ? "ON" : "OFF")
               << ",HDR:" << (st.externalHdrEnvActive ? "ON" : "OFF")
               << ",CSM:" << (st.csmShadowsActive ? "ON" : "OFF")
-              << ",SSR:" << (st.ssrActive ? "ON" : "OFF")
+              << ",SSR:" << (st.ssrActive ? (st.rtReflectionsActive ? "RT" : "ON") : "OFF")
               << ",CL:" << st.activeClusterLightCount
+              << ",LSHD:" << (st.localLightShadowsActive
+                                  ? (st.localLightShadowRayQueryActive ? "RT" : "ATLAS")
+                                  : "OFF")
               << ",FOG:" << (st.volumetricFogActive ? (st.volumetricRayQueryActive ? "RT" : "CSM") : "OFF")
               << ",GI:" << (st.giActive ? (st.giRayQueryActive ? "RT" : "SSGI") : "OFF")
               << ",MB:" << (st.motionBlurActive ? "ON" : "OFF")

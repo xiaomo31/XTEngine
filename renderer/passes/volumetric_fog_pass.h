@@ -74,7 +74,9 @@ public:
         rhi::Handle<rhi::Buffer> csmUbo, rhi::Handle<rhi::Buffer> clusterLightBuf,
         uint32_t prevSlot, uint32_t currSlot, bool historyValid,
         const std::array<rhi::Handle<rhi::TextureView>, 3>& csmCascadeViews,
-        rhi::Handle<rhi::AccelerationStructure> sceneTlas, bool useRayQuery) const;
+        rhi::Handle<rhi::AccelerationStructure> sceneTlas, bool useRayQuery,
+        rhi::Handle<rhi::TextureView> localShadowAtlasView = {},
+        rhi::Handle<rhi::Buffer> localShadowUbo = {}) const;
 
     [[nodiscard]] rhi::Result RecordIntegrate(rhi::CommandList& cmd,
                                               rhi::DescriptorCache& descriptorCache,

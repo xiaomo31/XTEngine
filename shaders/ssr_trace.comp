@@ -1,4 +1,7 @@
-#version 450
+#version 460
+#ifdef ENABLE_SSR_RAYQUERY
+#extension GL_EXT_ray_query : require
+#endif
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -25,12 +28,56 @@ layout(set = 0, binding = 5) uniform sampler sLinear;
 layout(set = 0, binding = 6) uniform sampler sPoint;
 layout(set = 0, binding = 7, rgba16f) uniform writeonly image2D uOutSsrRaw;
 
+#ifdef ENABLE_SSR_RAYQUERY
+struct InstanceData {
+    vec4 centerAndRadius;
+    vec4 color;
+    uint indexCount;
+    uint firstIndex;
+    int vertexOffset;
+    uint firstInstance;
+};
+
+struct PbrMaterialGpu {
+    uvec4 slotInfo;
+    uvec4 extraSlots;
+    vec4 baseTint;
+    vec4 pbrParams;
+    vec4 emissiveAndScales;
+    vec4 occlusionAndAlpha;
+    vec4 clearcoatAndTransmission;
+};
+
+layout(set = 0, binding = 8) uniform accelerationStructureEXT uSceneTlas;
+layout(std430, set = 0, binding = 9) readonly buffer InstanceBuf {
+    InstanceData instances[];
+} bInst;
+layout(std430, set = 0, binding = 10) readonly buffer MaterialBuf {
+    PbrMaterialGpu materials[];
+} bMats;
+// Tightly packed 48B SceneVertex = 12 floats: pos(3), normal(3), uv(2), tangent(4)
+layout(std430, set = 0, binding = 11) readonly buffer VertexFloatBuf {
+    float data[];
+} bVerts;
+layout(std430, set = 0, binding = 12) readonly buffer IndexBuf {
+    uint indices[];
+} bIndices;
+layout(set = 0, binding = 13) uniform texture2D tSkyEnv;
+#endif
+
 layout(push_constant) uniform SsrTracePC {
     float maxDistance;
     float maxRoughness;
     float thickness;
     float hizMaxMip;
+    float rtFallbackWeight;   // >0 enables hardware RayQuery fallback on SSR miss / screen edge
+    float debugRtSourceMode;  // >0.5 visualizes reflection source: Cyan=SSR, Gold=RT, Indigo=Sky
+    float framePhase;
+    float hasSkyEnv;
 } pc;
+
+const float kPi = 3.14159265359;
+const float kTwoPi = 6.28318530718;
 
 vec3 OctDecode(vec2 e) {
     vec3 v = vec3(e.xy, 1.0 - abs(e.x) - abs(e.y));
@@ -66,6 +113,124 @@ bool ProjectToScreen(vec3 worldPos, out vec3 outUvDepth) {
     return true;
 }
 
+#ifdef ENABLE_SSR_RAYQUERY
+vec2 DirToEquirectUv(vec3 d) {
+    vec3 n = normalize(d);
+    float u = atan(n.z, n.x) / kTwoPi + 0.5;
+    float v = acos(clamp(n.y, -1.0, 1.0)) / kPi;
+    return vec2(u, v);
+}
+
+vec3 SampleSkyFallback(vec3 dir) {
+    if (pc.hasSkyEnv > 0.5) {
+        return min(texture(sampler2D(tSkyEnv, sLinear), DirToEquirectUv(dir)).rgb, vec3(8.0));
+    }
+    float t = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
+    return mix(vec3(0.14, 0.13, 0.12), vec3(0.38, 0.54, 0.82), t);
+}
+
+vec3 PerturbReflectionDir(vec3 R, vec3 N, float roughness, vec2 gid) {
+    float r = clamp(roughness, 0.0, 0.65);
+    if (r < 0.06) return R;
+    float u1 = InterleavedGradientNoise(gid + vec2(pc.framePhase * 5.588, pc.framePhase * 3.17));
+    float u2 = InterleavedGradientNoise(gid.yx + vec2(pc.framePhase * 9.13, 4.71));
+    float coneAngle = r * r * 0.38;
+    float phi = kTwoPi * u2;
+    float sinT = sin(coneAngle * sqrt(u1));
+    vec3 up = (abs(R.y) < 0.98) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 T = normalize(cross(up, R));
+    vec3 B = cross(R, T);
+    vec3 perturbed = normalize(R + (T * cos(phi) + B * sin(phi)) * sinT);
+    if (dot(perturbed, N) <= 0.02) {
+        return R;
+    }
+    return perturbed;
+}
+
+vec3 FetchVertexNormal(uint vIdx) {
+    uint base = vIdx * 12u;
+    return vec3(bVerts.data[base + 3u], bVerts.data[base + 4u], bVerts.data[base + 5u]);
+}
+
+bool TraceHardwareReflection(vec3 rayOrigin, vec3 rayDir, float maxDist,
+                             out vec3 outColor, out bool outHitGeometry) {
+    outHitGeometry = false;
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, uSceneTlas, gl_RayFlagsOpaqueEXT, 0xFFu,
+                          rayOrigin, 0.025, rayDir, maxDist);
+    while (rayQueryProceedEXT(rq)) {}
+
+    if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
+        outColor = SampleSkyFallback(rayDir);
+        return false;
+    }
+
+    outHitGeometry = true;
+    float hitT = rayQueryGetIntersectionTEXT(rq, true);
+    uint instIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+    uint primIdx = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+    vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+    float b0 = 1.0 - bary.x - bary.y;
+
+    InstanceData inst = bInst.instances[instIdx];
+    uint matCount = max(1u, uCam.bindlessSlots.w);
+    uint matId = (inst.color.a >= 1.5)
+                     ? (uint(inst.color.a - 2.0 + 0.5) % matCount)
+                     : (inst.firstInstance % matCount);
+    PbrMaterialGpu mat = bMats.materials[matId];
+
+    // Interpolate smooth world normal from the hit triangle in sceneVertexBuffer_ (live skinned!)
+    uint iBase = inst.firstIndex + primIdx * 3u;
+    uint v0 = uint(int(bIndices.indices[iBase + 0u]) + inst.vertexOffset);
+    uint v1 = uint(int(bIndices.indices[iBase + 1u]) + inst.vertexOffset);
+    uint v2 = uint(int(bIndices.indices[iBase + 2u]) + inst.vertexOffset);
+    vec3 hitN = normalize(FetchVertexNormal(v0) * b0 +
+                          FetchVertexNormal(v1) * bary.x +
+                          FetchVertexNormal(v2) * bary.y);
+    if (dot(hitN, -rayDir) < 0.0) {
+        hitN = -hitN;
+    }
+
+    vec3 hitPos = rayOrigin + rayDir * hitT;
+    vec3 baseColor = mix(mat.baseTint.rgb, mat.baseTint.rgb * inst.color.rgb,
+                         clamp(mat.pbrParams.w, 0.0, 1.0));
+    float hitMetallic = clamp(mat.pbrParams.y, 0.0, 1.0);
+    float hitRough = clamp(mat.pbrParams.x, 0.05, 1.0);
+    vec3 hitEmissive = mat.emissiveAndScales.rgb;
+
+    // 1-tap hardware sun visibility at reflection hit point
+    vec3 L = normalize(uCam.lightDirAndAmbient.xyz);
+    float sunVis = 1.0;
+    rayQueryEXT rqSun;
+    rayQueryInitializeEXT(rqSun, uSceneTlas,
+                          gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+                          0xFFu, hitPos + hitN * 0.03, 0.02, L, 48.0);
+    while (rayQueryProceedEXT(rqSun)) {}
+    if (rayQueryGetIntersectionTypeEXT(rqSun, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+        sunVis = 0.08;
+    }
+
+    float NdotL = max(dot(hitN, L), 0.0);
+    vec3 sunRad = vec3(2.85, 2.75, 2.55) * sunVis;
+    vec3 diffuse = (baseColor * (1.0 - hitMetallic) / kPi) * sunRad * NdotL;
+
+    // Specular lobe on hit metallic/clearcoat surfaces
+    vec3 H = normalize(L - rayDir);
+    float NdotH = max(dot(hitN, H), 0.0);
+    float specPow = mix(96.0, 6.0, hitRough);
+    vec3 F0 = mix(vec3(0.04), baseColor, hitMetallic);
+    vec3 spec = F0 * pow(NdotH, specPow) * (0.25 + 0.75 * (1.0 - hitRough)) * sunRad * NdotL;
+
+    // Hemisphere sky ambient bounce at hit point
+    vec3 skyAmb = SampleSkyFallback(hitN);
+    vec3 amb = baseColor * (1.0 - hitMetallic * 0.5) * skyAmb * 0.55;
+    vec3 metallicEnv = baseColor * hitMetallic * SampleSkyFallback(reflect(rayDir, hitN)) * (1.0 - hitRough * 0.55);
+
+    outColor = min(diffuse + spec + amb + metallicEnv + hitEmissive, vec3(12.0));
+    return true;
+}
+#endif
+
 void main() {
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
     ivec2 dims = imageSize(uOutSsrRaw);
@@ -91,107 +256,157 @@ void main() {
     vec3 worldPos = ReconstructWorldPos(uv, depth);
     vec3 V = normalize(uCam.cameraPosAndTime.xyz - worldPos);
     vec3 R = reflect(-V, N);
-
-    // Avoid rays shooting directly behind camera view plane
     float viewFacing = dot(R, -V);
-    if (viewFacing < -0.35) {
-        imageStore(uOutSsrRaw, gid, vec4(0.0));
-        return;
-    }
 
     float nearP = max(uCam.reserved[0].y, 1e-3);
     float farP = max(uCam.reserved[0].z, 1.0);
     float maxDist = max(pc.maxDistance, 2.0);
+    float roughFade = smoothstep(pc.maxRoughness, 0.06, roughness);
 
     vec3 rayStart = worldPos + N * 0.045 + R * 0.03;
-    float jitter = InterleavedGradientNoise(vec2(gid));
-    int maxMip = int(pc.hizMaxMip + 0.5);
-    bool useHiZ = (maxMip > 0);
 
-    // Adaptive hierarchical world-space raymarch accelerated by Hi-Z depth pyramid
-    const int kMaxSteps = 32;
-    float stepSize = maxDist / float(kMaxSteps);
-    float tPrev = 0.0;
-    float tCurr = stepSize * (0.35 + 0.65 * jitter);
-    int mip = useHiZ ? min(2, maxMip) : 0;
-
+    // 1. Fast screen-space Hi-Z raymarch (skipped if ray shoots directly behind camera)
     bool hit = false;
     vec2 hitUv = vec2(0.0);
     float hitT = maxDist;
+    float ssrConfidence = 0.0;
+    vec3 ssrColor = vec3(0.0);
 
-    for (int i = 0; i < kMaxSteps; ++i) {
-        if (tCurr > maxDist) break;
+    if (viewFacing >= -0.35) {
+        float jitter = InterleavedGradientNoise(vec2(gid));
+        int maxMip = int(pc.hizMaxMip + 0.5);
+        bool useHiZ = (maxMip > 0);
 
-        vec3 sampleWorld = rayStart + R * tCurr;
-        vec3 scr;
-        if (!ProjectToScreen(sampleWorld, scr)) break;
-        if (scr.x <= 0.001 || scr.x >= 0.999 || scr.y <= 0.001 || scr.y >= 0.999 ||
-            scr.z <= 0.0 || scr.z >= 1.0) {
-            break;
-        }
+        const int kMaxSteps = 32;
+        float stepSize = maxDist / float(kMaxSteps);
+        float tPrev = 0.0;
+        float tCurr = stepSize * (0.35 + 0.65 * jitter);
+        int mip = useHiZ ? min(2, maxMip) : 0;
 
-        float sceneD = (mip > 0)
-                           ? textureLod(sampler2D(tHiZ, sPoint), scr.xy, float(mip)).r
-                           : texture(sampler2D(tDepth, sPoint), scr.xy).r;
+        for (int i = 0; i < kMaxSteps; ++i) {
+            if (tCurr > maxDist) break;
 
-        float rayLin = LinearizeDepth(scr.z, nearP, farP);
-        float sceneLin = LinearizeDepth(sceneD, nearP, farP);
-        float delta = rayLin - sceneLin;
-
-        if (sceneD < 0.9998 && delta > 0.0) {
-            if (mip > 0) {
-                // Potential hit in coarse Hi-Z cell: descend mip and step back slightly
-                mip = max(0, mip - 1);
-                tCurr = mix(tPrev, tCurr, 0.35);
-                continue;
-            }
-            if (delta < pc.thickness * (1.0 + rayLin * 0.08)) {
-                // 4-step binary refinement for crisp contact reflections
-                float lo = tPrev;
-                float hi = tCurr;
-                vec2 bestUv = scr.xy;
-                for (int b = 0; b < 4; ++b) {
-                    float mid = 0.5 * (lo + hi);
-                    vec3 mScr;
-                    if (!ProjectToScreen(rayStart + R * mid, mScr)) break;
-                    float mSceneD = texture(sampler2D(tDepth, sPoint), mScr.xy).r;
-                    float mDelta = LinearizeDepth(mScr.z, nearP, farP) -
-                                   LinearizeDepth(mSceneD, nearP, farP);
-                    if (mSceneD < 0.9998 && mDelta > 0.0 && mDelta < pc.thickness * (1.0 + LinearizeDepth(mScr.z, nearP, farP) * 0.08)) {
-                        hi = mid;
-                        bestUv = mScr.xy;
-                    } else {
-                        lo = mid;
-                    }
-                }
-                hit = true;
-                hitUv = bestUv;
-                hitT = hi;
+            vec3 sampleWorld = rayStart + R * tCurr;
+            vec3 scr;
+            if (!ProjectToScreen(sampleWorld, scr)) break;
+            if (scr.x <= 0.001 || scr.x >= 0.999 || scr.y <= 0.001 || scr.y >= 0.999 ||
+                scr.z <= 0.0 || scr.z >= 1.0) {
                 break;
             }
+
+            float sceneD = (mip > 0)
+                               ? textureLod(sampler2D(tHiZ, sPoint), scr.xy, float(mip)).r
+                               : texture(sampler2D(tDepth, sPoint), scr.xy).r;
+
+            float rayLin = LinearizeDepth(scr.z, nearP, farP);
+            float sceneLin = LinearizeDepth(sceneD, nearP, farP);
+            float delta = rayLin - sceneLin;
+
+            if (sceneD < 0.9998 && delta > 0.0) {
+                if (mip > 0) {
+                    mip = max(0, mip - 1);
+                    tCurr = mix(tPrev, tCurr, 0.35);
+                    continue;
+                }
+                if (delta < pc.thickness * (1.0 + rayLin * 0.08)) {
+                    float lo = tPrev;
+                    float hi = tCurr;
+                    vec2 bestUv = scr.xy;
+                    for (int b = 0; b < 4; ++b) {
+                        float mid = 0.5 * (lo + hi);
+                        vec3 mScr;
+                        if (!ProjectToScreen(rayStart + R * mid, mScr)) break;
+                        float mSceneD = texture(sampler2D(tDepth, sPoint), mScr.xy).r;
+                        float mDelta = LinearizeDepth(mScr.z, nearP, farP) -
+                                       LinearizeDepth(mSceneD, nearP, farP);
+                        if (mSceneD < 0.9998 && mDelta > 0.0 &&
+                            mDelta < pc.thickness * (1.0 + LinearizeDepth(mScr.z, nearP, farP) * 0.08)) {
+                            hi = mid;
+                            bestUv = mScr.xy;
+                        } else {
+                            lo = mid;
+                        }
+                    }
+                    hit = true;
+                    hitUv = bestUv;
+                    hitT = hi;
+                    break;
+                }
+            }
+
+            tPrev = tCurr;
+            float strideScale = (mip > 0) ? float(1 << mip) : 1.0;
+            tCurr += stepSize * (0.75 + 0.045 * float(i)) * strideScale;
         }
 
-        tPrev = tCurr;
-        float strideScale = (mip > 0) ? float(1 << mip) : 1.0;
-        tCurr += stepSize * (0.75 + 0.045 * float(i)) * strideScale;
+        if (hit) {
+            ssrColor = min(texture(sampler2D(tHdrScene, sLinear), hitUv).rgb, vec3(12.0));
+            vec2 edgeDist = min(hitUv, vec2(1.0) - hitUv);
+            float edgeFade = smoothstep(0.0, 0.10, min(edgeDist.x, edgeDist.y));
+            float distFade = 1.0 - smoothstep(maxDist * 0.65, maxDist, hitT);
+            float dirFade = smoothstep(-0.35, 0.15, viewFacing);
+            ssrConfidence = clamp(edgeFade * distFade * roughFade * dirFade, 0.0, 1.0);
+        }
     }
+
+#ifdef ENABLE_SSR_RAYQUERY
+    // 2. M17 Hardware RayQuery reflection fallback for SSR misses, off-screen & behind-camera rays
+    if (pc.rtFallbackWeight > 0.01 && ssrConfidence < 0.85) {
+        vec3 rtDir = PerturbReflectionDir(R, N, roughness, vec2(gid));
+        vec3 rtColor = vec3(0.0);
+        bool rtHitGeom = false;
+        TraceHardwareReflection(worldPos + N * 0.04, rtDir, maxDist, rtColor, rtHitGeom);
+
+        float rtConf = rtHitGeom ? clamp(roughFade * pc.rtFallbackWeight, 0.0, 1.0) : 0.0;
+
+        if (pc.debugRtSourceMode > 0.5) {
+            // Hybrid source diagnostic: Cyan = Hi-Z SSR hit, Amber/Gold = Hardware RayQuery hit, Indigo = Sky/IBL
+            float lumaMod = 0.45 + 0.55 * clamp(dot(hit ? ssrColor : rtColor, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+            if (ssrConfidence >= 0.5) {
+                imageStore(uOutSsrRaw, gid, vec4(vec3(0.08, 0.90, 0.98) * lumaMod, 1.0));
+            } else if (rtHitGeom) {
+                imageStore(uOutSsrRaw, gid, vec4(vec3(1.00, 0.68, 0.12) * lumaMod, 1.0));
+            } else {
+                imageStore(uOutSsrRaw, gid, vec4(vec3(0.14, 0.22, 0.58) * 0.65, 1.0));
+            }
+            return;
+        }
+
+        if (hit && rtHitGeom) {
+            float ssrW = smoothstep(0.15, 0.85, ssrConfidence);
+            vec3 blended = mix(rtColor, ssrColor, ssrW);
+            float blendedConf = max(ssrConfidence, rtConf);
+            imageStore(uOutSsrRaw, gid, vec4(blended, blendedConf));
+            return;
+        } else if (rtHitGeom) {
+            imageStore(uOutSsrRaw, gid, vec4(rtColor, rtConf));
+            return;
+        }
+    } else if (pc.debugRtSourceMode > 0.5) {
+        float lumaMod = 0.45 + 0.55 * clamp(dot(ssrColor, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+        if (ssrConfidence >= 0.2) {
+            imageStore(uOutSsrRaw, gid, vec4(vec3(0.08, 0.90, 0.98) * lumaMod, 1.0));
+        } else {
+            imageStore(uOutSsrRaw, gid, vec4(vec3(0.14, 0.22, 0.58) * 0.65, 1.0));
+        }
+        return;
+    }
+#else
+    if (pc.debugRtSourceMode > 0.5) {
+        float lumaMod = 0.45 + 0.55 * clamp(dot(ssrColor, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+        if (ssrConfidence >= 0.2) {
+            imageStore(uOutSsrRaw, gid, vec4(vec3(0.08, 0.90, 0.98) * lumaMod, 1.0));
+        } else {
+            imageStore(uOutSsrRaw, gid, vec4(vec3(0.14, 0.22, 0.58) * 0.65, 1.0));
+        }
+        return;
+    }
+#endif
 
     if (!hit) {
         imageStore(uOutSsrRaw, gid, vec4(0.0));
         return;
     }
 
-    vec3 hitColor = texture(sampler2D(tHdrScene, sLinear), hitUv).rgb;
-    // Clamp extreme specular fireflies for temporal stability
-    hitColor = min(hitColor, vec3(12.0));
-
-    // Smooth edge, distance, roughness, and camera-facing confidence attenuation
-    vec2 edgeDist = min(hitUv, vec2(1.0) - hitUv);
-    float edgeFade = smoothstep(0.0, 0.10, min(edgeDist.x, edgeDist.y));
-    float distFade = 1.0 - smoothstep(maxDist * 0.65, maxDist, hitT);
-    float roughFade = smoothstep(pc.maxRoughness, 0.06, roughness);
-    float dirFade = smoothstep(-0.35, 0.15, viewFacing);
-    float confidence = clamp(edgeFade * distFade * roughFade * dirFade, 0.0, 1.0);
-
-    imageStore(uOutSsrRaw, gid, vec4(hitColor, confidence));
+    imageStore(uOutSsrRaw, gid, vec4(ssrColor, ssrConfidence));
 }

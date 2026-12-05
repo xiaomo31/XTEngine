@@ -73,6 +73,7 @@ add_library(minimal_renderer STATIC
     renderer/passes/hiz_pyramid_pass.cpp
     renderer/passes/gtao_pass.cpp
     renderer/passes/csm_shadow_pass.cpp
+    renderer/passes/local_shadow_pass.cpp
     renderer/passes/clustered_light_pass.cpp
     renderer/passes/ssr_pass.cpp
     renderer/passes/ibl_baker.cpp
@@ -110,7 +111,8 @@ foreach(test_name
     test_m13_animation_skinning
     test_m14_volumetric_motion_vectors
     test_m15_gi_clearcoat_transmission
-    test_m16_cinematic_postprocess)
+    test_m16_cinematic_postprocess
+    test_m17_hybrid_rt_reflections_local_shadows)
     add_executable(${test_name} tests/${test_name}.cpp)
     target_link_libraries(${test_name} PRIVATE rhi_backends minimal_renderer)
     add_test(NAME ${test_name} COMMAND ${test_name} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

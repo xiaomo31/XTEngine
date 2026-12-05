@@ -12,6 +12,7 @@
 #include "renderer/passes/cinematic_post_pass.h"
 #include "renderer/passes/clustered_light_pass.h"
 #include "renderer/passes/csm_shadow_pass.h"
+#include "renderer/passes/local_shadow_pass.h"
 #include "renderer/passes/debug_hud_pass.h"
 #include "renderer/passes/gi_pass.h"
 #include "renderer/passes/gpu_driven_culler.h"
@@ -52,7 +53,8 @@ enum class DebugViewMode : uint32_t {
     Volumetric = 11,
     GlobalIllumination = 12,
     DepthOfField = 13,
-    Count = 14,
+    RtReflections = 14,
+    Count = 15,
 };
 
 inline const char* DebugViewModeName(DebugViewMode mode) noexcept {
@@ -71,6 +73,7 @@ inline const char* DebugViewModeName(DebugViewMode mode) noexcept {
         case DebugViewMode::Volumetric: return "VOLUMETRIC";
         case DebugViewMode::GlobalIllumination: return "GI";
         case DebugViewMode::DepthOfField: return "DOF-COC";
+        case DebugViewMode::RtReflections: return "RT-REFL";
         case DebugViewMode::Count: break;
     }
     return "FINAL";
@@ -187,6 +190,11 @@ struct SceneRendererConfig {
     float chromaticAberration = 0.0f;       // 镜头边缘径向色散强度 [0..2]
     float filmGrainStrength = 0.0f;         // 时域胶片颗粒强度 [0..0.2]
 
+    // M17：混合硬件光追反射（SSR → RayQuery 回退）+ 局部聚光灯/点光源实时阴影（RayQuery / 2x2 Shadow Atlas）
+    bool enableRtReflections = false;       // 在 SSR 未命中/边缘/背向相机时自动回落至硬件 RayQuery TLAS 反射
+    bool enableLocalLightShadows = false;   // 为 Clustered Forward+ 最亮 4 盏聚光灯/点光源启用实时阴影（同步接入体积雾）
+    bool preferLocalShadowAtlas = false;    // 即使支持 RayQuery 也强制使用 2x2 1024x1024 透视阴影图集（便于对比验证）
+
     // 可选 glTF 2.0 / GLB 场景路径（为空时使用内置程序化立方体场景）
     std::string gltfModelPath;
 
@@ -301,6 +309,11 @@ struct SceneRendererStats {
     uint32_t internalRenderHeight = 0;
     passes::ToneMapOperator toneMapOperator = passes::ToneMapOperator::Aces;
     passes::ColorGradingPreset colorGradingPreset = passes::ColorGradingPreset::Neutral;
+    // M17：混合硬件光追反射与局部光源实时阴影统计
+    bool rtReflectionsActive = false;
+    bool localLightShadowsActive = false;
+    bool localLightShadowRayQueryActive = false;
+    uint32_t activeLocalShadowLightCount = 0;
 };
 
 // 新一代端到端场景渲染器：
@@ -412,6 +425,12 @@ public:
     bool IsMotionBlurActive() const noexcept { return motionBlurActive_; }
     bool IsDofActive() const noexcept { return dofActive_; }
 
+    // M17：运行期零重建即时开关混合硬件光追反射与局部光源实时阴影
+    bool SetRtReflectionsEnabled(bool enabled) noexcept;
+    bool SetLocalLightShadowsEnabled(bool enabled) noexcept;
+    bool IsRtReflectionsActive() const noexcept { return rtReflectionsActive_; }
+    bool IsLocalLightShadowsActive() const noexcept { return localLightShadowsActive_; }
+
     SceneRendererStats GetLastFrameStats() const noexcept { return lastStats_; }
     bool IsGpuDrivenActive() const noexcept {
         return meshletPass_.IsMeshletActive() || culler_.IsGpuDrivenActive();
@@ -499,6 +518,10 @@ private:
     bool giActive_ = false;
     bool motionBlurActive_ = false;
     bool dofActive_ = false;
+    bool rtReflectionsActive_ = false;
+    bool localLightShadowsActive_ = false;
+    uint32_t activeLocalShadowLightCount_ = 0;
+    bool localShadowModeWasRt_ = false;
     float currentRenderScale_ = 1.0f;
     float dofFocusDistance_ = 10.5f;
     float dofFocusRange_ = 3.5f;
@@ -556,6 +579,7 @@ private:
     passes::HiZPyramidPass hizPass_;
     passes::GtaoPass gtaoPass_;
     passes::CsmShadowPass csmPass_;
+    passes::LocalShadowPass localShadowPass_;
     passes::ClusteredLightPass clusteredLightPass_;
     passes::SsrPass ssrPass_;
     passes::IblBaker iblBaker_;
@@ -634,6 +658,7 @@ private:
     uint32_t bindlessClusterLightSlot_ = 0;
     uint32_t bindlessClusterGridSlot_ = 0;
     uint32_t bindlessClusterIndexSlot_ = 0;
+    rhi::BindlessIndex localShadowBindlessIdx_{};
 
     // 默认 1x1 白色阴影/AO 回退纹理与动态 BLAS/TLAS + RayQuery 阴影资源（M9 + M13）
     struct BlasPrimitiveRange {
