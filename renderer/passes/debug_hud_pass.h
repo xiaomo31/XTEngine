@@ -57,6 +57,10 @@ struct HudOverlayData {
     float renderScale = 1.0f;
     std::string toneMapLabel = "ACES";
     std::string lutLabel = "NEUTRAL";
+    // M17：混合硬件光追反射与局部光源阴影状态
+    bool rtReflectionsActive = false;
+    bool localLightShadowsActive = false;
+    uint32_t activeLocalShadowLights = 0;
 
     // M11：当前 Debug 视图与实时 GPU Profiler 数据
     std::string debugViewLabel = "FINAL";

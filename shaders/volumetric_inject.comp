@@ -57,6 +57,14 @@ layout(set = 0, binding = 9, rgba16f) uniform writeonly image3D uOutScatter;
 
 #ifdef ENABLE_VOLUMETRIC_RAYQUERY
 layout(set = 0, binding = 10) uniform accelerationStructureEXT uSceneTlas;
+#else
+layout(set = 0, binding = 10) uniform texture2D tLocalShadowAtlas;
+layout(set = 0, binding = 11) uniform LocalShadowUBO {
+    mat4 lightViewProj[4];
+    vec4 atlasRects[4];
+    uvec4 lightIndices;
+    vec4 shadowParams;
+} uLocalShadow;
 #endif
 
 float Hash31(vec3 p) {
@@ -114,6 +122,39 @@ float EvaluateSunVisibility(vec3 worldPos, float linDepth, vec3 L) {
         return SampleCsmVisibility(worldPos, linDepth);
     }
     return 1.0;
+#endif
+}
+
+float EvaluateLocalLightVisibility(vec3 worldPos, ClusterLightGpu cl, vec3 lDir, float dist) {
+    if ((uFog.gridDimsAndFlags.w & 8u) == 0u || cl.outerCosAndType.z < -0.5) {
+        return 1.0;
+    }
+    uint slot = uint(cl.outerCosAndType.z + 0.5);
+    if (slot >= 4u) return 1.0;
+#ifdef ENABLE_VOLUMETRIC_RAYQUERY
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, uSceneTlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+                          0xFFu, worldPos, 0.04, lDir, max(dist - 0.10, 0.05));
+    while (rayQueryProceedEXT(rq)) {}
+    return (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+               ? 1.0
+               : 0.0;
+#else
+    if (cl.outerCosAndType.y < 0.5 || uLocalShadow.shadowParams.x < 0.5) {
+        return 1.0;
+    }
+    vec4 clip = uLocalShadow.lightViewProj[slot] * vec4(worldPos, 1.0);
+    if (clip.w <= 1e-4) return 1.0;
+    vec3 ndc = clip.xyz / clip.w;
+    vec2 localUv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if (localUv.x < 0.004 || localUv.x > 0.996 || localUv.y < 0.004 || localUv.y > 0.996 ||
+        ndc.z <= 0.0 || ndc.z >= 1.0) {
+        return 1.0;
+    }
+    vec4 rect = uLocalShadow.atlasRects[slot];
+    vec2 atlasUv = rect.xy + localUv * rect.zw;
+    float mapZ = texture(sampler2D(tLocalShadowAtlas, sLinearClamp), atlasUv).r;
+    return (ndc.z - 0.0018 <= mapZ) ? 1.0 : 0.0;
 #endif
 }
 
@@ -184,8 +225,10 @@ void main() {
                 atten *= spotAtten;
             }
             if (atten > 1e-4) {
+                float localVis = EvaluateLocalLightVisibility(worldPos, cl, lDir, dist);
                 float lPhase = HenyeyGreenstein(dot(rayDir, lDir), 0.35);
-                scatter += cl.colorAndIntensity.rgb * (cl.colorAndIntensity.w * atten * (0.28 + 0.85 * lPhase));
+                scatter += cl.colorAndIntensity.rgb *
+                           (cl.colorAndIntensity.w * atten * localVis * (0.28 + 0.85 * lPhase));
             }
         }
     }

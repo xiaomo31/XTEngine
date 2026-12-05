@@ -1,0 +1,195 @@
+#version 460
+#ifdef ENABLE_LOCAL_SHADOW_RAYQUERY
+#extension GL_EXT_ray_query : require
+#endif
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform CameraUBO {
+    mat4 viewProj;
+    vec4 cameraPosAndTime;
+    vec4 lightDirAndAmbient;
+    mat4 invViewProj;
+    vec4 invViewportAndFlags;
+    uvec4 bindlessSlots;
+    mat4 prevViewProj;
+    vec4 hizParams;
+    vec4 jitterAndPrevJitter;
+    uvec4 extraSlots;
+    vec4 lightingParams;
+    vec4 reserved[4];
+} uCam;
+
+layout(set = 0, binding = 1) uniform LocalShadowUBO {
+    mat4 lightViewProj[4];
+    vec4 atlasRects[4];      // xy = offset, zw = scale
+    uvec4 lightIndices;      // indices into ClusterLightBuf (0xFFFFFFFF = inactive)
+    vec4 shadowParams;       // x = activeCount, y = bias, z = pcfRadiusTexels, w = atlasSize
+} uLocalShadow;
+
+struct ClusterLightGpu {
+    vec4 posAndRadius;
+    vec4 colorAndIntensity;
+    vec4 dirAndInnerCos;
+    vec4 outerCosAndType;
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer ClusterLightBuf {
+    ClusterLightGpu lights[];
+} bLights;
+
+layout(set = 0, binding = 3) uniform texture2D tDepth;
+layout(set = 0, binding = 4) uniform texture2D tShadowAtlas;
+layout(set = 0, binding = 5) uniform sampler sPointClamp;
+layout(set = 0, binding = 6, rgba8) uniform writeonly image2D uOutLocalShadowMask;
+
+#ifdef ENABLE_LOCAL_SHADOW_RAYQUERY
+layout(set = 0, binding = 7) uniform accelerationStructureEXT uSceneTlas;
+#endif
+
+float InterleavedGradientNoise(vec2 pixel) {
+    return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))));
+}
+
+vec3 ReconstructWorldPos(vec2 uv, float depth) {
+    vec4 ndc = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    vec4 wp = uCam.invViewProj * ndc;
+    return wp.xyz / max(abs(wp.w), 1e-6) * (wp.w < 0.0 ? -1.0 : 1.0);
+}
+
+float EvaluateSlotVisibility(uint slot, vec3 worldPos, vec3 N, ivec2 gid) {
+    uint lightIdx = uLocalShadow.lightIndices[slot];
+    if (lightIdx == 0xFFFFFFFFu) {
+        return 1.0;
+    }
+
+    ClusterLightGpu cl = bLights.lights[lightIdx];
+    vec3 toLight = cl.posAndRadius.xyz - worldPos;
+    float distSq = dot(toLight, toLight);
+    float radius = max(cl.posAndRadius.w, 0.01);
+    if (distSq >= radius * radius) {
+        return 1.0;
+    }
+
+    float dist = sqrt(max(distSq, 1e-4));
+    vec3 L = toLight / dist;
+    if (dot(N, L) <= -0.05) {
+        return 0.0;
+    }
+
+    // Spot cone early-out
+    if (cl.outerCosAndType.y > 0.5) {
+        float cosTheta = dot(-L, normalize(cl.dirAndInnerCos.xyz));
+        if (cosTheta < cl.outerCosAndType.x - 0.02) {
+            return 1.0;
+        }
+    }
+
+#ifdef ENABLE_LOCAL_SHADOW_RAYQUERY
+    // 2-tap IGN rotated soft RayQuery shadow for both Spotlights and omnidirectional Point lights
+    vec3 up = (abs(L.y) < 0.95) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 T = normalize(cross(up, L));
+    vec3 B = cross(L, T);
+    float ang = InterleavedGradientNoise(vec2(gid) + vec2(float(slot) * 13.7, 5.1)) * 6.2831853;
+    float ca = cos(ang);
+    float sa = sin(ang);
+    float lightDisk = min(0.09, dist * 0.025);
+
+    vec3 rayOrigin = worldPos + N * 0.03 + L * 0.015;
+    float tMax = max(dist - 0.08, 0.02);
+    float vis = 0.0;
+    for (int s = 0; s < 2; ++s) {
+        float signS = (s == 0) ? 1.0 : -1.0;
+        vec3 jitterTarget = cl.posAndRadius.xyz + (T * ca + B * sa) * (lightDisk * signS);
+        vec3 sVec = jitterTarget - rayOrigin;
+        float sDist = length(sVec);
+        vec3 sDir = sVec / max(sDist, 1e-4);
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(rq, uSceneTlas,
+                              gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+                              0xFFu, rayOrigin, 0.015, sDir, max(sDist - 0.08, 0.02));
+        while (rayQueryProceedEXT(rq)) {}
+        vis += (rayQueryGetIntersectionTypeEXT(rq, true) ==
+                gl_RayQueryCommittedIntersectionNoneEXT)
+                   ? 1.0
+                   : 0.04;
+    }
+    return vis * 0.5;
+#else
+    // Universal Perspective Shadow Atlas 4-tap IGN rotated PCF (Spotlights)
+    if (cl.outerCosAndType.y < 0.5) {
+        return 1.0;
+    }
+    vec4 clip = uLocalShadow.lightViewProj[slot] * vec4(worldPos + N * 0.035, 1.0);
+    if (clip.w <= 1e-4) {
+        return 1.0;
+    }
+    vec3 ndc = clip.xyz / clip.w;
+    vec2 localUv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if (localUv.x < 0.004 || localUv.x > 0.996 || localUv.y < 0.004 || localUv.y > 0.996 ||
+        ndc.z <= 0.0 || ndc.z >= 1.0) {
+        return 1.0;
+    }
+
+    vec4 rect = uLocalShadow.atlasRects[slot];
+    vec2 atlasUv = rect.xy + localUv * rect.zw;
+    vec2 uvMin = rect.xy + vec2(0.002);
+    vec2 uvMax = rect.xy + rect.zw - vec2(0.002);
+    float invAtlas = 1.0 / max(uLocalShadow.shadowParams.w, 256.0);
+    float pcfRadius = max(uLocalShadow.shadowParams.z, 1.0) * invAtlas;
+    float bias = max(uLocalShadow.shadowParams.y, 0.0008) * (1.0 + (1.0 - max(dot(N, L), 0.0)) * 2.0);
+
+    float ang = InterleavedGradientNoise(vec2(gid) + vec2(float(slot) * 7.3, 2.9)) * 6.2831853;
+    float ca = cos(ang);
+    float sa = sin(ang);
+    const vec2 kDisk4[4] = vec2[4](
+        vec2(-0.62,  0.31),
+        vec2( 0.44,  0.65),
+        vec2( 0.59, -0.48),
+        vec2(-0.35, -0.74)
+    );
+
+    float visSum = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        vec2 off = vec2(kDisk4[i].x * ca - kDisk4[i].y * sa,
+                        kDisk4[i].x * sa + kDisk4[i].y * ca) * pcfRadius;
+        float mapZ = texture(sampler2D(tShadowAtlas, sPointClamp), clamp(atlasUv + off, uvMin, uvMax)).r;
+        visSum += (ndc.z - bias <= mapZ) ? 1.0 : 0.04;
+    }
+    return visSum * 0.25;
+#endif
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dims = imageSize(uOutLocalShadowMask);
+    if (gid.x >= dims.x || gid.y >= dims.y) return;
+
+    vec2 invDims = 1.0 / vec2(dims);
+    vec2 uv = (vec2(gid) + vec2(0.5)) * invDims;
+    float d = texture(sampler2D(tDepth, sPointClamp), uv).r;
+    if (d >= 0.9998) {
+        imageStore(uOutLocalShadowMask, gid, vec4(1.0));
+        return;
+    }
+
+    vec3 worldPos = ReconstructWorldPos(uv, d);
+    float dR = texture(sampler2D(tDepth, sPointClamp), clamp(uv + vec2(invDims.x, 0.0), vec2(0.0), vec2(1.0))).r;
+    float dU = texture(sampler2D(tDepth, sPointClamp), clamp(uv + vec2(0.0, invDims.y), vec2(0.0), vec2(1.0))).r;
+    vec3 pR = ReconstructWorldPos(uv + vec2(invDims.x, 0.0), dR);
+    vec3 pU = ReconstructWorldPos(uv + vec2(0.0, invDims.y), dU);
+    vec3 N = normalize(cross(pR - worldPos, pU - worldPos));
+    vec3 V = normalize(uCam.cameraPosAndTime.xyz - worldPos);
+    if (dot(N, V) < 0.0) {
+        N = -N;
+    }
+
+    vec4 vis = vec4(1.0);
+    uint activeCount = min(uint(uLocalShadow.shadowParams.x + 0.5), 4u);
+    if (activeCount > 0u) vis.r = EvaluateSlotVisibility(0u, worldPos, N, gid);
+    if (activeCount > 1u) vis.g = EvaluateSlotVisibility(1u, worldPos, N, gid);
+    if (activeCount > 2u) vis.b = EvaluateSlotVisibility(2u, worldPos, N, gid);
+    if (activeCount > 3u) vis.a = EvaluateSlotVisibility(3u, worldPos, N, gid);
+
+    imageStore(uOutLocalShadowMask, gid, vis);
+}

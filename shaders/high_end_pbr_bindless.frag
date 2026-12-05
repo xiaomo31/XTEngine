@@ -314,6 +314,10 @@ void main() {
     uint clusterLightSlot = uint(uCam.reserved[1].x + 0.5);
     uint clusterGridSlot = uint(uCam.reserved[1].y + 0.5);
     uint clusterIndexSlot = uint(uCam.reserved[1].z + 0.5);
+    uint localShadowSlot = uint(uCam.reserved[0].w + 0.5);
+    vec4 localShadowMask = (localShadowSlot != 0u)
+                               ? texture(sampler2D(uBindlessTex[nonuniformEXT(localShadowSlot)], sLinear), screenUv)
+                               : vec4(1.0);
     if (clusterLightSlot != 0u && clusterGridSlot != 0u && clusterIndexSlot != 0u) {
         uint gx = max(uint(uCam.reserved[2].z + 0.5), 1u);
         uint gy = max(uint(uCam.reserved[2].w + 0.5), 1u);
@@ -349,6 +353,14 @@ void main() {
                     float innerC = max(cl.dirAndInnerCos.w, outerC + 0.005);
                     float spotFade = clamp((cosTheta - outerC) / (innerC - outerC), 0.0, 1.0);
                     atten *= spotFade * spotFade;
+                }
+                if (localShadowSlot != 0u && cl.outerCosAndType.z > -0.5) {
+                    uint shIdx = uint(cl.outerCosAndType.z + 0.5);
+                    float lVis = (shIdx == 0u) ? localShadowMask.r
+                                 : ((shIdx == 1u) ? localShadowMask.g
+                                    : ((shIdx == 2u) ? localShadowMask.b
+                                       : ((shIdx == 3u) ? localShadowMask.a : 1.0)));
+                    atten *= lVis;
                 }
                 if (atten > 1e-5) {
                     vec3 pRad = cl.colorAndIntensity.rgb * cl.colorAndIntensity.w * atten;

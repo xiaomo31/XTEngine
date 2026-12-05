@@ -59,6 +59,7 @@ RENDERER_SRCS := \
 	renderer/passes/hiz_pyramid_pass.cpp \
 	renderer/passes/gtao_pass.cpp \
 	renderer/passes/csm_shadow_pass.cpp \
+	renderer/passes/local_shadow_pass.cpp \
 	renderer/passes/clustered_light_pass.cpp \
 	renderer/passes/ssr_pass.cpp \
 	renderer/passes/ibl_baker.cpp \
@@ -96,7 +97,8 @@ TEST_BINS := \
 	build/test_m13_animation_skinning \
 	build/test_m14_volumetric_motion_vectors \
 	build/test_m15_gi_clearcoat_transmission \
-	build/test_m16_cinematic_postprocess
+	build/test_m16_cinematic_postprocess \
+	build/test_m17_hybrid_rt_reflections_local_shadows
 
 .PHONY: all shaders test ci clean
 
