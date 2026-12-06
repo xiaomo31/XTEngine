@@ -811,7 +811,7 @@ int main(int argc, char** argv) {
     rhi::platform::WindowDesc winDesc{};
     winDesc.width = cliWidth;
     winDesc.height = cliHeight;
-    winDesc.title = "RHI SceneRenderer End-to-End Demo";
+    winDesc.title = "XTEngine — SceneRenderer End-to-End Demo";
     winDesc.headlessMaxFrames = 8;
 
     std::unique_ptr<rhi::platform::WindowHost> host;
@@ -865,7 +865,7 @@ int main(int argc, char** argv) {
     rhi::DeviceDesc devDesc{};
     devDesc.framesInFlight = 2;
     devDesc.enableStats = true;
-    devDesc.appName = "RHI_Scene_Window_Demo";
+    devDesc.appName = "XTEngine_Window_Demo";
 
     if (hasRealWindow) {
         devDesc.backend = rhi::BackendType::Vulkan;
@@ -1189,7 +1189,7 @@ int main(int argc, char** argv) {
             const float panelW = std::min(336.0f, static_cast<float>(fbExtent.width) * 0.32f);
             const float panelMaxH =
                 std::max(160.0f, static_cast<float>(fbExtent.height) - panelDefaultY - 12.0f);
-            if (debugUi.BeginPanel("inspector", "RHI INSPECTOR [TAB/H]", panelDefaultX,
+            if (debugUi.BeginPanel("inspector", "XTENGINE INSPECTOR [TAB/H]", panelDefaultX,
                                    panelDefaultY, panelW, panelMaxH)) {
                 if (debugUi.Section("sec_scene", "SCENE & ASSETS", false)) {
                     const int assetRow0 = debugUi.ButtonRow2(
