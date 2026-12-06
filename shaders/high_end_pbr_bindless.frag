@@ -440,6 +440,9 @@ void main() {
             uint triKey = (max(clusterId, 1u) * 2654435761u) ^ ((uint(gl_PrimitiveID) + 1u) * 2246822519u);
             outHdrColor = vec4(HashClusterColor(max(triKey, 1u)) * shade, outAlpha);
             return;
+        } else if (debugMode == 18u) {
+            outHdrColor = vec4(0.03, 0.04, 0.06, outAlpha);
+            return;
         }
     }
 

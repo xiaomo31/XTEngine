@@ -21,11 +21,16 @@ public:
     bool IsInitialized() const noexcept { return pipeline_.IsValid(); }
 
     // 在活跃 RenderPass（HDR Color Load + ReadOnly Depth Load）内录制天空盒全屏三角形
+    // skyMode: 0=解析天空, 1=等距柱状 SkyEnv HDR, 2=M22 Hillaire SkyView LUT
     [[nodiscard]] rhi::Result Record(rhi::CommandList& cmd, rhi::DescriptorCache& descriptorCache,
                                      rhi::Handle<rhi::Buffer> cameraUbo,
                                      rhi::Handle<rhi::TextureView> skyEnvView,
                                      rhi::Handle<rhi::Sampler> skySampler, bool useEnvTex,
-                                     float exposure = 1.0f, float sunIntensity = 2.6f) const;
+                                     float exposure = 1.0f, float sunIntensity = 2.6f,
+                                     bool useAtmosphereLut = false,
+                                     rhi::Handle<rhi::TextureView> transmittanceView = {},
+                                     rhi::Handle<rhi::TextureView> volCloudsView = {},
+                                     float cloudBlend = 0.0f) const;
 
 private:
     rhi::Device* device_ = nullptr;

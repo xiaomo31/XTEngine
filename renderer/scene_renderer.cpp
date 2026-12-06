@@ -35,7 +35,7 @@ static_assert(sizeof(CameraUniformBlock) == 384, "CameraUniformBlock fits in 384
 void ComputeSunDirection(float azimuthDeg, float elevationDeg, float outDir[3]) noexcept {
     constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
     const float az = azimuthDeg * kDegToRad;
-    const float el = std::clamp(elevationDeg, 5.0f, 85.0f) * kDegToRad;
+    const float el = std::clamp(elevationDeg, -18.0f, 85.0f) * kDegToRad;
     const float cosEl = std::cos(el);
     outDir[0] = cosEl * std::sin(az);
     outDir[1] = std::sin(el);
@@ -686,10 +686,19 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         if (!r.ok()) return r;
     }
 
-    if (config_.enableSkybox) {
+    if (config_.enableSkybox || config_.enableAtmosphere || config_.enableVolumetricClouds) {
         r = skyboxPass_.Initialize(device_, hdrFormat_, depthFormat_);
         if (!r.ok()) return r;
+        r = atmospherePass_.Initialize(device_);
+        if (!r.ok()) return r;
     }
+    atmosphereActive_ =
+        (config_.enableAtmosphere || config_.enableVolumetricClouds) && atmospherePass_.IsSupported();
+    volumetricCloudsActive_ = config_.enableVolumetricClouds && atmospherePass_.IsSupported();
+    cloudHistoryValid_ = false;
+    currCloudSlot_ = 0;
+    atmosphereTimeSec_ = 0.0f;
+    todPhaseRad_ = std::asin(std::clamp((config_.sunElevationDeg - 29.0f) / 39.0f, -1.0f, 1.0f));
 
     r = velocityPass_.Initialize(device_, depthFormat_);
     if (!r.ok()) return r;
@@ -2453,9 +2462,15 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
 
         if ((iblActive_ || skyboxActive_) && iblBaker_.IsSupported()) {
             float sunDir[3] = {0.42f, 0.80f, 0.42f};
-            ComputeSunDirection(config_.sunAzimuthDeg, config_.sunElevationDeg, sunDir);
+            ComputeSunDirection(config_.sunAzimuthDeg, std::max(config_.sunElevationDeg, 6.0f),
+                                sunDir);
             r = iblBaker_.RecordBake(*upCl, *descriptorCache_, sunDir, 2.6f);
             if (!r.ok()) return r;
+        }
+        if (atmospherePass_.IsSupported()) {
+            r = atmospherePass_.RecordInitialBake(*upCl, *descriptorCache_);
+            if (!r.ok()) return r;
+            atmospherePass_.MarkBaked();
         }
 
         if (rayTracedShadowsActive_ && !primitiveBlases_.empty()) {
@@ -2770,7 +2785,7 @@ void SceneRenderer::SetSunAngles(float azimuthDeg, float elevationDeg) noexcept 
     float az = std::fmod(azimuthDeg, 360.0f);
     if (az < 0.0f) az += 360.0f;
     config_.sunAzimuthDeg = az;
-    config_.sunElevationDeg = std::clamp(elevationDeg, 5.0f, 85.0f);
+    config_.sunElevationDeg = std::clamp(elevationDeg, -18.0f, 85.0f);
     volFogHistoryValid_ = false;
 }
 
@@ -2858,10 +2873,57 @@ bool SceneRenderer::SetVisBufferEnabled(bool enabled) noexcept {
     config_.enableVisBuffer = enabled;
     if (!visBufferPass_.IsSupported() || !bindlessActive_) {
         visBufferActive_ = false;
+    atmosphereActive_ = false;
+    volumetricCloudsActive_ = false;
+    cloudHistoryValid_ = false;
+    currCloudSlot_ = 0;
+    atmosphereTimeSec_ = 0.0f;
         return !enabled;
     }
     visBufferActive_ = enabled;
     return true;
+}
+
+bool SceneRenderer::SetAtmosphereEnabled(bool enabled) noexcept {
+    config_.enableAtmosphere = enabled;
+    if (!atmospherePass_.IsSupported() || !skyboxPass_.IsInitialized()) {
+        atmosphereActive_ = false;
+        return !enabled;
+    }
+    atmosphereActive_ = enabled || volumetricCloudsActive_;
+    cloudHistoryValid_ = false;
+    return true;
+}
+
+bool SceneRenderer::SetVolumetricCloudsEnabled(bool enabled) noexcept {
+    config_.enableVolumetricClouds = enabled;
+    if (!atmospherePass_.IsSupported() || !skyboxPass_.IsInitialized()) {
+        volumetricCloudsActive_ = false;
+        return !enabled;
+    }
+    volumetricCloudsActive_ = enabled;
+    if (enabled) {
+        atmosphereActive_ = true;
+    } else {
+        atmosphereActive_ = config_.enableAtmosphere;
+    }
+    cloudHistoryValid_ = false;
+    return true;
+}
+
+void SceneRenderer::SetCloudParams(float coverage, float density, float windSpeed) noexcept {
+    config_.cloudCoverage = std::clamp(coverage, 0.1f, 0.9f);
+    config_.cloudDensity = std::clamp(density, 0.2f, 3.0f);
+    config_.cloudWindSpeed = std::clamp(windSpeed, 0.0f, 4.0f);
+}
+
+void SceneRenderer::SetTimeOfDayCycle(bool enabled, float speedDegPerSec) noexcept {
+    config_.enableTimeOfDayCycle = enabled;
+    config_.timeOfDaySpeed = std::clamp(speedDegPerSec, 0.5f, 45.0f);
+    if (enabled) {
+        todPhaseRad_ =
+            std::asin(std::clamp((config_.sunElevationDeg - 29.0f) / 39.0f, -1.0f, 1.0f));
+    }
 }
 
 void SceneRenderer::ApplyLivePresetConfig(const SceneRendererConfig& preset) noexcept {
@@ -2880,6 +2942,10 @@ void SceneRenderer::ApplyLivePresetConfig(const SceneRendererConfig& preset) noe
     (void)SetLodEnabled(preset.enableLod);
     SetLodBias(preset.lodBias);
     (void)SetVisBufferEnabled(preset.enableVisBuffer);
+    (void)SetAtmosphereEnabled(preset.enableAtmosphere);
+    (void)SetVolumetricCloudsEnabled(preset.enableVolumetricClouds);
+    SetCloudParams(preset.cloudCoverage, preset.cloudDensity, preset.cloudWindSpeed);
+    SetTimeOfDayCycle(preset.enableTimeOfDayCycle, preset.timeOfDaySpeed);
     (void)SetVolumetricFogEnabled(preset.enableVolumetricFog);
     SetVolumetricFogParams(preset.volumetricFogDensity, preset.volumetricFogAnisotropy,
                            preset.volumetricFogStrength);
@@ -3069,6 +3135,19 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
 
     const uint32_t totalInst = static_cast<uint32_t>(cpuInstances_.size());
     const uint32_t opaqueCount = standardOpaqueCount_;
+    atmosphereTimeSec_ += std::clamp(dtSeconds, 0.0f, 0.1f);
+    if (config_.enableTimeOfDayCycle) {
+        todPhaseRad_ += std::clamp(dtSeconds, 0.0f, 0.1f) * (config_.timeOfDaySpeed * 0.01745329f);
+        config_.sunElevationDeg = 29.0f + 39.0f * std::sin(todPhaseRad_);
+        config_.sunAzimuthDeg = std::fmod(config_.sunAzimuthDeg + dtSeconds * 4.5f, 360.0f);
+    }
+    const bool runAtmosphereThisFrame =
+        atmosphereActive_ && atmospherePass_.IsSupported() && atmospherePass_.IsBaked() &&
+        skyboxPass_.IsInitialized();
+    const bool runCloudsThisFrame =
+        volumetricCloudsActive_ && runAtmosphereThisFrame;
+    const bool runSkyboxThisFrame =
+        (skyboxActive_ || runAtmosphereThisFrame) && skyboxPass_.IsInitialized();
     const bool runVisBufferThisFrame =
         visBufferActive_ && visBufferPass_.IsSupported() && bindlessActive_;
     const bool meshletActive =
@@ -3155,6 +3234,19 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             ssrSvgfHistoryValid_ = false;
         }
     }
+    if (runCloudsThisFrame) {
+        bool cloudResized = false;
+        r = atmospherePass_.EnsureCloudTargets(width, height, cloudResized);
+        if (!r.ok()) return r;
+        if (cloudResized) {
+            cloudHistoryValid_ = false;
+        }
+    }
+    const uint32_t currCloudIdx = currCloudSlot_ & 1u;
+    const uint32_t prevCloudIdx = currCloudIdx ^ 1u;
+    const bool usePrevClouds =
+        runCloudsThisFrame && cloudHistoryValid_ &&
+        atmospherePass_.IsCloudSlotInitialized(prevCloudIdx);
 
     const uint32_t currHiZIdx = currHiZSlot_ & 1u;
     const uint32_t prevHiZIdx = currHiZIdx ^ 1u;
@@ -3297,6 +3389,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     rhi::Handle<rhi::Buffer> pooledVelocityUbo{};
     rhi::Handle<rhi::Buffer> pooledVolFogUbo{};
     rhi::Handle<rhi::Buffer> pooledPostGradingUbo{};
+    rhi::Handle<rhi::Buffer> pooledAtmoUbo{};
     rhi::Handle<rhi::Buffer> pooledVisShadeUbo{};
     rhi::Handle<rhi::Texture> pooledVisBufferTex{};
     rhi::Handle<rhi::Texture> pooledHdrTex{};
@@ -3345,6 +3438,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         if (pooledHdrTex.IsValid()) resourcePool_->ReleaseTexture(pooledHdrTex, toks);
         if (pooledVisBufferTex.IsValid()) resourcePool_->ReleaseTexture(pooledVisBufferTex, toks);
         if (pooledVisShadeUbo.IsValid()) resourcePool_->ReleaseBuffer(pooledVisShadeUbo, toks);
+        if (pooledAtmoUbo.IsValid()) resourcePool_->ReleaseBuffer(pooledAtmoUbo, toks);
         if (pooledPostGradingUbo.IsValid()) {
             resourcePool_->ReleaseBuffer(pooledPostGradingUbo, toks);
         }
@@ -3675,7 +3769,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             return r;
         }
         float sunDir[3] = {0.42f, 0.80f, 0.42f};
-        ComputeSunDirection(config_.sunAzimuthDeg, config_.sunElevationDeg, sunDir);
+        ComputeSunDirection(config_.sunAzimuthDeg, std::max(config_.sunElevationDeg, 6.0f), sunDir);
         const passes::CsmUniformBlock csmUbo = csmPass_.ComputeUniforms(
             camera_, aspect, sunDir, config_.csmMaxDistance, config_.csmPcfRadius);
         void* mapped = nullptr;
@@ -4328,6 +4422,51 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         }
     }
 
+    float physSunColor[3] = {1.0f, 0.96f, 0.88f};
+    float physDayFactor = 1.0f;
+    passes::AtmospherePass::EvaluatePhysicalSunColor(config_.sunElevationDeg, physSunColor,
+                                                     physDayFactor);
+    if (runAtmosphereThisFrame) {
+        rhi::BufferDesc atmoDesc{};
+        atmoDesc.size = sizeof(passes::AtmosphereUniformBlock);
+        atmoDesc.usage = rhi::BufferUsage::Uniform;
+        atmoDesc.memory = rhi::MemoryType::Upload;
+        atmoDesc.debugName = "PooledAtmosphereUBO";
+        r = resourcePool_->AcquireBuffer(atmoDesc, pooledAtmoUbo);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        passes::AtmosphereUniformBlock au{};
+        float sunDir[3] = {0.42f, 0.80f, 0.42f};
+        ComputeSunDirection(config_.sunAzimuthDeg, config_.sunElevationDeg, sunDir);
+        au.sunDirAndIntensity[0] = sunDir[0];
+        au.sunDirAndIntensity[1] = sunDir[1];
+        au.sunDirAndIntensity[2] = sunDir[2];
+        au.sunDirAndIntensity[3] = 15.0f;
+        au.params0[0] = atmosphereTimeSec_;
+        au.params0[1] = config_.cloudCoverage;
+        au.params0[2] = config_.cloudDensity;
+        au.params0[3] = config_.cloudWindSpeed;
+        au.params1[0] = 1.0f;
+        au.params1[1] = 0.80f;
+        au.params1[2] = 1.0f;
+        au.params1[3] =
+            static_cast<float>(frameIndex % 64ull) + (usePrevClouds ? 0.5f : 0.0f);
+        au.sunColorAndDayFactor[0] = physSunColor[0];
+        au.sunColorAndDayFactor[1] = physSunColor[1];
+        au.sunColorAndDayFactor[2] = physSunColor[2];
+        au.sunColorAndDayFactor[3] = physDayFactor;
+        void* mapped = nullptr;
+        r = device_.MapBuffer(pooledAtmoUbo, &mapped);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        std::memcpy(mapped, &au, sizeof(au));
+        device_.UnmapBuffer(pooledAtmoUbo);
+    }
+
     if (config_.enableHudOverlay) {
         passes::HudOverlayData hud{};
         hud.frameIndex = frameIndex;
@@ -4385,6 +4524,8 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                                      static_cast<double>(textureGpuBytes_))
                 : 1.0f;
         hud.visBufferActive = runVisBufferThisFrame;
+        hud.atmosphereActive = runAtmosphereThisFrame;
+        hud.volumetricCloudsActive = runCloudsThisFrame;
         hud.meshletActive = meshletActive;
         hud.gtaoActive = gtaoActive_;
         hud.autoExposureActive = autoExposureActive_;
@@ -4913,6 +5054,27 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     uint32_t vPrevSceneVertexBuf = 0;
     uint32_t vBlasPosBuf = 0;
     uint32_t vVisBuffer = 0;
+    uint32_t vAtmoSkyView = 0;
+    uint32_t vPrevClouds = 0;
+    uint32_t vCurrClouds = 0;
+    if (runAtmosphereThisFrame) {
+        vAtmoSkyView = renderGraph_.ImportExternalTexture(
+            atmospherePass_.GetSkyViewTexture(), rhi::ResourceState::ShaderRead,
+            rhi::ResourceState::ShaderRead);
+    }
+    if (runCloudsThisFrame) {
+        const rhi::ResourceState currCloudInit =
+            atmospherePass_.IsCloudSlotInitialized(currCloudIdx) ? rhi::ResourceState::ShaderRead
+                                                                 : rhi::ResourceState::Undefined;
+        vCurrClouds = renderGraph_.ImportExternalTexture(
+            atmospherePass_.GetCloudTexture(currCloudIdx), currCloudInit,
+            rhi::ResourceState::ShaderRead);
+        if (usePrevClouds) {
+            vPrevClouds = renderGraph_.ImportExternalTexture(
+                atmospherePass_.GetCloudTexture(prevCloudIdx), rhi::ResourceState::ShaderRead,
+                rhi::ResourceState::ShaderRead);
+        }
+    }
     std::vector<uint32_t> animatedBlasIndices;
     std::vector<uint32_t> vAnimBlasIds;
     const bool trackSceneVertexBuf = gpuSkinningActive_ || runVisBufferThisFrame;
@@ -6317,21 +6479,73 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         });
     }
 
-    // Pass 3A (可选): SkyboxPass —— 全屏远平面 z=1.0 只读深度 Early-Z 背景天空盒渲染
-    if (skyboxActive_) {
-        std::array<graph::PassResourceUsage, 2> skyUsages{{
+    // Pass 3A-0 (M22): Hillaire 2020 实时多散射 Sky-View LUT 与半分辨率 3D 体积云光线步进
+    if (runAtmosphereThisFrame) {
+        std::array<graph::PassResourceUsage, 1> skyViewUsages{{
+            {vAtmoSkyView, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
+        }};
+        renderGraph_.AddPass(
+            "AtmosphereSkyViewPass", rhi::QueueType::Graphics, skyViewUsages,
+            [this, pooledAtmoUbo, &skyboxRecordErr](rhi::CommandList& cl,
+                                                    const graph::RenderGraphPassResources&) {
+                rhi::Result ar =
+                    atmospherePass_.RecordSkyViewPass(cl, *descriptorCache_, pooledAtmoUbo);
+                if (!ar.ok() && skyboxRecordErr.ok()) skyboxRecordErr = ar;
+            });
+    }
+    if (runCloudsThisFrame) {
+        std::vector<graph::PassResourceUsage> cloudUsages{
+            {vAtmoSkyView, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vSceneDepth, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vCurrClouds, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
+        };
+        if (usePrevClouds) {
+            cloudUsages.push_back({vPrevClouds, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+        }
+        renderGraph_.AddPass(
+            "VolumetricCloudsPass", rhi::QueueType::Graphics, cloudUsages,
+            [this, pooledCameraUbo, pooledAtmoUbo, pooledDepthView, prevCloudIdx, currCloudIdx,
+             &skyboxRecordErr](rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
+                rhi::Result cr = atmospherePass_.RecordVolumetricCloudsPass(
+                    cl, *descriptorCache_, pooledCameraUbo, pooledAtmoUbo, pooledDepthView,
+                    prevCloudIdx, currCloudIdx);
+                if (!cr.ok() && skyboxRecordErr.ok()) skyboxRecordErr = cr;
+            });
+    }
+
+    // Pass 3A (可选): SkyboxPass —— 全屏远平面 z=1.0 只读深度 Early-Z 背景天空盒渲染（支持 Hillaire 大气 LUT 与 3D 体积云合成）
+    if (runSkyboxThisFrame) {
+        std::vector<graph::PassResourceUsage> skyUsages{
             {vSceneDepth, graph::ResourceAccess::ReadDepthStencil, {0, 1, 0, 1}},
             {vSceneHdr, graph::ResourceAccess::WriteRenderTarget, {0, 1, 0, 1}},
-        }};
-        const bool useSkyEnvTex = iblBaker_.IsSupported() && iblBaker_.GetSkyEnvView().IsValid();
+        };
+        if (runAtmosphereThisFrame) {
+            skyUsages.push_back({vAtmoSkyView, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+        }
+        if (runCloudsThisFrame) {
+            skyUsages.push_back({vCurrClouds, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+        }
+        const bool useSkyEnvTex =
+            !runAtmosphereThisFrame && iblBaker_.IsSupported() && iblBaker_.GetSkyEnvView().IsValid();
         const rhi::Handle<rhi::TextureView> skyEnvView =
-            useSkyEnvTex ? iblBaker_.GetSkyEnvView() : albedoView_;
+            runAtmosphereThisFrame ? atmospherePass_.GetSkyViewView()
+                                   : (useSkyEnvTex ? iblBaker_.GetSkyEnvView() : albedoView_);
         const rhi::Handle<rhi::Sampler> skySampler =
-            useSkyEnvTex ? iblBaker_.GetEnvSampler() : linearSampler_;
+            runAtmosphereThisFrame
+                ? atmospherePass_.GetClampLinearSampler()
+                : (useSkyEnvTex ? iblBaker_.GetEnvSampler() : linearSampler_);
+        const rhi::Handle<rhi::TextureView> transView =
+            runAtmosphereThisFrame ? atmospherePass_.GetTransmittanceView()
+                                   : rhi::Handle<rhi::TextureView>{};
+        const rhi::Handle<rhi::TextureView> cloudView =
+            runCloudsThisFrame ? atmospherePass_.GetCloudView(currCloudIdx)
+                               : rhi::Handle<rhi::TextureView>{};
+        const float cloudBlend = runCloudsThisFrame ? 1.0f : 0.0f;
         renderGraph_.AddPass(
             "SkyboxPass", rhi::QueueType::Graphics, skyUsages,
             [this, vSceneDepth, pooledHdrView, pooledDepthView, pooledCameraUbo, skyEnvView,
-             skySampler, useSkyEnvTex, width, height,
+             skySampler, useSkyEnvTex, runAtmosphereThisFrame, transView, cloudView, cloudBlend,
+             width, height,
              &skyboxRecordErr](rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
                 rhi::RenderPassAttachment colorAtt{};
                 colorAtt.view = pooledHdrView;
@@ -6354,9 +6568,10 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                 rp.debugName = "SkyboxPass";
 
                 cl.BeginRenderPass(rp);
-                rhi::Result sr = skyboxPass_.Record(cl, *descriptorCache_, pooledCameraUbo,
-                                                    skyEnvView, skySampler, useSkyEnvTex,
-                                                    config_.skyboxExposure, 2.6f);
+                rhi::Result sr = skyboxPass_.Record(
+                    cl, *descriptorCache_, pooledCameraUbo, skyEnvView, skySampler, useSkyEnvTex,
+                    config_.skyboxExposure, 2.6f, runAtmosphereThisFrame, transView, cloudView,
+                    cloudBlend);
                 if (!sr.ok() && skyboxRecordErr.ok()) skyboxRecordErr = sr;
                 cl.EndRenderPass();
             });
@@ -7130,6 +7345,11 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             currTaaSlot_ ^= 1u;
         }
     }
+    if (runCloudsThisFrame) {
+        atmospherePass_.MarkCloudSlotInitialized(currCloudIdx);
+        cloudHistoryValid_ = true;
+        currCloudSlot_ ^= 1u;
+    }
 
     if (useRtShadowSource) {
         if (tlasUseUpdate) {
@@ -7273,6 +7493,10 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     lastStats_.gpuLod1Count = lastGpuCullStats_.lod1Count;
     lastStats_.gpuLod2Count = lastGpuCullStats_.lod2Count;
     lastStats_.visBufferActive = runVisBufferThisFrame;
+    lastStats_.atmosphereActive = runAtmosphereThisFrame;
+    lastStats_.volumetricCloudsActive = runCloudsThisFrame;
+    lastStats_.sunElevationDeg = config_.sunElevationDeg;
+    lastStats_.sunDayFactor = physDayFactor;
     activeLocalShadowLightCount_ = activeLocalShadowCount;
 
     if (outFinalToken) *outFinalToken = finalTok;
@@ -7318,6 +7542,7 @@ void SceneRenderer::ShutdownResources() {
     cinematicPass_.Shutdown();
     giPass_.Shutdown();
     visBufferPass_.Shutdown();
+    atmospherePass_.Shutdown();
     volumetricFogPass_.Shutdown();
     velocityPass_.Shutdown();
     skinningPass_.Shutdown();
@@ -7562,6 +7787,11 @@ void SceneRenderer::ShutdownResources() {
     lodBias_ = 1.0f;
     std::memset(lodRanges_, 0, sizeof(lodRanges_));
     visBufferActive_ = false;
+    atmosphereActive_ = false;
+    volumetricCloudsActive_ = false;
+    cloudHistoryValid_ = false;
+    currCloudSlot_ = 0;
+    atmosphereTimeSec_ = 0.0f;
     tlasBuiltOnce_ = false;
     tlasBuildCount_ = 0;
     tlasUpdateCount_ = 0;

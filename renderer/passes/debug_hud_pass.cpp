@@ -509,7 +509,9 @@ rhi::Result DebugHudPass::PrepareFrameVertices(rhi::ResourcePool& resourcePool,
     const float scale = (fbWidth >= 640 && fbHeight >= 360) ? 2.0f : 1.0f;
     const float pad = 6.0f * scale;
     const float lineStep = 10.0f * scale;
-    const bool showM20Row = data.lodActive || !data.compressedTexLabel.empty() || data.visBufferActive;
+    const bool showM20Row = data.lodActive || !data.compressedTexLabel.empty() ||
+                            data.visBufferActive || data.atmosphereActive ||
+                            data.volumetricCloudsActive;
     const float panelW = std::min<float>(static_cast<float>(fbWidth) - 2.0f * pad, 244.0f * scale);
     const float panelH = std::min<float>(static_cast<float>(fbHeight) - 2.0f * pad,
                                          (showM20Row ? 106.0f : 96.0f) * scale);
@@ -607,9 +609,14 @@ rhi::Result DebugHudPass::PrepareFrameVertices(rhi::ResourcePool& resourcePool,
         const char* texTag =
             data.compressedTexLabel.empty() ? "RGBA8" : data.compressedTexLabel.c_str();
         const char* pipeTag = data.visBufferActive ? "VB" : "FWD";
+        const char* skyTag = data.volumetricCloudsActive ? "ATMO+CLD"
+                             : (data.atmosphereActive ? "ATMO" : "");
         if (data.lodActive) {
             std::snprintf(lineBuf, sizeof(lineBuf), "%s LOD %u/%u/%u | %s %.1fx", pipeTag,
                           data.gpuLod0Count, data.gpuLod1Count, data.gpuLod2Count, texTag,
+                          data.textureCompressionRatio);
+        } else if (skyTag[0] != '\0') {
+            std::snprintf(lineBuf, sizeof(lineBuf), "%s SKY:%s | %s %.1fx", pipeTag, skyTag, texTag,
                           data.textureCompressionRatio);
         } else if (data.visBufferActive) {
             std::snprintf(lineBuf, sizeof(lineBuf), "PIPE:VISBUF | %s %.1fx", texTag,

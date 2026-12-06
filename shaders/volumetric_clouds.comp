@@ -1,0 +1,225 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform CameraUBO {
+    mat4 viewProj;
+    vec4 cameraPosAndTime;
+    vec4 lightDirAndAmbient;
+    mat4 invViewProj;
+    vec4 invViewportAndFlags;
+    uvec4 bindlessSlots;
+    mat4 prevViewProj;
+    vec4 hizParams;
+    vec4 jitterAndPrevJitter;
+    uvec4 extraSlots;
+    vec4 lightingParams;
+    vec4 reserved[4];
+} uCam;
+
+layout(set = 0, binding = 1) uniform AtmosphereUBO {
+    vec4 sunDirAndIntensity;   // xyz = unit sunDir, w = sunIntensity
+    vec4 params0;              // x = timeSec, y = cloudCoverage, z = cloudDensity, w = windSpeed
+    vec4 params1;              // x = multiScatterFactor, y = mieG, z = nightStarIntensity, w = frameAndHist
+    vec4 sunColorAndDayFactor; // rgb = physical sun transmittance color, w = dayFactor [0..1]
+} uAtmo;
+
+layout(set = 0, binding = 2) uniform texture3D tCloudNoise3D;
+layout(set = 0, binding = 3) uniform texture2D tSkyView;
+layout(set = 0, binding = 4) uniform texture2D tSceneDepth;
+layout(set = 0, binding = 5) uniform texture2D tPrevClouds;
+layout(set = 0, binding = 6) uniform sampler sWrapLinear;
+layout(set = 0, binding = 7) uniform sampler sClampLinear;
+layout(rgba16f, set = 0, binding = 8) writeonly uniform image2D uCurrCloudsOut;
+
+const float kPi = 3.14159265359;
+const float kGroundRadiusKm = 6360.0;
+const float kCloudBottomKm = 1.6;
+const float kCloudTopKm = 4.2;
+
+vec2 SkyDirToUv(vec3 d) {
+    float azimuth = atan(d.z, d.x);
+    float elevation = asin(clamp(d.y, -1.0, 1.0));
+    float u = azimuth / (2.0 * kPi) + 0.5;
+    float s = (elevation >= 0.0) ? 1.0 : -1.0;
+    float adj = sqrt(clamp(abs(elevation) / (kPi * 0.5), 0.0, 1.0));
+    float v = 0.5 + 0.5 * s * adj;
+    return vec2(fract(u), clamp(v, 0.002, 0.998));
+}
+
+float InterleavedGradientNoise(vec2 p, float frameIdx) {
+    vec2 q = p + vec2(fract(frameIdx * 0.61803399) * 37.0, fract(frameIdx * 0.38196601) * 53.0);
+    return fract(52.9829189 * fract(dot(q, vec2(0.06711056, 0.00583715))));
+}
+
+vec2 RaySphereHit(vec3 ro, vec3 rd, float rad) {
+    float b = dot(ro, rd);
+    float c = dot(ro, ro) - rad * rad;
+    float disc = b * b - c;
+    if (disc < 0.0) return vec2(-1.0);
+    float s = sqrt(disc);
+    return vec2(-b - s, -b + s);
+}
+
+float PhaseHG(float cosTheta, float g) {
+    float g2 = g * g;
+    float denom = max(1.0 + g2 - 2.0 * g * cosTheta, 1e-4);
+    return (1.0 - g2) / (4.0 * kPi * denom * sqrt(denom));
+}
+
+float SampleCloudDensity(vec3 posKm, float coverage, float densityScale, vec3 windOffset,
+                         bool withDetail) {
+    float altKm = length(posKm) - kGroundRadiusKm;
+    float hNorm = clamp((altKm - kCloudBottomKm) / (kCloudTopKm - kCloudBottomKm), 0.0, 1.0);
+    if (hNorm <= 0.001 || hNorm >= 0.999) return 0.0;
+
+    // Cumulus vertical height gradient: flat bottom, puffy rounded top
+    float heightGrad = smoothstep(0.0, 0.16, hNorm) * smoothstep(1.0, 0.45, hNorm);
+
+    // Macro weather modulation so clear blue sky gaps alternate naturally with cumulus banks
+    vec2 macroUv = (posKm.xz + windOffset.xz * 0.45) * 0.048;
+    float weather = 0.5 + 0.5 * sin(macroUv.x * 1.9 + cos(macroUv.y * 1.5)) *
+                          cos(macroUv.y * 1.7 - sin(macroUv.x * 1.3));
+    float localCoverage = clamp(coverage * (0.55 + 0.78 * weather), 0.0, 0.96);
+
+    vec3 baseUvw = (posKm + windOffset) * vec3(0.058, 0.095, 0.058);
+    vec4 n = textureLod(sampler3D(tCloudNoise3D, sWrapLinear), baseUvw, 0.0);
+    float lowFreqFbm = n.g * 0.625 + n.b * 0.25 + n.a * 0.125;
+    float baseShape = clamp(n.r * 0.78 + lowFreqFbm * 0.34, 0.0, 1.0);
+    baseShape *= heightGrad;
+
+    float threshold = clamp(1.0 - localCoverage, 0.08, 0.90);
+    float d = clamp((baseShape - threshold * 0.58) / max(1.0 - threshold * 0.58, 0.14), 0.0, 1.0);
+
+    if (withDetail && d > 0.01) {
+        vec3 detUvw = (posKm + windOffset * 1.35) * 0.24;
+        vec4 dn = textureLod(sampler3D(tCloudNoise3D, sWrapLinear), detUvw, 0.0);
+        float detFbm = dn.g * 0.625 + dn.b * 0.25 + dn.a * 0.125;
+        float erode = mix(1.0 - detFbm, detFbm, clamp(hNorm * 1.6, 0.0, 1.0));
+        d = clamp(d - erode * 0.28 * (1.0 - d * 0.45), 0.0, 1.0);
+    }
+
+    return d * densityScale;
+}
+
+void main() {
+    ivec2 sz = imageSize(uCurrCloudsOut);
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= sz.x || px.y >= sz.y) return;
+
+    vec2 uv = (vec2(px) + vec2(0.5)) / vec2(sz);
+
+    // Reconstruct far-plane view direction (matching skybox.frag Y-up NDC)
+    vec4 ndc = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 1.0, 1.0);
+    vec4 worldH = uCam.invViewProj * ndc;
+    vec3 farWorld = worldH.xyz / max(abs(worldH.w), 1e-6) * (worldH.w < 0.0 ? -1.0 : 1.0);
+    vec3 rd = normalize(farWorld - uCam.cameraPosAndTime.xyz);
+
+    // Early-out if ray points below horizon or is fully occluded by foreground geometry
+    float sceneZ = textureLod(sampler2D(tSceneDepth, sClampLinear), uv, 0.0).r;
+    uint debugMode = uint(uCam.reserved[0].x + 0.5);
+    bool forceCloudsDebug = (debugMode == 18u);
+    if (rd.y < 0.004 || (!forceCloudsDebug && sceneZ < 0.9995)) {
+        imageStore(uCurrCloudsOut, px, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    vec3 ro = vec3(uCam.cameraPosAndTime.x * 0.001,
+                   kGroundRadiusKm + 0.25 + max(uCam.cameraPosAndTime.y, 0.0) * 0.001,
+                   uCam.cameraPosAndTime.z * 0.001);
+
+    vec2 hitBot = RaySphereHit(ro, rd, kGroundRadiusKm + kCloudBottomKm);
+    vec2 hitTop = RaySphereHit(ro, rd, kGroundRadiusKm + kCloudTopKm);
+    float tStart = max(0.0, hitBot.y);
+    float tEnd = min(hitTop.y, tStart + 36.0);
+    if (tEnd <= tStart + 0.05) {
+        imageStore(uCurrCloudsOut, px, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    vec3 sunDir = normalize(uAtmo.sunDirAndIntensity.xyz);
+    float timeSec = uAtmo.params0.x;
+    float coverage = clamp(uAtmo.params0.y, 0.05, 0.95);
+    float densityScale = max(uAtmo.params0.z, 0.05);
+    float windSpeed = uAtmo.params0.w;
+    float frameIdx = floor(uAtmo.params1.w);
+    bool historyValid = (fract(uAtmo.params1.w) > 0.25);
+
+    vec3 windOffset = vec3(timeSec * windSpeed * 0.35, 0.0, timeSec * windSpeed * 0.14);
+
+    // Physical sun light color from Hillaire transmittance + ambient sky tint from SkyView LUT
+    float dayF = uAtmo.sunColorAndDayFactor.w;
+    vec3 sunLightCol = uAtmo.sunColorAndDayFactor.rgb * (1.15 + 1.35 * dayF);
+    vec3 skyZenith = textureLod(sampler2D(tSkyView, sClampLinear),
+                                SkyDirToUv(vec3(0.0, 0.85, 0.52)), 0.0).rgb;
+    vec3 skyHorizon = textureLod(sampler2D(tSkyView, sClampLinear),
+                                 SkyDirToUv(normalize(vec3(rd.x, 0.08, rd.z))), 0.0).rgb;
+
+    float cosTheta = dot(rd, sunDir);
+    // Dual-lobe Henyey-Greenstein: bright forward silver lining + soft back-scatter
+    float phase = mix(PhaseHG(cosTheta, 0.76), PhaseHG(cosTheta, -0.25), 0.28);
+
+    const int kSteps = 28;
+    float dt = (tEnd - tStart) / float(kSteps);
+    float jitter = InterleavedGradientNoise(vec2(px), frameIdx);
+
+    vec3 lightAccum = vec3(0.0);
+    float transmittance = 1.0;
+
+    for (int i = 0; i < kSteps; ++i) {
+        float t = tStart + (float(i) + jitter) * dt;
+        vec3 p = ro + rd * t;
+        float sigma = SampleCloudDensity(p, coverage, densityScale, windOffset, true);
+        if (sigma > 0.002) {
+            // 5-step sun light march for Beer-Powder self-shadowing & silver lining
+            float lightTau = 0.0;
+            float lStep = 0.28;
+            vec3 sunWalkDir = (sunDir.y > 0.02) ? sunDir : normalize(vec3(sunDir.x, 0.08, sunDir.z));
+            for (int ls = 0; ls < 5; ++ls) {
+                vec3 lp = p + sunWalkDir * (lStep * (float(ls) + 0.5));
+                lightTau += SampleCloudDensity(lp, coverage, densityScale, windOffset, false) * lStep;
+                lStep *= 1.45;
+            }
+            // Beer-Powder multi-scattering approximation (Schneider / Nubis / UE5)
+            float beer = max(exp(-lightTau * 1.45), 0.24 * exp(-lightTau * 0.32));
+            float powder = 1.0 - 0.62 * exp(-lightTau * 2.2);
+            float directEnergy = beer * mix(1.0, powder, clamp(0.5 + 0.5 * cosTheta, 0.0, 1.0));
+
+            float altKm = length(p) - kGroundRadiusKm;
+            float hNorm = clamp((altKm - kCloudBottomKm) / (kCloudTopKm - kCloudBottomKm), 0.0, 1.0);
+            vec3 ambientCol = mix(skyHorizon * 0.28, skyZenith * 0.72, hNorm) * (0.35 + 0.65 * beer);
+            vec3 sunContrib = sunLightCol * directEnergy * (0.42 + 2.8 * phase);
+            vec3 scatterCol = sunContrib + ambientCol;
+
+            float stepTrans = exp(-sigma * dt * 1.85);
+            vec3 stepInscatter = scatterCol * (1.0 - stepTrans);
+            lightAccum += transmittance * stepInscatter;
+            transmittance *= stepTrans;
+            if (transmittance < 0.02) {
+                transmittance = 0.0;
+                break;
+            }
+        }
+    }
+
+    // Smooth aerial perspective blend into atmospheric horizon color
+    float aerialFade = clamp(1.0 - exp(-tStart * 0.022), 0.0, 0.85);
+    float opacity = 1.0 - transmittance;
+    lightAccum = mix(lightAccum, skyHorizon * opacity, aerialFade * 0.65);
+    vec4 currCloud = vec4(lightAccum, transmittance);
+
+    // Temporal reprojection for silky-smooth zero-flicker volumetric clouds
+    if (historyValid) {
+        vec4 prevClip = uCam.prevViewProj * vec4(uCam.cameraPosAndTime.xyz + rd * 100.0, 1.0);
+        if (prevClip.w > 1e-4) {
+            vec2 prevNdc = prevClip.xy / prevClip.w;
+            vec2 prevUv = vec2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+            if (prevUv.x >= 0.0 && prevUv.x <= 1.0 && prevUv.y >= 0.0 && prevUv.y <= 1.0) {
+                vec4 prevCloud = textureLod(sampler2D(tPrevClouds, sClampLinear), prevUv, 0.0);
+                currCloud = mix(prevCloud, currCloud, 0.16);
+            }
+        }
+    }
+
+    imageStore(uCurrCloudsOut, px, currCloud);
+}

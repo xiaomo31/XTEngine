@@ -552,6 +552,9 @@ void main() {
                           : ((lodLevel == 1u) ? vec3(0.96, 0.80, 0.14) : vec3(0.18, 0.54, 0.98));
             WriteOutputs(px, vec4(lodCol * shade, 1.0), N, roughness, metallic);
             return;
+        } else if (debugMode == 18u) {
+            WriteOutputs(px, vec4(0.03, 0.04, 0.06, 1.0), N, roughness, metallic);
+            return;
         }
     }
 
