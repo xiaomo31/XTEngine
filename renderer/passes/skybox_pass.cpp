@@ -33,10 +33,12 @@ rhi::Result SkyboxPass::Initialize(rhi::Device& device, rhi::Format hdrFormat,
         return r;
     }
 
-    std::array<rhi::BindingLayoutItem, 3> items{{
+    std::array<rhi::BindingLayoutItem, 5> items{{
         {0, rhi::BindingType::UniformBuffer, 1, rhi::ShaderStageFlags::Fragment, false, {}},
         {1, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Fragment, false, {}},
         {2, rhi::BindingType::Sampler, 1, rhi::ShaderStageFlags::Fragment, false, {}},
+        {3, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Fragment, false, {}},
+        {4, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Fragment, false, {}},
     }};
     r = device.CreateBindingLayout({items, "SkyboxSet0BL"}, bl_);
     if (!r.ok()) {
@@ -93,23 +95,37 @@ rhi::Result SkyboxPass::Record(rhi::CommandList& cmd, rhi::DescriptorCache& desc
                                rhi::Handle<rhi::Buffer> cameraUbo,
                                rhi::Handle<rhi::TextureView> skyEnvView,
                                rhi::Handle<rhi::Sampler> skySampler, bool useEnvTex, float exposure,
-                               float sunIntensity) const {
+                               float sunIntensity, bool useAtmosphereLut,
+                               rhi::Handle<rhi::TextureView> transmittanceView,
+                               rhi::Handle<rhi::TextureView> volCloudsView,
+                               float cloudBlend) const {
     if (!pipeline_.IsValid()) return rhi::Result::Success();
 
-    std::array<rhi::BindingItem, 3> items{};
+    const rhi::Handle<rhi::TextureView> transV =
+        transmittanceView.IsValid() ? transmittanceView : skyEnvView;
+    const rhi::Handle<rhi::TextureView> cloudV =
+        volCloudsView.IsValid() ? volCloudsView : skyEnvView;
+
+    std::array<rhi::BindingItem, 5> items{};
     items[0].binding = 0;
     items[0].buffer = cameraUbo;
     items[1].binding = 1;
     items[1].textureView = skyEnvView;
     items[2].binding = 2;
     items[2].sampler = skySampler;
+    items[3].binding = 3;
+    items[3].textureView = transV;
+    items[4].binding = 4;
+    items[4].textureView = cloudV;
 
     rhi::Handle<rhi::BindingSet> set{};
     rhi::Result r = descriptorCache.AcquireStageSplitSet(
         {bl_, items, "SkyboxSet0"}, {rhi::ShaderStageFlags::Fragment, 0, true}, set);
     if (!r.ok()) return r;
 
-    const float pc[4] = {exposure, useEnvTex ? 1.0f : 0.0f, sunIntensity, 0.0f};
+    const float skyMode = useAtmosphereLut ? 2.0f : (useEnvTex ? 1.0f : 0.0f);
+    const float activeCloudBlend = volCloudsView.IsValid() ? cloudBlend : 0.0f;
+    const float pc[4] = {exposure, skyMode, sunIntensity, activeCloudBlend};
     cmd.SetPipeline(pipeline_);
     cmd.SetBindingSet(0, set);
     cmd.SetPushConstants(0, std::as_bytes(std::span(pc)));

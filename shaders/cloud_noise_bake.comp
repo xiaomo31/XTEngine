@@ -1,0 +1,87 @@
+#version 450
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(rgba8, set = 0, binding = 0) writeonly uniform image3D uCloudNoiseOut;
+
+vec3 Hash33(vec3 p) {
+    p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+    p += dot(p, p.yxz + 33.33);
+    return fract((p.xxy + p.yxx) * p.zyx);
+}
+
+// Seamless periodic 3D gradient Perlin noise
+float PeriodicPerlin(vec3 p, float period) {
+    vec3 pi = floor(p);
+    vec3 pf = fract(p);
+    vec3 u = pf * pf * pf * (pf * (pf * 6.0 - 15.0) + 10.0);
+
+    float accum = 0.0;
+    for (int z = 0; z <= 1; ++z) {
+        for (int y = 0; y <= 1; ++y) {
+            for (int x = 0; x <= 1; ++x) {
+                vec3 offset = vec3(float(x), float(y), float(z));
+                vec3 cell = mod(pi + offset, period);
+                vec3 grad = Hash33(cell) * 2.0 - vec3(1.0);
+                float lenG = length(grad);
+                grad = (lenG > 1e-4) ? (grad / lenG) : vec3(0.0, 1.0, 0.0);
+                float val = dot(grad, pf - offset);
+                float wx = (x == 0) ? (1.0 - u.x) : u.x;
+                float wy = (y == 0) ? (1.0 - u.y) : u.y;
+                float wz = (z == 0) ? (1.0 - u.z) : u.z;
+                accum += val * wx * wy * wz;
+            }
+        }
+    }
+    return clamp(accum * 1.18 + 0.5, 0.0, 1.0);
+}
+
+// Seamless periodic 3D inverted Worley cellular noise (1.0 at billow centers, 0.0 at edges)
+float PeriodicWorley(vec3 p, float period) {
+    vec3 pi = floor(p);
+    vec3 pf = fract(p);
+    float minDistSq = 4.0;
+    for (int z = -1; z <= 1; ++z) {
+        for (int y = -1; y <= 1; ++y) {
+            for (int x = -1; x <= 1; ++x) {
+                vec3 neighbor = vec3(float(x), float(y), float(z));
+                vec3 cell = mod(pi + neighbor, period);
+                vec3 rnd = Hash33(cell);
+                vec3 diff = neighbor + rnd - pf;
+                minDistSq = min(minDistSq, dot(diff, diff));
+            }
+        }
+    }
+    return clamp(1.0 - sqrt(minDistSq), 0.0, 1.0);
+}
+
+float Remap(float v, float lo0, float hi0, float lo1, float hi1) {
+    return clamp(lo1 + ((v - lo0) / max(hi0 - lo0, 1e-4)) * (hi1 - lo1), min(lo1, hi1), max(lo1, hi1));
+}
+
+void main() {
+    ivec3 sz = imageSize(uCloudNoiseOut);
+    ivec3 px = ivec3(gl_GlobalInvocationID.xyz);
+    if (px.x >= sz.x || px.y >= sz.y || px.z >= sz.z) return;
+
+    vec3 uvw = (vec3(px) + vec3(0.5)) / vec3(sz);
+
+    // Multi-octave tileable Perlin FBM
+    float perlin = 0.0;
+    perlin += 0.52 * PeriodicPerlin(uvw * 4.0, 4.0);
+    perlin += 0.28 * PeriodicPerlin(uvw * 8.0, 8.0);
+    perlin += 0.14 * PeriodicPerlin(uvw * 16.0, 16.0);
+    perlin += 0.06 * PeriodicPerlin(uvw * 32.0, 32.0);
+
+    // 3 octaves of billowy inverted Worley noise
+    float w0 = PeriodicWorley(uvw * 4.0, 4.0);
+    float w1 = PeriodicWorley(uvw * 8.0, 8.0);
+    float w2 = PeriodicWorley(uvw * 16.0, 16.0);
+    float w3 = PeriodicWorley(uvw * 24.0, 24.0);
+
+    float worleyFbm0 = clamp(w0 * 0.625 + w1 * 0.25 + w2 * 0.125, 0.0, 1.0);
+    float perlinWorley = Remap(perlin, 1.0 - worleyFbm0, 1.0, 0.0, 1.0);
+    perlinWorley = clamp(mix(perlinWorley, worleyFbm0, 0.22), 0.0, 1.0);
+
+    imageStore(uCloudNoiseOut, px, vec4(perlinWorley, w1, w2, w3));
+}

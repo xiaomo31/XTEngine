@@ -66,6 +66,7 @@ RENDERER_SRCS := \
 	renderer/passes/clustered_light_pass.cpp \
 	renderer/passes/ssr_pass.cpp \
 	renderer/passes/ibl_baker.cpp \
+	renderer/passes/atmosphere_pass.cpp \
 	renderer/passes/skybox_pass.cpp \
 	renderer/passes/skinning_pass.cpp \
 	renderer/passes/velocity_pass.cpp \
@@ -106,7 +107,8 @@ TEST_BINS := \
 	build/test_m18_interactive_debug_ui \
 	build/test_m19_svgf_advanced_materials \
 	build/test_m20_ktx2_lod_stress \
-	build/test_m21_visibility_buffer
+	build/test_m21_visibility_buffer \
+	build/test_m22_atmosphere_clouds
 
 .PHONY: all shaders test ci clean
 

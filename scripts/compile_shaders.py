@@ -78,6 +78,11 @@ SHADER_SPECS = [
     ("visbuffer_write.frag", "kVisBufferWriteFragSpv", "Fragment", "vulkan1.2"),
     ("visbuffer_write_alphamask.frag", "kVisBufferWriteAlphaMaskFragSpv", "Fragment", "vulkan1.2"),
     ("visbuffer_shade.comp", "kVisBufferShadeCompSpv", "Compute", "vulkan1.2"),
+    ("atmosphere_transmittance.comp", "kAtmosphereTransmittanceCompSpv", "Compute", "vulkan1.2"),
+    ("atmosphere_multiscatter.comp", "kAtmosphereMultiScatterCompSpv", "Compute", "vulkan1.2"),
+    ("atmosphere_skyview.comp", "kAtmosphereSkyViewCompSpv", "Compute", "vulkan1.2"),
+    ("cloud_noise_bake.comp", "kCloudNoiseBakeCompSpv", "Compute", "vulkan1.2"),
+    ("volumetric_clouds.comp", "kVolumetricCloudsCompSpv", "Compute", "vulkan1.2"),
 ]
 
 

@@ -1,0 +1,182 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform AtmosphereUBO {
+    vec4 sunDirAndIntensity;   // xyz = unit sunDir, w = sunIntensity
+    vec4 params0;              // x = timeSec, y = cloudCoverage, z = cloudDensity, w = windSpeed
+    vec4 params1;              // x = multiScatterFactor, y = mieG, z = nightStarIntensity, w = pad
+    vec4 sunColorAndDayFactor; // rgb = physical sun transmittance color, w = dayFactor [0..1]
+} uAtmo;
+
+layout(set = 0, binding = 1) uniform texture2D tTransmittance;
+layout(set = 0, binding = 2) uniform texture2D tMultiScatter;
+layout(set = 0, binding = 3) uniform sampler sLinear;
+layout(rgba16f, set = 0, binding = 4) writeonly uniform image2D uSkyViewOut;
+
+const float kPi = 3.14159265359;
+const float kGroundRadiusKm = 6360.0;
+const float kAtmosphereRadiusKm = 6460.0;
+const float kCameraHeightKm = 0.25;
+const vec3 kRayleighScattering = vec3(5.802e-3, 13.558e-3, 33.100e-3);
+const float kMieScattering = 5.400e-3;
+const float kMieAbsorption = 0.520e-3;
+const vec3 kOzoneAbsorption = vec3(0.650e-3, 1.881e-3, 0.085e-3);
+
+vec2 TransmittanceUv(float r, float cosTheta) {
+    float H = sqrt(kAtmosphereRadiusKm * kAtmosphereRadiusKm - kGroundRadiusKm * kGroundRadiusKm);
+    float rho = sqrt(max(r * r - kGroundRadiusKm * kGroundRadiusKm, 0.0));
+    float disc = r * r * (cosTheta * cosTheta - 1.0) + kAtmosphereRadiusKm * kAtmosphereRadiusKm;
+    float d = max(0.0, -r * cosTheta + sqrt(max(disc, 0.0)));
+    float dMin = kAtmosphereRadiusKm - r;
+    float dMax = rho + H;
+    float u = clamp((d - dMin) / max(dMax - dMin, 1e-4), 0.0, 1.0);
+    float v = clamp(rho / max(H, 1e-4), 0.0, 1.0);
+    return vec2(u, v);
+}
+
+vec3 SampleTransmittance(float r, float cosTheta) {
+    return textureLod(sampler2D(tTransmittance, sLinear), TransmittanceUv(r, cosTheta), 0.0).rgb;
+}
+
+vec3 SampleMultiScatter(float r, float cosSun) {
+    vec2 uv = vec2(clamp(cosSun * 0.5 + 0.5, 0.0, 1.0),
+                   clamp((r - kGroundRadiusKm) / (kAtmosphereRadiusKm - kGroundRadiusKm), 0.0, 1.0));
+    return textureLod(sampler2D(tMultiScatter, sLinear), uv, 0.0).rgb;
+}
+
+float PhaseRayleigh(float cosTheta) {
+    return (3.0 / (16.0 * kPi)) * (1.0 + cosTheta * cosTheta);
+}
+
+float PhaseMie(float cosTheta, float g) {
+    float g2 = g * g;
+    float denom = max(1.0 + g2 - 2.0 * g * cosTheta, 1e-4);
+    return (1.0 / (4.0 * kPi)) * ((1.0 - g2) / (denom * sqrt(denom)));
+}
+
+float RayIntersectSphere(vec3 ro, vec3 rd, float rad) {
+    float b = dot(ro, rd);
+    float c = dot(ro, ro) - rad * rad;
+    float disc = b * b - c;
+    if (disc < 0.0) return -1.0;
+    float s = sqrt(disc);
+    float t0 = -b - s;
+    float t1 = -b + s;
+    return (t0 >= 0.0) ? t0 : t1;
+}
+
+float Hash31(vec3 p) {
+    p = fract(p * vec3(443.8975, 397.2973, 491.1871));
+    p += dot(p, p.yzx + 19.19);
+    return fract((p.x + p.y) * p.z);
+}
+
+vec3 EvalNightSky(vec3 dir, vec3 sunDir, float timeSec, float starIntensity) {
+    // Twilight-to-night airglow + subtle moonlight opposite sun
+    float nightFactor = clamp(smoothstep(0.06, -0.10, sunDir.y), 0.0, 1.0);
+    if (nightFactor <= 1e-4) return vec3(0.0);
+
+    vec3 zenithNight = vec3(0.008, 0.015, 0.036);
+    vec3 horizonNight = vec3(0.022, 0.034, 0.058);
+    vec3 baseNight = mix(horizonNight, zenithNight, pow(clamp(dir.y, 0.0, 1.0), 0.55));
+
+    vec3 moonDir = normalize(vec3(-sunDir.x, max(-sunDir.y, 0.15), -sunDir.z));
+    float moonCos = max(dot(dir, moonDir), 0.0);
+    vec3 moonGlow = vec3(0.18, 0.24, 0.36) * pow(moonCos, 16.0) * 0.45 +
+                    vec3(0.85, 0.90, 1.00) * smoothstep(0.9985, 0.9994, moonCos) * 1.8;
+
+    vec3 stars = vec3(0.0);
+    if (dir.y > 0.01 && starIntensity > 0.01) {
+        vec3 cell = floor(dir * 260.0);
+        float h = Hash31(cell);
+        if (h > 0.992) {
+            vec3 cellCenter = normalize(cell + vec3(0.5));
+            float ang = acos(clamp(dot(dir, cellCenter), -1.0, 1.0));
+            float starSpot = smoothstep(0.0022, 0.0004, ang);
+            float twinkle = 0.72 + 0.28 * sin(timeSec * (2.5 + fract(h * 73.1) * 4.0) + h * 100.0);
+            vec3 starCol = mix(vec3(0.75, 0.85, 1.0), vec3(1.0, 0.88, 0.72), fract(h * 31.7));
+            stars = starCol * starSpot * twinkle * starIntensity * smoothstep(0.01, 0.18, dir.y) * 2.2;
+        }
+    }
+
+    return (baseNight + moonGlow + stars) * nightFactor;
+}
+
+void main() {
+    ivec2 sz = imageSize(uSkyViewOut);
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= sz.x || px.y >= sz.y) return;
+
+    vec2 uv = (vec2(px) + vec2(0.5)) / vec2(sz);
+
+    // Hillaire 2020 non-linear latitude mapping (high density near horizon)
+    float azimuth = (uv.x - 0.5) * 2.0 * kPi;
+    float adjV = (uv.y < 0.5) ? -(1.0 - 2.0 * uv.y) * (1.0 - 2.0 * uv.y)
+                              :  (2.0 * uv.y - 1.0) * (2.0 * uv.y - 1.0);
+    float elevation = adjV * (kPi * 0.5);
+    float cosEl = cos(elevation);
+    vec3 rd = vec3(cosEl * cos(azimuth), sin(elevation), cosEl * sin(azimuth));
+
+    vec3 sunDir = normalize(uAtmo.sunDirAndIntensity.xyz);
+    float sunPower = max(uAtmo.sunDirAndIntensity.w, 1.0);
+    float mieG = clamp(uAtmo.params1.y, 0.1, 0.95);
+    float msFactor = max(uAtmo.params1.x, 0.0);
+
+    vec3 ro = vec3(0.0, kGroundRadiusKm + kCameraHeightKm, 0.0);
+    float tAtmo = RayIntersectSphere(ro, rd, kAtmosphereRadiusKm);
+    float tGround = RayIntersectSphere(ro, rd, kGroundRadiusKm);
+    float tMax = (tGround > 0.0 && tGround < tAtmo) ? tGround : tAtmo;
+
+    vec3 lum = vec3(0.0);
+    if (tMax > 0.0) {
+        const int kSteps = 32;
+        float cosTheta = dot(rd, sunDir);
+        float pR = PhaseRayleigh(cosTheta);
+        float pM = PhaseMie(cosTheta, mieG);
+
+        vec3 throughput = vec3(1.0);
+        float tPrev = 0.0;
+        for (int i = 0; i < kSteps; ++i) {
+            float s1 = float(i + 1) / float(kSteps);
+            float tCurr = tMax * (s1 * s1);
+            float dt = max(tCurr - tPrev, 1e-4);
+            float tMid = 0.5 * (tPrev + tCurr);
+            tPrev = tCurr;
+
+            vec3 p = ro + rd * tMid;
+            float r = length(p);
+            float h = max(r - kGroundRadiusKm, 0.0);
+
+            vec3 rayS = kRayleighScattering * exp(-h / 8.0);
+            float mieD = exp(-h / 1.2);
+            vec3 mieS = vec3(kMieScattering * mieD);
+            vec3 ext = rayS + vec3((kMieScattering + kMieAbsorption) * mieD) +
+                       kOzoneAbsorption * max(0.0, 1.0 - abs(h - 25.0) / 15.0);
+
+            vec3 up = p / r;
+            float sunCos = dot(up, sunDir);
+            float sunHitGround = RayIntersectSphere(p, sunDir, kGroundRadiusKm);
+            vec3 sunTrans = (sunHitGround > 0.0) ? vec3(0.0) : SampleTransmittance(r, sunCos);
+            vec3 psiMs = SampleMultiScatter(r, sunCos) * msFactor;
+
+            vec3 sSingle = (rayS * pR + mieS * pM) * sunTrans;
+            vec3 sMulti = (rayS + mieS) * psiMs;
+            vec3 sTotal = sSingle + sMulti;
+
+            vec3 stepTrans = exp(-ext * dt);
+            vec3 sInt = (sTotal - sTotal * stepTrans) / max(ext, vec3(1e-7));
+            lum += throughput * sInt * sunPower;
+            throughput *= stepTrans;
+        }
+    }
+
+    // Subtle ground hemisphere bounce below horizon + night sky/stars when sun sets
+    if (rd.y < 0.0) {
+        vec3 gndTint = mix(vec3(0.04, 0.04, 0.05), vec3(0.14, 0.12, 0.10), uAtmo.sunColorAndDayFactor.w);
+        lum = mix(lum, gndTint, smoothstep(-0.02, -0.35, rd.y));
+    }
+    lum += EvalNightSky(rd, sunDir, uAtmo.params0.x, uAtmo.params1.z);
+
+    imageStore(uSkyViewOut, px, vec4(max(lum, vec3(0.0)), 1.0));
+}

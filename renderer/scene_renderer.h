@@ -10,6 +10,7 @@
 #include "renderer/assets/ktx2_loader.h"
 #include "renderer/graph/gpu_profiler.h"
 #include "renderer/graph/render_graph.h"
+#include "renderer/passes/atmosphere_pass.h"
 #include "renderer/passes/cinematic_post_pass.h"
 #include "renderer/passes/clustered_light_pass.h"
 #include "renderer/passes/csm_shadow_pass.h"
@@ -59,7 +60,8 @@ enum class DebugViewMode : uint32_t {
     SvgfVariance = 15,
     LodLevel = 16,
     VisBuffer = 17,
-    Count = 18,
+    Clouds = 18,
+    Count = 19,
 };
 
 inline const char* DebugViewModeName(DebugViewMode mode) noexcept {
@@ -82,6 +84,7 @@ inline const char* DebugViewModeName(DebugViewMode mode) noexcept {
         case DebugViewMode::SvgfVariance: return "VARIANCE";
         case DebugViewMode::LodLevel: return "LOD";
         case DebugViewMode::VisBuffer: return "VIS-BUF";
+        case DebugViewMode::Clouds: return "CLOUDS";
         case DebugViewMode::Count: break;
     }
     return "FINAL";
@@ -220,6 +223,15 @@ struct SceneRendererConfig {
     // M21：Nanite 同源 Visibility Buffer 渲染管线（64-bit RG32Uint 单次几何光栅 + Compute 解析重心与偏导数零过绘着色）
     bool enableVisBuffer = false;           // 开启 Visibility Buffer 延迟材质着色（可运行期零重建与 Forward+ 实时对比）
 
+    // M22：Hillaire 2020 物理多散射大气天空 + 实时 3D 体积云 + 动态昼夜系统
+    bool enableAtmosphere = false;          // 启用 Hillaire 瑞利/米氏/臭氧多散射 Sky-View LUT 与夜间星空
+    bool enableVolumetricClouds = false;    // 启用 64^3 Perlin-Worley 噪声半分辨率时域重投影 3D 体积云
+    float cloudCoverage = 0.54f;            // 体积云覆盖率 [0.1..0.9]
+    float cloudDensity = 1.15f;             // 体积云光学密度 [0.2..3.0]
+    float cloudWindSpeed = 0.65f;           // 体积云风速倍率 [0.0..4.0]
+    bool enableTimeOfDayCycle = false;      // 开启昼夜循环自动推进太阳高度角与方位角
+    float timeOfDaySpeed = 6.0f;            // 昼夜循环推进速度（度/秒）
+
     // 可选 glTF 2.0 / GLB 场景路径（为空时使用内置程序化立方体场景）
     std::string gltfModelPath;
 
@@ -354,6 +366,11 @@ struct SceneRendererStats {
     uint32_t gpuLod2Count = 0;
     // M21：Visibility Buffer 渲染管线运行态
     bool visBufferActive = false;
+    // M22：物理多散射大气、实时 3D 体积云与昼夜状态
+    bool atmosphereActive = false;
+    bool volumetricCloudsActive = false;
+    float sunElevationDeg = 53.4f;
+    float sunDayFactor = 1.0f;
 };
 
 // 新一代端到端场景渲染器：
@@ -490,6 +507,15 @@ public:
     bool SetVisBufferEnabled(bool enabled) noexcept;
     bool IsVisBufferActive() const noexcept { return visBufferActive_; }
     bool IsVisBufferSupported() const noexcept { return visBufferPass_.IsSupported(); }
+
+    // M22：运行期零重建控制物理大气散射、3D 体积云参数与昼夜循环
+    bool SetAtmosphereEnabled(bool enabled) noexcept;
+    bool SetVolumetricCloudsEnabled(bool enabled) noexcept;
+    void SetCloudParams(float coverage, float density, float windSpeed) noexcept;
+    void SetTimeOfDayCycle(bool enabled, float speedDegPerSec = 6.0f) noexcept;
+    bool IsAtmosphereActive() const noexcept { return atmosphereActive_; }
+    bool IsVolumetricCloudsActive() const noexcept { return volumetricCloudsActive_; }
+    bool IsTimeOfDayCycleEnabled() const noexcept { return config_.enableTimeOfDayCycle; }
 
     // M18：运行期零重建实时参数调节器（供交互式调试 UI 与 JSON 预设热应用使用）
     void SetSunAngles(float azimuthDeg, float elevationDeg) noexcept;
@@ -660,6 +686,15 @@ private:
     bool visBufferActive_ = false;
     passes::VisibilityBufferPass visBufferPass_;
     std::unordered_map<uint32_t, CachedViewEntry> pooledVisBufferViews_;
+
+    // M22：物理大气与 3D 体积云运行态
+    bool atmosphereActive_ = false;
+    bool volumetricCloudsActive_ = false;
+    bool cloudHistoryValid_ = false;
+    uint32_t currCloudSlot_ = 0;
+    float atmosphereTimeSec_ = 0.0f;
+    float todPhaseRad_ = 0.6f;
+    passes::AtmospherePass atmospherePass_;
 
     rhi::Format hdrFormat_ = rhi::Format::RGBA16Float;
     rhi::Format depthFormat_ = rhi::Format::D32Float;

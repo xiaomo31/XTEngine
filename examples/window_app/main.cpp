@@ -114,6 +114,9 @@ renderer::DebugViewMode ParseDebugViewArg(const std::string& s) {
     if (s == "visbuf" || s == "visbuffer" || s == "vis" || s == "triangles") {
         return renderer::DebugViewMode::VisBuffer;
     }
+    if (s == "clouds" || s == "cloud" || s == "atmo" || s == "atmosphere") {
+        return renderer::DebugViewMode::Clouds;
+    }
     return renderer::DebugViewMode::Final;
 }
 
@@ -173,6 +176,9 @@ struct AppInputTracker {
     bool toggleLocalShadowRequested = false;
     bool toggleSvgfRequested = false;
     bool toggleVisBufferRequested = false;
+    bool toggleAtmosphereRequested = false;
+    bool toggleCloudsRequested = false;
+    bool toggleTodRequested = false;
     bool cycleDebugViewRequested = false;
     bool resetDebugViewRequested = false;
     bool toggleProfilerHudRequested = false;
@@ -215,6 +221,9 @@ struct AppInputTracker {
         toggleLocalShadowRequested = false;
         toggleSvgfRequested = false;
         toggleVisBufferRequested = false;
+        toggleAtmosphereRequested = false;
+        toggleCloudsRequested = false;
+        toggleTodRequested = false;
         cycleDebugViewRequested = false;
         resetDebugViewRequested = false;
         toggleProfilerHudRequested = false;
@@ -284,6 +293,12 @@ struct AppInputTracker {
                         toggleSvgfRequested = true;
                     } else if (down && !ev.isRepeat && (ev.keyCode == 'Y' || ev.keyCode == 'y')) {
                         toggleVisBufferRequested = true;
+                    } else if (down && !ev.isRepeat && (ev.keyCode == 'J' || ev.keyCode == 'j')) {
+                        toggleAtmosphereRequested = true;
+                    } else if (down && !ev.isRepeat && (ev.keyCode == 'X' || ev.keyCode == 'x')) {
+                        toggleCloudsRequested = true;
+                    } else if (down && !ev.isRepeat && (ev.keyCode == 'Z' || ev.keyCode == 'z')) {
+                        toggleTodRequested = true;
                     }
                     else if (down && !ev.isRepeat && ev.keyCode == kKey0) resetDebugViewRequested = true;
                     else if (down && !ev.isRepeat && (ev.keyCode == kKeyV || ev.keyCode == 'v')) {
@@ -504,6 +519,17 @@ int main(int argc, char** argv) {
     bool cliStress10k = false;
     uint32_t cliInstances = 64u;
     bool cliVisBuffer = false;
+    bool cliAtmosphere = false;
+    bool cliClouds = false;
+    float cliCloudCoverage = 0.54f;
+    float cliCloudDensity = 1.15f;
+    float cliCloudWind = 1.0f;
+    bool cliTodCycle = false;
+    float cliTodSpeed = 6.0f;
+    bool cliHasSunElevation = false;
+    float cliSunElevation = 42.0f;
+    bool cliHasSunAzimuth = false;
+    float cliSunAzimuth = 35.0f;
     bool cliMotionVectors = true;
     float cliFogDensity = 0.012f;
     float cliFogAnisotropy = 0.65f;
@@ -650,11 +676,49 @@ int main(int argc, char** argv) {
             cliVisBuffer = true;
         } else if (arg == "--no-visbuffer" || arg == "--no-vis-buffer") {
             cliVisBuffer = false;
+        } else if (arg == "--atmosphere" || arg == "--atmo") {
+            cliAtmosphere = true;
+            cliSkybox = true;
+        } else if (arg == "--no-atmosphere" || arg == "--no-atmo") {
+            cliAtmosphere = false;
+        } else if (arg == "--clouds" || arg == "--volumetric-clouds") {
+            cliClouds = true;
+            cliAtmosphere = true;
+            cliSkybox = true;
+        } else if (arg == "--no-clouds") {
+            cliClouds = false;
+        } else if (arg == "--cloud-coverage" && i + 1 < argc) {
+            const float v = static_cast<float>(std::atof(argv[++i]));
+            if (v >= 0.0f && v <= 1.0f) cliCloudCoverage = v;
+        } else if (arg == "--cloud-density" && i + 1 < argc) {
+            const float v = static_cast<float>(std::atof(argv[++i]));
+            if (v >= 0.05f && v <= 4.0f) cliCloudDensity = v;
+        } else if (arg == "--cloud-wind" && i + 1 < argc) {
+            const float v = static_cast<float>(std::atof(argv[++i]));
+            if (v >= 0.0f && v <= 10.0f) cliCloudWind = v;
+        } else if (arg == "--time-of-day" || arg == "--tod") {
+            cliTodCycle = true;
+            cliAtmosphere = true;
+            cliSkybox = true;
+        } else if (arg == "--tod-speed" && i + 1 < argc) {
+            const float v = static_cast<float>(std::atof(argv[++i]));
+            if (v >= 0.0f && v <= 90.0f) cliTodSpeed = v;
+        } else if (arg == "--sun-elevation" && i + 1 < argc) {
+            const float v = static_cast<float>(std::atof(argv[++i]));
+            if (v >= -18.0f && v <= 85.0f) {
+                cliSunElevation = v;
+                cliHasSunElevation = true;
+            }
+        } else if (arg == "--sun-azimuth" && i + 1 < argc) {
+            const float v = static_cast<float>(std::atof(argv[++i]));
+            cliSunAzimuth = v;
+            cliHasSunAzimuth = true;
         } else if (arg == "--cinematic") {
             cliHiZ = cliIbl = cliSkybox = cliNormalMap = cliPointLights = cliSoftShadows =
                 cliBloom = cliTaa = cliSrgb = cliMipmaps = cliGtao = cliAutoExposure =
                     cliCsm = cliClusteredLights = cliSsr = cliVolumetricFog = cliGi =
-                        cliMotionBlur = cliDof = cliRtReflections = cliLocalShadows = true;
+                        cliMotionBlur = cliDof = cliRtReflections = cliLocalShadows =
+                            cliAtmosphere = cliClouds = true;
             cliToneMap = renderer::passes::ToneMapOperator::AgX;
             cliChromatic = 0.25f;
             cliFilmGrain = 0.015f;
@@ -691,15 +755,19 @@ int main(int argc, char** argv) {
                          "[--compressed-textures|--no-compressed-textures] [--compression <auto|astc4x4|astc6x6|astc8x8|bc7|none>] "
                          "[--lod|--no-lod] [--lod-bias <f>] [--instances <N>] [--stress-10k] "
                          "[--visbuffer|--no-visbuffer] "
+                         "[--atmosphere|--no-atmosphere] [--clouds|--no-clouds] "
+                         "[--cloud-coverage <0..1>] [--cloud-density <f>] [--cloud-wind <f>] "
+                         "[--time-of-day] [--tod-speed <f>] [--sun-elevation <-18..85>] [--sun-azimuth <deg>] "
                          "[--preset <json>] [--ui|--no-ui] "
                          "[--anim-speed <f>] [--pause-anim] [--no-anim] [--ultra] [--cinematic] "
-                         "[--debug-view <final|depth|normal|albedo|rm|shadow|ao|meshlet|ssr|clusters|velocity|volumetric|gi|dof|rt-refl|variance|lod|visbuf>] "
+                         "[--debug-view <final|depth|normal|albedo|rm|shadow|ao|meshlet|ssr|clusters|velocity|volumetric|gi|dof|rt-refl|variance|lod|visbuf|clouds>] "
                          "[--no-profiler] [--dump-graph <dot>] [--dump-trace <json>]\n"
                          "Controls (real window): Drag/Touch=Look, WASD/QE=Move, Wheel=Zoom, "
                          "Tab/H=Toggle Interactive Debug UI, O/Space=Toggle Auto-Orbit, "
                          "1-9=Toggle BL/RT/MESH/GTAO/AE/CSM/SSR/CLUSTER/FOG, "
                          "I=Toggle GI, R=Toggle RT-Reflections, L=Toggle LocalShadows, B=Toggle MotionBlur, "
                          "F=Toggle DOF, T=Cycle ToneMap, C=Cycle 3D LUT, U=Cycle TAAU Scale, "
+                         "Y=Toggle VisBuffer, J=Toggle Atmosphere, X=Toggle Clouds, Z=Toggle Time-of-Day, "
                          "V=Cycle Debug View, 0=Final View, P=Toggle GPU Profiler HUD, "
                          "G=Dump Graph/Trace, Esc=Quit (Drop .glb/.gltf/.hdr/.json to hot-reload)\n";
             return 0;
@@ -889,6 +957,15 @@ int main(int argc, char** argv) {
     sceneCfg.lodBias = cliLodBias;
     sceneCfg.enableStressScene = cliStress10k;
     sceneCfg.enableVisBuffer = cliVisBuffer;
+    sceneCfg.enableAtmosphere = cliAtmosphere;
+    sceneCfg.enableVolumetricClouds = cliClouds;
+    sceneCfg.cloudCoverage = cliCloudCoverage;
+    sceneCfg.cloudDensity = cliCloudDensity;
+    sceneCfg.cloudWindSpeed = cliCloudWind;
+    sceneCfg.enableTimeOfDayCycle = cliTodCycle;
+    sceneCfg.timeOfDaySpeed = cliTodSpeed;
+    if (cliHasSunElevation) sceneCfg.sunElevationDeg = cliSunElevation;
+    if (cliHasSunAzimuth) sceneCfg.sunAzimuthDeg = cliSunAzimuth;
     sceneCfg.enableAnimation = cliEnableAnim;
     sceneCfg.animationPaused = cliPauseAnim;
     sceneCfg.animationSpeed = cliAnimSpeed;
@@ -1178,7 +1255,7 @@ int main(int argc, char** argv) {
                                                       &sceneCfg.sunAzimuthDeg, 0.0f, 360.0f,
                                                       "%.0f deg");
                     sunChanged |= debugUi.SliderFloat("sld_sun_el", "Sun Elevation",
-                                                      &sceneCfg.sunElevationDeg, 8.0f, 82.0f,
+                                                      &sceneCfg.sunElevationDeg, -14.0f, 82.0f,
                                                       "%.0f deg");
                     if (sunChanged) {
                         sceneRenderer->SetSunAngles(sceneCfg.sunAzimuthDeg,
@@ -1257,6 +1334,118 @@ int main(int argc, char** argv) {
                         }
                         debugUi.ShowToast(visBufOn ? "PIPELINE: VISIBILITY BUFFER"
                                                    : "PIPELINE: FORWARD+");
+                    }
+                }
+
+                if (debugUi.Section("sec_atmo", "SKY & CLOUDS (M22)", false)) {
+                    bool atmoOn = sceneRenderer->IsAtmosphereActive();
+                    if (debugUi.Checkbox("chk_atmo", "Physical Atmosphere [J]", &atmoOn)) {
+                        sceneCfg.enableAtmosphere = atmoOn;
+                        if (atmoOn) sceneCfg.enableSkybox = true;
+                        if (!sceneRenderer->SetAtmosphereEnabled(atmoOn)) rebuildRequested = true;
+                        debugUi.ShowToast(atmoOn ? "ATMOSPHERE: HILLAIRE 2020" : "ATMOSPHERE: OFF");
+                    }
+                    bool cldOn = sceneRenderer->IsVolumetricCloudsActive();
+                    if (debugUi.Checkbox("chk_clouds", "Volumetric Clouds [X]", &cldOn)) {
+                        sceneCfg.enableVolumetricClouds = cldOn;
+                        if (cldOn) {
+                            sceneCfg.enableAtmosphere = true;
+                            sceneCfg.enableSkybox = true;
+                        }
+                        if (!sceneRenderer->SetVolumetricCloudsEnabled(cldOn)) {
+                            rebuildRequested = true;
+                        }
+                        debugUi.ShowToast(cldOn ? "VOLUMETRIC CLOUDS: ON"
+                                                : "VOLUMETRIC CLOUDS: OFF");
+                    }
+                    bool todOn = sceneRenderer->IsTimeOfDayCycleEnabled();
+                    if (debugUi.Checkbox("chk_tod", "Time-of-Day Cycle [Z]", &todOn)) {
+                        sceneCfg.enableTimeOfDayCycle = todOn;
+                        sceneRenderer->SetTimeOfDayCycle(todOn, sceneCfg.timeOfDaySpeed);
+                    }
+                    const int skyPreset0 = debugUi.ButtonRow2(
+                        "btn_sky_noon", "NOON CLOUDS",
+                        atmoOn && cldOn && sceneCfg.sunElevationDeg > 30.0f,
+                        "btn_sky_sunset", "SUNSET CLOUDS",
+                        atmoOn && cldOn && sceneCfg.sunElevationDeg >= -1.0f &&
+                            sceneCfg.sunElevationDeg <= 12.0f);
+                    if (skyPreset0 == 1) {
+                        sceneCfg.enableSkybox = sceneCfg.enableAtmosphere =
+                            sceneCfg.enableVolumetricClouds = true;
+                        sceneCfg.enableTimeOfDayCycle = false;
+                        sceneCfg.sunElevationDeg = 48.0f;
+                        sceneCfg.sunAzimuthDeg = 45.0f;
+                        sceneCfg.cloudCoverage = 0.52f;
+                        sceneRenderer->SetTimeOfDayCycle(false, sceneCfg.timeOfDaySpeed);
+                        sceneRenderer->SetSunAngles(sceneCfg.sunAzimuthDeg,
+                                                    sceneCfg.sunElevationDeg);
+                        sceneRenderer->SetCloudParams(sceneCfg.cloudCoverage, sceneCfg.cloudDensity,
+                                                      sceneCfg.cloudWindSpeed);
+                        if (!sceneRenderer->SetVolumetricCloudsEnabled(true)) {
+                            rebuildRequested = true;
+                        }
+                        debugUi.ShowToast("SKY: NOON CUMULUS");
+                    } else if (skyPreset0 == 2) {
+                        sceneCfg.enableSkybox = sceneCfg.enableAtmosphere =
+                            sceneCfg.enableVolumetricClouds = true;
+                        sceneCfg.enableTimeOfDayCycle = false;
+                        sceneCfg.sunElevationDeg = 4.0f;
+                        sceneCfg.sunAzimuthDeg = 180.0f;
+                        sceneCfg.cloudCoverage = 0.58f;
+                        sceneRenderer->SetTimeOfDayCycle(false, sceneCfg.timeOfDaySpeed);
+                        sceneRenderer->SetSunAngles(sceneCfg.sunAzimuthDeg,
+                                                    sceneCfg.sunElevationDeg);
+                        sceneRenderer->SetCloudParams(sceneCfg.cloudCoverage, sceneCfg.cloudDensity,
+                                                      sceneCfg.cloudWindSpeed);
+                        if (!sceneRenderer->SetVolumetricCloudsEnabled(true)) {
+                            rebuildRequested = true;
+                        }
+                        debugUi.ShowToast("SKY: GOLDEN SUNSET");
+                    }
+                    const int skyPreset1 = debugUi.ButtonRow2(
+                        "btn_sky_night", "STARRY NIGHT",
+                        atmoOn && sceneCfg.sunElevationDeg < -4.0f,
+                        "btn_sky_overcast", "STORM CLOUDS",
+                        cldOn && sceneCfg.cloudCoverage > 0.72f);
+                    if (skyPreset1 == 1) {
+                        sceneCfg.enableSkybox = sceneCfg.enableAtmosphere = true;
+                        sceneCfg.enableTimeOfDayCycle = false;
+                        sceneCfg.sunElevationDeg = -10.0f;
+                        sceneRenderer->SetTimeOfDayCycle(false, sceneCfg.timeOfDaySpeed);
+                        sceneRenderer->SetSunAngles(sceneCfg.sunAzimuthDeg,
+                                                    sceneCfg.sunElevationDeg);
+                        if (!sceneRenderer->SetAtmosphereEnabled(true)) rebuildRequested = true;
+                        debugUi.ShowToast("SKY: STARRY NIGHT");
+                    } else if (skyPreset1 == 2) {
+                        sceneCfg.enableSkybox = sceneCfg.enableAtmosphere =
+                            sceneCfg.enableVolumetricClouds = true;
+                        sceneCfg.cloudCoverage = 0.78f;
+                        sceneCfg.cloudDensity = 1.65f;
+                        sceneRenderer->SetCloudParams(sceneCfg.cloudCoverage, sceneCfg.cloudDensity,
+                                                      sceneCfg.cloudWindSpeed);
+                        if (!sceneRenderer->SetVolumetricCloudsEnabled(true)) {
+                            rebuildRequested = true;
+                        }
+                        debugUi.ShowToast("CLOUDS: OVERCAST STORM");
+                    }
+                    bool cldChanged = false;
+                    cldChanged |= debugUi.SliderFloat("sld_cld_cov", "Cloud Coverage",
+                                                      &sceneCfg.cloudCoverage, 0.10f, 0.88f,
+                                                      "%.2f");
+                    cldChanged |= debugUi.SliderFloat("sld_cld_den", "Cloud Density",
+                                                      &sceneCfg.cloudDensity, 0.20f, 2.50f,
+                                                      "%.2f");
+                    cldChanged |= debugUi.SliderFloat("sld_cld_wnd", "Cloud Wind",
+                                                      &sceneCfg.cloudWindSpeed, 0.0f, 3.0f,
+                                                      "%.2fx");
+                    if (cldChanged) {
+                        sceneRenderer->SetCloudParams(sceneCfg.cloudCoverage, sceneCfg.cloudDensity,
+                                                      sceneCfg.cloudWindSpeed);
+                    }
+                    if (debugUi.SliderFloat("sld_tod_spd", "TOD Speed", &sceneCfg.timeOfDaySpeed,
+                                            0.5f, 30.0f, "%.1f d/s")) {
+                        sceneRenderer->SetTimeOfDayCycle(sceneCfg.enableTimeOfDayCycle,
+                                                         sceneCfg.timeOfDaySpeed);
                     }
                 }
 
@@ -1606,6 +1795,45 @@ int main(int argc, char** argv) {
             std::cout << "[WindowApp] Visibility Buffer: "
                       << (sceneRenderer->IsVisBufferActive() ? "ON" : "OFF") << "\n";
         }
+        if (inputTracker.toggleAtmosphereRequested) {
+            sceneCfg.enableAtmosphere = !sceneCfg.enableAtmosphere;
+            if (sceneCfg.enableAtmosphere) sceneCfg.enableSkybox = true;
+            if (!sceneRenderer->SetAtmosphereEnabled(sceneCfg.enableAtmosphere)) {
+                rebuildRequested = true;
+            }
+            debugUi.ShowToast(sceneCfg.enableAtmosphere ? "ATMOSPHERE: HILLAIRE 2020"
+                                                        : "ATMOSPHERE: OFF");
+            std::cout << "[WindowApp] Physical Atmosphere: "
+                      << (sceneCfg.enableAtmosphere ? "ON" : "OFF") << "\n";
+        }
+        if (inputTracker.toggleCloudsRequested) {
+            sceneCfg.enableVolumetricClouds = !sceneCfg.enableVolumetricClouds;
+            if (sceneCfg.enableVolumetricClouds) {
+                sceneCfg.enableAtmosphere = true;
+                sceneCfg.enableSkybox = true;
+            }
+            if (!sceneRenderer->SetVolumetricCloudsEnabled(sceneCfg.enableVolumetricClouds)) {
+                rebuildRequested = true;
+            }
+            debugUi.ShowToast(sceneCfg.enableVolumetricClouds ? "VOLUMETRIC CLOUDS: ON"
+                                                              : "VOLUMETRIC CLOUDS: OFF");
+            std::cout << "[WindowApp] Volumetric Clouds: "
+                      << (sceneCfg.enableVolumetricClouds ? "ON" : "OFF") << "\n";
+        }
+        if (inputTracker.toggleTodRequested) {
+            sceneCfg.enableTimeOfDayCycle = !sceneCfg.enableTimeOfDayCycle;
+            if (sceneCfg.enableTimeOfDayCycle) {
+                sceneCfg.enableAtmosphere = true;
+                sceneCfg.enableSkybox = true;
+                (void)sceneRenderer->SetAtmosphereEnabled(true);
+            }
+            sceneRenderer->SetTimeOfDayCycle(sceneCfg.enableTimeOfDayCycle,
+                                             sceneCfg.timeOfDaySpeed);
+            debugUi.ShowToast(sceneCfg.enableTimeOfDayCycle ? "TIME-OF-DAY CYCLE: ON"
+                                                            : "TIME-OF-DAY CYCLE: OFF");
+            std::cout << "[WindowApp] Time-of-Day Cycle: "
+                      << (sceneCfg.enableTimeOfDayCycle ? "ON" : "OFF") << "\n";
+        }
         if (rebuildRequested || inputTracker.toggleBindlessRequested ||
             inputTracker.toggleRtShadowRequested || inputTracker.toggleMeshletRequested ||
             inputTracker.toggleGtaoRequested || inputTracker.toggleAutoExposureRequested ||
@@ -1732,6 +1960,8 @@ int main(int argc, char** argv) {
               << ",LOD:" << (st.lodActive ? "ON" : "OFF")
               << "(" << st.gpuLod0Count << "/" << st.gpuLod1Count << "/" << st.gpuLod2Count << ")"
               << ",VISBUF:" << (st.visBufferActive ? "ON" : "OFF")
+              << ",ATMO:" << (st.atmosphereActive ? "ON" : "OFF")
+              << ",CLD:" << (st.volumetricCloudsActive ? "ON" : "OFF")
               << ",MB:" << (st.motionBlurActive ? "ON" : "OFF")
               << ",DOF:" << (st.dofActive ? "ON" : "OFF")
               << ",TM:" << renderer::passes::ToneMapOperatorName(st.toneMapOperator)
