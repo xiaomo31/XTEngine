@@ -700,6 +700,13 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     atmosphereTimeSec_ = 0.0f;
     todPhaseRad_ = std::asin(std::clamp((config_.sunElevationDeg - 29.0f) / 39.0f, -1.0f, 1.0f));
 
+    if (device_.GetCaps().computeShader) {
+        r = oceanPass_.Initialize(device_, hdrFormat_, depthFormat_);
+        if (!r.ok()) return r;
+    }
+    oceanActive_ = config_.enableOcean && oceanPass_.IsSupported();
+    oceanTimeSec_ = 0.0f;
+
     r = velocityPass_.Initialize(device_, depthFormat_);
     if (!r.ok()) return r;
 
@@ -2926,6 +2933,29 @@ void SceneRenderer::SetTimeOfDayCycle(bool enabled, float speedDegPerSec) noexce
     }
 }
 
+bool SceneRenderer::SetOceanEnabled(bool enabled) noexcept {
+    config_.enableOcean = enabled;
+    if (!oceanPass_.IsSupported()) {
+        oceanActive_ = false;
+        return !enabled;
+    }
+    oceanActive_ = enabled;
+    return true;
+}
+
+void SceneRenderer::SetOceanParams(float waterLevel, float windSpeed, float choppiness,
+                                   float waveAmplitude, float turbidity) noexcept {
+    const float clampedWind = std::clamp(windSpeed, 1.0f, 35.0f);
+    if (std::abs(clampedWind - config_.oceanWindSpeed) > 0.05f) {
+        oceanPass_.MarkSpectrumDirty();
+    }
+    config_.oceanWaterLevel = std::clamp(waterLevel, -20.0f, 20.0f);
+    config_.oceanWindSpeed = clampedWind;
+    config_.oceanChoppiness = std::clamp(choppiness, 0.0f, 2.5f);
+    config_.oceanWaveAmplitude = std::clamp(waveAmplitude, 0.1f, 3.0f);
+    config_.oceanTurbidity = std::clamp(turbidity, 0.25f, 4.0f);
+}
+
 void SceneRenderer::ApplyLivePresetConfig(const SceneRendererConfig& preset) noexcept {
     SetSunAngles(preset.sunAzimuthDeg, preset.sunElevationDeg);
     SetIblIntensity(preset.iblIntensity);
@@ -2946,6 +2976,9 @@ void SceneRenderer::ApplyLivePresetConfig(const SceneRendererConfig& preset) noe
     (void)SetVolumetricCloudsEnabled(preset.enableVolumetricClouds);
     SetCloudParams(preset.cloudCoverage, preset.cloudDensity, preset.cloudWindSpeed);
     SetTimeOfDayCycle(preset.enableTimeOfDayCycle, preset.timeOfDaySpeed);
+    (void)SetOceanEnabled(preset.enableOcean);
+    SetOceanParams(preset.oceanWaterLevel, preset.oceanWindSpeed, preset.oceanChoppiness,
+                   preset.oceanWaveAmplitude, preset.oceanTurbidity);
     (void)SetVolumetricFogEnabled(preset.enableVolumetricFog);
     SetVolumetricFogParams(preset.volumetricFogDensity, preset.volumetricFogAnisotropy,
                            preset.volumetricFogStrength);
@@ -3136,6 +3169,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     const uint32_t totalInst = static_cast<uint32_t>(cpuInstances_.size());
     const uint32_t opaqueCount = standardOpaqueCount_;
     atmosphereTimeSec_ += std::clamp(dtSeconds, 0.0f, 0.1f);
+    oceanTimeSec_ += std::clamp(dtSeconds, 0.0f, 0.1f);
     if (config_.enableTimeOfDayCycle) {
         todPhaseRad_ += std::clamp(dtSeconds, 0.0f, 0.1f) * (config_.timeOfDaySpeed * 0.01745329f);
         config_.sunElevationDeg = 29.0f + 39.0f * std::sin(todPhaseRad_);
@@ -3146,6 +3180,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         skyboxPass_.IsInitialized();
     const bool runCloudsThisFrame =
         volumetricCloudsActive_ && runAtmosphereThisFrame;
+    const bool runOceanThisFrame = oceanActive_ && oceanPass_.IsSupported();
     const bool runSkyboxThisFrame =
         (skyboxActive_ || runAtmosphereThisFrame) && skyboxPass_.IsInitialized();
     const bool runVisBufferThisFrame =
@@ -3329,9 +3364,10 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     const bool usePrevGi = runGiThisFrame && giHistoryValid_ &&
                            giPass_.IsHistorySlotInitialized(prevGiIdx);
     const bool runTransmissionCopy =
-        hasTransmissiveMaterials_ && !transparentInstances_.empty() && useHighEndShading_ &&
-        currentDebugView_ != DebugViewMode::Ssr && !wantRtReflDebug && !wantGiDebug &&
-        !wantVarianceDebug;
+        (hasTransmissiveMaterials_ && !transparentInstances_.empty() && useHighEndShading_ &&
+         currentDebugView_ != DebugViewMode::Ssr && !wantRtReflDebug && !wantGiDebug &&
+         !wantVarianceDebug) ||
+        runOceanThisFrame;
     const bool runVolFogThisFrame =
         volumetricFogActive_ &&
         (currentDebugView_ == DebugViewMode::Final || wantVolumetricDebug);
@@ -3390,6 +3426,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     rhi::Handle<rhi::Buffer> pooledVolFogUbo{};
     rhi::Handle<rhi::Buffer> pooledPostGradingUbo{};
     rhi::Handle<rhi::Buffer> pooledAtmoUbo{};
+    rhi::Handle<rhi::Buffer> pooledOceanUbo{};
     rhi::Handle<rhi::Buffer> pooledVisShadeUbo{};
     rhi::Handle<rhi::Texture> pooledVisBufferTex{};
     rhi::Handle<rhi::Texture> pooledHdrTex{};
@@ -3398,6 +3435,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     rhi::Handle<rhi::Texture> pooledHdrSsrTex{};
     rhi::Handle<rhi::Texture> pooledHdrGiTex{};
     rhi::Handle<rhi::Texture> pooledOpaqueBgTex{};
+    rhi::Handle<rhi::Texture> pooledOceanDepthCopyTex{};
     rhi::Handle<rhi::Texture> pooledVelocityTex{};
     rhi::Handle<rhi::Texture> pooledHdrVolTex{};
     rhi::Handle<rhi::Texture> pooledHdrMotionBlurTex{};
@@ -3425,6 +3463,9 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         if (pooledHdrSsrTex.IsValid()) resourcePool_->ReleaseTexture(pooledHdrSsrTex, toks);
         if (pooledHdrGiTex.IsValid()) resourcePool_->ReleaseTexture(pooledHdrGiTex, toks);
         if (pooledOpaqueBgTex.IsValid()) resourcePool_->ReleaseTexture(pooledOpaqueBgTex, toks);
+        if (pooledOceanDepthCopyTex.IsValid()) {
+            resourcePool_->ReleaseTexture(pooledOceanDepthCopyTex, toks);
+        }
         if (pooledHdrDofTex.IsValid()) {
             resourcePool_->ReleaseTexture(pooledHdrDofTex, toks);
         }
@@ -3439,6 +3480,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         if (pooledVisBufferTex.IsValid()) resourcePool_->ReleaseTexture(pooledVisBufferTex, toks);
         if (pooledVisShadeUbo.IsValid()) resourcePool_->ReleaseBuffer(pooledVisShadeUbo, toks);
         if (pooledAtmoUbo.IsValid()) resourcePool_->ReleaseBuffer(pooledAtmoUbo, toks);
+        if (pooledOceanUbo.IsValid()) resourcePool_->ReleaseBuffer(pooledOceanUbo, toks);
         if (pooledPostGradingUbo.IsValid()) {
             resourcePool_->ReleaseBuffer(pooledPostGradingUbo, toks);
         }
@@ -4185,6 +4227,30 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         }
     }
 
+    rhi::Handle<rhi::TextureView> pooledOceanDepthCopyView{};
+    if (runOceanThisFrame) {
+        rhi::TextureDesc odDesc{};
+        odDesc.type = rhi::TextureType::Texture2D;
+        odDesc.format = depthFormat_;
+        odDesc.extent = {width, height, 1};
+        odDesc.usage = rhi::TextureUsage::CopyDst | rhi::TextureUsage::Sampled;
+        odDesc.memory = rhi::MemoryType::GpuOnly;
+        odDesc.debugName = "PooledOceanSceneDepthCopy";
+        r = resourcePool_->AcquireTexture(odDesc, pooledOceanDepthCopyTex);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        pooledOceanDepthCopyView =
+            GetOrCreatePooledView(pooledOceanDepthCopyViews_, pooledOceanDepthCopyTex, depthFormat_,
+                                  "PooledOceanSceneDepthCopyView");
+        if (!pooledOceanDepthCopyView.IsValid()) {
+            releaseFramePooled({});
+            return rhi::Result::Failure(rhi::ErrorCode::InternalError,
+                                        "Failed to create ocean depth copy view");
+        }
+    }
+
     rhi::Handle<rhi::TextureView> pooledVelocityView{};
     if (runVelocityThisFrame) {
         rhi::TextureDesc velDesc{};
@@ -4324,13 +4390,15 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     const bool needSampledDepth = hasDynamicShadows || hizOcclusionActive_ || taaActive_ ||
                                   gtaoActive_ || ssrActive_ || giActive_ || runVelocityThisFrame ||
                                   runVolFogThisFrame || runMotionBlurThisFrame || runDofThisFrame ||
-                                  runLocalShadowsThisFrame;
+                                  runLocalShadowsThisFrame || runCloudsThisFrame ||
+                                  runOceanThisFrame;
     if (needSampledDepth) {
         rhi::TextureDesc dDesc{};
         dDesc.type = rhi::TextureType::Texture2D;
         dDesc.format = depthFormat_;
         dDesc.extent = {width, height, 1};
-        dDesc.usage = rhi::TextureUsage::DepthStencil | rhi::TextureUsage::Sampled;
+        dDesc.usage = rhi::TextureUsage::DepthStencil | rhi::TextureUsage::Sampled |
+                      (runOceanThisFrame ? rhi::TextureUsage::CopySrc : rhi::TextureUsage::None);
         dDesc.memory = rhi::MemoryType::GpuOnly;
         dDesc.debugName = "PooledSceneSampledDepth";
         r = resourcePool_->AcquireTexture(dDesc, pooledDepthTex);
@@ -4467,6 +4535,46 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         device_.UnmapBuffer(pooledAtmoUbo);
     }
 
+    if (runOceanThisFrame) {
+        rhi::BufferDesc ocDesc{};
+        ocDesc.size = sizeof(passes::OceanUniformBlock);
+        ocDesc.usage = rhi::BufferUsage::Uniform;
+        ocDesc.memory = rhi::MemoryType::Upload;
+        ocDesc.debugName = "PooledOceanUBO";
+        r = resourcePool_->AcquireBuffer(ocDesc, pooledOceanUbo);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        passes::OceanUniformBlock ou{};
+        ou.params0[0] = oceanTimeSec_;
+        ou.params0[1] = config_.oceanWindSpeed;
+        ou.params0[2] = config_.oceanChoppiness;
+        ou.params0[3] = config_.oceanWaveAmplitude;
+        ou.params1[0] = config_.oceanWaterLevel;
+        ou.params1[1] = config_.oceanTurbidity;
+        ou.params1[2] = 0.80f;
+        ou.params1[3] = 0.60f;
+        ou.params2[0] = 28.0f;
+        ou.params2[1] = 7.5f;
+        const bool oceanHasSkyEnv =
+            !runAtmosphereThisFrame && iblBaker_.IsSupported() && iblBaker_.GetSkyEnvView().IsValid();
+        ou.params2[2] = runAtmosphereThisFrame ? 2.0f : (oceanHasSkyEnv ? 1.0f : 0.0f);
+        ou.params2[3] = runCloudsThisFrame ? 1.0f : 0.0f;
+        ou.sunColorAndDay[0] = physSunColor[0];
+        ou.sunColorAndDay[1] = physSunColor[1];
+        ou.sunColorAndDay[2] = physSunColor[2];
+        ou.sunColorAndDay[3] = physDayFactor;
+        void* mapped = nullptr;
+        r = device_.MapBuffer(pooledOceanUbo, &mapped);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        std::memcpy(mapped, &ou, sizeof(ou));
+        device_.UnmapBuffer(pooledOceanUbo);
+    }
+
     if (config_.enableHudOverlay) {
         passes::HudOverlayData hud{};
         hud.frameIndex = frameIndex;
@@ -4526,6 +4634,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         hud.visBufferActive = runVisBufferThisFrame;
         hud.atmosphereActive = runAtmosphereThisFrame;
         hud.volumetricCloudsActive = runCloudsThisFrame;
+        hud.oceanActive = runOceanThisFrame;
         hud.meshletActive = meshletActive;
         hud.gtaoActive = gtaoActive_;
         hud.autoExposureActive = autoExposureActive_;
@@ -5226,6 +5335,17 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     if (runTransmissionCopy) {
         vOpaqueBg = renderGraph_.ImportExternalTexture(
             pooledOpaqueBgTex, rhi::ResourceState::Undefined, rhi::ResourceState::ShaderRead);
+    }
+    uint32_t vOceanDepthCopy = 0;
+    uint32_t vOceanNormFoam = 0;
+    if (runOceanThisFrame) {
+        vOceanDepthCopy = renderGraph_.ImportExternalTexture(
+            pooledOceanDepthCopyTex, rhi::ResourceState::Undefined, rhi::ResourceState::ShaderRead);
+        const rhi::ResourceState nfInit = oceanPass_.IsFftInitialized()
+                                              ? rhi::ResourceState::ShaderRead
+                                              : rhi::ResourceState::Undefined;
+        vOceanNormFoam = renderGraph_.ImportExternalTexture(
+            oceanPass_.GetNormalFoamTexture(), nfInit, rhi::ResourceState::ShaderRead);
     }
 
     uint32_t vOutput = 0;
@@ -6786,7 +6906,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
 
     const uint32_t vLitHdr = runGiThisFrame ? vHdrGi : vPreGiHdr;
 
-    // Pass 3A-1.8 (M15 KHR_materials_transmission): 拷贝不透明+SSR+GI HDR 背景供物理玻璃折射采样
+    // Pass 3A-1.8 (M15 KHR_materials_transmission / M23 Ocean): 拷贝不透明+SSR+GI HDR 背景供物理折射与水面反射采样
     if (runTransmissionCopy) {
         std::array<graph::PassResourceUsage, 2> copyBgUsages{{
             {vLitHdr, graph::ResourceAccess::CopySrc, {0, 1, 0, 1}},
@@ -6801,6 +6921,95 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                 cd.src = res.GetTexture(vLitHdr);
                 cd.extent = {width, height, 1};
                 cl.CopyTexture(cd);
+            });
+    }
+
+    // Pass 3A-1.9 (M23 GPU Compute FFT 物理海洋): 深度快照 -> Compute 2D Radix-2 FFT + Normal/Foam -> 海洋水面绘制
+    rhi::Result oceanRecordErr = rhi::Result::Success();
+    if (runOceanThisFrame) {
+        std::array<graph::PassResourceUsage, 2> copyDepthUsages{{
+            {vSceneDepth, graph::ResourceAccess::CopySrc, {0, 1, 0, 1}},
+            {vOceanDepthCopy, graph::ResourceAccess::CopyDst, {0, 1, 0, 1}},
+        }};
+        renderGraph_.AddPass(
+            "CopyOceanDepthPass", rhi::QueueType::Graphics, copyDepthUsages,
+            [vSceneDepth, vOceanDepthCopy, width, height](
+                rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
+                rhi::CopyTextureDesc cd{};
+                cd.dst = res.GetTexture(vOceanDepthCopy);
+                cd.src = res.GetTexture(vSceneDepth);
+                cd.aspect = rhi::TextureAspect::DepthOnly;
+                cd.extent = {width, height, 1};
+                cl.CopyTexture(cd);
+            });
+
+        std::array<graph::PassResourceUsage, 1> fftUsages{{
+            {vOceanNormFoam, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
+        }};
+        const float choppy = config_.oceanChoppiness;
+        const float amp = config_.oceanWaveAmplitude;
+        renderGraph_.AddPass(
+            "OceanFftPass", rhi::QueueType::Graphics, fftUsages,
+            [this, pooledOceanUbo, choppy, amp, &oceanRecordErr](
+                rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
+                rhi::Result fr = oceanPass_.RecordFftUpdatePass(cl, *descriptorCache_,
+                                                                pooledOceanUbo, choppy, amp);
+                if (!fr.ok() && oceanRecordErr.ok()) oceanRecordErr = fr;
+            });
+
+        std::vector<graph::PassResourceUsage> oceanUsages{
+            {vLitHdr, graph::ResourceAccess::WriteRenderTarget, {0, 1, 0, 1}},
+            {vSceneDepth, graph::ResourceAccess::WriteDepthStencil, {0, 1, 0, 1}},
+            {vOpaqueBg, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vOceanDepthCopy, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vOceanNormFoam, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+        };
+        if (runAtmosphereThisFrame) {
+            oceanUsages.push_back({vAtmoSkyView, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+        }
+        if (runCloudsThisFrame) {
+            oceanUsages.push_back({vCurrClouds, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+        }
+        const bool oceanHasSkyEnv =
+            !runAtmosphereThisFrame && iblBaker_.IsSupported() && iblBaker_.GetSkyEnvView().IsValid();
+        const rhi::Handle<rhi::TextureView> oceanSkyView =
+            runAtmosphereThisFrame ? atmospherePass_.GetSkyViewView()
+                                   : (oceanHasSkyEnv ? iblBaker_.GetSkyEnvView() : rhi::Handle<rhi::TextureView>{});
+        const rhi::Handle<rhi::TextureView> oceanCloudView =
+            runCloudsThisFrame ? atmospherePass_.GetCloudView(currCloudIdx)
+                               : rhi::Handle<rhi::TextureView>{};
+
+        renderGraph_.AddPass(
+            "OceanRenderPass", rhi::QueueType::Graphics, oceanUsages,
+            [this, vSceneDepth, litHdrView, pooledDepthView, pooledCameraUbo, pooledOceanUbo,
+             pooledOpaqueBgView, pooledOceanDepthCopyView, oceanSkyView, oceanCloudView, width,
+             height, &oceanRecordErr](rhi::CommandList& cl,
+                                      const graph::RenderGraphPassResources& res) {
+                rhi::RenderPassAttachment colorAtt{};
+                colorAtt.view = litHdrView;
+                colorAtt.loadOp = rhi::LoadOp::Load;
+                colorAtt.storeOp = rhi::StoreOp::Store;
+                std::array<rhi::RenderPassAttachment, 1> colors{colorAtt};
+
+                rhi::RenderPassAttachment depthAtt{};
+                depthAtt.view = pooledDepthView.IsValid() ? pooledDepthView
+                                                          : res.GetTextureView(vSceneDepth);
+                depthAtt.loadOp = rhi::LoadOp::Load;
+                depthAtt.storeOp = rhi::StoreOp::Store;
+                depthAtt.readOnly = false;
+
+                rhi::RenderPassDesc rp{};
+                rp.colorAttachments = colors;
+                rp.depthStencil = depthAtt;
+                rp.hasDepthStencil = true;
+                rp.renderArea = {0, 0, width, height};
+                rp.debugName = "OceanRenderRP";
+                cl.BeginRenderPass(rp);
+                rhi::Result dr = oceanPass_.RecordOceanDraw(
+                    cl, *descriptorCache_, pooledCameraUbo, pooledOceanUbo, pooledOpaqueBgView,
+                    pooledOceanDepthCopyView, oceanSkyView, oceanCloudView, width, height);
+                if (!dr.ok() && oceanRecordErr.ok()) oceanRecordErr = dr;
+                cl.EndRenderPass();
             });
     }
 
@@ -7267,6 +7476,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     if (!cullRecordErr.ok()) return cullRecordErr;
     if (!hizRecordErr.ok()) return hizRecordErr;
     if (!skyboxRecordErr.ok()) return skyboxRecordErr;
+    if (!oceanRecordErr.ok()) return oceanRecordErr;
     if (!postRecordErr.ok()) return postRecordErr;
     if (!statsEnqueueErr.ok()) return statsEnqueueErr;
     if (!exposureEnqueueErr.ok()) return exposureEnqueueErr;
@@ -7497,6 +7707,8 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     lastStats_.volumetricCloudsActive = runCloudsThisFrame;
     lastStats_.sunElevationDeg = config_.sunElevationDeg;
     lastStats_.sunDayFactor = physDayFactor;
+    lastStats_.oceanActive = runOceanThisFrame;
+    lastStats_.oceanWaterLevel = config_.oceanWaterLevel;
     activeLocalShadowLightCount_ = activeLocalShadowCount;
 
     if (outFinalToken) *outFinalToken = finalTok;
@@ -7543,6 +7755,7 @@ void SceneRenderer::ShutdownResources() {
     giPass_.Shutdown();
     visBufferPass_.Shutdown();
     atmospherePass_.Shutdown();
+    oceanPass_.Shutdown();
     volumetricFogPass_.Shutdown();
     velocityPass_.Shutdown();
     skinningPass_.Shutdown();
@@ -7584,6 +7797,7 @@ void SceneRenderer::ShutdownResources() {
     destroyCachedViews(pooledHdrVolViews_);
     destroyCachedViews(pooledHdrGiViews_);
     destroyCachedViews(pooledOpaqueBgViews_);
+    destroyCachedViews(pooledOceanDepthCopyViews_);
     destroyCachedViews(pooledHdrMotionBlurViews_);
     destroyCachedViews(pooledHdrDofViews_);
 

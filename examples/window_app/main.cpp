@@ -117,6 +117,9 @@ renderer::DebugViewMode ParseDebugViewArg(const std::string& s) {
     if (s == "clouds" || s == "cloud" || s == "atmo" || s == "atmosphere") {
         return renderer::DebugViewMode::Clouds;
     }
+    if (s == "water" || s == "ocean" || s == "fft") {
+        return renderer::DebugViewMode::Water;
+    }
     return renderer::DebugViewMode::Final;
 }
 
@@ -179,6 +182,7 @@ struct AppInputTracker {
     bool toggleAtmosphereRequested = false;
     bool toggleCloudsRequested = false;
     bool toggleTodRequested = false;
+    bool toggleOceanRequested = false;
     bool cycleDebugViewRequested = false;
     bool resetDebugViewRequested = false;
     bool toggleProfilerHudRequested = false;
@@ -224,6 +228,7 @@ struct AppInputTracker {
         toggleAtmosphereRequested = false;
         toggleCloudsRequested = false;
         toggleTodRequested = false;
+        toggleOceanRequested = false;
         cycleDebugViewRequested = false;
         resetDebugViewRequested = false;
         toggleProfilerHudRequested = false;
@@ -299,6 +304,8 @@ struct AppInputTracker {
                         toggleCloudsRequested = true;
                     } else if (down && !ev.isRepeat && (ev.keyCode == 'Z' || ev.keyCode == 'z')) {
                         toggleTodRequested = true;
+                    } else if (down && !ev.isRepeat && ev.keyCode == '[') {
+                        toggleOceanRequested = true;
                     }
                     else if (down && !ev.isRepeat && ev.keyCode == kKey0) resetDebugViewRequested = true;
                     else if (down && !ev.isRepeat && (ev.keyCode == kKeyV || ev.keyCode == 'v')) {
@@ -530,6 +537,12 @@ int main(int argc, char** argv) {
     float cliSunElevation = 42.0f;
     bool cliHasSunAzimuth = false;
     float cliSunAzimuth = 35.0f;
+    bool cliOcean = false;
+    float cliWaterLevel = -0.35f;
+    float cliOceanWind = 12.0f;
+    float cliOceanChoppy = 1.25f;
+    float cliOceanAmp = 1.0f;
+    float cliOceanTurbidity = 1.0f;
     bool cliMotionVectors = true;
     float cliFogDensity = 0.012f;
     float cliFogAnisotropy = 0.65f;
@@ -713,6 +726,25 @@ int main(int argc, char** argv) {
             const float v = static_cast<float>(std::atof(argv[++i]));
             cliSunAzimuth = v;
             cliHasSunAzimuth = true;
+        } else if (arg == "--ocean" || arg == "--water") {
+            cliOcean = true;
+        } else if (arg == "--no-ocean" || arg == "--no-water") {
+            cliOcean = false;
+        } else if (arg == "--water-level" && i + 1 < argc) {
+            const float v = static_cast<float>(std::atof(argv[++i]));
+            if (v >= -20.0f && v <= 20.0f) cliWaterLevel = v;
+        } else if (arg == "--ocean-wind" && i + 1 < argc) {
+            const float v = static_cast<float>(std::atof(argv[++i]));
+            if (v >= 1.0f && v <= 35.0f) cliOceanWind = v;
+        } else if (arg == "--ocean-choppy" && i + 1 < argc) {
+            const float v = static_cast<float>(std::atof(argv[++i]));
+            if (v >= 0.0f && v <= 2.5f) cliOceanChoppy = v;
+        } else if (arg == "--ocean-amp" && i + 1 < argc) {
+            const float v = static_cast<float>(std::atof(argv[++i]));
+            if (v >= 0.1f && v <= 3.0f) cliOceanAmp = v;
+        } else if (arg == "--ocean-turbidity" && i + 1 < argc) {
+            const float v = static_cast<float>(std::atof(argv[++i]));
+            if (v >= 0.25f && v <= 4.0f) cliOceanTurbidity = v;
         } else if (arg == "--cinematic") {
             cliHiZ = cliIbl = cliSkybox = cliNormalMap = cliPointLights = cliSoftShadows =
                 cliBloom = cliTaa = cliSrgb = cliMipmaps = cliGtao = cliAutoExposure =
@@ -758,16 +790,17 @@ int main(int argc, char** argv) {
                          "[--atmosphere|--no-atmosphere] [--clouds|--no-clouds] "
                          "[--cloud-coverage <0..1>] [--cloud-density <f>] [--cloud-wind <f>] "
                          "[--time-of-day] [--tod-speed <f>] [--sun-elevation <-18..85>] [--sun-azimuth <deg>] "
+                         "[--ocean|--no-ocean] [--water-level <y>] [--ocean-wind <m/s>] [--ocean-choppy <f>] [--ocean-amp <f>] [--ocean-turbidity <f>] "
                          "[--preset <json>] [--ui|--no-ui] "
                          "[--anim-speed <f>] [--pause-anim] [--no-anim] [--ultra] [--cinematic] "
-                         "[--debug-view <final|depth|normal|albedo|rm|shadow|ao|meshlet|ssr|clusters|velocity|volumetric|gi|dof|rt-refl|variance|lod|visbuf|clouds>] "
+                         "[--debug-view <final|depth|normal|albedo|rm|shadow|ao|meshlet|ssr|clusters|velocity|volumetric|gi|dof|rt-refl|variance|lod|visbuf|clouds|water>] "
                          "[--no-profiler] [--dump-graph <dot>] [--dump-trace <json>]\n"
                          "Controls (real window): Drag/Touch=Look, WASD/QE=Move, Wheel=Zoom, "
                          "Tab/H=Toggle Interactive Debug UI, O/Space=Toggle Auto-Orbit, "
                          "1-9=Toggle BL/RT/MESH/GTAO/AE/CSM/SSR/CLUSTER/FOG, "
                          "I=Toggle GI, R=Toggle RT-Reflections, L=Toggle LocalShadows, B=Toggle MotionBlur, "
                          "F=Toggle DOF, T=Cycle ToneMap, C=Cycle 3D LUT, U=Cycle TAAU Scale, "
-                         "Y=Toggle VisBuffer, J=Toggle Atmosphere, X=Toggle Clouds, Z=Toggle Time-of-Day, "
+                         "Y=Toggle VisBuffer, J=Toggle Atmosphere, X=Toggle Clouds, Z=Toggle Time-of-Day, [=Toggle Ocean, "
                          "V=Cycle Debug View, 0=Final View, P=Toggle GPU Profiler HUD, "
                          "G=Dump Graph/Trace, Esc=Quit (Drop .glb/.gltf/.hdr/.json to hot-reload)\n";
             return 0;
@@ -966,6 +999,12 @@ int main(int argc, char** argv) {
     sceneCfg.timeOfDaySpeed = cliTodSpeed;
     if (cliHasSunElevation) sceneCfg.sunElevationDeg = cliSunElevation;
     if (cliHasSunAzimuth) sceneCfg.sunAzimuthDeg = cliSunAzimuth;
+    sceneCfg.enableOcean = cliOcean;
+    sceneCfg.oceanWaterLevel = cliWaterLevel;
+    sceneCfg.oceanWindSpeed = cliOceanWind;
+    sceneCfg.oceanChoppiness = cliOceanChoppy;
+    sceneCfg.oceanWaveAmplitude = cliOceanAmp;
+    sceneCfg.oceanTurbidity = cliOceanTurbidity;
     sceneCfg.enableAnimation = cliEnableAnim;
     sceneCfg.animationPaused = cliPauseAnim;
     sceneCfg.animationSpeed = cliAnimSpeed;
@@ -1449,6 +1488,103 @@ int main(int argc, char** argv) {
                     }
                 }
 
+                if (debugUi.Section("sec_ocean", "OCEAN & WATER (M23)", false)) {
+                    bool oceanOn = sceneRenderer->IsOceanActive();
+                    if (debugUi.Checkbox("chk_ocean", "FFT Physical Ocean [[]", &oceanOn)) {
+                        sceneCfg.enableOcean = oceanOn;
+                        (void)sceneRenderer->SetOceanEnabled(oceanOn);
+                        debugUi.ShowToast(oceanOn ? "FFT OCEAN: ON" : "FFT OCEAN: OFF");
+                    }
+                    const int ocPreset0 = debugUi.ButtonRow2(
+                        "btn_oc_sunset", "SUNSET SEA",
+                        oceanOn && sceneCfg.sunElevationDeg >= 0.0f &&
+                            sceneCfg.sunElevationDeg <= 12.0f,
+                        "btn_oc_lagoon", "CALM LAGOON",
+                        oceanOn && sceneCfg.oceanWindSpeed <= 8.0f);
+                    if (ocPreset0 == 1) {
+                        sceneCfg.enableOcean = sceneCfg.enableAtmosphere =
+                            sceneCfg.enableVolumetricClouds = sceneCfg.enableSkybox = true;
+                        sceneCfg.sunElevationDeg = 5.0f;
+                        sceneCfg.sunAzimuthDeg = 180.0f;
+                        sceneCfg.oceanWindSpeed = 14.0f;
+                        sceneCfg.oceanChoppiness = 1.35f;
+                        sceneCfg.oceanWaveAmplitude = 1.15f;
+                        sceneCfg.oceanTurbidity = 1.05f;
+                        sceneRenderer->SetSunAngles(sceneCfg.sunAzimuthDeg,
+                                                    sceneCfg.sunElevationDeg);
+                        (void)sceneRenderer->SetVolumetricCloudsEnabled(true);
+                        (void)sceneRenderer->SetOceanEnabled(true);
+                        sceneRenderer->SetOceanParams(sceneCfg.oceanWaterLevel,
+                                                      sceneCfg.oceanWindSpeed,
+                                                      sceneCfg.oceanChoppiness,
+                                                      sceneCfg.oceanWaveAmplitude,
+                                                      sceneCfg.oceanTurbidity);
+                        debugUi.ShowToast("OCEAN: GOLDEN SUNSET SEA");
+                    } else if (ocPreset0 == 2) {
+                        sceneCfg.enableOcean = true;
+                        sceneCfg.oceanWindSpeed = 6.0f;
+                        sceneCfg.oceanChoppiness = 0.65f;
+                        sceneCfg.oceanWaveAmplitude = 0.55f;
+                        sceneCfg.oceanTurbidity = 0.45f;
+                        (void)sceneRenderer->SetOceanEnabled(true);
+                        sceneRenderer->SetOceanParams(sceneCfg.oceanWaterLevel,
+                                                      sceneCfg.oceanWindSpeed,
+                                                      sceneCfg.oceanChoppiness,
+                                                      sceneCfg.oceanWaveAmplitude,
+                                                      sceneCfg.oceanTurbidity);
+                        debugUi.ShowToast("OCEAN: CRYSTAL LAGOON");
+                    }
+                    const int ocPreset1 = debugUi.ButtonRow2(
+                        "btn_oc_storm", "STORMY SEA",
+                        oceanOn && sceneCfg.oceanWindSpeed >= 20.0f,
+                        "btn_oc_dbg", "WATER VIEW",
+                        sceneRenderer->GetDebugViewMode() == renderer::DebugViewMode::Water);
+                    if (ocPreset1 == 1) {
+                        sceneCfg.enableOcean = true;
+                        sceneCfg.oceanWindSpeed = 24.0f;
+                        sceneCfg.oceanChoppiness = 1.85f;
+                        sceneCfg.oceanWaveAmplitude = 1.75f;
+                        sceneCfg.oceanTurbidity = 1.60f;
+                        (void)sceneRenderer->SetOceanEnabled(true);
+                        sceneRenderer->SetOceanParams(sceneCfg.oceanWaterLevel,
+                                                      sceneCfg.oceanWindSpeed,
+                                                      sceneCfg.oceanChoppiness,
+                                                      sceneCfg.oceanWaveAmplitude,
+                                                      sceneCfg.oceanTurbidity);
+                        debugUi.ShowToast("OCEAN: STORMY WAVES");
+                    } else if (ocPreset1 == 2) {
+                        const auto nextV =
+                            (sceneRenderer->GetDebugViewMode() == renderer::DebugViewMode::Water)
+                                ? renderer::DebugViewMode::Final
+                                : renderer::DebugViewMode::Water;
+                        sceneCfg.debugView = nextV;
+                        sceneRenderer->SetDebugViewMode(nextV);
+                    }
+                    bool ocChanged = false;
+                    ocChanged |= debugUi.SliderFloat("sld_oc_lvl", "Water Level (m)",
+                                                     &sceneCfg.oceanWaterLevel, -3.0f, 3.0f,
+                                                     "%.2f m");
+                    ocChanged |= debugUi.SliderFloat("sld_oc_wnd", "Wind Speed",
+                                                     &sceneCfg.oceanWindSpeed, 2.0f, 28.0f,
+                                                     "%.1f m/s");
+                    ocChanged |= debugUi.SliderFloat("sld_oc_chp", "Choppiness",
+                                                     &sceneCfg.oceanChoppiness, 0.0f, 2.2f,
+                                                     "%.2f");
+                    ocChanged |= debugUi.SliderFloat("sld_oc_amp", "Wave Height",
+                                                     &sceneCfg.oceanWaveAmplitude, 0.2f, 2.5f,
+                                                     "%.2fx");
+                    ocChanged |= debugUi.SliderFloat("sld_oc_trb", "Turbidity",
+                                                     &sceneCfg.oceanTurbidity, 0.25f, 3.0f,
+                                                     "%.2f");
+                    if (ocChanged) {
+                        sceneRenderer->SetOceanParams(sceneCfg.oceanWaterLevel,
+                                                      sceneCfg.oceanWindSpeed,
+                                                      sceneCfg.oceanChoppiness,
+                                                      sceneCfg.oceanWaveAmplitude,
+                                                      sceneCfg.oceanTurbidity);
+                    }
+                }
+
                 if (debugUi.Section("sec_fog", "VOLUMETRIC FOG", false)) {
                     bool fogOn = sceneRenderer->IsVolumetricFogActive();
                     if (debugUi.Checkbox("chk_fog", "Froxel 3D Fog", &fogOn)) {
@@ -1834,6 +1970,13 @@ int main(int argc, char** argv) {
             std::cout << "[WindowApp] Time-of-Day Cycle: "
                       << (sceneCfg.enableTimeOfDayCycle ? "ON" : "OFF") << "\n";
         }
+        if (inputTracker.toggleOceanRequested) {
+            sceneCfg.enableOcean = !sceneCfg.enableOcean;
+            (void)sceneRenderer->SetOceanEnabled(sceneCfg.enableOcean);
+            debugUi.ShowToast(sceneRenderer->IsOceanActive() ? "FFT OCEAN: ON" : "FFT OCEAN: OFF");
+            std::cout << "[WindowApp] FFT Physical Ocean: "
+                      << (sceneRenderer->IsOceanActive() ? "ON" : "OFF") << "\n";
+        }
         if (rebuildRequested || inputTracker.toggleBindlessRequested ||
             inputTracker.toggleRtShadowRequested || inputTracker.toggleMeshletRequested ||
             inputTracker.toggleGtaoRequested || inputTracker.toggleAutoExposureRequested ||
@@ -1962,6 +2105,7 @@ int main(int argc, char** argv) {
               << ",VISBUF:" << (st.visBufferActive ? "ON" : "OFF")
               << ",ATMO:" << (st.atmosphereActive ? "ON" : "OFF")
               << ",CLD:" << (st.volumetricCloudsActive ? "ON" : "OFF")
+              << ",OCEAN:" << (st.oceanActive ? "ON" : "OFF")
               << ",MB:" << (st.motionBlurActive ? "ON" : "OFF")
               << ",DOF:" << (st.dofActive ? "ON" : "OFF")
               << ",TM:" << renderer::passes::ToneMapOperatorName(st.toneMapOperator)

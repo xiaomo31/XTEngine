@@ -1,0 +1,72 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform OceanUBO {
+    vec4 params0;        // x = timeSec, y = windSpeed, z = choppiness, w = waveAmplitude
+    vec4 params1;        // x = waterLevel, y = turbidity, z = windDirX, w = windDirZ
+    vec4 params2;        // x = patchSizeL, y = detailPatchSizeL, z = skyMode, w = cloudBlend
+    vec4 sunColorAndDay; // rgb = physical sun color, w = dayFactor
+} uOcean;
+
+layout(rgba16f, set = 0, binding = 1) writeonly uniform image2D uSpectrumH0Out;
+
+const float kPi = 3.14159265359;
+const float kGravity = 9.81;
+const int kN = 128;
+
+vec2 Hash22(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.xx + p3.yz) * p3.zy);
+}
+
+vec2 GaussianPair(ivec2 id) {
+    vec2 u = max(Hash22(vec2(id) + vec2(17.3, 41.7)), vec2(1e-5));
+    float r = sqrt(-2.0 * log(u.x));
+    float theta = 2.0 * kPi * u.y;
+    return vec2(r * cos(theta), r * sin(theta));
+}
+
+float PhillipsSpectrum(vec2 k, vec2 windDir, float windSpeed, float patchL) {
+    float kLenSq = dot(k, k);
+    if (kLenSq < 1e-6) return 0.0;
+    float kLen = sqrt(kLenSq);
+    float L = (windSpeed * windSpeed) / kGravity;
+    float kL = kLen * L;
+    vec2 kNorm = k / kLen;
+    float kDotW = dot(kNorm, windDir);
+    // Directional spreading with subtle cross-swell so waves look rich from any orbit angle
+    float dirSpread = mix(kDotW * kDotW, 0.22, 0.16);
+    if (kDotW < 0.0) {
+        dirSpread *= 0.35; // gentle upwind reflection
+    }
+    float damp = 0.0012 * patchL;
+    float phillips = (0.055 * exp(-1.0 / max(kL * kL, 1e-5)) / (kLenSq * kLenSq)) *
+                     dirSpread * exp(-kLenSq * damp * damp);
+    return phillips;
+}
+
+vec2 EvalH0(ivec2 idx, vec2 windDir, float windSpeed, float patchL) {
+    vec2 n = vec2(idx) - vec2(float(kN) * 0.5);
+    vec2 k = (2.0 * kPi / max(patchL, 1.0)) * n;
+    float p = PhillipsSpectrum(k, windDir, windSpeed, patchL);
+    vec2 g = GaussianPair(idx);
+    return g * sqrt(max(p, 0.0) * 0.5);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= kN || px.y >= kN) return;
+
+    float windSpeed = clamp(uOcean.params0.y, 1.0, 35.0);
+    vec2 windDir = normalize(vec2(uOcean.params1.z, uOcean.params1.w) + vec2(1e-5, 0.0));
+    float patchL = max(uOcean.params2.x, 4.0);
+
+    vec2 h0 = EvalH0(px, windDir, windSpeed, patchL);
+    ivec2 negPx = ivec2((kN - px.x) & (kN - 1), (kN - px.y) & (kN - 1));
+    vec2 h0Neg = EvalH0(negPx, windDir, windSpeed, patchL);
+    vec2 h0NegConj = vec2(h0Neg.x, -h0Neg.y);
+
+    imageStore(uSpectrumH0Out, px, vec4(h0, h0NegConj));
+}
