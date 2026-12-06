@@ -1,0 +1,724 @@
+#include "engine/editor/editor_context.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <limits>
+
+namespace engine::editor {
+
+namespace {
+
+const char* kGltfPresets[5] = {
+    "(NONE / PRIMITIVE)",
+    "assets://assets/models/animated_robot_showcase.glb",
+    "assets://assets/models/pbr_showcase.glb",
+    "assets://assets/models/gltf_materials_showcase.glb",
+    "assets://assets/models/gi_clearcoat_glass_showcase.glb",
+};
+
+const char* kGltfShortNames[5] = {
+    "PRIMITIVE",
+    "ROBOT.GLB",
+    "PBR.GLB",
+    "MATS.GLB",
+    "GLASS.GLB",
+};
+
+const char* PrimitiveName(uint32_t meshId) noexcept {
+    switch (meshId % 4u) {
+        case 0u: return "CUBE";
+        case 1u: return "SPHERE";
+        case 2u: return "CYLINDER";
+        case 3u: return "PLANE";
+    }
+    return "CUBE";
+}
+
+}  // namespace
+
+void EditorContext::SelectEntity(ecs::EntityId entity, PickMethod source) {
+    selectedEntity_ = entity;
+    lastPickMethod_ = entity.IsValid() ? source : PickMethod::None;
+    gizmo_.CancelDrag();
+}
+
+ecs::EntityId EditorContext::FindEntityByName(const ecs::World& world,
+                                              const std::string& name) const {
+    if (name.empty()) return ecs::kInvalidEntity;
+    ecs::EntityId found = ecs::kInvalidEntity;
+    for (ecs::EntityId e : world.GetAliveEntities()) {
+        if (const auto* tag = world.TryGet<ecs::TagComponent>(e)) {
+            if (tag->name == name) {
+                found = e;
+                break;
+            }
+        }
+    }
+    return found;
+}
+
+bool EditorContext::EnterPie(ecs::World& world, renderer::ui::DebugUiContext* ui) {
+    if (mode_ == EditorMode::Play) return false;
+    gizmo_.CancelDrag();
+    pieEditSnapshotJson_ = world.SerializeSceneJson();
+    selectedNameBeforePie_.clear();
+    if (const auto* tag = world.TryGet<ecs::TagComponent>(selectedEntity_)) {
+        selectedNameBeforePie_ = tag->name;
+    }
+    mode_ = EditorMode::Play;
+    if (ui) ui->ShowToast("ENTERED PLAY-IN-EDITOR (PIE)", 2.0f, false);
+    return true;
+}
+
+bool EditorContext::ExitPie(ecs::World& world, ecs::RenderSceneBridge& bridge,
+                            renderer::SceneRenderer& renderer, assets::AssetManager* assetMgr,
+                            renderer::ui::DebugUiContext* ui) {
+    if (mode_ != EditorMode::Play) return false;
+    gizmo_.CancelDrag();
+    bridge.Reset(&renderer, assetMgr);
+
+    std::string err;
+    const bool ok = world.DeserializeSceneJson(pieEditSnapshotJson_, &err);
+    (void)world.UpdateTransformHierarchy();
+    world.SnapshotPreviousTransforms();
+    mode_ = EditorMode::Edit;
+    selectedEntity_ = FindEntityByName(world, selectedNameBeforePie_);
+    if (onWorldRestored_) {
+        onWorldRestored_(world);
+    }
+    if (ui) {
+        if (ok) {
+            ui->ShowToast("STOPPED PIE (EDIT WORLD RESTORED)", 2.2f, false);
+        } else {
+            ui->ShowToast("PIE RESTORE ERR: " + err, 3.0f, true);
+        }
+    }
+    return ok;
+}
+
+bool EditorContext::TogglePie(ecs::World& world, ecs::RenderSceneBridge& bridge,
+                              renderer::SceneRenderer& renderer, assets::AssetManager* assetMgr,
+                              renderer::ui::DebugUiContext* ui) {
+    if (mode_ == EditorMode::Edit) {
+        return EnterPie(world, ui);
+    }
+    return ExitPie(world, bridge, renderer, assetMgr, ui);
+}
+
+ecs::EntityId EditorContext::PickEntityByRay(const ecs::World& world,
+                                             const renderer::scene::FpsCamera& camera, float normX,
+                                             float normY, float aspect) noexcept {
+    constexpr uint32_t kRefW = 1000u;
+    const uint32_t kRefH =
+        std::max<uint32_t>(1u, static_cast<uint32_t>(std::lround(1000.0f / std::max(aspect, 0.1f))));
+    Vec3 rayOrig{}, rayDir{};
+    Gizmo3D::ScreenToWorldRay(normX * static_cast<float>(kRefW), normY * static_cast<float>(kRefH),
+                              kRefW, kRefH, camera, rayOrig, rayDir);
+
+    ecs::EntityId best = ecs::kInvalidEntity;
+    float bestT = std::numeric_limits<float>::max();
+
+    for (ecs::EntityId e : world.GetAliveEntities()) {
+        const auto* tr = world.TryGet<ecs::TransformComponent>(e);
+        const auto* mr = world.TryGet<ecs::MeshRendererComponent>(e);
+        if (!tr || !mr || !mr->visible) continue;
+
+        const Vec3 center = tr->worldMatrix.ExtractTranslation();
+        const float radius =
+            std::max(0.05f, mr->localBoundingRadius * std::max(tr->worldMatrix.ExtractMaxScale(), 1e-3f));
+
+        // Ray-sphere intersection: |o + t*d - c|^2 = r^2
+        const Vec3 oc = rayOrig - center;
+        const float b = oc.x * rayDir.x + oc.y * rayDir.y + oc.z * rayDir.z;
+        const float c = (oc.x * oc.x + oc.y * oc.y + oc.z * oc.z) - radius * radius;
+        const float disc = b * b - c;
+        if (disc < 0.0f) continue;
+
+        const float sqrtD = std::sqrt(disc);
+        float t = -b - sqrtD;
+        if (t < camera.GetNearZ()) {
+            t = -b + sqrtD;
+        }
+        if (t >= camera.GetNearZ() && t < bestT) {
+            bestT = t;
+            best = e;
+        }
+    }
+    return best;
+}
+
+bool EditorContext::PollPickResults(ecs::World& world, const ecs::RenderSceneBridge& bridge,
+                                    renderer::SceneRenderer& renderer,
+                                    renderer::ui::DebugUiContext* ui) {
+    renderer::PixelPickResult res{};
+    if (!renderer.ConsumePixelPickResult(res)) return false;
+
+    if (res.hit) {
+        const ecs::EntityId hitEntity = bridge.FindEntityBySlot(res.instanceSlot);
+        if (hitEntity.IsValid() && world.IsAlive(hitEntity)) {
+            selectedEntity_ = hitEntity;
+            lastPickMethod_ = PickMethod::VisBufferGpu;
+            lastPickPrimitiveId_ = res.primitiveId;
+            if (ui) {
+                const auto* tag = world.TryGet<ecs::TagComponent>(hitEntity);
+                char buf[96];
+                std::snprintf(buf, sizeof(buf), "PICKED: %s (VISBUF PRIM #%u)",
+                              tag ? tag->name.c_str() : "Entity", res.primitiveId);
+                ui->ShowToast(buf, 1.8f, false);
+            }
+            return true;
+        }
+    }
+
+    selectedEntity_ = ecs::kInvalidEntity;
+    lastPickMethod_ = PickMethod::VisBufferGpu;
+    lastPickPrimitiveId_ = 0u;
+    return true;
+}
+
+void EditorContext::TriggerViewportPick(ecs::World& world, renderer::SceneRenderer& renderer,
+                                        float mouseX, float mouseY, uint32_t fbW, uint32_t fbH,
+                                        renderer::ui::DebugUiContext* ui) {
+    if (fbW == 0u || fbH == 0u) return;
+    const float normX = std::clamp(mouseX / static_cast<float>(fbW), 0.0f, 1.0f);
+    const float normY = std::clamp(mouseY / static_cast<float>(fbH), 0.0f, 1.0f);
+
+    if (renderer.IsVisBufferActive() &&
+        renderer.RequestPixelPick(normX, normY, nextPickSeq_++)) {
+        return;
+    }
+
+    // Fallback when Forward+ is active: immediate analytical raycast
+    const float aspect = static_cast<float>(fbW) / static_cast<float>(fbH);
+    const ecs::EntityId hit = PickEntityByRay(world, renderer.GetCamera(), normX, normY, aspect);
+    SelectEntity(hit, PickMethod::CpuRaycast);
+    if (ui && hit.IsValid()) {
+        const auto* tag = world.TryGet<ecs::TagComponent>(hit);
+        ui->ShowToast(std::string("PICKED (RAY): ") + (tag ? tag->name : "Entity"), 1.6f, false);
+    }
+}
+
+bool EditorContext::Undo(ecs::World& world, renderer::ui::DebugUiContext* ui) {
+    if (mode_ == EditorMode::Play) return false;
+    const std::string label = undoStack_.GetUndoLabel();
+    if (!undoStack_.Undo(world)) return false;
+    if (selectedEntity_.IsValid() && !world.IsAlive(selectedEntity_)) {
+        selectedEntity_ = ecs::kInvalidEntity;
+    }
+    if (onWorldRestored_) onWorldRestored_(world);
+    if (ui) ui->ShowToast("UNDO: " + label, 1.6f, false);
+    return true;
+}
+
+bool EditorContext::Redo(ecs::World& world, renderer::ui::DebugUiContext* ui) {
+    if (mode_ == EditorMode::Play) return false;
+    const std::string label = undoStack_.GetRedoLabel();
+    if (!undoStack_.Redo(world)) return false;
+    if (selectedEntity_.IsValid() && !world.IsAlive(selectedEntity_)) {
+        selectedEntity_ = ecs::kInvalidEntity;
+    }
+    if (onWorldRestored_) onWorldRestored_(world);
+    if (ui) ui->ShowToast("REDO: " + label, 1.6f, false);
+    return true;
+}
+
+bool EditorContext::DeleteSelected(ecs::World& world, renderer::ui::DebugUiContext* ui) {
+    if (mode_ == EditorMode::Play || !selectedEntity_.IsValid() || !world.IsAlive(selectedEntity_)) {
+        return false;
+    }
+    const std::string beforeJson = world.SerializeSceneJson();
+    std::string victimName = "Entity";
+    if (const auto* tag = world.TryGet<ecs::TagComponent>(selectedEntity_)) {
+        victimName = tag->name;
+    }
+    world.DestroyEntity(selectedEntity_);
+    (void)world.UpdateTransformHierarchy();
+    const std::string afterJson = world.SerializeSceneJson();
+    undoStack_.PushExecuted(std::make_unique<WorldSnapshotCommand>(
+        beforeJson, afterJson, "Delete " + victimName));
+    selectedEntity_ = ecs::kInvalidEntity;
+    gizmo_.CancelDrag();
+    if (ui) ui->ShowToast("DELETED: " + victimName, 1.8f, false);
+    return true;
+}
+
+ecs::EntityId EditorContext::DuplicateSelected(ecs::World& world,
+                                               renderer::ui::DebugUiContext* ui) {
+    if (mode_ == EditorMode::Play || !selectedEntity_.IsValid() || !world.IsAlive(selectedEntity_)) {
+        return ecs::kInvalidEntity;
+    }
+    const std::string beforeJson = world.SerializeSceneJson();
+    const auto* srcTag = world.TryGet<ecs::TagComponent>(selectedEntity_);
+    const std::string newName =
+        (srcTag ? srcTag->name : std::string("Entity")) + "_Copy" + std::to_string(++createCounter_);
+
+    const ecs::EntityId dup = world.CreateEntity(newName);
+    if (const auto* tr = world.TryGet<ecs::TransformComponent>(selectedEntity_)) {
+        auto& dTr = world.Emplace<ecs::TransformComponent>(dup);
+        dTr.position = tr->position + Vec3{1.15f, 0.0f, 0.0f};
+        dTr.rotation = tr->rotation;
+        dTr.scale = tr->scale;
+        dTr.MarkDirty();
+    }
+    if (const auto* mr = world.TryGet<ecs::MeshRendererComponent>(selectedEntity_)) {
+        auto& dMr = world.Emplace<ecs::MeshRendererComponent>(dup, *mr);
+        dMr.dirty = true;
+    }
+    if (const auto* lt = world.TryGet<ecs::LightComponent>(selectedEntity_)) {
+        world.Emplace<ecs::LightComponent>(dup, *lt);
+    }
+    const ecs::EntityId parent = world.GetParent(selectedEntity_);
+    if (parent.IsValid()) {
+        (void)world.SetParent(dup, parent);
+    }
+    (void)world.UpdateTransformHierarchy();
+    const std::string afterJson = world.SerializeSceneJson();
+    undoStack_.PushExecuted(std::make_unique<WorldSnapshotCommand>(
+        beforeJson, afterJson, "Duplicate " + newName));
+    SelectEntity(dup, PickMethod::HierarchyPanel);
+    if (ui) ui->ShowToast("DUPLICATED: " + newName, 1.8f, false);
+    return dup;
+}
+
+ecs::EntityId EditorContext::CreatePrimitiveEntity(ecs::World& world, ecs::PrimitiveMesh primitive,
+                                                   ecs::EntityId parent,
+                                                   renderer::ui::DebugUiContext* ui) {
+    const std::string beforeJson = (mode_ == EditorMode::Edit) ? world.SerializeSceneJson() : "";
+    const uint32_t idNum = ++createCounter_;
+    const std::string name =
+        std::string("Editor_") + PrimitiveName(static_cast<uint32_t>(primitive)) + "_" +
+        std::to_string(idNum);
+    const ecs::EntityId e = world.CreateEntity(name);
+    const float ang = static_cast<float>(idNum) * 0.9f;
+    auto& tr = world.Emplace<ecs::TransformComponent>(e);
+    tr.SetPosition({std::cos(ang) * 2.1f, 1.65f, std::sin(ang) * 2.1f});
+    tr.SetUniformScale(0.68f);
+
+    auto& mr = world.Emplace<ecs::MeshRendererComponent>(e);
+    mr.meshId = static_cast<uint32_t>(primitive);
+    mr.materialSlot = idNum % 4u;
+    mr.color[0] = 0.55f + 0.40f * std::sin(ang * 1.3f);
+    mr.color[1] = 0.55f + 0.40f * std::cos(ang * 1.7f);
+    mr.color[2] = 0.88f;
+
+    if (parent.IsValid() && world.IsAlive(parent)) {
+        (void)world.SetParent(e, parent);
+    }
+    (void)world.UpdateTransformHierarchy();
+    if (mode_ == EditorMode::Edit) {
+        undoStack_.PushExecuted(std::make_unique<WorldSnapshotCommand>(
+            beforeJson, world.SerializeSceneJson(), "Create " + name));
+    }
+    SelectEntity(e, PickMethod::HierarchyPanel);
+    if (ui) ui->ShowToast("CREATED: " + name, 1.8f, false);
+    return e;
+}
+
+ecs::EntityId EditorContext::CreateStreamedGltfEntity(ecs::World& world, const std::string& vfsPath,
+                                                      renderer::ui::DebugUiContext* ui) {
+    const std::string beforeJson = (mode_ == EditorMode::Edit) ? world.SerializeSceneJson() : "";
+    const uint32_t idNum = ++createCounter_;
+    const std::string name = "Editor_GLTF_" + std::to_string(idNum);
+    const ecs::EntityId e = world.CreateEntity(name);
+    const float ang = static_cast<float>(idNum) * 1.05f;
+    auto& tr = world.Emplace<ecs::TransformComponent>(e);
+    tr.SetPosition({std::cos(ang) * 2.4f, 1.55f, std::sin(ang) * 2.4f});
+    tr.SetUniformScale(0.85f);
+
+    auto& mr = world.Emplace<ecs::MeshRendererComponent>(e);
+    mr.meshAssetPath = vfsPath;
+    mr.placeholderMeshId = static_cast<uint32_t>(ecs::PrimitiveMesh::Cube);
+    mr.materialSlot = idNum % 4u;
+    mr.color[0] = 0.92f;
+    mr.color[1] = 0.88f;
+    mr.color[2] = 0.82f;
+
+    (void)world.UpdateTransformHierarchy();
+    if (mode_ == EditorMode::Edit) {
+        undoStack_.PushExecuted(std::make_unique<WorldSnapshotCommand>(
+            beforeJson, world.SerializeSceneJson(), "Stream " + name));
+    }
+    SelectEntity(e, PickMethod::HierarchyPanel);
+    if (ui) ui->ShowToast("STREAMED: " + name, 1.8f, false);
+    return e;
+}
+
+void EditorContext::FocusCameraOnSelected(const ecs::World& world,
+                                          renderer::SceneRenderer& renderer) const {
+    if (!selectedEntity_.IsValid() || !world.IsAlive(selectedEntity_)) return;
+    const auto* tr = world.TryGet<ecs::TransformComponent>(selectedEntity_);
+    if (!tr) return;
+    const Vec3 target = tr->worldMatrix.ExtractTranslation();
+    const float dist = std::clamp(tr->worldMatrix.ExtractMaxScale() * 4.5f, 3.2f, 12.0f);
+    const Vec3 eye = target + Vec3{dist * 0.55f, dist * 0.45f, dist * 0.85f};
+    const Vec3 d = target - eye;
+    const float horiz = std::sqrt(d.x * d.x + d.z * d.z);
+    renderer.GetCamera().SetPosition(eye.x, eye.y, eye.z);
+    renderer.GetCamera().SetAngles(std::atan2(d.x, -d.z),
+                                   std::atan2(d.y, std::max(horiz, 1e-4f)));
+}
+
+void EditorContext::CollectHierarchyTree(
+    const ecs::World& world, ecs::EntityId node, uint32_t depth,
+    std::vector<std::pair<ecs::EntityId, uint32_t>>& outList) const {
+    if (!world.IsAlive(node)) return;
+    outList.push_back({node, depth});
+    for (ecs::EntityId ch : world.GetChildren(node)) {
+        CollectHierarchyTree(world, ch, depth + 1u, outList);
+    }
+}
+
+void EditorContext::BuildHierarchyPanel(ecs::World& world, ecs::RenderSceneBridge& bridge,
+                                        renderer::SceneRenderer& renderer,
+                                        assets::AssetManager& assets, const Vfs& vfs,
+                                        renderer::ui::DebugUiContext& ui,
+                                        const ecs::BridgeSyncStats& bridgeStats) {
+    const char* title = (mode_ == EditorMode::Play) ? "EDITOR [PLAYING PIE]" : "XTENGINE E3 EDITOR";
+    if (ui.BeginPanel("e3_hierarchy", title, 12.0f, 266.0f, 318.0f, 444.0f)) {
+        const auto aStats = assets.GetStats();
+        char line[128];
+        std::snprintf(line, sizeof(line), "MODE:%s ENT:%u SLOT:%u/%u",
+                      mode_ == EditorMode::Play ? "PLAY" : "EDIT", world.GetAliveEntityCount(),
+                      bridgeStats.activeMeshInstances, bridgeStats.poolCapacity);
+        ui.Label(line, mode_ == EditorMode::Play ? renderer::ui::UiColor{0.34f, 0.96f, 0.56f, 1.0f}
+                                                 : renderer::ui::UiColor{0.55f, 0.95f, 0.88f, 1.0f});
+
+        std::snprintf(line, sizeof(line), "ASSETS:%u/%u | UNDO:%zu REDO:%zu", aStats.readyCount,
+                      aStats.totalRegistered, undoStack_.GetUndoCount(), undoStack_.GetRedoCount());
+        ui.Label(line, {0.80f, 0.88f, 0.96f, 1.0f});
+
+        // PIE Play / Stop + Undo/Redo controls
+        const int pieAct = ui.ButtonRow2(
+            "btn_pie", mode_ == EditorMode::Play ? "STOP PIE" : "PLAY (PIE)",
+            mode_ == EditorMode::Play, "btn_save_e3", "SAVE JSON", false);
+        if (pieAct == 1) {
+            (void)TogglePie(world, bridge, renderer, &assets, &ui);
+        } else if (pieAct == 2) {
+            const std::string json = world.SerializeSceneJson();
+            if (vfs.WriteText("user://e3_editor_scene.json", json)) {
+                ui.ShowToast("SAVED user://e3_editor_scene.json", 2.0f, false);
+            }
+        }
+
+        if (mode_ == EditorMode::Edit) {
+            const int urAct = ui.ButtonRow2("btn_undo", "UNDO (Z)", undoStack_.CanUndo(),
+                                            "btn_redo", "REDO (X)", undoStack_.CanRedo());
+            if (urAct == 1) (void)Undo(world, &ui);
+            if (urAct == 2) (void)Redo(world, &ui);
+
+            const int addAct = ui.ButtonRow2("btn_add_cube", "+ CUBE", false,
+                                             "btn_add_glb", "+ STREAM GLB", false);
+            if (addAct == 1) {
+                (void)CreatePrimitiveEntity(world, ecs::PrimitiveMesh::Cube, ecs::kInvalidEntity,
+                                            &ui);
+            } else if (addAct == 2) {
+                (void)CreateStreamedGltfEntity(
+                    world, kGltfPresets[1u + (createCounter_ % 4u)], &ui);
+            }
+
+            const int modAct = ui.ButtonRow2("btn_dup", "DUPLICATE", false,
+                                             "btn_del", "DELETE", false);
+            if (modAct == 1) (void)DuplicateSelected(world, &ui);
+            if (modAct == 2) (void)DeleteSelected(world, &ui);
+        }
+
+        ui.Separator();
+
+        if (ui.Section("sec_tree", "SCENE HIERARCHY", true)) {
+            std::vector<std::pair<ecs::EntityId, uint32_t>> tree;
+            for (ecs::EntityId e : world.GetAliveEntities()) {
+                if (!world.GetParent(e).IsValid()) {
+                    CollectHierarchyTree(world, e, 0u, tree);
+                }
+            }
+            for (size_t i = 0; i < tree.size(); ++i) {
+                const ecs::EntityId e = tree[i].first;
+                const uint32_t depth = std::min<uint32_t>(tree[i].second, 4u);
+                const auto* tag = world.TryGet<ecs::TagComponent>(e);
+                const auto* mr = world.TryGet<ecs::MeshRendererComponent>(e);
+                const bool hasLight = world.Has<ecs::LightComponent>(e);
+                const bool isEnv =
+                    world.Has<ecs::AtmosphereComponent>(e) || world.Has<ecs::OceanComponent>(e);
+
+                const char* badge = isEnv ? "[E]" : (mr ? (mr->meshAssetPath.empty() ? "[M]" : "[G]")
+                                                        : (hasLight ? "[L]" : "[N]"));
+                std::string label(depth * 2u, ' ');
+                if (depth > 0u) label += "- ";
+                label += badge;
+                label += " ";
+                label += tag ? tag->name : "Entity";
+
+                char bid[48];
+                std::snprintf(bid, sizeof(bid), "hier_%u_%u", e.index, e.generation);
+                if (ui.Button(bid, label.c_str(), e == selectedEntity_)) {
+                    SelectEntity(e, PickMethod::HierarchyPanel);
+                }
+            }
+        }
+    }
+    ui.EndPanel();
+}
+
+void EditorContext::BuildInspectorPanel(ecs::World& world, renderer::SceneRenderer& renderer,
+                                        renderer::ui::DebugUiContext& ui) {
+    if (ui.BeginPanel("e3_inspector", "INSPECTOR & GIZMO", 932.0f, 286.0f, 336.0f, 424.0f)) {
+        // Gizmo mode bar
+        const int gRow1 = ui.ButtonRow2("g_trans", "MOVE (1)",
+                                        gizmo_.GetMode() == GizmoMode::Translate,
+                                        "g_rot", "ROTATE (2)",
+                                        gizmo_.GetMode() == GizmoMode::Rotate);
+        if (gRow1 == 1) gizmo_.SetMode(GizmoMode::Translate);
+        if (gRow1 == 2) gizmo_.SetMode(GizmoMode::Rotate);
+
+        const int gRow2 = ui.ButtonRow2("g_scale", "SCALE (3)",
+                                        gizmo_.GetMode() == GizmoMode::Scale,
+                                        "g_focus", "FOCUS (F)", false);
+        if (gRow2 == 1) gizmo_.SetMode(GizmoMode::Scale);
+        if (gRow2 == 2) FocusCameraOnSelected(world, renderer);
+
+        char pickBuf[96];
+        std::snprintf(pickBuf, sizeof(pickBuf), "PICK:%s  GIZMO:%s",
+                      PickMethodName(lastPickMethod_), GizmoModeName(gizmo_.GetMode()));
+        ui.Label(pickBuf, {0.96f, 0.84f, 0.46f, 1.0f});
+        ui.Separator();
+
+        if (!selectedEntity_.IsValid() || !world.IsAlive(selectedEntity_)) {
+            ui.Label("CLICK ANY 3D OBJECT OR", {0.72f, 0.80f, 0.88f, 1.0f});
+            ui.Label("SELECT IN HIERARCHY TREE.", {0.72f, 0.80f, 0.88f, 1.0f});
+            ui.EndPanel();
+            return;
+        }
+
+        const auto* tag = world.TryGet<ecs::TagComponent>(selectedEntity_);
+        char head[128];
+        std::snprintf(head, sizeof(head), "ENTITY: %s (#%u)",
+                      tag ? tag->name.c_str() : "Entity", selectedEntity_.index);
+        ui.Label(head, {0.42f, 0.95f, 0.92f, 1.0f});
+
+        // 1. Transform Component Inspector
+        if (auto* tr = world.TryGet<ecs::TransformComponent>(selectedEntity_)) {
+            if (ui.Section("ins_tr", "TRANSFORM", true)) {
+                const TransformCommand::State before{tr->position, tr->rotation, tr->scale};
+                bool changed = false;
+                changed |= ui.SliderFloat("tr_px", "POS X", &tr->position.x, -12.0f, 12.0f, "%.2f");
+                changed |= ui.SliderFloat("tr_py", "POS Y", &tr->position.y, -4.0f, 12.0f, "%.2f");
+                changed |= ui.SliderFloat("tr_pz", "POS Z", &tr->position.z, -12.0f, 12.0f, "%.2f");
+                float uniformScale = tr->scale.x;
+                if (ui.SliderFloat("tr_sc", "SCALE", &uniformScale, 0.1f, 6.0f, "%.2f")) {
+                    tr->scale = {uniformScale, uniformScale, uniformScale};
+                    changed = true;
+                }
+                if (changed) {
+                    tr->MarkDirty();
+                    (void)world.UpdateTransformHierarchy();
+                    if (mode_ == EditorMode::Edit) {
+                        undoStack_.PushExecuted(std::make_unique<TransformCommand>(
+                            selectedEntity_, before,
+                            TransformCommand::State{tr->position, tr->rotation, tr->scale},
+                            "Inspector Transform"));
+                    }
+                }
+            }
+        }
+
+        // 2. MeshRenderer Component Inspector
+        if (auto* mr = world.TryGet<ecs::MeshRendererComponent>(selectedEntity_)) {
+            if (ui.Section("ins_mr", "MESH RENDERER", true)) {
+                const ecs::MeshRendererComponent before = *mr;
+                bool changed = false;
+
+                int gltfIdx = 0;
+                for (int k = 1; k < 5; ++k) {
+                    if (mr->meshAssetPath == kGltfPresets[k]) {
+                        gltfIdx = k;
+                        break;
+                    }
+                }
+                const int gltfStep =
+                    ui.CycleSelector("mr_gltf", "ASSET", kGltfShortNames[gltfIdx]);
+                if (gltfStep != 0) {
+                    gltfIdx = (gltfIdx + gltfStep + 5) % 5;
+                    mr->meshAssetPath = (gltfIdx == 0) ? std::string{} : std::string(kGltfPresets[gltfIdx]);
+                    changed = true;
+                }
+
+                if (mr->meshAssetPath.empty()) {
+                    const int primStep =
+                        ui.CycleSelector("mr_prim", "PRIMITIVE", PrimitiveName(mr->meshId));
+                    if (primStep != 0) {
+                        mr->meshId = (mr->meshId + static_cast<uint32_t>(primStep + 4)) % 4u;
+                        changed = true;
+                    }
+                }
+
+                char matBuf[16];
+                std::snprintf(matBuf, sizeof(matBuf), "SLOT %u", mr->materialSlot % 4u);
+                const int matStep = ui.CycleSelector("mr_mat", "PBR MAT", matBuf);
+                if (matStep != 0) {
+                    mr->materialSlot = (mr->materialSlot + static_cast<uint32_t>(matStep + 4)) % 4u;
+                    changed = true;
+                }
+
+                changed |= ui.Checkbox("mr_vis", "VISIBLE", &mr->visible);
+                changed |= ui.SliderFloat("mr_r", "COLOR R", &mr->color[0], 0.0f, 1.0f, "%.2f");
+                changed |= ui.SliderFloat("mr_g", "COLOR G", &mr->color[1], 0.0f, 1.0f, "%.2f");
+                changed |= ui.SliderFloat("mr_b", "COLOR B", &mr->color[2], 0.0f, 1.0f, "%.2f");
+
+                if (changed) {
+                    mr->dirty = true;
+                    if (mode_ == EditorMode::Edit) {
+                        undoStack_.PushExecuted(std::make_unique<MeshRendererCommand>(
+                            selectedEntity_, before, *mr, "Edit MeshRenderer"));
+                    }
+                }
+            }
+        }
+
+        // 3. Light Component Inspector
+        if (auto* lt = world.TryGet<ecs::LightComponent>(selectedEntity_)) {
+            if (ui.Section("ins_lt", "LIGHT", true)) {
+                const ecs::LightComponent before = *lt;
+                bool changed = false;
+                changed |= ui.Checkbox("lt_en", "ENABLED", &lt->enabled);
+                changed |= ui.SliderFloat("lt_int", "INTENSITY", &lt->intensity, 0.0f, 40.0f, "%.1f");
+                changed |= ui.SliderFloat("lt_rng", "RANGE", &lt->range, 1.0f, 32.0f, "%.1f");
+                if (changed && mode_ == EditorMode::Edit) {
+                    undoStack_.PushExecuted(std::make_unique<LightCommand>(
+                        selectedEntity_, true, before, true, *lt, "Edit Light"));
+                }
+            }
+        }
+
+        // 4. Environment Components (Atmosphere / Ocean)
+        if (auto* atmo = world.TryGet<ecs::AtmosphereComponent>(selectedEntity_)) {
+            if (ui.Section("ins_atmo", "ATMOSPHERE & CLOUDS", true)) {
+                bool ch = false;
+                ch |= ui.SliderFloat("at_el", "SUN ELEV", &atmo->sunElevationDeg, -6.0f, 65.0f, "%.1f");
+                ch |= ui.SliderFloat("at_az", "SUN AZIM", &atmo->sunAzimuthDeg, 0.0f, 360.0f, "%.0f");
+                ch |= ui.SliderFloat("at_cov", "CLOUDS", &atmo->cloudCoverage, 0.1f, 0.9f, "%.2f");
+                if (ch) atmo->dirty = true;
+            }
+        }
+        if (auto* oc = world.TryGet<ecs::OceanComponent>(selectedEntity_)) {
+            if (ui.Section("ins_oc", "FFT OCEAN", true)) {
+                bool ch = false;
+                ch |= ui.SliderFloat("oc_w", "WIND", &oc->windSpeed, 2.0f, 28.0f, "%.1f");
+                ch |= ui.SliderFloat("oc_c", "CHOPPY", &oc->choppiness, 0.1f, 2.2f, "%.2f");
+                ch |= ui.SliderFloat("oc_a", "AMP", &oc->waveAmplitude, 0.2f, 2.5f, "%.2f");
+                if (ch) oc->dirty = true;
+            }
+        }
+    }
+    ui.EndPanel();
+}
+
+bool EditorContext::UpdateAndBuildOverlay(ecs::World& world, ecs::RenderSceneBridge& bridge,
+                                          renderer::SceneRenderer& renderer,
+                                          assets::AssetManager& assets, const Vfs& vfs,
+                                          renderer::ui::DebugUiContext& ui,
+                                          const renderer::ui::UiInputState& uiInput,
+                                          const ecs::BridgeSyncStats& bridgeStats,
+                                          std::vector<renderer::passes::HudVertex>& outOverlayVertices) {
+    outOverlayVertices.clear();
+    if (!enabled_) return false;
+
+    // 1. Harvest completed async 1x1 Visibility Buffer GPU pick result
+    (void)PollPickResults(world, bridge, renderer, &ui);
+
+    if (selectedEntity_.IsValid() && !world.IsAlive(selectedEntity_)) {
+        selectedEntity_ = ecs::kInvalidEntity;
+    }
+
+    // 2. Build Hierarchy & Inspector UI panels first so UI hit-testing takes priority over 3D viewport
+    BuildHierarchyPanel(world, bridge, renderer, assets, vfs, ui, bridgeStats);
+    BuildInspectorPanel(world, renderer, ui);
+    const bool uiCaptured = ui.WantsCaptureMouse();
+
+    // 3. 3D Gizmo interaction (only in Edit mode and when mouse is not captured by UI panels)
+    bool gizmoCaptured = false;
+    if (mode_ == EditorMode::Edit && !uiCaptured && selectedEntity_.IsValid()) {
+        GizmoPointerInput gIn{};
+        gIn.mouseX = uiInput.mouseX;
+        gIn.mouseY = uiInput.mouseY;
+        gIn.mouseDown = uiInput.mouseDown;
+        gIn.mousePressed = uiInput.mousePressed;
+        gIn.mouseReleased = uiInput.mouseReleased;
+        gIn.fbWidth = uiInput.fbWidth;
+        gIn.fbHeight = uiInput.fbHeight;
+        gizmoCaptured =
+            gizmo_.UpdateInteraction(world, selectedEntity_, renderer.GetCamera(), gIn, undoStack_);
+    } else if (mode_ == EditorMode::Play) {
+        gizmo_.CancelDrag();
+    }
+
+    // 4. Viewport click-to-pick (short click < 7 px movement, outside UI & Gizmo)
+    if (!uiCaptured && !gizmoCaptured) {
+        if (uiInput.mousePressed) {
+            viewportPressActive_ = true;
+            viewportPressX_ = uiInput.mouseX;
+            viewportPressY_ = uiInput.mouseY;
+        }
+        if (uiInput.mouseReleased && viewportPressActive_) {
+            const float dx = uiInput.mouseX - viewportPressX_;
+            const float dy = uiInput.mouseY - viewportPressY_;
+            if (dx * dx + dy * dy <= 49.0f) {
+                TriggerViewportPick(world, renderer, uiInput.mouseX, uiInput.mouseY,
+                                    uiInput.fbWidth, uiInput.fbHeight, &ui);
+            }
+            viewportPressActive_ = false;
+        }
+    } else if (!uiInput.mouseDown) {
+        viewportPressActive_ = false;
+    }
+
+    // 5. Emit 3D Gizmo geometry behind UI panels (single DebugHudPass DrawCall!)
+    if (mode_ == EditorMode::Edit && selectedEntity_.IsValid()) {
+        gizmo_.EmitOverlayVertices(world, selectedEntity_, renderer.GetCamera(), uiInput.fbWidth,
+                                   uiInput.fbHeight, outOverlayVertices);
+    }
+
+    return uiCaptured || gizmoCaptured;
+}
+
+bool EditorContext::HandleKeyDown(uint32_t keyCode, bool /*ctrlHeld*/, ecs::World& world,
+                                  ecs::RenderSceneBridge& bridge, renderer::SceneRenderer& renderer,
+                                  assets::AssetManager& assets, renderer::ui::DebugUiContext* ui) {
+    if (!enabled_) return false;
+    if (keyCode == 'P' || keyCode == 'p') {
+        (void)TogglePie(world, bridge, renderer, &assets, ui);
+        return true;
+    }
+    if (keyCode == '1') {
+        gizmo_.SetMode(GizmoMode::Translate);
+        if (ui) ui->ShowToast("GIZMO: TRANSLATE", 1.2f, false);
+        return true;
+    }
+    if (keyCode == '2') {
+        gizmo_.SetMode(GizmoMode::Rotate);
+        if (ui) ui->ShowToast("GIZMO: ROTATE", 1.2f, false);
+        return true;
+    }
+    if (keyCode == '3') {
+        gizmo_.SetMode(GizmoMode::Scale);
+        if (ui) ui->ShowToast("GIZMO: SCALE", 1.2f, false);
+        return true;
+    }
+    if (keyCode == 'Z' || keyCode == 'z') {
+        return Undo(world, ui);
+    }
+    if (keyCode == 'X' || keyCode == 'x') {
+        return Redo(world, ui);
+    }
+    if (keyCode == 'F' || keyCode == 'f') {
+        FocusCameraOnSelected(world, renderer);
+        return true;
+    }
+    // GLFW Backspace (259) or Delete (261)
+    if (keyCode == 259u || keyCode == 261u) {
+        return DeleteSelected(world, ui);
+    }
+    return false;
+}
+
+}  // namespace engine::editor

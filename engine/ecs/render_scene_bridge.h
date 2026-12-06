@@ -45,6 +45,8 @@ public:
 
     // Look up the assigned GPU instance slot for a living entity (returns UINT32_MAX if none)
     uint32_t FindSlot(EntityId e) const noexcept;
+    // E3: O(1) reverse lookup from GPU Visibility Buffer instance slot -> generational EntityId
+    EntityId FindEntityBySlot(uint32_t slot) const noexcept;
     uint32_t GetTrackedEntityCount() const noexcept {
         return static_cast<uint32_t>(entityToSlot_.size());
     }
@@ -64,6 +66,7 @@ private:
                                 const renderer::DynamicInstanceDesc& b) noexcept;
 
     std::unordered_map<EntityId, uint32_t, EntityIdHash> entityToSlot_;
+    std::vector<EntityId> slotToEntity_;
     std::unordered_map<EntityId, BoundMeshAsset, EntityIdHash> entityAssets_;
     std::vector<uint32_t> freeSlots_;
     std::vector<CachedSlotState> slotCache_;

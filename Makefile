@@ -88,6 +88,9 @@ ENGINE_SRCS := \
 	engine/assets/asset_manager.cpp \
 	engine/ecs/world.cpp \
 	engine/ecs/render_scene_bridge.cpp \
+	engine/editor/undo_stack.cpp \
+	engine/editor/gizmo_3d.cpp \
+	engine/editor/editor_context.cpp \
 	engine/runtime/engine_app.cpp
 
 LIB_SRCS := $(CORE_SRCS) $(NULL_SRCS) $(VULKAN_SRCS) $(PLATFORM_SRCS) $(RENDERER_SRCS)
@@ -123,7 +126,8 @@ TEST_BINS := \
 	build/test_m23_fft_ocean \
 	build/test_e1_engine_core_ecs \
 	build/test_e1_render_scene_bridge \
-	build/test_e2_async_asset_streaming
+	build/test_e2_async_asset_streaming \
+	build/test_e3_editor_gizmo_pie
 
 .PHONY: all shaders test ci clean
 

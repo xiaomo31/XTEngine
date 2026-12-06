@@ -26,6 +26,7 @@ struct DemoSpawnedEvent {
 class XTEngineE1Demo final : public EngineApp {
 public:
     bool orbitCamera = true;
+    bool startOrbitRequested = false;
     std::string initialLoadScenePath;
     std::string dumpScenePath;
 
@@ -88,6 +89,18 @@ protected:
         // Preload HDR environment asynchronously via E2 AssetManager (non-blocking worker job)
         envHandle_ = GetAssets().LoadEnvironmentAsync("assets://assets/env/studio_sunset.hdr");
 
+        // In Editor Edit mode, pre-select the streamed glTF robot so the 3D Transform Gizmo shines on launch
+        if (GetEditor().IsEnabled()) {
+            world.ForEach<TagComponent>([&](EntityId eid, const TagComponent& tag) {
+                if (tag.name == "StreamedGltf_Robot") {
+                    GetEditor().SelectEntity(eid, editor::PickMethod::HierarchyPanel);
+                }
+            });
+            if (!startOrbitRequested) {
+                orbitCamera = false;
+            }
+        }
+
         if (!dumpScenePath.empty()) {
             const std::string json = world.SerializeSceneJson();
             if (GetVfs().WriteText(dumpScenePath, json)) {
@@ -96,10 +109,12 @@ protected:
         }
 
         if (auto* r = GetRenderer()) {
-            r->GetCamera().SetPosition(0.0f, 3.6f, 11.4f);
-            r->GetCamera().SetAngles(0.0f, -0.18f);
+            r->GetCamera().SetPosition(6.8f, 5.1f, 8.6f);
+            r->GetCamera().SetAngles(-0.66f, -0.32f);
         }
     }
+
+    void OnWorldRestored(World& world) override { RebindNamedHandles(world); }
 
     void OnKeyDown(uint32_t keyCode) override {
         if (keyCode == '=' || keyCode == '+') {
@@ -645,11 +660,13 @@ private:
 
 int main(int argc, char** argv) {
     EngineAppConfig cfg{};
-    cfg.title = "XTEngine E2 — Async glTF Streaming + ECS + Ocean & Clouds";
+    cfg.title = "XTEngine E3 — Built-In 3D Scene Editor + VisBuf Picking + Gizmo + PIE";
     cfg.width = 1280u;
     cfg.height = 720u;
     cfg.headlessMaxFrames = 10u;
     cfg.dynamicEntityCapacity = 256u;
+    cfg.enableEditor = true;
+    cfg.startInPlayMode = false;
 
     XTEngineE1Demo demo;
     for (int i = 1; i < argc; ++i) {
@@ -662,6 +679,12 @@ int main(int argc, char** argv) {
             cfg.maxFrames = static_cast<uint32_t>(std::max(1, std::atoi(argv[++i])));
         } else if (arg == "--no-ui") {
             cfg.showUiByDefault = false;
+        } else if (arg == "--no-editor") {
+            cfg.enableEditor = false;
+        } else if (arg == "--play") {
+            cfg.startInPlayMode = true;
+            demo.orbitCamera = true;
+            demo.startOrbitRequested = true;
         } else if (arg == "--no-orbit") {
             demo.orbitCamera = false;
         } else if (arg == "--load-scene" && i + 1 < argc) {
@@ -669,11 +692,11 @@ int main(int argc, char** argv) {
         } else if (arg == "--save-scene" && i + 1 < argc) {
             demo.dumpScenePath = argv[++i];
         } else if (arg == "--help" || arg == "-h") {
-            std::cout << "Usage: engine_demo [--width W] [--height H] [--frames N] [--no-ui] "
-                         "[--no-orbit] [--load-scene <path>] [--save-scene <path>]\n"
-                         "Controls: +/-=Spawn/Despawn Entity, S/L=Save/Load user://e1_scene.json, "
-                         "O/Space=Toggle Orbit, Tab=Toggle Inspector UI, Y=Toggle VisBuffer, "
-                         "V=Cycle Debug View, WASD/QE=Camera, Esc=Quit\n";
+            std::cout << "Usage: engine_demo [--width W] [--height H] [--frames N] [--play] "
+                         "[--no-editor] [--no-ui] [--no-orbit] [--load-scene <path>] [--save-scene <path>]\n"
+                         "Editor Controls: Click=1x1 VisBuf Pick, Drag RGB Axis=3D Gizmo, "
+                         "1/2/3=Move/Rotate/Scale, P=Play/Stop PIE, Z/X=Undo/Redo, F=Focus, "
+                         "Del=Delete, G=Stream glTF, O/Space=Orbit, Tab=Toggle UI, WASD/QE=Camera, Esc=Quit\n";
             return 0;
         }
     }

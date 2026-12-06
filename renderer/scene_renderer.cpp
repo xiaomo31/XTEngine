@@ -965,6 +965,15 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
             r = device_.CreateBuffer(erbDesc, frameSlots_[s].exposureReadbackBuf);
             if (!r.ok()) return r;
         }
+        {
+            rhi::BufferDesc prbDesc{};
+            prbDesc.size = 16;
+            prbDesc.usage = rhi::BufferUsage::CopyDst;
+            prbDesc.memory = rhi::MemoryType::Readback;
+            prbDesc.debugName = "FrameSlotVisPickReadback";
+            r = device_.CreateBuffer(prbDesc, frameSlots_[s].pickReadbackBuf);
+            if (!r.ok()) return r;
+        }
     }
 
     // 3. 加载外部 glTF 2.0 / GLB 资产或生成内置程序化场景，并同步切分/打包 Meshlet 簇数据
@@ -3523,6 +3532,63 @@ void SceneRenderer::SetCustomOverlayVertices(std::span<const passes::HudVertex> 
     customOverlayVertices_.assign(verts.begin(), verts.end());
 }
 
+bool SceneRenderer::RequestPixelPick(float normX, float normY, uint64_t requestId) noexcept {
+    if (!initialized_ || !visBufferActive_ || !visBufferPass_.IsSupported() || !bindlessActive_) {
+        return false;
+    }
+    pendingPickRequest_.active = true;
+    pendingPickRequest_.normX = std::clamp(normX, 0.0f, 1.0f);
+    pendingPickRequest_.normY = std::clamp(normY, 0.0f, 1.0f);
+    pendingPickRequest_.requestId = requestId;
+    return true;
+}
+
+bool SceneRenderer::HasPendingPixelPick() const noexcept {
+    if (pendingPickRequest_.active) return true;
+    for (const auto& slot : frameSlots_) {
+        if (slot.pickReadbackPending) return true;
+    }
+    return false;
+}
+
+void SceneRenderer::PollPendingPixelPicks() noexcept {
+    auto* rbm = device_.GetReadbackManager();
+    if (!rbm) return;
+    for (auto& slot : frameSlots_) {
+        if (!slot.pickReadbackPending || !slot.pickReadbackTicket.ready.IsValid()) {
+            continue;
+        }
+        std::array<std::byte, 8> raw{};
+        rhi::Result rr = rbm->WaitFor(slot.pickReadbackTicket, raw, 0ull);
+        if (rr.ok()) {
+            uint32_t vis[2] = {0u, 0u};
+            std::memcpy(vis, raw.data(), sizeof(vis));
+            completedPickResult_.valid = true;
+            completedPickResult_.requestId = slot.pickRequestId;
+            completedPickResult_.hit = (vis[0] > 0u);
+            completedPickResult_.instanceSlot = (vis[0] > 0u) ? (vis[0] - 1u) : 0xFFFFFFFFu;
+            completedPickResult_.primitiveId = vis[1] & 0x3FFFFFFFu;
+            completedPickResult_.lodLevel = (vis[1] >> 30u) & 3u;
+            completedPickResult_.normX = slot.pickNormX;
+            completedPickResult_.normY = slot.pickNormY;
+            hasCompletedPickResult_ = true;
+            slot.pickReadbackPending = false;
+            slot.pickReadbackTicket = {};
+        } else if (rr.code != rhi::ErrorCode::Timeout) {
+            slot.pickReadbackPending = false;
+            slot.pickReadbackTicket = {};
+        }
+    }
+}
+
+bool SceneRenderer::ConsumePixelPickResult(PixelPickResult& outResult) noexcept {
+    PollPendingPixelPicks();
+    if (!hasCompletedPickResult_) return false;
+    outResult = completedPickResult_;
+    hasCompletedPickResult_ = false;
+    return true;
+}
+
 void SceneRenderer::OnResize(uint32_t /*width*/, uint32_t /*height*/) {
     prevHiZValid_ = false;
     taaHistoryValid_ = false;
@@ -3583,6 +3649,7 @@ rhi::Result SceneRenderer::RenderFrame(uint64_t frameIndex, float dtSeconds) {
         }
         slot.exposureReadbackPending = false;
     }
+    PollPendingPixelPicks();
 
     rhi::AcquireResult acq{};
     rhi::Result r = sc->AcquireNextImage(acq, 1000000000ull);
@@ -3646,6 +3713,7 @@ rhi::Result SceneRenderer::RenderToTexture(uint64_t frameIndex, float dtSeconds,
         }
         slot.exposureReadbackPending = false;
     }
+    PollPendingPixelPicks();
 
     rhi::SubmissionToken finalTok{};
     rhi::Result r =
@@ -4764,7 +4832,8 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         vbDesc.type = rhi::TextureType::Texture2D;
         vbDesc.format = rhi::Format::RG32Uint;
         vbDesc.extent = {width, height, 1};
-        vbDesc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled;
+        vbDesc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled |
+                       rhi::TextureUsage::CopySrc;
         vbDesc.memory = rhi::MemoryType::GpuOnly;
         vbDesc.debugName = "PooledVisBufferRG32U";
         r = resourcePool_->AcquireTexture(vbDesc, pooledVisBufferTex);
@@ -5900,6 +5969,16 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         vSceneIndexBuf = renderGraph_.ImportExternalBuffer(
             sceneIndexBuffer_, rhi::ResourceState::Common, rhi::ResourceState::Common);
     }
+    uint32_t vPickStaging = 0;
+    const bool runPickThisFrame =
+        runVisBufferThisFrame && pendingPickRequest_.active && slot.pickReadbackBuf.IsValid();
+    PendingPickRequest framePickReq{};
+    if (runPickThisFrame) {
+        framePickReq = pendingPickRequest_;
+        pendingPickRequest_.active = false;
+        vPickStaging = renderGraph_.ImportExternalBuffer(
+            slot.pickReadbackBuf, rhi::ResourceState::Common, rhi::ResourceState::CopyDst);
+    }
     if (runVisBufferThisFrame) {
         vVisBuffer = renderGraph_.ImportExternalTexture(
             pooledVisBufferTex, rhi::ResourceState::Undefined, rhi::ResourceState::ShaderRead);
@@ -6084,6 +6163,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     rhi::Result postRecordErr = rhi::Result::Success();
     rhi::Result statsEnqueueErr = rhi::Result::Success();
     rhi::ReadbackTicket pendingStatsTicket{};
+    rhi::ReadbackTicket pendingPickTicket{};
 
     // Pass 0A-0 (E2 可选): 流式动态网格 VB/IB/BLAS 零 WaitIdle 异步上传与 BLAS 首次构建
     if (hasStreamedMeshUploads) {
@@ -7168,6 +7248,36 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                 rhi::Result vr = visBufferPass_.RecordShadePass(cl, *descriptorCache_, vsd);
                 if (!vr.ok() && postRecordErr.ok()) postRecordErr = vr;
             });
+
+        // E3: 零额外渲染 Pass 的 1x1 像素级 Visibility Buffer 非阻塞异步回读（仅 8 字节）
+        if (runPickThisFrame && vPickStaging != 0) {
+            std::array<graph::PassResourceUsage, 2> pickUsages{{
+                {vVisBuffer, graph::ResourceAccess::CopySrc, {0, 1, 0, 1}},
+                {vPickStaging, graph::ResourceAccess::CopyDst, {}},
+            }};
+            const int32_t pickX = std::clamp<int32_t>(
+                static_cast<int32_t>(framePickReq.normX * static_cast<float>(width)), 0,
+                static_cast<int32_t>(width) - 1);
+            const int32_t pickY = std::clamp<int32_t>(
+                static_cast<int32_t>(framePickReq.normY * static_cast<float>(height)), 0,
+                static_cast<int32_t>(height) - 1);
+            renderGraph_.AddPass(
+                "VisBufferPickReadbackPass", rhi::QueueType::Graphics, pickUsages,
+                [this, vVisBuffer, vPickStaging, pickX, pickY, &pendingPickTicket,
+                 &postRecordErr](rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
+                    rhi::ReadbackDesc rd{};
+                    rd.stagingBuffer = res.GetBuffer(vPickStaging);
+                    rd.texture = res.GetTexture(vVisBuffer);
+                    rd.mip = 0u;
+                    rd.arrayLayer = 0u;
+                    rd.aspect = rhi::TextureAspect::All;
+                    rd.extent = {1u, 1u, 1u};
+                    rd.textureOffset = {pickX, pickY, 0};
+                    rhi::Result pr =
+                        device_.GetReadbackManager()->Enqueue(cl, rd, &pendingPickTicket);
+                    if (!pr.ok() && postRecordErr.ok()) postRecordErr = pr;
+                });
+        }
     } else {
     // Pass 3: OpaqueScenePass (Graphics 队列，汇合 DepthPrepass、Hi-Z、阴影/GTAO、Clustered 光源与剔除结果)
     std::vector<graph::PassResourceUsage> opaqueUsages{
@@ -8322,6 +8432,16 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         }
     }
 
+    if (runPickThisFrame && pendingPickTicket.size > 0 && finalTok.IsValid()) {
+        if (device_.GetReadbackManager()->Register(finalTok, pendingPickTicket).ok()) {
+            slot.pickReadbackTicket = pendingPickTicket;
+            slot.pickReadbackPending = true;
+            slot.pickRequestId = framePickReq.requestId;
+            slot.pickNormX = framePickReq.normX;
+            slot.pickNormY = framePickReq.normY;
+        }
+    }
+
     if (hasInstanceUpload) {
         instancesDirty_ = false;
     }
@@ -8559,6 +8679,11 @@ void SceneRenderer::ShutdownResources() {
             (void)device_.Destroy(slot.exposureReadbackBuf);
             slot.exposureReadbackBuf = {};
         }
+        if (slot.pickReadbackBuf.IsValid()) {
+            (void)device_.Destroy(slot.pickReadbackBuf);
+            slot.pickReadbackBuf = {};
+        }
+        slot.pickReadbackPending = false;
         for (auto& sc : slot.secondaryContexts) {
             if (sc) sc->Shutdown();
         }
@@ -8841,6 +8966,9 @@ void SceneRenderer::ShutdownResources() {
     pendingDynamicMeshUploads_.clear();
     pendingStreamedBlasBuilds_.clear();
     dynamicSlotOccupied_.clear();
+    pendingPickRequest_ = {};
+    completedPickResult_ = {};
+    hasCompletedPickResult_ = false;
     lodBias_ = 1.0f;
     std::memset(lodRanges_, 0, sizeof(lodRanges_));
     visBufferActive_ = false;

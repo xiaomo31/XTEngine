@@ -12,6 +12,7 @@
 #include "engine/core/vfs.h"
 #include "engine/ecs/render_scene_bridge.h"
 #include "engine/ecs/world.h"
+#include "engine/editor/editor_context.h"
 #include "renderer/scene_renderer.h"
 #include "renderer/ui/debug_ui.h"
 #include "rhi/core/rhi.h"
@@ -30,6 +31,8 @@ struct EngineAppConfig {
     uint32_t dynamicEntityCapacity = 256u;
     bool forceHeadless = false;
     bool showUiByDefault = true;
+    bool enableEditor = true;
+    bool startInPlayMode = false;
     bool syncEcsPrimaryCamera = false;
     float assetUploadBudgetMs = 2.0f;
     bool enableAssetHotReload = true;
@@ -63,6 +66,7 @@ public:
     assets::AssetManager& GetAssets() noexcept { return assets_; }
     ecs::World& GetWorld() noexcept { return world_; }
     ecs::RenderSceneBridge& GetBridge() noexcept { return bridge_; }
+    editor::EditorContext& GetEditor() noexcept { return editor_; }
     renderer::SceneRenderer* GetRenderer() noexcept { return sceneRenderer_.get(); }
     renderer::ui::DebugUiContext& GetDebugUi() noexcept { return debugUi_; }
     const ecs::BridgeSyncStats& GetLastBridgeStats() const noexcept { return lastBridgeStats_; }
@@ -72,6 +76,7 @@ protected:
     // Override hooks for concrete games / demos
     virtual void OnConfigureRenderer(renderer::SceneRendererConfig& cfg) { (void)cfg; }
     virtual void OnInit(ecs::World& world) { (void)world; }
+    virtual void OnWorldRestored(ecs::World& world) { (void)world; }
     virtual void OnKeyDown(uint32_t keyCode) { (void)keyCode; }
     virtual void OnFilesDropped(const std::vector<std::string>& paths) { (void)paths; }
     virtual void OnFixedUpdate(ecs::World& world, float fixedDt) {
@@ -108,6 +113,8 @@ private:
     ecs::World world_;
     ecs::RenderSceneBridge bridge_;
     ecs::BridgeSyncStats lastBridgeStats_{};
+    editor::EditorContext editor_;
+    std::vector<renderer::passes::HudVertex> combinedOverlayVerts_;
 
     std::unique_ptr<rhi::platform::WindowHost> host_;
     std::unique_ptr<rhi::platform::DisplayManager> displayMgr_;
