@@ -111,6 +111,9 @@ renderer::DebugViewMode ParseDebugViewArg(const std::string& s) {
     if (s == "lod" || s == "lodlevel") {
         return renderer::DebugViewMode::LodLevel;
     }
+    if (s == "visbuf" || s == "visbuffer" || s == "vis" || s == "triangles") {
+        return renderer::DebugViewMode::VisBuffer;
+    }
     return renderer::DebugViewMode::Final;
 }
 
@@ -169,6 +172,7 @@ struct AppInputTracker {
     bool toggleRtReflRequested = false;
     bool toggleLocalShadowRequested = false;
     bool toggleSvgfRequested = false;
+    bool toggleVisBufferRequested = false;
     bool cycleDebugViewRequested = false;
     bool resetDebugViewRequested = false;
     bool toggleProfilerHudRequested = false;
@@ -210,6 +214,7 @@ struct AppInputTracker {
         toggleRtReflRequested = false;
         toggleLocalShadowRequested = false;
         toggleSvgfRequested = false;
+        toggleVisBufferRequested = false;
         cycleDebugViewRequested = false;
         resetDebugViewRequested = false;
         toggleProfilerHudRequested = false;
@@ -277,6 +282,8 @@ struct AppInputTracker {
                         toggleLocalShadowRequested = true;
                     } else if (down && !ev.isRepeat && (ev.keyCode == kKeyK || ev.keyCode == 'k')) {
                         toggleSvgfRequested = true;
+                    } else if (down && !ev.isRepeat && (ev.keyCode == 'Y' || ev.keyCode == 'y')) {
+                        toggleVisBufferRequested = true;
                     }
                     else if (down && !ev.isRepeat && ev.keyCode == kKey0) resetDebugViewRequested = true;
                     else if (down && !ev.isRepeat && (ev.keyCode == kKeyV || ev.keyCode == 'v')) {
@@ -496,6 +503,7 @@ int main(int argc, char** argv) {
     float cliLodBias = 1.0f;
     bool cliStress10k = false;
     uint32_t cliInstances = 64u;
+    bool cliVisBuffer = false;
     bool cliMotionVectors = true;
     float cliFogDensity = 0.012f;
     float cliFogAnisotropy = 0.65f;
@@ -638,6 +646,10 @@ int main(int argc, char** argv) {
             cliCompressedTextures = true;
             cliHiZ = true;
             if (cliInstances < 10000u) cliInstances = 10000u;
+        } else if (arg == "--visbuffer" || arg == "--vis-buffer") {
+            cliVisBuffer = true;
+        } else if (arg == "--no-visbuffer" || arg == "--no-vis-buffer") {
+            cliVisBuffer = false;
         } else if (arg == "--cinematic") {
             cliHiZ = cliIbl = cliSkybox = cliNormalMap = cliPointLights = cliSoftShadows =
                 cliBloom = cliTaa = cliSrgb = cliMipmaps = cliGtao = cliAutoExposure =
@@ -678,9 +690,10 @@ int main(int argc, char** argv) {
                          "[--rt-reflections] [--local-shadows] [--prefer-local-atlas] [--svgf|--no-svgf] "
                          "[--compressed-textures|--no-compressed-textures] [--compression <auto|astc4x4|astc6x6|astc8x8|bc7|none>] "
                          "[--lod|--no-lod] [--lod-bias <f>] [--instances <N>] [--stress-10k] "
+                         "[--visbuffer|--no-visbuffer] "
                          "[--preset <json>] [--ui|--no-ui] "
                          "[--anim-speed <f>] [--pause-anim] [--no-anim] [--ultra] [--cinematic] "
-                         "[--debug-view <final|depth|normal|albedo|rm|shadow|ao|meshlet|ssr|clusters|velocity|volumetric|gi|dof|rt-refl|variance|lod>] "
+                         "[--debug-view <final|depth|normal|albedo|rm|shadow|ao|meshlet|ssr|clusters|velocity|volumetric|gi|dof|rt-refl|variance|lod|visbuf>] "
                          "[--no-profiler] [--dump-graph <dot>] [--dump-trace <json>]\n"
                          "Controls (real window): Drag/Touch=Look, WASD/QE=Move, Wheel=Zoom, "
                          "Tab/H=Toggle Interactive Debug UI, O/Space=Toggle Auto-Orbit, "
@@ -875,6 +888,7 @@ int main(int argc, char** argv) {
     sceneCfg.enableLod = cliLod;
     sceneCfg.lodBias = cliLodBias;
     sceneCfg.enableStressScene = cliStress10k;
+    sceneCfg.enableVisBuffer = cliVisBuffer;
     sceneCfg.enableAnimation = cliEnableAnim;
     sceneCfg.animationPaused = cliPauseAnim;
     sceneCfg.animationSpeed = cliAnimSpeed;
@@ -1235,6 +1249,15 @@ int main(int argc, char** argv) {
                         debugUi.ShowToast(compTexOn ? "COMPRESSED TEX: ON"
                                                     : "COMPRESSED TEX: RGBA8");
                     }
+                    bool visBufOn = sceneRenderer->IsVisBufferActive();
+                    if (debugUi.Checkbox("chk_visbuf", "Visibility Buffer [Y]", &visBufOn)) {
+                        sceneCfg.enableVisBuffer = visBufOn;
+                        if (!sceneRenderer->SetVisBufferEnabled(visBufOn)) {
+                            rebuildRequested = true;
+                        }
+                        debugUi.ShowToast(visBufOn ? "PIPELINE: VISIBILITY BUFFER"
+                                                   : "PIPELINE: FORWARD+");
+                    }
                 }
 
                 if (debugUi.Section("sec_fog", "VOLUMETRIC FOG", false)) {
@@ -1575,6 +1598,14 @@ int main(int argc, char** argv) {
             std::cout << "[WindowApp] SVGF Denoiser: "
                       << (sceneRenderer->IsSvgfActive() ? "ON" : "OFF") << "\n";
         }
+        if (inputTracker.toggleVisBufferRequested) {
+            sceneCfg.enableVisBuffer = !sceneCfg.enableVisBuffer;
+            (void)sceneRenderer->SetVisBufferEnabled(sceneCfg.enableVisBuffer);
+            debugUi.ShowToast(sceneRenderer->IsVisBufferActive() ? "PIPELINE: VISIBILITY BUFFER"
+                                                                 : "PIPELINE: FORWARD+");
+            std::cout << "[WindowApp] Visibility Buffer: "
+                      << (sceneRenderer->IsVisBufferActive() ? "ON" : "OFF") << "\n";
+        }
         if (rebuildRequested || inputTracker.toggleBindlessRequested ||
             inputTracker.toggleRtShadowRequested || inputTracker.toggleMeshletRequested ||
             inputTracker.toggleGtaoRequested || inputTracker.toggleAutoExposureRequested ||
@@ -1700,6 +1731,7 @@ int main(int argc, char** argv) {
               << "(" << st.textureCompressionRatio << "x)"
               << ",LOD:" << (st.lodActive ? "ON" : "OFF")
               << "(" << st.gpuLod0Count << "/" << st.gpuLod1Count << "/" << st.gpuLod2Count << ")"
+              << ",VISBUF:" << (st.visBufferActive ? "ON" : "OFF")
               << ",MB:" << (st.motionBlurActive ? "ON" : "OFF")
               << ",DOF:" << (st.dofActive ? "ON" : "OFF")
               << ",TM:" << renderer::passes::ToneMapOperatorName(st.toneMapOperator)

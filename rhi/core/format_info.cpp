@@ -66,6 +66,7 @@ FormatInfo GetStaticFormatInfo(Format format, TextureAspect aspect) {
 
         // 64-bit
         case Format::RG32Float:
+        case Format::RG32Uint:
         case Format::RGBA16Float:
             if (aspect != TextureAspect::All) return info;
             info.bytesPerBlock = 8;

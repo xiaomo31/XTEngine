@@ -570,11 +570,12 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     const bool wantBindless = config_.enableBindlessMaterials || config_.enableIbl ||
                               config_.enableNormalMapping || config_.enablePointLights ||
                               config_.enableClusteredLighting || config_.enableSsr ||
-                              config_.enableCompressedTextures || config_.enableStressScene;
+                              config_.enableCompressedTextures || config_.enableStressScene ||
+                              config_.enableVisBuffer;
     anyHighEndRequested_ = wantBindless || config_.enableRayTracedShadows ||
                            config_.enableMeshletPipeline || config_.enableGtao ||
                            config_.enableCsmShadows || config_.enableLod ||
-                           config_.enableStressScene ||
+                           config_.enableStressScene || config_.enableVisBuffer ||
                            (config_.debugView != DebugViewMode::Final);
     currentDebugView_ = config_.debugView;
     showProfilerHud_ = config_.showProfilerHud;
@@ -2156,6 +2157,11 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
             r = device_.CreatePipeline(heAlphaDepthDsPso,
                                        highEndAlphaMaskDepthDoubleSidedPipeline_);
             if (!r.ok()) return r;
+
+            // M21：初始化 Visibility Buffer 管线（只要支持 Bindless + Compute 即可零重建实时切换）
+            r = visBufferPass_.Initialize(device_, highEndFrameBL_, bindlessTableBL_, depthFormat_);
+            if (!r.ok()) return r;
+            visBufferActive_ = config_.enableVisBuffer && visBufferPass_.IsSupported();
         }
 
         std::vector<rhi::Handle<rhi::BindingLayout>> heOpaqueLayouts{highEndFrameBL_,
@@ -2310,15 +2316,17 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         // 若启用 GPU 蒙皮，或 Meshlet 与特殊材质顶点路径并存，转至 Common 供 RenderGraph 精确管理
         initBarriers[0].after =
             (gpuSkinningActive_ || ssrPass_.IsRtReflectionSupported() ||
+             visBufferPass_.IsSupported() ||
              (meshletPass_.IsMeshletActive() && hasSpecialMaterials_))
                 ? rhi::ResourceState::Common
                 : (meshletPass_.IsMeshletActive() ? rhi::ResourceState::StorageRead
                                                   : rhi::ResourceState::VertexBuffer);
         initBarriers[1].buffer = sceneIndexBuffer_;
         initBarriers[1].before = rhi::ResourceState::CopyDst;
-        initBarriers[1].after = ssrPass_.IsRtReflectionSupported()
-                                    ? rhi::ResourceState::Common
-                                    : rhi::ResourceState::IndexBuffer;
+        initBarriers[1].after =
+            (ssrPass_.IsRtReflectionSupported() || visBufferPass_.IsSupported())
+                ? rhi::ResourceState::Common
+                : rhi::ResourceState::IndexBuffer;
         initBarriers[2].buffer = instanceBuffer_;
         initBarriers[2].before = rhi::ResourceState::CopyDst;
         initBarriers[2].after = rhi::ResourceState::StorageRead;
@@ -2338,6 +2346,14 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         };
         addPostTexRead(hizPass_.GetFallbackTexture());
         addPostTexRead(postPass_.GetFallbackBlackTexture());
+        if (visBufferPass_.IsSupported() && visBufferPass_.GetDummySurfaceTexture().IsValid()) {
+            rhi::BarrierDesc db{};
+            db.texture = visBufferPass_.GetDummySurfaceTexture();
+            db.range = {0, 1, 0, 1};
+            db.before = rhi::ResourceState::Undefined;
+            db.after = rhi::ResourceState::StorageWrite;
+            initBarriers.push_back(db);
+        }
         if (cinematicPass_.IsLutSupported()) {
             for (uint32_t li = 0; li < passes::CinematicPostPass::kLutCount; ++li) {
                 addPostTexRead(
@@ -2838,6 +2854,16 @@ void SceneRenderer::SetLodBias(float bias) noexcept {
     config_.lodBias = lodBias_;
 }
 
+bool SceneRenderer::SetVisBufferEnabled(bool enabled) noexcept {
+    config_.enableVisBuffer = enabled;
+    if (!visBufferPass_.IsSupported() || !bindlessActive_) {
+        visBufferActive_ = false;
+        return !enabled;
+    }
+    visBufferActive_ = enabled;
+    return true;
+}
+
 void SceneRenderer::ApplyLivePresetConfig(const SceneRendererConfig& preset) noexcept {
     SetSunAngles(preset.sunAzimuthDeg, preset.sunElevationDeg);
     SetIblIntensity(preset.iblIntensity);
@@ -2853,6 +2879,7 @@ void SceneRenderer::ApplyLivePresetConfig(const SceneRendererConfig& preset) noe
     SetSvgfEnabled(preset.enableSvgf);
     (void)SetLodEnabled(preset.enableLod);
     SetLodBias(preset.lodBias);
+    (void)SetVisBufferEnabled(preset.enableVisBuffer);
     (void)SetVolumetricFogEnabled(preset.enableVolumetricFog);
     SetVolumetricFogParams(preset.volumetricFogDensity, preset.volumetricFogAnisotropy,
                            preset.volumetricFogStrength);
@@ -3042,7 +3069,10 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
 
     const uint32_t totalInst = static_cast<uint32_t>(cpuInstances_.size());
     const uint32_t opaqueCount = standardOpaqueCount_;
-    const bool meshletActive = meshletPass_.IsMeshletActive() && totalClusterCount_ > 0u;
+    const bool runVisBufferThisFrame =
+        visBufferActive_ && visBufferPass_.IsSupported() && bindlessActive_;
+    const bool meshletActive =
+        meshletPass_.IsMeshletActive() && totalClusterCount_ > 0u && !runVisBufferThisFrame;
     const bool meshletIndirectActive = meshletActive && meshletPass_.IsIndirectMeshActive();
 
     // 1. M16 动态分辨率缩放 (DRS) 与 TAAU 内部渲染分辨率协商
@@ -3131,8 +3161,8 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     const bool usePrevHiZ =
         hizOcclusionActive_ && prevHiZValid_ && hizPass_.IsPyramidInitialized(prevHiZIdx);
     const bool vertexHiZMode =
-        (hizOcclusionActive_ || lodActive_) && !meshletActive && culler_.IsGpuDrivenActive() &&
-        opaqueCount > 0u;
+        (hizOcclusionActive_ || lodActive_ || runVisBufferThisFrame) && !meshletActive &&
+        culler_.IsGpuDrivenActive() && opaqueCount > 0u;
     const bool useIndirectCount = vertexHiZMode && culler_.IsMultiDrawIndirectCountActive();
     const bool runTwoPhase =
         hizOcclusionActive_ && usePrevHiZ && twoPhaseHiZActive_ &&
@@ -3267,6 +3297,8 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     rhi::Handle<rhi::Buffer> pooledVelocityUbo{};
     rhi::Handle<rhi::Buffer> pooledVolFogUbo{};
     rhi::Handle<rhi::Buffer> pooledPostGradingUbo{};
+    rhi::Handle<rhi::Buffer> pooledVisShadeUbo{};
+    rhi::Handle<rhi::Texture> pooledVisBufferTex{};
     rhi::Handle<rhi::Texture> pooledHdrTex{};
     rhi::Handle<rhi::Texture> pooledSurfaceTex{};
     rhi::Handle<rhi::Texture> pooledSsrRawTex{};
@@ -3311,6 +3343,8 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         if (pooledSsrRawTex.IsValid()) resourcePool_->ReleaseTexture(pooledSsrRawTex, toks);
         if (pooledSurfaceTex.IsValid()) resourcePool_->ReleaseTexture(pooledSurfaceTex, toks);
         if (pooledHdrTex.IsValid()) resourcePool_->ReleaseTexture(pooledHdrTex, toks);
+        if (pooledVisBufferTex.IsValid()) resourcePool_->ReleaseTexture(pooledVisBufferTex, toks);
+        if (pooledVisShadeUbo.IsValid()) resourcePool_->ReleaseBuffer(pooledVisShadeUbo, toks);
         if (pooledPostGradingUbo.IsValid()) {
             resourcePool_->ReleaseBuffer(pooledPostGradingUbo, toks);
         }
@@ -3871,6 +3905,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     hdrDesc.format = hdrFormat_;
     hdrDesc.extent = {width, height, 1};
     hdrDesc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled |
+                    (runVisBufferThisFrame ? rhi::TextureUsage::Storage : rhi::TextureUsage::None) |
                     (runTransmissionCopy ? rhi::TextureUsage::CopySrc : rhi::TextureUsage::None);
     hdrDesc.memory = rhi::MemoryType::GpuOnly;
     hdrDesc.debugName = "PooledSceneHdrColor";
@@ -3886,6 +3921,58 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         return rhi::Result::Failure(rhi::ErrorCode::InternalError, "Failed to create HDR view");
     }
 
+    rhi::Handle<rhi::TextureView> pooledVisBufferView{};
+    if (runVisBufferThisFrame) {
+        rhi::TextureDesc vbDesc{};
+        vbDesc.type = rhi::TextureType::Texture2D;
+        vbDesc.format = rhi::Format::RG32Uint;
+        vbDesc.extent = {width, height, 1};
+        vbDesc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled;
+        vbDesc.memory = rhi::MemoryType::GpuOnly;
+        vbDesc.debugName = "PooledVisBufferRG32U";
+        r = resourcePool_->AcquireTexture(vbDesc, pooledVisBufferTex);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        pooledVisBufferView = GetOrCreatePooledView(pooledVisBufferViews_, pooledVisBufferTex,
+                                                    rhi::Format::RG32Uint, "PooledVisBufferView");
+        if (!pooledVisBufferView.IsValid()) {
+            releaseFramePooled({});
+            return rhi::Result::Failure(rhi::ErrorCode::InternalError,
+                                        "Failed to create Visibility Buffer view");
+        }
+
+        rhi::BufferDesc vsuDesc{};
+        vsuDesc.size = sizeof(passes::VisBufferShadeUniformBlock);
+        vsuDesc.usage = rhi::BufferUsage::Uniform;
+        vsuDesc.memory = rhi::MemoryType::Upload;
+        vsuDesc.debugName = "PooledVisShadeUBO";
+        r = resourcePool_->AcquireBuffer(vsuDesc, pooledVisShadeUbo);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        passes::VisBufferShadeUniformBlock vsu{};
+        for (int li = 0; li < 3; ++li) {
+            for (int lj = 0; lj < 4; ++lj) {
+                vsu.lodRanges[li][lj] = lodRanges_[li][lj];
+            }
+        }
+        vsu.screenAndFlags[0] = width;
+        vsu.screenAndFlags[1] = height;
+        vsu.screenAndFlags[2] = (lodActive_ && lodGeometryBuilt_) ? 1u : 0u;
+        vsu.screenAndFlags[3] = useSurfaceMrt_ ? 1u : 0u;
+        void* mapped = nullptr;
+        r = device_.MapBuffer(pooledVisShadeUbo, &mapped);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        std::memcpy(mapped, &vsu, sizeof(vsu));
+        device_.UnmapBuffer(pooledVisShadeUbo);
+    }
+
     rhi::Handle<rhi::TextureView> pooledSurfaceView{};
     rhi::Handle<rhi::TextureView> pooledSsrRawView{};
     rhi::Handle<rhi::TextureView> pooledHdrSsrView{};
@@ -3896,7 +3983,9 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         surfDesc.type = rhi::TextureType::Texture2D;
         surfDesc.format = rhi::Format::RGBA16Float;
         surfDesc.extent = {width, height, 1};
-        surfDesc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled;
+        surfDesc.usage =
+            rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled |
+            (runVisBufferThisFrame ? rhi::TextureUsage::Storage : rhi::TextureUsage::None);
         surfDesc.memory = rhi::MemoryType::GpuOnly;
         surfDesc.debugName = "PooledSsrSurfaceMrt";
         r = resourcePool_->AcquireTexture(surfDesc, pooledSurfaceTex);
@@ -4295,6 +4384,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                 ? static_cast<float>(static_cast<double>(textureRawBytes_) /
                                      static_cast<double>(textureGpuBytes_))
                 : 1.0f;
+        hud.visBufferActive = runVisBufferThisFrame;
         hud.meshletActive = meshletActive;
         hud.gtaoActive = gtaoActive_;
         hud.autoExposureActive = autoExposureActive_;
@@ -4819,13 +4909,24 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
 
     uint32_t vSceneTlas = 0;
     uint32_t vSceneVertexBuf = 0;
+    uint32_t vSceneIndexBuf = 0;
     uint32_t vPrevSceneVertexBuf = 0;
     uint32_t vBlasPosBuf = 0;
+    uint32_t vVisBuffer = 0;
     std::vector<uint32_t> animatedBlasIndices;
     std::vector<uint32_t> vAnimBlasIds;
-    if (gpuSkinningActive_) {
+    const bool trackSceneVertexBuf = gpuSkinningActive_ || runVisBufferThisFrame;
+    if (trackSceneVertexBuf) {
         vSceneVertexBuf = renderGraph_.ImportExternalBuffer(
             sceneVertexBuffer_, rhi::ResourceState::Common, rhi::ResourceState::Common);
+    }
+    if (runVisBufferThisFrame) {
+        vSceneIndexBuf = renderGraph_.ImportExternalBuffer(
+            sceneIndexBuffer_, rhi::ResourceState::Common, rhi::ResourceState::Common);
+        vVisBuffer = renderGraph_.ImportExternalTexture(
+            pooledVisBufferTex, rhi::ResourceState::Undefined, rhi::ResourceState::ShaderRead);
+    }
+    if (gpuSkinningActive_) {
         if (prevSceneVertexBuffer_.IsValid() && prevVertexValid_ && runVelocityThisFrame) {
             vPrevSceneVertexBuf = renderGraph_.ImportExternalBuffer(
                 prevSceneVertexBuffer_, rhi::ResourceState::VertexBuffer,
@@ -5148,15 +5249,21 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             });
     }
 
-    // Pass 1: DepthPrepass (Graphics 队列 —— Meshlet / Vertex Hi-Z / 经典顶点 + DoubleSided / AlphaMask 深度预处理)
+    // Pass 1: DepthPrepass 或 M21 VisBufferPass (单次几何光栅同时写入 D32Float 深度与 64-bit RG32Uint Visibility ID)
     std::vector<graph::PassResourceUsage> depthUsages{
         {vSceneDepth, graph::ResourceAccess::WriteDepthStencil, {0, 1, 0, 1}},
     };
-    if (gpuSkinningActive_) {
+    if (runVisBufferThisFrame) {
+        depthUsages.push_back({vVisBuffer, graph::ResourceAccess::WriteRenderTarget, {0, 1, 0, 1}});
+    }
+    if (trackSceneVertexBuf) {
         depthUsages.push_back(
             {vSceneVertexBuf,
              meshletActive ? graph::ResourceAccess::ReadStorage : graph::ResourceAccess::ReadVertex,
              {}});
+    }
+    if (runVisBufferThisFrame) {
+        depthUsages.push_back({vSceneIndexBuf, graph::ResourceAccess::ReadIndex, {}});
     }
     if (hasInstanceUpload) {
         depthUsages.push_back({vInstanceBuffer, graph::ResourceAccess::ReadStorage, {}});
@@ -5186,9 +5293,11 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         (gpuSkinningActive_ ? passes::MeshletPass::kFlagDisableCone : 0u);
 
     renderGraph_.AddPass(
-        "DepthPrepass", rhi::QueueType::Graphics, depthUsages,
-        [this, vSceneDepth, vIndirectArgs, vVisibleCount, pooledDepthView, frameSet0, meshletActive,
-         meshletDepthFlags, vertexHiZMode, useIndirectCount, width, height, opaqueCount](
+        runVisBufferThisFrame ? "VisBufferPass" : "DepthPrepass", rhi::QueueType::Graphics,
+        depthUsages,
+        [this, vSceneDepth, vIndirectArgs, vVisibleCount, pooledDepthView, pooledVisBufferView,
+         frameSet0, meshletActive, meshletDepthFlags, vertexHiZMode, useIndirectCount,
+         runVisBufferThisFrame, width, height, opaqueCount](
             rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
             if (gpuSkinningActive_ && meshletActive && hasSpecialMaterials_) {
                 rhi::BarrierDesc vbBoth{};
@@ -5198,6 +5307,14 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                 std::array<rhi::BarrierDesc, 1> vbArr{vbBoth};
                 cl.ResourceBarriers(vbArr);
             }
+            rhi::RenderPassAttachment visColorAtt{};
+            visColorAtt.view = pooledVisBufferView;
+            visColorAtt.loadOp = rhi::LoadOp::Clear;
+            visColorAtt.storeOp = rhi::StoreOp::Store;
+            visColorAtt.clear.kind = rhi::ClearValue::Kind::Color;
+            visColorAtt.clear.color = {0.0f, 0.0f, 0.0f, 0.0f};
+            std::array<rhi::RenderPassAttachment, 1> visColors{visColorAtt};
+
             rhi::RenderPassAttachment depthAtt{};
             depthAtt.view =
                 pooledDepthView.IsValid() ? pooledDepthView : res.GetTextureView(vSceneDepth);
@@ -5209,10 +5326,13 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             depthAtt.readOnly = false;
 
             rhi::RenderPassDesc rp{};
+            if (runVisBufferThisFrame) {
+                rp.colorAttachments = visColors;
+            }
             rp.depthStencil = depthAtt;
             rp.hasDepthStencil = true;
             rp.renderArea = {0, 0, width, height};
-            rp.debugName = "DepthPrepass";
+            rp.debugName = runVisBufferThisFrame ? "VisBufferPass" : "DepthPrepass";
 
             cl.BeginRenderPass(rp);
             if (opaqueCount > 0u) {
@@ -5220,8 +5340,10 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                     meshletPass_.RecordDepthSliceWithFlags(cl, frameSet0, 0u, totalClusterCount_,
                                                            meshletDepthFlags);
                 } else {
-                    cl.SetPipeline(useHighEndShading_ ? highEndDepthPipeline_
-                                                      : depthPrepassPipeline_);
+                    cl.SetPipeline(runVisBufferThisFrame
+                                       ? visBufferPass_.GetWriteOpaquePipeline()
+                                       : (useHighEndShading_ ? highEndDepthPipeline_
+                                                             : depthPrepassPipeline_));
                     cl.SetBindingSet(0, frameSet0);
                     cl.SetVertexBuffer(0, sceneVertexBuffer_, 0);
                     cl.SetIndexBuffer(sceneIndexBuffer_, 0, rhi::IndexFormat::UInt32);
@@ -5249,10 +5371,12 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                 }
             }
 
-            // glTF 完整材质：双面不透明与 AlphaMask（含 discard）深度预处理
+            // glTF 完整材质：双面不透明与 AlphaMask（含 discard）深度/Visibility 写入
             if (!doubleSidedOpaqueIndices_.empty()) {
-                cl.SetPipeline(useHighEndShading_ ? highEndDepthDoubleSidedPipeline_
-                                                  : depthPrepassPipeline_);
+                cl.SetPipeline(runVisBufferThisFrame
+                                   ? visBufferPass_.GetWriteOpaqueDoubleSidedPipeline()
+                                   : (useHighEndShading_ ? highEndDepthDoubleSidedPipeline_
+                                                         : depthPrepassPipeline_));
                 cl.SetBindingSet(0, frameSet0);
                 cl.SetVertexBuffer(0, sceneVertexBuffer_, 0);
                 cl.SetIndexBuffer(sceneIndexBuffer_, 0, rhi::IndexFormat::UInt32);
@@ -5266,8 +5390,13 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             const rhi::Handle<rhi::BindlessHeap> rgHeap = res.GetBindlessHeap();
             auto drawAlphaMaskDepth = [&](const std::vector<uint32_t>& indices, bool doubleSided) {
                 if (indices.empty()) return;
-                if (useHighEndShading_ && bindlessActive_ && rgHeap.IsValid() &&
-                    highEndAlphaMaskDepthPipeline_.IsValid()) {
+                if (runVisBufferThisFrame && rgHeap.IsValid()) {
+                    cl.SetPipeline(doubleSided ? visBufferPass_.GetWriteAlphaMaskDoubleSidedPipeline()
+                                               : visBufferPass_.GetWriteAlphaMaskPipeline());
+                    cl.SetBindingSet(0, frameSet0);
+                    cl.SetBindlessHeap(1, 0, rgHeap);
+                } else if (useHighEndShading_ && bindlessActive_ && rgHeap.IsValid() &&
+                           highEndAlphaMaskDepthPipeline_.IsValid()) {
                     cl.SetPipeline(doubleSided ? highEndAlphaMaskDepthDoubleSidedPipeline_
                                                : highEndAlphaMaskDepthPipeline_);
                     cl.SetBindingSet(0, frameSet0);
@@ -5392,16 +5521,29 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                 {vPhase2Args, graph::ResourceAccess::ReadIndirectArgs, {}},
                 {vPhase2Count, graph::ResourceAccess::ReadIndirectArgs, {}},
             };
+            if (runVisBufferThisFrame) {
+                p2DepthUsages.push_back(
+                    {vVisBuffer, graph::ResourceAccess::WriteRenderTarget, {0, 1, 0, 1}});
+                p2DepthUsages.push_back({vSceneIndexBuf, graph::ResourceAccess::ReadIndex, {}});
+            }
             if (hasInstanceUpload) {
                 p2DepthUsages.push_back({vInstanceBuffer, graph::ResourceAccess::ReadStorage, {}});
             }
-            if (gpuSkinningActive_) {
+            if (trackSceneVertexBuf) {
                 p2DepthUsages.push_back({vSceneVertexBuf, graph::ResourceAccess::ReadVertex, {}});
             }
             renderGraph_.AddPass(
-                "DepthPrepassPhase2", rhi::QueueType::Graphics, p2DepthUsages,
-                [this, pooledDepthView, frameSet0, vPhase2Args, vPhase2Count, width, height,
+                runVisBufferThisFrame ? "VisBufferPhase2Pass" : "DepthPrepassPhase2",
+                rhi::QueueType::Graphics, p2DepthUsages,
+                [this, pooledDepthView, pooledVisBufferView, frameSet0, vPhase2Args, vPhase2Count,
+                 runVisBufferThisFrame, width, height,
                  opaqueCount](rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
+                    rhi::RenderPassAttachment visAtt{};
+                    visAtt.view = pooledVisBufferView;
+                    visAtt.loadOp = rhi::LoadOp::Load;
+                    visAtt.storeOp = rhi::StoreOp::Store;
+                    std::array<rhi::RenderPassAttachment, 1> visColors{visAtt};
+
                     rhi::RenderPassAttachment depthAtt{};
                     depthAtt.view = pooledDepthView;
                     depthAtt.loadOp = rhi::LoadOp::Load;
@@ -5409,14 +5551,20 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                     depthAtt.readOnly = false;
 
                     rhi::RenderPassDesc rp{};
+                    if (runVisBufferThisFrame) {
+                        rp.colorAttachments = visColors;
+                    }
                     rp.depthStencil = depthAtt;
                     rp.hasDepthStencil = true;
                     rp.renderArea = {0, 0, width, height};
-                    rp.debugName = "DepthPrepassPhase2";
+                    rp.debugName =
+                        runVisBufferThisFrame ? "VisBufferPhase2Pass" : "DepthPrepassPhase2";
 
                     cl.BeginRenderPass(rp);
-                    cl.SetPipeline(useHighEndShading_ ? highEndDepthPipeline_
-                                                      : depthPrepassPipeline_);
+                    cl.SetPipeline(runVisBufferThisFrame
+                                       ? visBufferPass_.GetWriteOpaquePipeline()
+                                       : (useHighEndShading_ ? highEndDepthPipeline_
+                                                             : depthPrepassPipeline_));
                     cl.SetBindingSet(0, frameSet0);
                     cl.SetVertexBuffer(0, sceneVertexBuffer_, 0);
                     cl.SetIndexBuffer(sceneIndexBuffer_, 0, rhi::IndexFormat::UInt32);
@@ -5508,8 +5656,11 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             if (hasInstanceUpload) {
                 lsDepthUsages.push_back({vInstanceBuffer, graph::ResourceAccess::ReadStorage, {}});
             }
-            if (gpuSkinningActive_) {
+            if (trackSceneVertexBuf) {
                 lsDepthUsages.push_back({vSceneVertexBuf, graph::ResourceAccess::ReadVertex, {}});
+            }
+            if (runVisBufferThisFrame) {
+                lsDepthUsages.push_back({vSceneIndexBuf, graph::ResourceAccess::ReadIndex, {}});
             }
             renderGraph_.AddPass(
                 "LocalShadowAtlasDepthPass", rhi::QueueType::Graphics, lsDepthUsages,
@@ -5558,8 +5709,11 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         if (hasInstanceUpload) {
             csmDepthUsages.push_back({vInstanceBuffer, graph::ResourceAccess::ReadStorage, {}});
         }
-        if (gpuSkinningActive_) {
+        if (trackSceneVertexBuf) {
             csmDepthUsages.push_back({vSceneVertexBuf, graph::ResourceAccess::ReadVertex, {}});
+        }
+        if (runVisBufferThisFrame) {
+            csmDepthUsages.push_back({vSceneIndexBuf, graph::ResourceAccess::ReadIndex, {}});
         }
         renderGraph_.AddPass(
             "CsmDepthPass", rhi::QueueType::Graphics, csmDepthUsages,
@@ -5581,11 +5735,14 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         if (hasInstanceUpload) {
             velUsages.push_back({vInstanceBuffer, graph::ResourceAccess::ReadStorage, {}});
         }
-        if (gpuSkinningActive_) {
+        if (trackSceneVertexBuf) {
             velUsages.push_back({vSceneVertexBuf, graph::ResourceAccess::ReadVertex, {}});
             if (vPrevSceneVertexBuf != 0) {
                 velUsages.push_back({vPrevSceneVertexBuf, graph::ResourceAccess::ReadVertex, {}});
             }
+        }
+        if (runVisBufferThisFrame) {
+            velUsages.push_back({vSceneIndexBuf, graph::ResourceAccess::ReadIndex, {}});
         }
         renderGraph_.AddPass(
             "VelocityPass", rhi::QueueType::Graphics, velUsages,
@@ -5842,6 +5999,78 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                              [](rhi::CommandList&, const graph::RenderGraphPassResources&) {});
     }
 
+    // Pass 3: M21 VisBufferShadePass (Compute 零过绘延迟材质着色) 或 Forward+ OpaqueScenePass
+    std::array<rhi::Handle<rhi::CommandList>, 2> trackedSecondaries{};
+    rhi::Result secRecordErr = rhi::Result::Success();
+
+    if (runVisBufferThisFrame) {
+        std::vector<graph::PassResourceUsage> visShadeUsages{
+            {vVisBuffer, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vSceneDepth, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vSceneVertexBuf, graph::ResourceAccess::ReadStorage, {}},
+            {vSceneIndexBuf, graph::ResourceAccess::ReadStorage, {}},
+            {vSceneHdr, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
+        };
+        if (useSurfaceMrt_) {
+            visShadeUsages.push_back(
+                {vSsrSurface, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}});
+        }
+        if (hasInstanceUpload) {
+            visShadeUsages.push_back({vInstanceBuffer, graph::ResourceAccess::ReadStorage, {}});
+        }
+        if (hasPointLightUpload) {
+            visShadeUsages.push_back({vPointLightBuffer, graph::ResourceAccess::ReadStorage, {}});
+        }
+        if (clusteredLightingActive_) {
+            visShadeUsages.push_back({vClusterLightBuf, graph::ResourceAccess::ReadStorage, {}});
+            visShadeUsages.push_back({vClusterGridBuf, graph::ResourceAccess::ReadStorage, {}});
+            visShadeUsages.push_back({vClusterIndexBuf, graph::ResourceAccess::ReadStorage, {}});
+        }
+        if (runLocalShadowsThisFrame) {
+            visShadeUsages.push_back(
+                {vLocalShadowMask, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+        }
+        if (gtaoActive_) {
+            visShadeUsages.push_back(
+                {vCombinedShadowAo, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+        } else if (hasDynamicShadows) {
+            const uint32_t activeShadowRes =
+                (useRtShadowSource && softShadowsActive_) ? vDenoisedShadowAo : vShadowAoMask;
+            visShadeUsages.push_back(
+                {activeShadowRes, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+        }
+
+        const rhi::Handle<rhi::TextureView> activeShadowAoView =
+            gtaoActive_ ? pooledCombinedShadowView
+                        : (hasDynamicShadows
+                               ? ((useRtShadowSource && softShadowsActive_)
+                                      ? pooledDenoisedShadowView
+                                      : pooledShadowAoView)
+                               : defaultShadowAoView_);
+        renderGraph_.AddPass(
+            "VisBufferShadePass", rhi::QueueType::Graphics, visShadeUsages,
+            [this, pooledCameraUbo, pooledVisShadeUbo, pooledVisBufferView, pooledDepthView,
+             activeShadowAoView, pooledHdrView, pooledSurfaceView, width, height,
+             &postRecordErr](rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
+                passes::VisBufferShadeDesc vsd{};
+                vsd.cameraUbo = pooledCameraUbo;
+                vsd.instanceBuffer = instanceBuffer_;
+                vsd.vertexBuffer = sceneVertexBuffer_;
+                vsd.indexBuffer = sceneIndexBuffer_;
+                vsd.shadeUbo = pooledVisShadeUbo;
+                vsd.visBufferView = pooledVisBufferView;
+                vsd.sceneDepthView = pooledDepthView;
+                vsd.shadowAoView = activeShadowAoView;
+                vsd.linearSampler = linearSampler_;
+                vsd.hdrOutView = pooledHdrView;
+                vsd.surfaceOutView = useSurfaceMrt_ ? pooledSurfaceView : rhi::Handle<rhi::TextureView>{};
+                vsd.bindlessHeap = res.GetBindlessHeap();
+                vsd.width = width;
+                vsd.height = height;
+                rhi::Result vr = visBufferPass_.RecordShadePass(cl, *descriptorCache_, vsd);
+                if (!vr.ok() && postRecordErr.ok()) postRecordErr = vr;
+            });
+    } else {
     // Pass 3: OpaqueScenePass (Graphics 队列，汇合 DepthPrepass、Hi-Z、阴影/GTAO、Clustered 光源与剔除结果)
     std::vector<graph::PassResourceUsage> opaqueUsages{
         {vSceneDepth, graph::ResourceAccess::ReadDepthStencil, {0, 1, 0, 1}},
@@ -5894,9 +6123,6 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         opaqueUsages.push_back(
             {activeShadowRes, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
     }
-
-    std::array<rhi::Handle<rhi::CommandList>, 2> trackedSecondaries{};
-    rhi::Result secRecordErr = rhi::Result::Success();
 
     renderGraph_.AddPass(
         "OpaqueScenePass", rhi::QueueType::Graphics, opaqueUsages,
@@ -6089,6 +6315,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             drawSpecialOpaqueList(alphaMaskDoubleIndices_, true);
             cl.EndRenderPass();
         });
+    }
 
     // Pass 3A (可选): SkyboxPass —— 全屏远平面 z=1.0 只读深度 Early-Z 背景天空盒渲染
     if (skyboxActive_) {
@@ -6150,8 +6377,11 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         if (useRtReflThisFrame) {
             ssrTraceUsages.push_back(
                 {vSceneTlas, graph::ResourceAccess::ReadAccelerationStructure, {}});
-            if (gpuSkinningActive_) {
+            if (trackSceneVertexBuf) {
                 ssrTraceUsages.push_back({vSceneVertexBuf, graph::ResourceAccess::ReadStorage, {}});
+            }
+            if (runVisBufferThisFrame) {
+                ssrTraceUsages.push_back({vSceneIndexBuf, graph::ResourceAccess::ReadStorage, {}});
             }
             if (hasInstanceUpload) {
                 ssrTraceUsages.push_back({vInstanceBuffer, graph::ResourceAccess::ReadStorage, {}});
@@ -6384,8 +6614,11 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             {vSceneDepth, graph::ResourceAccess::ReadDepthStencil, {0, 1, 0, 1}},
             {vLitHdr, graph::ResourceAccess::WriteRenderTarget, {0, 1, 0, 1}},
         };
-        if (gpuSkinningActive_) {
+        if (trackSceneVertexBuf) {
             transUsages.push_back({vSceneVertexBuf, graph::ResourceAccess::ReadVertex, {}});
+        }
+        if (runVisBufferThisFrame) {
+            transUsages.push_back({vSceneIndexBuf, graph::ResourceAccess::ReadIndex, {}});
         }
         if (hasInstanceUpload) {
             transUsages.push_back({vInstanceBuffer, graph::ResourceAccess::ReadStorage, {}});
@@ -7039,6 +7272,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     lastStats_.gpuLod0Count = lastGpuCullStats_.lod0Count;
     lastStats_.gpuLod1Count = lastGpuCullStats_.lod1Count;
     lastStats_.gpuLod2Count = lastGpuCullStats_.lod2Count;
+    lastStats_.visBufferActive = runVisBufferThisFrame;
     activeLocalShadowLightCount_ = activeLocalShadowCount;
 
     if (outFinalToken) *outFinalToken = finalTok;
@@ -7083,6 +7317,7 @@ void SceneRenderer::ShutdownResources() {
     postPass_.Shutdown();
     cinematicPass_.Shutdown();
     giPass_.Shutdown();
+    visBufferPass_.Shutdown();
     volumetricFogPass_.Shutdown();
     velocityPass_.Shutdown();
     skinningPass_.Shutdown();
@@ -7117,6 +7352,7 @@ void SceneRenderer::ShutdownResources() {
     destroyCachedViews(pooledRawGtaoViews_);
     destroyCachedViews(pooledCombinedShadowViews_);
     destroyCachedViews(pooledSurfaceViews_);
+    destroyCachedViews(pooledVisBufferViews_);
     destroyCachedViews(pooledSsrRawViews_);
     destroyCachedViews(pooledHdrSsrViews_);
     destroyCachedViews(pooledVelocityViews_);
@@ -7325,6 +7561,7 @@ void SceneRenderer::ShutdownResources() {
     lodActive_ = false;
     lodBias_ = 1.0f;
     std::memset(lodRanges_, 0, sizeof(lodRanges_));
+    visBufferActive_ = false;
     tlasBuiltOnce_ = false;
     tlasBuildCount_ = 0;
     tlasUpdateCount_ = 0;

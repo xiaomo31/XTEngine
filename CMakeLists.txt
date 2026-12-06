@@ -83,6 +83,7 @@ add_library(minimal_renderer STATIC
     renderer/passes/skybox_pass.cpp
     renderer/passes/skinning_pass.cpp
     renderer/passes/velocity_pass.cpp
+    renderer/passes/visbuffer_pass.cpp
     renderer/passes/volumetric_fog_pass.cpp
     renderer/passes/gi_pass.cpp
     renderer/passes/cinematic_post_pass.cpp
@@ -117,7 +118,8 @@ foreach(test_name
     test_m16_cinematic_postprocess
     test_m17_hybrid_rt_reflections_local_shadows
     test_m19_svgf_advanced_materials
-    test_m20_ktx2_lod_stress)
+    test_m20_ktx2_lod_stress
+    test_m21_visibility_buffer)
     add_executable(${test_name} tests/${test_name}.cpp)
     target_link_libraries(${test_name} PRIVATE rhi_backends minimal_renderer)
     add_test(NAME ${test_name} COMMAND ${test_name} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

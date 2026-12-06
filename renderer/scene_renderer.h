@@ -26,6 +26,7 @@
 #include "renderer/passes/skybox_pass.h"
 #include "renderer/passes/ssr_pass.h"
 #include "renderer/passes/velocity_pass.h"
+#include "renderer/passes/visbuffer_pass.h"
 #include "renderer/passes/volumetric_fog_pass.h"
 #include "renderer/scene/fps_camera.h"
 #include "renderer/scene/gltf_animator.h"
@@ -57,7 +58,8 @@ enum class DebugViewMode : uint32_t {
     RtReflections = 14,
     SvgfVariance = 15,
     LodLevel = 16,
-    Count = 17,
+    VisBuffer = 17,
+    Count = 18,
 };
 
 inline const char* DebugViewModeName(DebugViewMode mode) noexcept {
@@ -79,6 +81,7 @@ inline const char* DebugViewModeName(DebugViewMode mode) noexcept {
         case DebugViewMode::RtReflections: return "RT-REFL";
         case DebugViewMode::SvgfVariance: return "VARIANCE";
         case DebugViewMode::LodLevel: return "LOD";
+        case DebugViewMode::VisBuffer: return "VIS-BUF";
         case DebugViewMode::Count: break;
     }
     return "FINAL";
@@ -214,6 +217,9 @@ struct SceneRendererConfig {
     float lodBias = 1.0f;                   // LOD 距离阈值倍率（越大越偏向高细节 LOD0）
     bool enableStressScene = false;         // 开启 10,000+ 实例建筑群与前排遮挡墙压力场景（自动联动 3 级 LOD）
 
+    // M21：Nanite 同源 Visibility Buffer 渲染管线（64-bit RG32Uint 单次几何光栅 + Compute 解析重心与偏导数零过绘着色）
+    bool enableVisBuffer = false;           // 开启 Visibility Buffer 延迟材质着色（可运行期零重建与 Forward+ 实时对比）
+
     // 可选 glTF 2.0 / GLB 场景路径（为空时使用内置程序化立方体场景）
     std::string gltfModelPath;
 
@@ -346,6 +352,8 @@ struct SceneRendererStats {
     uint32_t gpuLod0Count = 0;
     uint32_t gpuLod1Count = 0;
     uint32_t gpuLod2Count = 0;
+    // M21：Visibility Buffer 渲染管线运行态
+    bool visBufferActive = false;
 };
 
 // 新一代端到端场景渲染器：
@@ -477,6 +485,11 @@ public:
     rhi::Format GetActiveCompressedTextureFormat() const noexcept {
         return activeCompressedLinearFormat_;
     }
+
+    // M21：运行期零重建在 Visibility Buffer 与 Forward+ 管线间即时切换
+    bool SetVisBufferEnabled(bool enabled) noexcept;
+    bool IsVisBufferActive() const noexcept { return visBufferActive_; }
+    bool IsVisBufferSupported() const noexcept { return visBufferPass_.IsSupported(); }
 
     // M18：运行期零重建实时参数调节器（供交互式调试 UI 与 JSON 预设热应用使用）
     void SetSunAngles(float azimuthDeg, float elevationDeg) noexcept;
@@ -642,6 +655,11 @@ private:
     bool lodActive_ = false;
     float lodBias_ = 1.0f;
     uint32_t lodRanges_[3][4] = {};
+
+    // M21：Visibility Buffer 管线运行态
+    bool visBufferActive_ = false;
+    passes::VisibilityBufferPass visBufferPass_;
+    std::unordered_map<uint32_t, CachedViewEntry> pooledVisBufferViews_;
 
     rhi::Format hdrFormat_ = rhi::Format::RGBA16Float;
     rhi::Format depthFormat_ = rhi::Format::D32Float;
