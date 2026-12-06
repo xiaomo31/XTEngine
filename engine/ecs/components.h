@@ -70,6 +70,10 @@ struct MeshRendererComponent {
     float localBoundingRadius = 1.0f;
     bool visible = true;
     bool dirty = true;
+    // E2: Optional VFS mesh asset path (e.g. "assets://assets/models/pbr_showcase.glb").
+    // While streaming asynchronously, RenderSceneBridge displays placeholderMeshId seamlessly.
+    std::string meshAssetPath;
+    uint32_t placeholderMeshId = static_cast<uint32_t>(PrimitiveMesh::Cube);
 };
 
 struct LightComponent {

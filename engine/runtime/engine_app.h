@@ -3,7 +3,9 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
+#include "engine/assets/asset_manager.h"
 #include "engine/core/event_bus.h"
 #include "engine/core/fixed_clock.h"
 #include "engine/core/job_system.h"
@@ -29,6 +31,8 @@ struct EngineAppConfig {
     bool forceHeadless = false;
     bool showUiByDefault = true;
     bool syncEcsPrimaryCamera = false;
+    float assetUploadBudgetMs = 2.0f;
+    bool enableAssetHotReload = true;
     std::string assetsMountRoot = ".";
     std::string userMountRoot = "build";
 };
@@ -56,6 +60,7 @@ public:
     engine::EventBus& GetEvents() noexcept { return events_; }
     engine::Vfs& GetVfs() noexcept { return vfs_; }
     engine::FixedClock& GetClock() noexcept { return clock_; }
+    assets::AssetManager& GetAssets() noexcept { return assets_; }
     ecs::World& GetWorld() noexcept { return world_; }
     ecs::RenderSceneBridge& GetBridge() noexcept { return bridge_; }
     renderer::SceneRenderer* GetRenderer() noexcept { return sceneRenderer_.get(); }
@@ -68,6 +73,7 @@ protected:
     virtual void OnConfigureRenderer(renderer::SceneRendererConfig& cfg) { (void)cfg; }
     virtual void OnInit(ecs::World& world) { (void)world; }
     virtual void OnKeyDown(uint32_t keyCode) { (void)keyCode; }
+    virtual void OnFilesDropped(const std::vector<std::string>& paths) { (void)paths; }
     virtual void OnFixedUpdate(ecs::World& world, float fixedDt) {
         (void)world;
         (void)fixedDt;
@@ -98,6 +104,7 @@ private:
     engine::EventBus events_;
     engine::Vfs vfs_;
     engine::FixedClock clock_{};
+    assets::AssetManager assets_;
     ecs::World world_;
     ecs::RenderSceneBridge bridge_;
     ecs::BridgeSyncStats lastBridgeStats_{};

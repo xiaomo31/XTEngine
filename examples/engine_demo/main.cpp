@@ -85,6 +85,9 @@ protected:
             BuildDefaultShowcaseWorld(world);
         }
 
+        // Preload HDR environment asynchronously via E2 AssetManager (non-blocking worker job)
+        envHandle_ = GetAssets().LoadEnvironmentAsync("assets://assets/env/studio_sunset.hdr");
+
         if (!dumpScenePath.empty()) {
             const std::string json = world.SerializeSceneJson();
             if (GetVfs().WriteText(dumpScenePath, json)) {
@@ -103,6 +106,13 @@ protected:
             SpawnDynamicProp(GetWorld());
         } else if (keyCode == '-') {
             DespawnLastProp(GetWorld());
+        } else if (keyCode == 'G' || keyCode == 'g') {
+            SpawnStreamedGltfProp(GetWorld());
+        } else if (keyCode == 'U' || keyCode == 'u') {
+            const uint32_t freed = GetAssets().CollectUnused(GetRenderer());
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "ASSET GC RECLAIMED: %u", freed);
+            GetDebugUi().ShowToast(buf, 2.0f, false);
         } else if (keyCode == 'O' || keyCode == 'o' || keyCode == 32u) {
             orbitCamera = !orbitCamera;
             GetDebugUi().ShowToast(orbitCamera ? "CAMERA ORBIT: ON" : "CAMERA ORBIT: OFF", 1.8f);
@@ -127,6 +137,17 @@ protected:
                 if (r->SetVisBufferEnabled(next)) {
                     GetDebugUi().ShowToast(next ? "VISBUFFER: ON" : "FORWARD+: ON", 1.8f);
                 }
+            }
+        }
+    }
+
+    void OnFilesDropped(const std::vector<std::string>& paths) override {
+        for (const auto& p : paths) {
+            if (p.size() >= 4u &&
+                (p.substr(p.size() - 4u) == ".glb" ||
+                 (p.size() >= 5u && p.substr(p.size() - 5u) == ".gltf"))) {
+                SpawnStreamedGltfProp(GetWorld(), p);
+                GetDebugUi().ShowToast("STREAMED DROPPED GLTF", 2.2f, false);
             }
         }
     }
@@ -187,30 +208,41 @@ protected:
                    renderer::SceneRenderer& renderer,
                    const BridgeSyncStats& stats) override {
         const auto rStats = renderer.GetLastFrameStats();
-        if (ui.BeginPanel("e1_world", "XTENGINE E1 WORLD", 14.0f, 266.0f, 336.0f, 440.0f)) {
+        const auto aStats = GetAssets().GetStats();
+        if (ui.BeginPanel("e1_world", "XTENGINE E2 WORLD", 14.0f, 266.0f, 344.0f, 444.0f)) {
             char line[128];
             std::snprintf(line, sizeof(line), "ECS ENTITIES: %u  (SLOTS %u/%u)",
                           world.GetAliveEntityCount(), stats.activeMeshInstances,
                           stats.poolCapacity);
             ui.Label(line, {0.55f, 0.95f, 0.88f, 1.0f});
 
+            std::snprintf(line, sizeof(line), "ASSETS: %u/%u RDY | %.0fKB GPU | HR:%llu",
+                          aStats.readyCount, aStats.totalRegistered,
+                          static_cast<double>(aStats.totalGpuMeshBytes) / 1024.0,
+                          static_cast<unsigned long long>(aStats.hotReloadCount));
+            ui.Label(line, {0.72f, 0.96f, 0.68f, 1.0f});
+
             std::snprintf(line, sizeof(line), "LIGHTS: %u  WORKERS: %u  GPU: %.2fms",
                           stats.activeLights, GetJobs().GetWorkerCount(), rStats.gpuTotalMs);
             ui.Label(line, {0.82f, 0.88f, 0.96f, 1.0f});
 
-            std::snprintf(line, sizeof(line), "VISBUF:%s CLOUDS:%s OCEAN:%s",
-                          rStats.visBufferActive ? "ON" : "OFF",
-                          rStats.volumetricCloudsActive ? "ON" : "OFF",
-                          rStats.oceanActive ? "ON" : "OFF");
-            ui.Label(line, {0.96f, 0.84f, 0.56f, 1.0f});
-
             ui.Separator();
 
-            if (ui.Section("sec_ecs", "LIVE ECS ENTITY SPAWNER", true)) {
+            if (ui.Section("sec_ecs", "ECS & ASYNC GLTF STREAMING", true)) {
                 const int spawnAct = ui.ButtonRow2("btn_spawn", "+ SPAWN PROP", true,
                                                    "btn_despawn", "- DESPAWN", false);
                 if (spawnAct == 1) SpawnDynamicProp(world);
                 if (spawnAct == 2) DespawnLastProp(world);
+
+                const int streamAct = ui.ButtonRow2("btn_glb", "+ STREAM GLB", true,
+                                                    "btn_gc", "GC UNUSED", false);
+                if (streamAct == 1) SpawnStreamedGltfProp(world);
+                if (streamAct == 2) {
+                    const uint32_t freed = GetAssets().CollectUnused(&renderer);
+                    char buf[64];
+                    std::snprintf(buf, sizeof(buf), "ASSET GC FREED %u ENTRY", freed);
+                    ui.ShowToast(buf, 2.0f, false);
+                }
 
                 const int ioAct = ui.ButtonRow2("btn_save", "SAVE SCENE.JSON", false,
                                                 "btn_load", "RELOAD JSON", false);
@@ -454,6 +486,39 @@ private:
                 world.SetParent(moon, arm);
             }
         }
+
+        // 4. E2: Async Multi-glTF Streamed Showcase Models on the harbor deck edges
+        // (start with placeholder Cube, seamlessly swap to real glTF geometry + BLAS at 0 WaitIdle!)
+        struct StreamedExhibit {
+            const char* name;
+            const char* vfsPath;
+            float x, y, z;
+            float scale;
+            uint32_t matSlot;
+            float r, g, b;
+        };
+        const StreamedExhibit exhibits[3] = {
+            {"StreamedGltf_Robot", "assets://assets/models/animated_robot_showcase.glb",
+             0.0f, 1.25f, 2.35f, 0.88f, 1u, 0.96f, 0.86f, 0.72f},
+            {"StreamedGltf_Pbr", "assets://assets/models/pbr_showcase.glb",
+             -2.35f, 1.15f, 0.0f, 0.82f, 2u, 0.78f, 0.92f, 1.0f},
+            {"StreamedGltf_Glass", "assets://assets/models/gi_clearcoat_glass_showcase.glb",
+             2.35f, 1.15f, 0.0f, 0.82f, 3u, 1.0f, 0.82f, 0.68f},
+        };
+        for (const auto& ex : exhibits) {
+            const EntityId gEnt = world.CreateEntity(ex.name);
+            auto& gTr = world.Emplace<TransformComponent>(gEnt);
+            gTr.SetPosition({ex.x, ex.y, ex.z});
+            gTr.SetUniformScale(ex.scale);
+            auto& gMr = world.Emplace<MeshRendererComponent>(gEnt);
+            gMr.meshAssetPath = ex.vfsPath;
+            gMr.placeholderMeshId = static_cast<uint32_t>(PrimitiveMesh::Cube);
+            gMr.materialSlot = ex.matSlot;
+            gMr.color[0] = ex.r;
+            gMr.color[1] = ex.g;
+            gMr.color[2] = ex.b;
+            world.SetParent(gEnt, harborRoot);
+        }
     }
 
     void RebindNamedHandles(World& world) {
@@ -493,6 +558,36 @@ private:
         mr.color[0] = 0.55f + 0.45f * std::sin(angle * 1.1f);
         mr.color[1] = 0.55f + 0.45f * std::sin(angle * 1.7f + 2.0f);
         mr.color[2] = 0.55f + 0.45f * std::sin(angle * 2.3f + 4.0f);
+        spawnedProps_.push_back(e);
+
+        GetEvents().Publish(DemoSpawnedEvent{e, idx});
+    }
+
+    void SpawnStreamedGltfProp(World& world, const std::string& customPath = {}) {
+        static const char* kBuiltinModels[4] = {
+            "assets://assets/models/animated_robot_showcase.glb",
+            "assets://assets/models/pbr_showcase.glb",
+            "assets://assets/models/gltf_materials_showcase.glb",
+            "assets://assets/models/gi_clearcoat_glass_showcase.glb",
+        };
+        const uint32_t idx = ++spawnCounter_;
+        const std::string chosen =
+            customPath.empty() ? std::string(kBuiltinModels[idx % 4u]) : customPath;
+        const float angle = static_cast<float>(idx) * 0.95f;
+        const float ringRadius = 3.65f + 0.45f * static_cast<float>(idx % 3u);
+
+        const EntityId e = world.CreateEntity("DynamicProp_GLTF_" + std::to_string(idx));
+        auto& tr = world.Emplace<TransformComponent>(e);
+        tr.SetPosition({std::cos(angle) * ringRadius, 1.55f, std::sin(angle) * ringRadius});
+        tr.SetUniformScale(0.75f);
+
+        auto& mr = world.Emplace<MeshRendererComponent>(e);
+        mr.meshAssetPath = chosen;
+        mr.placeholderMeshId = static_cast<uint32_t>(PrimitiveMesh::Sphere);
+        mr.materialSlot = idx % 4u;
+        mr.color[0] = 0.85f + 0.15f * std::sin(angle);
+        mr.color[1] = 0.85f + 0.15f * std::cos(angle);
+        mr.color[2] = 0.95f;
         spawnedProps_.push_back(e);
 
         GetEvents().Publish(DemoSpawnedEvent{e, idx});
@@ -538,6 +633,7 @@ private:
     EntityId atmosphereEntity_ = kInvalidEntity;
     EntityId oceanEntity_ = kInvalidEntity;
     EntityId orreryRoot_ = kInvalidEntity;
+    assets::AssetHandle<assets::EnvironmentAsset> envHandle_{};
     std::vector<EntityId> armRoots_;
     std::vector<EntityId> spawnedProps_;
     float simTime_ = 0.0f;
@@ -549,7 +645,7 @@ private:
 
 int main(int argc, char** argv) {
     EngineAppConfig cfg{};
-    cfg.title = "XTEngine E1 — ECS + Dynamic RenderBridge + Ocean & Clouds";
+    cfg.title = "XTEngine E2 — Async glTF Streaming + ECS + Ocean & Clouds";
     cfg.width = 1280u;
     cfg.height = 720u;
     cfg.headlessMaxFrames = 10u;

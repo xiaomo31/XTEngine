@@ -100,6 +100,8 @@ target_link_libraries(minimal_renderer PUBLIC rhi_core Threads::Threads)
 add_library(xtengine STATIC
     engine/core/job_system.cpp
     engine/core/vfs.cpp
+    engine/assets/file_watcher.cpp
+    engine/assets/asset_manager.cpp
     engine/ecs/world.cpp
     engine/ecs/render_scene_bridge.cpp
     engine/runtime/engine_app.cpp
@@ -152,7 +154,8 @@ endforeach()
 
 foreach(eng_test_name
     test_e1_engine_core_ecs
-    test_e1_render_scene_bridge)
+    test_e1_render_scene_bridge
+    test_e2_async_asset_streaming)
     add_executable(${eng_test_name} tests/${eng_test_name}.cpp)
     target_link_libraries(${eng_test_name} PRIVATE xtengine)
     add_test(NAME ${eng_test_name} COMMAND ${eng_test_name} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

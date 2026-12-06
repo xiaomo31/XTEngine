@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "renderer/assets/ktx2_loader.h"
+#include "renderer/assets/meshlet_builder.h"
 #include "renderer/graph/gpu_profiler.h"
 #include "renderer/graph/render_graph.h"
 #include "renderer/passes/atmosphere_pass.h"
@@ -243,10 +244,12 @@ struct SceneRendererConfig {
     float oceanWaveAmplitude = 1.0f;        // 波高振幅倍率 [0.1..3.0]
     float oceanTurbidity = 1.0f;            // 水体浑浊度（Beer-Lambert 吸收系数倍率 [0.25..4.0]）
 
-    // XTEngine E1：零重建动态实体池（预构建 Cube/Sphere/Cylinder/Plane 4 种内置 PBR 图元 + 4 BLAS，
-    // 帧内通过 SyncDynamicInstance / ClearDynamicInstance 零 WaitIdle 增量同步 ECS 实体）
+    // XTEngine E1/E2：零重建动态实体池与流式网格 Mega-Buffer（预构建 Cube/Sphere/Cylinder/Plane 4 图元 + 4 BLAS，
+    // 支持运行期 RegisterDynamicMesh / UnregisterDynamicMesh 与 SyncDynamicInstance 零 WaitIdle 异步流式注册 glTF 网格）
     bool enableDynamicEntityPool = false;
     uint32_t dynamicEntityCapacity = 256;
+    uint32_t dynamicVertexCapacity = 131072;
+    uint32_t dynamicIndexCapacity = 393216;
 
     // 可选 glTF 2.0 / GLB 场景路径（为空时使用内置程序化立方体场景）
     std::string gltfModelPath;
@@ -435,9 +438,15 @@ public:
     void UpdateInstanceBound(uint32_t instanceIdx, float cx, float cy, float cz,
                              float radius) noexcept;
 
-    // XTEngine E1：动态实体池零重建增量同步接口（仅在 enableDynamicEntityPool=true 时激活，零 WaitIdle）
+    // XTEngine E1/E2：动态实体池与流式网格零重建增量同步接口（仅在 enableDynamicEntityPool=true 时激活，零 WaitIdle）
+    static constexpr uint32_t kInvalidDynamicMeshId = 0xFFFFFFFFu;
     bool SyncDynamicInstance(uint32_t slot, const DynamicInstanceDesc& desc) noexcept;
     void ClearDynamicInstance(uint32_t slot) noexcept;
+    uint32_t RegisterDynamicMesh(std::span<const assets::SceneVertex> vertices,
+                                 std::span<const uint32_t> indices,
+                                 bool normalizeToUnitSphere = true);
+    bool UnregisterDynamicMesh(uint32_t meshId);
+    bool IsDynamicMeshValid(uint32_t meshId) const noexcept;
     bool IsDynamicEntityPoolActive() const noexcept { return dynamicEntityPoolActive_; }
     uint32_t GetDynamicEntityCapacity() const noexcept {
         return dynamicEntityPoolActive_ ? static_cast<uint32_t>(cpuInstances_.size()) : 0u;
@@ -445,6 +454,11 @@ public:
     uint32_t GetDynamicMeshCount() const noexcept {
         return static_cast<uint32_t>(dynamicMeshRanges_.size());
     }
+    uint32_t GetStreamedMeshCount() const noexcept { return activeStreamedMeshCount_; }
+    uint32_t GetDynamicVertexUsed() const noexcept { return dynamicVertexUsed_; }
+    uint32_t GetDynamicVertexCapacity() const noexcept { return dynamicVertexCapacity_; }
+    uint32_t GetDynamicIndexUsed() const noexcept { return dynamicIndexUsed_; }
+    uint32_t GetDynamicIndexCapacity() const noexcept { return dynamicIndexCapacity_; }
     uint32_t GetActiveDynamicEntityCount() const noexcept { return activeDynamicEntityCount_; }
 
     // 动态更新点光源列表（最多 kMaxPointLights 盏，帧内异步同步到 GPU，零 WaitIdle）
@@ -751,16 +765,50 @@ private:
     float todPhaseRad_ = 0.6f;
     passes::AtmospherePass atmospherePass_;
 
-    // XTEngine E1：零重建动态实体池内置图元目录（Cube=0, Sphere=1, Cylinder=2, Plane=3）
+    // XTEngine E1/E2：零重建动态实体池内置图元目录（0..3 内置）与流式网格子分配器（4+ 运行期 glTF 流式注册）
     struct DynamicMeshRange {
         uint32_t indexCount = 0;
         uint32_t firstIndex = 0;
         int32_t vertexOffset = 0;
+        uint32_t vertexCount = 0;
+        uint32_t blasIndex = 0;
+        bool active = false;
+    };
+    struct DynamicBufferFreeRange {
+        uint32_t offset = 0;
+        uint32_t count = 0;
+    };
+    struct QuarantinedBufferRange {
+        uint32_t offset = 0;
+        uint32_t count = 0;
+        uint64_t unlockFrame = 0;
+    };
+    struct PendingDynamicMeshUpload {
+        std::vector<assets::SceneVertex> vertices;
+        std::vector<uint32_t> indices;
+        std::vector<float> blasPositions;
+        uint32_t firstVertex = 0;
+        uint32_t firstIndex = 0;
         uint32_t blasIndex = 0;
     };
     bool dynamicEntityPoolActive_ = false;
     uint32_t activeDynamicEntityCount_ = 0;
+    uint32_t activeStreamedMeshCount_ = 0;
+    uint32_t dynamicVertexCapacity_ = 0;
+    uint32_t dynamicIndexCapacity_ = 0;
+    uint32_t dynamicVertexCursor_ = 0;
+    uint32_t dynamicIndexCursor_ = 0;
+    uint32_t dynamicVertexUsed_ = 0;
+    uint32_t dynamicIndexUsed_ = 0;
+    uint64_t lastRenderedFrameIndex_ = 0;
     std::vector<DynamicMeshRange> dynamicMeshRanges_;
+    std::vector<uint32_t> freeDynamicMeshIds_;
+    std::vector<DynamicBufferFreeRange> freeVertexRanges_;
+    std::vector<DynamicBufferFreeRange> freeIndexRanges_;
+    std::vector<QuarantinedBufferRange> quarantinedVertexRanges_;
+    std::vector<QuarantinedBufferRange> quarantinedIndexRanges_;
+    std::vector<PendingDynamicMeshUpload> pendingDynamicMeshUploads_;
+    std::vector<uint32_t> pendingStreamedBlasBuilds_;
     std::vector<uint8_t> dynamicSlotOccupied_;
 
     rhi::Format hdrFormat_ = rhi::Format::RGBA16Float;

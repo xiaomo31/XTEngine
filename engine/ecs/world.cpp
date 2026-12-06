@@ -543,8 +543,12 @@ std::string World::SerializeSceneJson() const {
             os << "        \"color\": [" << FmtFloat(mr->color[0]) << ", " << FmtFloat(mr->color[1])
                << ", " << FmtFloat(mr->color[2]) << ", " << FmtFloat(mr->color[3]) << "],\n";
             os << "        \"localBoundingRadius\": " << FmtFloat(mr->localBoundingRadius) << ",\n";
-            os << "        \"visible\": " << bstr(mr->visible) << "\n";
-            os << "      }";
+            os << "        \"visible\": " << bstr(mr->visible);
+            if (!mr->meshAssetPath.empty()) {
+                os << ",\n        \"meshAssetPath\": \"" << EscapeJson(mr->meshAssetPath) << "\"";
+                os << ",\n        \"placeholderMeshId\": " << mr->placeholderMeshId;
+            }
+            os << "\n      }";
         }
         if (const auto* lt = TryGet<LightComponent>(e)) {
             os << ",\n      \"light\": {\n";
@@ -695,6 +699,14 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
                                                 if (!r.ReadFloat(pe.mesh.localBoundingRadius)) return fail("Bad rad");
                                             } else if (mk == "visible") {
                                                 if (!r.ReadBool(pe.mesh.visible)) return fail("Bad vis");
+                                            } else if (mk == "meshAssetPath") {
+                                                if (!r.ReadString(pe.mesh.meshAssetPath)) {
+                                                    return fail("Bad meshAssetPath");
+                                                }
+                                            } else if (mk == "placeholderMeshId") {
+                                                if (!r.ReadUint(pe.mesh.placeholderMeshId)) {
+                                                    return fail("Bad placeholderMeshId");
+                                                }
                                             } else if (!r.SkipValue()) {
                                                 return fail("Bad mesh field");
                                             }

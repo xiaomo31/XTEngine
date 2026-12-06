@@ -50,9 +50,12 @@ void EngineApp::SetUiVisible(bool visible) noexcept {
 void EngineApp::ShutdownAll() {
     if (sceneRenderer_) {
         OnShutdown(world_);
-        bridge_.Reset(sceneRenderer_.get());
+        bridge_.Reset(sceneRenderer_.get(), &assets_);
+        assets_.Shutdown(sceneRenderer_.get());
         sceneRenderer_->ShutdownResources();
         sceneRenderer_.reset();
+    } else {
+        assets_.Shutdown(nullptr);
     }
     if (device_) {
         if (swapChain_.IsValid()) {
@@ -75,11 +78,13 @@ int EngineApp::Run(const EngineAppConfig& config) {
     quitRequested_ = false;
     frameIndex_ = 0u;
 
-    // 1. Core services: JobSystem, VFS, FixedClock
+    // 1. Core services: JobSystem, VFS, FixedClock, AssetManager
     jobs_.Initialize(config_.jobWorkerThreads);
     vfs_.Mount("assets://", config_.assetsMountRoot);
+    vfs_.Mount("res://", config_.assetsMountRoot);
     vfs_.Mount("user://", config_.userMountRoot);
     clock_ = engine::FixedClock(config_.fixedDeltaSeconds);
+    assets_.Initialize(jobs_, vfs_, config_.enableAssetHotReload);
 
     // 2. Platform WindowHost & services
     rhi::platform::WindowDesc winDesc{};
@@ -225,8 +230,9 @@ int EngineApp::Run(const EngineAppConfig& config) {
     OnInit(world_);
     (void)world_.UpdateTransformHierarchy();
     world_.SnapshotPreviousTransforms();
+    (void)assets_.PumpMainThreadUploads(sceneRenderer_.get(), config_.assetUploadBudgetMs);
     lastBridgeStats_ =
-        bridge_.Sync(world_, 1.0f, *sceneRenderer_, config_.syncEcsPrimaryCamera);
+        bridge_.Sync(world_, 1.0f, *sceneRenderer_, config_.syncEcsPrimaryCamera, &assets_);
 
     // 6. Main Engine Loop: Poll -> FixedClock Steps -> Variable Update -> UI -> Bridge Sync -> Render
     RuntimeInputState inputState{};
@@ -378,9 +384,21 @@ int EngineApp::Run(const EngineAppConfig& config) {
         }
         OnUpdate(world_, dtSeconds, camInput, uiCapturesMouse);
 
+        // Handle dropped asset files (e.g. .glb / .gltf hot-stream into ECS World)
+        if (textSvc_) {
+            const auto dropped = textSvc_->GetDroppedFiles();
+            if (!dropped.empty()) {
+                OnFilesDropped(std::vector<std::string>(dropped.begin(), dropped.end()));
+            }
+        }
+
+        // Poll FileWatcher hot-reloads & pump frame-budgeted async GPU asset uploads (ENG-C-06)
+        (void)assets_.PollHotReloads(dtSeconds);
+        (void)assets_.PumpMainThreadUploads(sceneRenderer_.get(), config_.assetUploadBudgetMs);
+
         // Zero-WaitIdle incremental ECS World -> SceneRenderer synchronization
         lastBridgeStats_ = bridge_.Sync(world_, static_cast<float>(clock_.GetInterpAlpha()),
-                                        *sceneRenderer_, config_.syncEcsPrimaryCamera);
+                                        *sceneRenderer_, config_.syncEcsPrimaryCamera, &assets_);
 
         // Render frame
         r = sceneRenderer_->RenderFrame(frameIndex_, dtSeconds);
@@ -394,9 +412,12 @@ int EngineApp::Run(const EngineAppConfig& config) {
     }
 
     const auto stats = sceneRenderer_->GetLastFrameStats();
+    const auto aStats = assets_.GetStats();
     std::cout << "[XTEngine] Completed " << frameIndex_ << " frames | Entities="
               << world_.GetAliveEntityCount() << " | ActiveRenderSlots="
               << lastBridgeStats_.activeMeshInstances << "/" << lastBridgeStats_.poolCapacity
+              << " | StreamedMeshes=" << sceneRenderer_->GetStreamedMeshCount()
+              << " (Ready=" << aStats.readyCount << "/" << aStats.totalRegistered << ")"
               << " | Lights=" << lastBridgeStats_.activeLights
               << " | GPU=" << stats.gpuTotalMs << " ms\n";
 

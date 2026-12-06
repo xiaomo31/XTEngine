@@ -1130,7 +1130,8 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
             blasRanges_.push_back({firstVert, static_cast<uint32_t>(verts.size()), firstIdx,
                                    static_cast<uint32_t>(indices.size()), false});
             dynamicMeshRanges_.push_back({static_cast<uint32_t>(indices.size()), firstIdx,
-                                          static_cast<int32_t>(firstVert), blasIdx});
+                                          static_cast<int32_t>(firstVert),
+                                          static_cast<uint32_t>(verts.size()), blasIdx, true});
         };
 
         // 0: Cube
@@ -1184,6 +1185,17 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         instanceIsTransparent_.assign(clampedDynCap, 1u);
         instanceMeshletCounts_.assign(clampedDynCap, 0u);
         dynamicSlotOccupied_.assign(clampedDynCap, 0u);
+        dynamicVertexCapacity_ = std::max<uint32_t>(
+            static_cast<uint32_t>(sceneVerts.size()),
+            std::clamp<uint32_t>(config_.dynamicVertexCapacity, 4096u, 1048576u));
+        dynamicIndexCapacity_ = std::max<uint32_t>(
+            static_cast<uint32_t>(sceneIndices.size()),
+            std::clamp<uint32_t>(config_.dynamicIndexCapacity, 12288u, 3145728u));
+        dynamicVertexCursor_ = static_cast<uint32_t>(sceneVerts.size());
+        dynamicIndexCursor_ = static_cast<uint32_t>(sceneIndices.size());
+        dynamicVertexUsed_ = dynamicVertexCursor_;
+        dynamicIndexUsed_ = dynamicIndexCursor_;
+        activeStreamedMeshCount_ = 0u;
     } else {
         gltfLoaded_ = false;
         hasSpecialMaterials_ = false;
@@ -1335,13 +1347,16 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     }
 
     rhi::BufferDesc vbDesc{};
-    vbDesc.size = sceneVerts.size() * sizeof(SceneVertex);
+    const size_t vbCount =
+        dynamicEntityPoolActive_ ? static_cast<size_t>(dynamicVertexCapacity_) : sceneVerts.size();
+    vbDesc.size = vbCount * sizeof(SceneVertex);
     vbDesc.usage = rhi::BufferUsage::Vertex | rhi::BufferUsage::Storage | rhi::BufferUsage::CopyDst;
     if (gpuSkinningActive_) {
         vbDesc.usage = vbDesc.usage | rhi::BufferUsage::CopySrc;
     }
     vbDesc.memory = rhi::MemoryType::GpuOnly;
-    vbDesc.debugName = gltfLoaded_ ? "GltfSceneVB" : "SceneCubeVB";
+    vbDesc.debugName =
+        dynamicEntityPoolActive_ ? "DynamicStreamMegaVB" : (gltfLoaded_ ? "GltfSceneVB" : "SceneCubeVB");
     r = device_.CreateBuffer(vbDesc, sceneVertexBuffer_);
     if (!r.ok()) return r;
 
@@ -1359,10 +1374,13 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     }
 
     rhi::BufferDesc ibDesc{};
-    ibDesc.size = sceneIndices.size() * sizeof(uint32_t);
+    const size_t ibCount =
+        dynamicEntityPoolActive_ ? static_cast<size_t>(dynamicIndexCapacity_) : sceneIndices.size();
+    ibDesc.size = ibCount * sizeof(uint32_t);
     ibDesc.usage = rhi::BufferUsage::Index | rhi::BufferUsage::Storage | rhi::BufferUsage::CopyDst;
     ibDesc.memory = rhi::MemoryType::GpuOnly;
-    ibDesc.debugName = gltfLoaded_ ? "GltfSceneIB" : "SceneCubeIB";
+    ibDesc.debugName =
+        dynamicEntityPoolActive_ ? "DynamicStreamMegaIB" : (gltfLoaded_ ? "GltfSceneIB" : "SceneCubeIB");
     r = device_.CreateBuffer(ibDesc, sceneIndexBuffer_);
     if (!r.ok()) return r;
 
@@ -2173,7 +2191,10 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
             }
 
             rhi::BufferDesc bvb{};
-            bvb.size = blasPositions.size() * sizeof(float);
+            const size_t blasVertCap = dynamicEntityPoolActive_
+                                           ? static_cast<size_t>(dynamicVertexCapacity_)
+                                           : sceneVerts.size();
+            bvb.size = blasVertCap * 3u * sizeof(float);
             bvb.usage = rhi::BufferUsage::AccelerationStructureInput | rhi::BufferUsage::CopyDst;
             if (gpuSkinningActive_) {
                 bvb.usage = bvb.usage | rhi::BufferUsage::Storage;
@@ -2184,7 +2205,10 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
             if (!r.ok()) return r;
 
             rhi::BufferDesc bib{};
-            bib.size = sceneIndices.size() * sizeof(uint32_t);
+            const size_t blasIdxCap = dynamicEntityPoolActive_
+                                          ? static_cast<size_t>(dynamicIndexCapacity_)
+                                          : sceneIndices.size();
+            bib.size = blasIdxCap * sizeof(uint32_t);
             bib.usage = rhi::BufferUsage::AccelerationStructureInput | rhi::BufferUsage::CopyDst;
             bib.memory = rhi::MemoryType::GpuOnly;
             bib.debugName = "SceneBlasIndices";
@@ -2835,7 +2859,10 @@ bool SceneRenderer::SyncDynamicInstance(uint32_t slot, const DynamicInstanceDesc
     if (!dynamicEntityPoolActive_ || slot >= cpuInstances_.size() || dynamicMeshRanges_.empty()) {
         return false;
     }
-    const uint32_t meshIdx = desc.meshId % static_cast<uint32_t>(dynamicMeshRanges_.size());
+    const uint32_t meshIdx =
+        (desc.meshId < dynamicMeshRanges_.size() && dynamicMeshRanges_[desc.meshId].active)
+            ? desc.meshId
+            : 0u;
     const auto& rng = dynamicMeshRanges_[meshIdx];
     auto& inst = cpuInstances_[slot];
 
@@ -2905,6 +2932,208 @@ void SceneRenderer::ClearDynamicInstance(uint32_t slot) noexcept {
         if (activeDynamicEntityCount_ > 0u) --activeDynamicEntityCount_;
     }
     instancesDirty_ = true;
+}
+
+bool SceneRenderer::IsDynamicMeshValid(uint32_t meshId) const noexcept {
+    return dynamicEntityPoolActive_ && meshId < dynamicMeshRanges_.size() &&
+           dynamicMeshRanges_[meshId].active;
+}
+
+uint32_t SceneRenderer::RegisterDynamicMesh(std::span<const assets::SceneVertex> vertices,
+                                            std::span<const uint32_t> indices,
+                                            bool normalizeToUnitSphere) {
+    if (!dynamicEntityPoolActive_ || vertices.empty() || indices.empty()) {
+        return kInvalidDynamicMeshId;
+    }
+
+    const uint32_t vCount = static_cast<uint32_t>(vertices.size());
+    const uint32_t iCount = static_cast<uint32_t>(indices.size());
+
+    auto allocRange = [](std::vector<DynamicBufferFreeRange>& freeList, uint32_t& cursor,
+                         uint32_t capacity, uint32_t reqCount, uint32_t& outOffset) -> bool {
+        // First-fit from reclaimed ranges (zero GPU memory leak across repeated load/unload cycles)
+        for (size_t i = 0; i < freeList.size(); ++i) {
+            if (freeList[i].count >= reqCount) {
+                outOffset = freeList[i].offset;
+                if (freeList[i].count == reqCount) {
+                    freeList.erase(freeList.begin() + static_cast<std::ptrdiff_t>(i));
+                } else {
+                    freeList[i].offset += reqCount;
+                    freeList[i].count -= reqCount;
+                }
+                return true;
+            }
+        }
+        if (cursor + reqCount > capacity) return false;
+        outOffset = cursor;
+        cursor += reqCount;
+        return true;
+    };
+
+    uint32_t firstVertex = 0u;
+    uint32_t firstIndex = 0u;
+    if (!allocRange(freeVertexRanges_, dynamicVertexCursor_, dynamicVertexCapacity_, vCount,
+                    firstVertex)) {
+        return kInvalidDynamicMeshId;
+    }
+    if (!allocRange(freeIndexRanges_, dynamicIndexCursor_, dynamicIndexCapacity_, iCount,
+                    firstIndex)) {
+        // Roll back vertex allocation
+        freeVertexRanges_.push_back({firstVertex, vCount});
+        return kInvalidDynamicMeshId;
+    }
+
+    PendingDynamicMeshUpload upload{};
+    upload.vertices.assign(vertices.begin(), vertices.end());
+    upload.indices.assign(indices.begin(), indices.end());
+    upload.firstVertex = firstVertex;
+    upload.firstIndex = firstIndex;
+
+    // Optional unit-sphere normalization so DynamicInstanceDesc::radius scales every mesh uniformly
+    if (normalizeToUnitSphere) {
+        float minX = upload.vertices[0].px, maxX = minX;
+        float minY = upload.vertices[0].py, maxY = minY;
+        float minZ = upload.vertices[0].pz, maxZ = minZ;
+        for (const auto& v : upload.vertices) {
+            minX = std::min(minX, v.px);
+            maxX = std::max(maxX, v.px);
+            minY = std::min(minY, v.py);
+            maxY = std::max(maxY, v.py);
+            minZ = std::min(minZ, v.pz);
+            maxZ = std::max(maxZ, v.pz);
+        }
+        const float cx = 0.5f * (minX + maxX);
+        const float cy = 0.5f * (minY + maxY);
+        const float cz = 0.5f * (minZ + maxZ);
+        float maxR2 = 1e-6f;
+        for (const auto& v : upload.vertices) {
+            const float dx = v.px - cx;
+            const float dy = v.py - cy;
+            const float dz = v.pz - cz;
+            maxR2 = std::max(maxR2, dx * dx + dy * dy + dz * dz);
+        }
+        const float invR = 0.96f / std::sqrt(maxR2);
+        for (auto& v : upload.vertices) {
+            v.px = (v.px - cx) * invR;
+            v.py = (v.py - cy) * invR;
+            v.pz = (v.pz - cz) * invR;
+        }
+    }
+
+    uint32_t meshId = 0u;
+    if (!freeDynamicMeshIds_.empty()) {
+        meshId = freeDynamicMeshIds_.back();
+        freeDynamicMeshIds_.pop_back();
+    } else {
+        meshId = static_cast<uint32_t>(dynamicMeshRanges_.size());
+        dynamicMeshRanges_.push_back({});
+    }
+
+    uint32_t blasIdx = 0u;
+    if (rayTracedShadowsActive_ && blasPositionBuffer_.IsValid() && blasIndexBuffer_.IsValid()) {
+        upload.blasPositions.resize(static_cast<size_t>(vCount) * 3u);
+        for (uint32_t v = 0; v < vCount; ++v) {
+            upload.blasPositions[static_cast<size_t>(v) * 3u + 0u] = upload.vertices[v].px;
+            upload.blasPositions[static_cast<size_t>(v) * 3u + 1u] = upload.vertices[v].py;
+            upload.blasPositions[static_cast<size_t>(v) * 3u + 2u] = upload.vertices[v].pz;
+        }
+
+        blasIdx = static_cast<uint32_t>(blasRanges_.size());
+        blasRanges_.push_back({firstVertex, vCount, firstIndex, iCount, false});
+
+        rhi::GeometryDesc geom{};
+        geom.kind = rhi::GeometryDesc::Kind::Triangles;
+        geom.triangles.vertexBuffer = blasPositionBuffer_;
+        geom.triangles.vertexOffset = static_cast<uint64_t>(firstVertex) * 12ull;
+        geom.triangles.vertexCount = vCount;
+        geom.triangles.vertexStride = 12;
+        geom.triangles.indexBuffer = blasIndexBuffer_;
+        geom.triangles.indexOffset = static_cast<uint64_t>(firstIndex) * 4ull;
+        geom.triangles.indexCount = iCount;
+        geom.triangles.indexFormat = rhi::IndexFormat::UInt32;
+        geom.triangles.opaque = true;
+        std::array<rhi::GeometryDesc, 1> geoms{geom};
+
+        rhi::AccelerationStructureDesc blasDesc{};
+        blasDesc.type = rhi::AccelerationStructureType::BottomLevel;
+        blasDesc.geometries = geoms;
+        blasDesc.allowUpdate = false;
+        blasDesc.debugName = "StreamedDynamicMeshBLAS";
+        rhi::Handle<rhi::AccelerationStructure> newBlas{};
+        if (device_.CreateAccelerationStructure(blasDesc, newBlas).ok()) {
+            primitiveBlases_.push_back(newBlas);
+            pendingStreamedBlasBuilds_.push_back(blasIdx);
+            tlasBuiltOnce_ = false;
+        } else {
+            blasRanges_.pop_back();
+            blasIdx = 0u;
+        }
+    }
+
+    upload.blasIndex = blasIdx;
+    dynamicMeshRanges_[meshId] = {iCount, firstIndex, static_cast<int32_t>(firstVertex), vCount,
+                                  blasIdx, true};
+    dynamicVertexUsed_ += vCount;
+    dynamicIndexUsed_ += iCount;
+    ++activeStreamedMeshCount_;
+    pendingDynamicMeshUploads_.push_back(std::move(upload));
+    return meshId;
+}
+
+bool SceneRenderer::UnregisterDynamicMesh(uint32_t meshId) {
+    // Built-in catalog meshes 0..3 are permanent
+    if (!dynamicEntityPoolActive_ || meshId < 4u || meshId >= dynamicMeshRanges_.size()) {
+        return false;
+    }
+    auto& rng = dynamicMeshRanges_[meshId];
+    if (!rng.active) return false;
+
+    // Detach any live instance slots still referencing this meshId (zero WaitIdle)
+    for (uint32_t slot = 0; slot < cpuInstances_.size(); ++slot) {
+        auto& inst = cpuInstances_[slot];
+        if (inst.indexCount == rng.indexCount && inst.firstIndex == rng.firstIndex &&
+            inst.vertexOffset == rng.vertexOffset) {
+            ClearDynamicInstance(slot);
+        }
+    }
+
+    // Cancel any not-yet-uploaded queued entry for the same range
+    pendingDynamicMeshUploads_.erase(
+        std::remove_if(pendingDynamicMeshUploads_.begin(), pendingDynamicMeshUploads_.end(),
+                       [&](const PendingDynamicMeshUpload& u) {
+                           return u.firstVertex == static_cast<uint32_t>(rng.vertexOffset) &&
+                                  u.firstIndex == rng.firstIndex;
+                       }),
+        pendingDynamicMeshUploads_.end());
+
+    if (rng.blasIndex >= 4u && rng.blasIndex < primitiveBlases_.size()) {
+        pendingStreamedBlasBuilds_.erase(
+            std::remove(pendingStreamedBlasBuilds_.begin(), pendingStreamedBlasBuilds_.end(),
+                        rng.blasIndex),
+            pendingStreamedBlasBuilds_.end());
+        if (primitiveBlases_[rng.blasIndex].IsValid()) {
+            // Deferred destruction via device GC queue (zero WaitIdle)
+            (void)device_.Destroy(primitiveBlases_[rng.blasIndex]);
+            primitiveBlases_[rng.blasIndex] = {};
+            tlasBuiltOnce_ = false;
+        }
+    }
+
+    // Quarantine vertex/index slices for 3 frames so in-flight GPU draws finish safely
+    const uint64_t unlockAt = lastRenderedFrameIndex_ + 3ull;
+    quarantinedVertexRanges_.push_back(
+        {static_cast<uint32_t>(rng.vertexOffset), rng.vertexCount, unlockAt});
+    quarantinedIndexRanges_.push_back({rng.firstIndex, rng.indexCount, unlockAt});
+
+    if (dynamicVertexUsed_ >= rng.vertexCount) dynamicVertexUsed_ -= rng.vertexCount;
+    if (dynamicIndexUsed_ >= rng.indexCount) dynamicIndexUsed_ -= rng.indexCount;
+    if (activeStreamedMeshCount_ > 0u) --activeStreamedMeshCount_;
+
+    rng.active = false;
+    rng.indexCount = 0u;
+    rng.vertexCount = 0u;
+    freeDynamicMeshIds_.push_back(meshId);
+    return true;
 }
 
 void SceneRenderer::SetPointLights(std::span<const PointLightGpu> lights) {
@@ -3590,6 +3819,47 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
          opaqueCount > 0u);
     const bool useGpuStats =
         gpuStatsBuffer_.IsValid() && (gpuStatsReadbackActive_ || useVertexHiZCuller);
+    lastRenderedFrameIndex_ = frameIndex;
+    auto drainQuarantine = [frameIndex](std::vector<QuarantinedBufferRange>& q,
+                                        std::vector<DynamicBufferFreeRange>& freeList) {
+        bool promoted = false;
+        for (size_t i = 0; i < q.size();) {
+            if (frameIndex >= q[i].unlockFrame) {
+                freeList.push_back({q[i].offset, q[i].count});
+                q.erase(q.begin() + static_cast<std::ptrdiff_t>(i));
+                promoted = true;
+            } else {
+                ++i;
+            }
+        }
+        if (promoted && freeList.size() > 1u) {
+            std::sort(freeList.begin(), freeList.end(),
+                      [](const DynamicBufferFreeRange& a, const DynamicBufferFreeRange& b) {
+                          return a.offset < b.offset;
+                      });
+            size_t out = 0u;
+            for (size_t i = 1u; i < freeList.size(); ++i) {
+                if (freeList[out].offset + freeList[out].count == freeList[i].offset) {
+                    freeList[out].count += freeList[i].count;
+                } else {
+                    freeList[++out] = freeList[i];
+                }
+            }
+            freeList.resize(out + 1u);
+        }
+    };
+    if (dynamicEntityPoolActive_) {
+        drainQuarantine(quarantinedVertexRanges_, freeVertexRanges_);
+        drainQuarantine(quarantinedIndexRanges_, freeIndexRanges_);
+    }
+
+    std::vector<PendingDynamicMeshUpload> frameMeshUploads;
+    std::vector<uint32_t> frameStreamedBlasBuilds;
+    if (dynamicEntityPoolActive_ && !pendingDynamicMeshUploads_.empty()) {
+        frameMeshUploads.swap(pendingDynamicMeshUploads_);
+        frameStreamedBlasBuilds.swap(pendingStreamedBlasBuilds_);
+    }
+    const bool hasStreamedMeshUploads = !frameMeshUploads.empty();
     const bool hasInstanceUpload = instancesDirty_ && !cpuInstances_.empty();
     const bool hasPointLightUpload =
         pointLightsActive_ && pointLightsDirty_ && pointLightBuffer_.IsValid();
@@ -3737,8 +4007,24 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     rhi::Handle<rhi::Texture> pooledRawGtaoTex{};
     rhi::Handle<rhi::Texture> pooledCombinedShadowTex{};
     rhi::Handle<rhi::Buffer> pooledHudVb{};
+    rhi::Handle<rhi::Buffer> pooledStreamVbUpload{};
+    rhi::Handle<rhi::Buffer> pooledStreamIbUpload{};
+    rhi::Handle<rhi::Buffer> pooledStreamBlasPosUpload{};
+    rhi::Handle<rhi::Buffer> pooledStreamBlasIdxUpload{};
 
     auto releaseFramePooled = [&](std::span<const rhi::SubmissionToken> toks) {
+        if (pooledStreamBlasIdxUpload.IsValid()) {
+            resourcePool_->ReleaseBuffer(pooledStreamBlasIdxUpload, toks);
+        }
+        if (pooledStreamBlasPosUpload.IsValid()) {
+            resourcePool_->ReleaseBuffer(pooledStreamBlasPosUpload, toks);
+        }
+        if (pooledStreamIbUpload.IsValid()) {
+            resourcePool_->ReleaseBuffer(pooledStreamIbUpload, toks);
+        }
+        if (pooledStreamVbUpload.IsValid()) {
+            resourcePool_->ReleaseBuffer(pooledStreamVbUpload, toks);
+        }
         if (pooledHudVb.IsValid()) resourcePool_->ReleaseBuffer(pooledHudVb, toks);
         if (pooledCombinedShadowTex.IsValid()) {
             resourcePool_->ReleaseTexture(pooledCombinedShadowTex, toks);
@@ -4309,8 +4595,17 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
 
         std::vector<uint64_t> blasAddrs;
         blasAddrs.reserve(primitiveBlases_.size());
+        uint64_t fallbackBlasAddr = 0ull;
         for (const auto& bh : primitiveBlases_) {
-            blasAddrs.push_back(device_.GetAccelerationStructure(bh)->GetDeviceAddress());
+            if (bh.IsValid()) {
+                if (auto* asPtr = device_.GetAccelerationStructure(bh)) {
+                    const uint64_t addr = asPtr->GetDeviceAddress();
+                    if (fallbackBlasAddr == 0ull) fallbackBlasAddr = addr;
+                    blasAddrs.push_back(addr);
+                    continue;
+                }
+            }
+            blasAddrs.push_back(fallbackBlasAddr);
         }
         std::vector<rhi::AccelerationStructureInstance> tlasInstances;
         FillTlasInstancesFromScene(cpuInstances_, blasAddrs, instanceBlasIndices_,
@@ -4325,6 +4620,121 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         std::memcpy(mapped, tlasInstances.data(),
                     tlasInstances.size() * sizeof(rhi::AccelerationStructureInstance));
         device_.UnmapBuffer(pooledTlasInstBuf);
+    }
+
+    // E2: Stage streamed dynamic mesh vertex/index/BLAS buffers into pooled Upload memory (zero WaitIdle)
+    struct StreamCopySpan {
+        uint64_t srcVbOff = 0;
+        uint64_t dstVbOff = 0;
+        uint64_t vbBytes = 0;
+        uint64_t srcIbOff = 0;
+        uint64_t dstIbOff = 0;
+        uint64_t ibBytes = 0;
+        uint64_t srcBlasPosOff = 0;
+        uint64_t dstBlasPosOff = 0;
+        uint64_t blasPosBytes = 0;
+    };
+    std::vector<StreamCopySpan> streamCopySpans;
+    if (hasStreamedMeshUploads) {
+        uint64_t totalVbBytes = 0, totalIbBytes = 0, totalBlasPosBytes = 0;
+        streamCopySpans.reserve(frameMeshUploads.size());
+        for (const auto& u : frameMeshUploads) {
+            StreamCopySpan sp{};
+            sp.srcVbOff = totalVbBytes;
+            sp.dstVbOff = static_cast<uint64_t>(u.firstVertex) * sizeof(SceneVertex);
+            sp.vbBytes = u.vertices.size() * sizeof(SceneVertex);
+            sp.srcIbOff = totalIbBytes;
+            sp.dstIbOff = static_cast<uint64_t>(u.firstIndex) * sizeof(uint32_t);
+            sp.ibBytes = u.indices.size() * sizeof(uint32_t);
+            sp.srcBlasPosOff = totalBlasPosBytes;
+            sp.dstBlasPosOff = static_cast<uint64_t>(u.firstVertex) * 12ull;
+            sp.blasPosBytes = u.blasPositions.size() * sizeof(float);
+            totalVbBytes += sp.vbBytes;
+            totalIbBytes += sp.ibBytes;
+            totalBlasPosBytes += sp.blasPosBytes;
+            streamCopySpans.push_back(sp);
+        }
+
+        auto stageUploadBuf = [&](uint64_t bytes, const char* dbgName,
+                                  rhi::Handle<rhi::Buffer>& outBuf) -> rhi::Result {
+            rhi::BufferDesc d{};
+            d.size = std::max<uint64_t>(16ull, bytes);
+            d.usage = rhi::BufferUsage::CopySrc;
+            d.memory = rhi::MemoryType::Upload;
+            d.debugName = dbgName;
+            return resourcePool_->AcquireBuffer(d, outBuf);
+        };
+        r = stageUploadBuf(totalVbBytes, "PooledStreamVbUpload", pooledStreamVbUpload);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        r = stageUploadBuf(totalIbBytes, "PooledStreamIbUpload", pooledStreamIbUpload);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        void* vbMapped = nullptr;
+        void* ibMapped = nullptr;
+        r = device_.MapBuffer(pooledStreamVbUpload, &vbMapped);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        r = device_.MapBuffer(pooledStreamIbUpload, &ibMapped);
+        if (!r.ok()) {
+            device_.UnmapBuffer(pooledStreamVbUpload);
+            releaseFramePooled({});
+            return r;
+        }
+        for (size_t i = 0; i < frameMeshUploads.size(); ++i) {
+            std::memcpy(static_cast<uint8_t*>(vbMapped) + streamCopySpans[i].srcVbOff,
+                        frameMeshUploads[i].vertices.data(), streamCopySpans[i].vbBytes);
+            std::memcpy(static_cast<uint8_t*>(ibMapped) + streamCopySpans[i].srcIbOff,
+                        frameMeshUploads[i].indices.data(), streamCopySpans[i].ibBytes);
+        }
+        device_.UnmapBuffer(pooledStreamVbUpload);
+        device_.UnmapBuffer(pooledStreamIbUpload);
+
+        if (useRtShadowSource && totalBlasPosBytes > 0ull && blasPositionBuffer_.IsValid() &&
+            blasIndexBuffer_.IsValid()) {
+            r = stageUploadBuf(totalBlasPosBytes, "PooledStreamBlasPosUpload",
+                               pooledStreamBlasPosUpload);
+            if (!r.ok()) {
+                releaseFramePooled({});
+                return r;
+            }
+            r = stageUploadBuf(totalIbBytes, "PooledStreamBlasIdxUpload",
+                               pooledStreamBlasIdxUpload);
+            if (!r.ok()) {
+                releaseFramePooled({});
+                return r;
+            }
+            void* bpMapped = nullptr;
+            void* biMapped = nullptr;
+            r = device_.MapBuffer(pooledStreamBlasPosUpload, &bpMapped);
+            if (!r.ok()) {
+                releaseFramePooled({});
+                return r;
+            }
+            r = device_.MapBuffer(pooledStreamBlasIdxUpload, &biMapped);
+            if (!r.ok()) {
+                device_.UnmapBuffer(pooledStreamBlasPosUpload);
+                releaseFramePooled({});
+                return r;
+            }
+            for (size_t i = 0; i < frameMeshUploads.size(); ++i) {
+                if (streamCopySpans[i].blasPosBytes > 0ull) {
+                    std::memcpy(static_cast<uint8_t*>(bpMapped) + streamCopySpans[i].srcBlasPosOff,
+                                frameMeshUploads[i].blasPositions.data(),
+                                streamCopySpans[i].blasPosBytes);
+                }
+                std::memcpy(static_cast<uint8_t*>(biMapped) + streamCopySpans[i].srcIbOff,
+                            frameMeshUploads[i].indices.data(), streamCopySpans[i].ibBytes);
+            }
+            device_.UnmapBuffer(pooledStreamBlasPosUpload);
+            device_.UnmapBuffer(pooledStreamBlasIdxUpload);
+        }
     }
 
     rhi::TextureDesc hdrDesc{};
@@ -5477,16 +5887,36 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     }
     std::vector<uint32_t> animatedBlasIndices;
     std::vector<uint32_t> vAnimBlasIds;
-    const bool trackSceneVertexBuf = gpuSkinningActive_ || runVisBufferThisFrame;
+    std::vector<uint32_t> vStreamedBlasIds;
+    uint32_t vBlasIdxBuf = 0;
+    const bool trackSceneVertexBuf =
+        gpuSkinningActive_ || runVisBufferThisFrame || hasStreamedMeshUploads;
+    const bool trackSceneIndexBuf = runVisBufferThisFrame || hasStreamedMeshUploads;
     if (trackSceneVertexBuf) {
         vSceneVertexBuf = renderGraph_.ImportExternalBuffer(
             sceneVertexBuffer_, rhi::ResourceState::Common, rhi::ResourceState::Common);
     }
-    if (runVisBufferThisFrame) {
+    if (trackSceneIndexBuf) {
         vSceneIndexBuf = renderGraph_.ImportExternalBuffer(
             sceneIndexBuffer_, rhi::ResourceState::Common, rhi::ResourceState::Common);
+    }
+    if (runVisBufferThisFrame) {
         vVisBuffer = renderGraph_.ImportExternalTexture(
             pooledVisBufferTex, rhi::ResourceState::Undefined, rhi::ResourceState::ShaderRead);
+    }
+    if (hasStreamedMeshUploads && useRtShadowSource && pooledStreamBlasPosUpload.IsValid() &&
+        blasPositionBuffer_.IsValid() && blasIndexBuffer_.IsValid()) {
+        vBlasPosBuf = renderGraph_.ImportExternalBuffer(
+            blasPositionBuffer_, rhi::ResourceState::Common, rhi::ResourceState::Common);
+        vBlasIdxBuf = renderGraph_.ImportExternalBuffer(
+            blasIndexBuffer_, rhi::ResourceState::Common, rhi::ResourceState::Common);
+        for (uint32_t b : frameStreamedBlasBuilds) {
+            if (b < primitiveBlases_.size() && primitiveBlases_[b].IsValid()) {
+                vStreamedBlasIds.push_back(renderGraph_.ImportExternalAccelerationStructure(
+                    primitiveBlases_[b], rhi::ResourceState::Undefined,
+                    rhi::ResourceState::AccelerationStructureRead));
+            }
+        }
     }
     if (gpuSkinningActive_) {
         if (prevSceneVertexBuffer_.IsValid() && prevVertexValid_ && runVelocityThisFrame) {
@@ -5654,6 +6084,96 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     rhi::Result postRecordErr = rhi::Result::Success();
     rhi::Result statsEnqueueErr = rhi::Result::Success();
     rhi::ReadbackTicket pendingStatsTicket{};
+
+    // Pass 0A-0 (E2 可选): 流式动态网格 VB/IB/BLAS 零 WaitIdle 异步上传与 BLAS 首次构建
+    if (hasStreamedMeshUploads) {
+        std::vector<graph::PassResourceUsage> streamUpUsages{
+            {vSceneVertexBuf, graph::ResourceAccess::CopyDst, {}},
+            {vSceneIndexBuf, graph::ResourceAccess::CopyDst, {}},
+        };
+        const bool copyBlasBufs =
+            (vBlasPosBuf != 0 && vBlasIdxBuf != 0 && pooledStreamBlasPosUpload.IsValid() &&
+             pooledStreamBlasIdxUpload.IsValid());
+        if (copyBlasBufs) {
+            streamUpUsages.push_back({vBlasPosBuf, graph::ResourceAccess::CopyDst, {}});
+            streamUpUsages.push_back({vBlasIdxBuf, graph::ResourceAccess::CopyDst, {}});
+        }
+        renderGraph_.AddPass(
+            "DynamicMeshStreamUploadPass", rhi::QueueType::Graphics, streamUpUsages,
+            [streamCopySpans, pooledStreamVbUpload, pooledStreamIbUpload,
+             pooledStreamBlasPosUpload, pooledStreamBlasIdxUpload, vSceneVertexBuf, vSceneIndexBuf,
+             vBlasPosBuf, vBlasIdxBuf, copyBlasBufs](rhi::CommandList& cl,
+                                                     const graph::RenderGraphPassResources& res) {
+                const auto dstVb = res.GetBuffer(vSceneVertexBuf);
+                const auto dstIb = res.GetBuffer(vSceneIndexBuf);
+                for (const auto& sp : streamCopySpans) {
+                    cl.CopyBuffer(dstVb, sp.dstVbOff, pooledStreamVbUpload, sp.srcVbOff,
+                                  sp.vbBytes);
+                    cl.CopyBuffer(dstIb, sp.dstIbOff, pooledStreamIbUpload, sp.srcIbOff,
+                                  sp.ibBytes);
+                    if (copyBlasBufs && sp.blasPosBytes > 0ull) {
+                        cl.CopyBuffer(res.GetBuffer(vBlasPosBuf), sp.dstBlasPosOff,
+                                      pooledStreamBlasPosUpload, sp.srcBlasPosOff, sp.blasPosBytes);
+                        cl.CopyBuffer(res.GetBuffer(vBlasIdxBuf), sp.dstIbOff,
+                                      pooledStreamBlasIdxUpload, sp.srcIbOff, sp.ibBytes);
+                    }
+                }
+            });
+
+        if (copyBlasBufs && !vStreamedBlasIds.empty()) {
+            std::vector<graph::PassResourceUsage> sBlasUsages{
+                {vBlasPosBuf, graph::ResourceAccess::ReadStorage, {}},
+                {vBlasIdxBuf, graph::ResourceAccess::ReadStorage, {}},
+            };
+            for (uint32_t vId : vStreamedBlasIds) {
+                sBlasUsages.push_back(
+                    {vId, graph::ResourceAccess::WriteAccelerationStructure, {}});
+            }
+            renderGraph_.AddPass(
+                "StreamedBlasBuildPass", rhi::QueueType::Graphics, sBlasUsages,
+                [this, frameStreamedBlasBuilds](rhi::CommandList& cl,
+                                                const graph::RenderGraphPassResources&) {
+                    std::array<rhi::BarrierDesc, 2> blasBarriers{};
+                    blasBarriers[0].buffer = blasPositionBuffer_;
+                    blasBarriers[0].before = rhi::ResourceState::StorageRead;
+                    blasBarriers[0].after = rhi::ResourceState::Common;
+                    blasBarriers[1].buffer = blasIndexBuffer_;
+                    blasBarriers[1].before = rhi::ResourceState::StorageRead;
+                    blasBarriers[1].after = rhi::ResourceState::Common;
+                    cl.ResourceBarriers(blasBarriers);
+
+                    for (uint32_t b : frameStreamedBlasBuilds) {
+                        if (b >= primitiveBlases_.size() || b >= blasRanges_.size() ||
+                            !primitiveBlases_[b].IsValid()) {
+                            continue;
+                        }
+                        const auto& rng = blasRanges_[b];
+                        rhi::GeometryDesc geom{};
+                        geom.kind = rhi::GeometryDesc::Kind::Triangles;
+                        geom.triangles.vertexBuffer = blasPositionBuffer_;
+                        geom.triangles.vertexOffset =
+                            static_cast<uint64_t>(rng.firstVertex) * 12ull;
+                        geom.triangles.vertexCount = rng.vertexCount;
+                        geom.triangles.vertexStride = 12;
+                        geom.triangles.indexBuffer = blasIndexBuffer_;
+                        geom.triangles.indexOffset = static_cast<uint64_t>(rng.firstIndex) * 4ull;
+                        geom.triangles.indexCount = rng.indexCount;
+                        geom.triangles.indexFormat = rhi::IndexFormat::UInt32;
+                        geom.triangles.opaque = true;
+                        std::array<rhi::GeometryDesc, 1> geoms{geom};
+
+                        rhi::AccelerationStructureBuildDesc blasBuild{};
+                        blasBuild.dst = primitiveBlases_[b];
+                        blasBuild.mode = rhi::AccelerationStructureBuildMode::Build;
+                        blasBuild.flags = rhi::AccelerationStructureBuildFlags::PreferFastTrace;
+                        blasBuild.geometries = geoms;
+                        cl.BuildAccelerationStructure(blasBuild);
+                    }
+                    dynamicBlasRebuildCount_ +=
+                        static_cast<uint32_t>(frameStreamedBlasBuilds.size());
+                });
+        }
+    }
 
     // Pass 0A (可选): 动态实例包围球异步同步到 GPU（零 WaitIdle）
     if (hasInstanceUpload) {
@@ -5835,7 +6355,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
              meshletActive ? graph::ResourceAccess::ReadStorage : graph::ResourceAccess::ReadVertex,
              {}});
     }
-    if (runVisBufferThisFrame) {
+    if (trackSceneIndexBuf) {
         depthUsages.push_back({vSceneIndexBuf, graph::ResourceAccess::ReadIndex, {}});
     }
     if (hasInstanceUpload) {
@@ -6172,6 +6692,9 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         for (uint32_t vId : vAnimBlasIds) {
             tlasUsages.push_back({vId, graph::ResourceAccess::ReadAccelerationStructure, {}});
         }
+        for (uint32_t vId : vStreamedBlasIds) {
+            tlasUsages.push_back({vId, graph::ResourceAccess::ReadAccelerationStructure, {}});
+        }
         renderGraph_.AddPass(
             "TlasBuildUpdatePass", rhi::QueueType::Graphics, tlasUsages,
             [vSceneTlas, pooledTlasInstBuf, totalInst, tlasUseUpdate](
@@ -6286,7 +6809,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         if (trackSceneVertexBuf) {
             csmDepthUsages.push_back({vSceneVertexBuf, graph::ResourceAccess::ReadVertex, {}});
         }
-        if (runVisBufferThisFrame) {
+        if (trackSceneIndexBuf) {
             csmDepthUsages.push_back({vSceneIndexBuf, graph::ResourceAccess::ReadIndex, {}});
         }
         renderGraph_.AddPass(
@@ -6315,7 +6838,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                 velUsages.push_back({vPrevSceneVertexBuf, graph::ResourceAccess::ReadVertex, {}});
             }
         }
-        if (runVisBufferThisFrame) {
+        if (trackSceneIndexBuf) {
             velUsages.push_back({vSceneIndexBuf, graph::ResourceAccess::ReadIndex, {}});
         }
         renderGraph_.AddPass(
@@ -6658,11 +7181,14 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     if (opaqueCount > 0u) {
         opaqueUsages.push_back({vIndirectArgs, graph::ResourceAccess::ReadIndirectArgs, {}});
     }
-    if (gpuSkinningActive_) {
+    if (trackSceneVertexBuf) {
         opaqueUsages.push_back(
             {vSceneVertexBuf,
              meshletActive ? graph::ResourceAccess::ReadStorage : graph::ResourceAccess::ReadVertex,
              {}});
+    }
+    if (trackSceneIndexBuf) {
+        opaqueUsages.push_back({vSceneIndexBuf, graph::ResourceAccess::ReadIndex, {}});
     }
     if (hasInstanceUpload) {
         opaqueUsages.push_back({vInstanceBuffer, graph::ResourceAccess::ReadStorage, {}});
@@ -8298,7 +8824,22 @@ void SceneRenderer::ShutdownResources() {
     lodActive_ = false;
     dynamicEntityPoolActive_ = false;
     activeDynamicEntityCount_ = 0u;
+    activeStreamedMeshCount_ = 0u;
+    dynamicVertexCapacity_ = 0u;
+    dynamicIndexCapacity_ = 0u;
+    dynamicVertexCursor_ = 0u;
+    dynamicIndexCursor_ = 0u;
+    dynamicVertexUsed_ = 0u;
+    dynamicIndexUsed_ = 0u;
+    lastRenderedFrameIndex_ = 0u;
     dynamicMeshRanges_.clear();
+    freeDynamicMeshIds_.clear();
+    freeVertexRanges_.clear();
+    freeIndexRanges_.clear();
+    quarantinedVertexRanges_.clear();
+    quarantinedIndexRanges_.clear();
+    pendingDynamicMeshUploads_.clear();
+    pendingStreamedBlasBuilds_.clear();
     dynamicSlotOccupied_.clear();
     lodBias_ = 1.0f;
     std::memset(lodRanges_, 0, sizeof(lodRanges_));
