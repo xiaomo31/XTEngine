@@ -1,0 +1,407 @@
+#include "engine/runtime/engine_app.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <iostream>
+
+namespace engine::runtime {
+
+namespace {
+
+constexpr uint32_t kKeyW = 'W';
+constexpr uint32_t kKeyS = 'S';
+constexpr uint32_t kKeyA = 'A';
+constexpr uint32_t kKeyD = 'D';
+constexpr uint32_t kKeyE = 'E';
+constexpr uint32_t kKeyQ = 'Q';
+constexpr uint32_t kKeyShift = 340u;
+constexpr uint32_t kKeyRShift = 344u;
+constexpr uint32_t kKeyTab = 258u;
+constexpr uint32_t kKeyEscape = 256u;
+
+struct RuntimeInputState {
+    bool keyW = false;
+    bool keyS = false;
+    bool keyA = false;
+    bool keyD = false;
+    bool keyE = false;
+    bool keyQ = false;
+    bool keyShift = false;
+    float mouseLogicalX = 0.0f;
+    float mouseLogicalY = 0.0f;
+    bool mouseLeftDown = false;
+    bool mouseLeftPressed = false;
+    bool mouseLeftReleased = false;
+    float wheelDeltaY = 0.0f;
+};
+
+}  // namespace
+
+EngineApp::~EngineApp() { ShutdownAll(); }
+
+void EngineApp::SetUiVisible(bool visible) noexcept {
+    uiVisible_ = visible;
+    if (!uiVisible_ && sceneRenderer_) {
+        sceneRenderer_->SetCustomOverlayVertices({});
+    }
+}
+
+void EngineApp::ShutdownAll() {
+    if (sceneRenderer_) {
+        OnShutdown(world_);
+        bridge_.Reset(sceneRenderer_.get());
+        sceneRenderer_->ShutdownResources();
+        sceneRenderer_.reset();
+    }
+    if (device_) {
+        if (swapChain_.IsValid()) {
+            (void)device_->Destroy(swapChain_);
+            swapChain_ = {};
+        }
+        (void)device_->Shutdown();
+        device_.reset();
+    }
+    powerSvc_.reset();
+    textSvc_.reset();
+    inputCtrl_.reset();
+    displayMgr_.reset();
+    host_.reset();
+    jobs_.Shutdown();
+}
+
+int EngineApp::Run(const EngineAppConfig& config) {
+    config_ = config;
+    quitRequested_ = false;
+    frameIndex_ = 0u;
+
+    // 1. Core services: JobSystem, VFS, FixedClock
+    jobs_.Initialize(config_.jobWorkerThreads);
+    vfs_.Mount("assets://", config_.assetsMountRoot);
+    vfs_.Mount("user://", config_.userMountRoot);
+    clock_ = engine::FixedClock(config_.fixedDeltaSeconds);
+
+    // 2. Platform WindowHost & services
+    rhi::platform::WindowDesc winDesc{};
+    winDesc.width = config_.width;
+    winDesc.height = config_.height;
+    winDesc.title = config_.title.c_str();
+    winDesc.headlessMaxFrames = config_.headlessMaxFrames;
+
+    rhi::Result r = rhi::platform::CreateWindowHost(winDesc, host_);
+    if (!r.ok()) {
+        std::cerr << "[XTEngine] CreateWindowHost failed: " << r.message << "\n";
+        ShutdownAll();
+        return 1;
+    }
+
+    if (!rhi::platform::CreateDisplayManager(displayMgr_).ok() ||
+        !rhi::platform::CreateInputController(inputCtrl_).ok() ||
+        !rhi::platform::CreateTextAndClipboardService(textSvc_).ok() ||
+        !rhi::platform::CreatePlatformPowerAndPresent(powerSvc_).ok()) {
+        std::cerr << "[XTEngine] Failed to initialize platform services\n";
+        ShutdownAll();
+        return 1;
+    }
+
+    hasRealWindow_ = (host_->GetBackend() != rhi::platform::WindowBackend::Headless);
+    uiVisible_ = config_.showUiByDefault && hasRealWindow_;
+    inputCtrl_->AttachWindow(*host_);
+    textSvc_->AttachWindow(*host_, inputCtrl_.get());
+    (void)inputCtrl_->SetRawMouseInput(*host_, true);
+
+    rhi::platform::PowerAndDisplayPolicy powerPolicy{};
+    powerPolicy.preventScreensaver = true;
+    powerPolicy.preventSystemSleep = true;
+    powerPolicy.pauseOnFocusLost = true;
+    (void)powerSvc_->ApplyPowerPolicy(powerPolicy);
+
+    // 3. RHI Device & SwapChain
+    rhi::DeviceDesc devDesc{};
+    devDesc.framesInFlight = 2;
+    devDesc.enableStats = true;
+    devDesc.appName = config_.title.c_str();
+    if (hasRealWindow_) {
+        devDesc.backend = rhi::BackendType::Vulkan;
+        devDesc.enablePresentation = true;
+        devDesc.requiredInstanceExtensions = host_->GetRequiredVulkanExtensions();
+    } else {
+        devDesc.backend = rhi::BackendType::Null;
+    }
+    const std::array<rhi::QueueType, 2> reqQueues{
+        rhi::QueueType::Graphics,
+        rhi::QueueType::Compute,
+    };
+    devDesc.requestedQueues = reqQueues;
+
+    r = rhi::CreateDevice(devDesc, device_);
+    if (!r.ok() && r.code == rhi::ErrorCode::Unsupported) {
+        devDesc.requestedQueues = {};
+        r = rhi::CreateDevice(devDesc, device_);
+    }
+    if (!r.ok()) {
+        std::cerr << "[XTEngine] CreateDevice failed: " << r.message << "\n";
+        ShutdownAll();
+        return 1;
+    }
+
+    const rhi::Extent2D fbSize = host_->GetFramebufferSize();
+    rhi::SwapChainDesc scDesc{};
+    scDesc.width = std::max<uint32_t>(1u, fbSize.width);
+    scDesc.height = std::max<uint32_t>(1u, fbSize.height);
+    scDesc.imageCount = 2;
+    scDesc.presentMode = rhi::PresentMode::Fifo;
+    scDesc.format = hasRealWindow_ ? rhi::Format::BGRA8Unorm : rhi::Format::RGBA8Unorm;
+    if (hasRealWindow_) {
+        void* opaqueSurface = nullptr;
+        r = host_->CreateVulkanSurface(*device_, &opaqueSurface);
+        if (!r.ok()) {
+            std::cerr << "[XTEngine] CreateVulkanSurface failed: " << r.message << "\n";
+            ShutdownAll();
+            return 1;
+        }
+        bool canPresent = false;
+        r = rhi::platform::CheckQueueSurfaceSupport(*device_, rhi::QueueType::Graphics,
+                                                    opaqueSurface, &canPresent);
+        if (!r.ok() || !canPresent) {
+            std::cerr << "[XTEngine] Graphics queue cannot present to surface\n";
+            rhi::platform::DestroyVulkanSurface(*device_, opaqueSurface);
+            ShutdownAll();
+            return 1;
+        }
+        scDesc.nativeSurface = opaqueSurface;
+        scDesc.ownsSurface = true;
+    }
+    r = device_->CreateSwapChain(scDesc, swapChain_);
+    if (!r.ok()) {
+        std::cerr << "[XTEngine] CreateSwapChain failed: " << r.message << "\n";
+        ShutdownAll();
+        return 1;
+    }
+
+    // 4. SceneRenderer with Dynamic Entity Pool enabled by default
+    renderer::SceneRendererConfig renderCfg{};
+    renderCfg.enableDynamicEntityPool = true;
+    renderCfg.dynamicEntityCapacity = std::clamp(config_.dynamicEntityCapacity, 16u, 4096u);
+    renderCfg.enableBindlessMaterials = true;
+    renderCfg.enableIbl = true;
+    renderCfg.enableSkybox = true;
+    renderCfg.enableNormalMapping = true;
+    renderCfg.enableClusteredLighting = true;
+    renderCfg.enablePointLights = true;
+    renderCfg.enableCsmShadows = true;
+    renderCfg.enableRayTracedShadows = true;
+    renderCfg.enableGtao = true;
+    renderCfg.enableSsr = true;
+    renderCfg.enableBloom = true;
+    renderCfg.enableTaa = true;
+    renderCfg.enableAutoExposure = true;
+    renderCfg.enableVisBuffer = true;
+    renderCfg.enableAtmosphere = true;
+    renderCfg.enableVolumetricClouds = true;
+    renderCfg.enableOcean = true;
+    renderCfg.enableGpuProfiler = true;
+    renderCfg.showProfilerHud = true;
+    renderCfg.enableHudOverlay = true;
+    OnConfigureRenderer(renderCfg);
+
+    sceneRenderer_ = std::make_unique<renderer::SceneRenderer>(*device_, swapChain_, renderCfg);
+    r = sceneRenderer_->Initialize();
+    if (!r.ok()) {
+        std::cerr << "[XTEngine] SceneRenderer::Initialize failed: " << r.message << "\n";
+        ShutdownAll();
+        return 1;
+    }
+
+    std::cout << "[XTEngine] Device: " << device_->GetAdapterInfo().name
+              << " | Workers=" << jobs_.GetWorkerCount()
+              << " | DynamicPool=" << sceneRenderer_->GetDynamicEntityCapacity()
+              << " | Meshes=" << sceneRenderer_->GetDynamicMeshCount()
+              << " | VisBuf=" << (sceneRenderer_->IsVisBufferActive() ? "ON" : "OFF")
+              << " | Clouds=" << (sceneRenderer_->IsVolumetricCloudsActive() ? "ON" : "OFF")
+              << " | Ocean=" << (sceneRenderer_->IsOceanActive() ? "ON" : "OFF") << "\n";
+
+    // 5. Populate initial ECS world & perform initial bridge sync
+    OnInit(world_);
+    (void)world_.UpdateTransformHierarchy();
+    world_.SnapshotPreviousTransforms();
+    lastBridgeStats_ =
+        bridge_.Sync(world_, 1.0f, *sceneRenderer_, config_.syncEcsPrimaryCamera);
+
+    // 6. Main Engine Loop: Poll -> FixedClock Steps -> Variable Update -> UI -> Bridge Sync -> Render
+    RuntimeInputState inputState{};
+    auto prevTime = std::chrono::steady_clock::now();
+
+    while (!quitRequested_) {
+        host_->PollEvents();
+        if (host_->ShouldClose()) break;
+        if (config_.maxFrames > 0u && frameIndex_ >= config_.maxFrames) break;
+
+        const auto now = std::chrono::steady_clock::now();
+        float dtSeconds = std::chrono::duration<float>(now - prevTime).count();
+        prevTime = now;
+        if (!hasRealWindow_ || dtSeconds <= 0.0f || dtSeconds > 0.25f) {
+            dtSeconds = static_cast<float>(config_.fixedDeltaSeconds);
+        }
+
+        rhi::SwapChain* sc = device_->GetSwapChain(swapChain_);
+        if (host_->ConsumeResized()) {
+            const rhi::Extent2D sz = host_->GetFramebufferSize();
+            if (sz.width > 0u && sz.height > 0u) {
+                (void)sc->Resize(sz.width, sz.height);
+                sceneRenderer_->OnResize(sz.width, sz.height);
+            }
+        }
+        const rhi::Extent2D curExtent = sc->GetExtent();
+        if (curExtent.width == 0u || curExtent.height == 0u) {
+            continue;
+        }
+
+        // Gather frame input events
+        renderer::scene::CameraInputState camInput{};
+        inputState.mouseLeftPressed = false;
+        inputState.mouseLeftReleased = false;
+        inputState.wheelDeltaY = 0.0f;
+
+        for (const auto& ev : inputCtrl_->GetEvents()) {
+            switch (ev.type) {
+                case rhi::platform::InputEventType::FocusLost:
+                    inputState.keyW = inputState.keyS = inputState.keyA = inputState.keyD = false;
+                    inputState.keyE = inputState.keyQ = inputState.keyShift = false;
+                    inputState.mouseLeftDown = false;
+                    break;
+                case rhi::platform::InputEventType::KeyDown:
+                case rhi::platform::InputEventType::KeyUp: {
+                    const bool down = (ev.type == rhi::platform::InputEventType::KeyDown);
+                    if (ev.keyCode == kKeyW || ev.keyCode == 'w') inputState.keyW = down;
+                    else if (ev.keyCode == kKeyS || ev.keyCode == 's') inputState.keyS = down;
+                    else if (ev.keyCode == kKeyA || ev.keyCode == 'a') inputState.keyA = down;
+                    else if (ev.keyCode == kKeyD || ev.keyCode == 'd') inputState.keyD = down;
+                    else if (ev.keyCode == kKeyE || ev.keyCode == 'e') inputState.keyE = down;
+                    else if (ev.keyCode == kKeyQ || ev.keyCode == 'q') inputState.keyQ = down;
+                    else if (ev.keyCode == kKeyShift || ev.keyCode == kKeyRShift) {
+                        inputState.keyShift = down;
+                    } else if (down && !ev.isRepeat) {
+                        if (ev.keyCode == kKeyEscape && hasRealWindow_) {
+                            quitRequested_ = true;
+                        } else if (ev.keyCode == kKeyTab) {
+                            SetUiVisible(!uiVisible_);
+                        } else {
+                            OnKeyDown(ev.keyCode);
+                        }
+                    }
+                    break;
+                }
+                case rhi::platform::InputEventType::MouseMove:
+                    inputState.mouseLogicalX = ev.x;
+                    inputState.mouseLogicalY = ev.y;
+                    break;
+                case rhi::platform::InputEventType::MouseButtonDown:
+                    inputState.mouseLogicalX = ev.x;
+                    inputState.mouseLogicalY = ev.y;
+                    if (ev.keyCode == 0u) {
+                        if (!inputState.mouseLeftDown) inputState.mouseLeftPressed = true;
+                        inputState.mouseLeftDown = true;
+                    }
+                    break;
+                case rhi::platform::InputEventType::MouseButtonUp:
+                    inputState.mouseLogicalX = ev.x;
+                    inputState.mouseLogicalY = ev.y;
+                    if (ev.keyCode == 0u) {
+                        if (inputState.mouseLeftDown) inputState.mouseLeftReleased = true;
+                        inputState.mouseLeftDown = false;
+                    }
+                    break;
+                case rhi::platform::InputEventType::MouseRawDelta:
+                    camInput.rawMouseDx += ev.x;
+                    camInput.rawMouseDy += ev.y;
+                    break;
+                case rhi::platform::InputEventType::MouseWheel:
+                    inputState.wheelDeltaY += ev.y;
+                    break;
+                default:
+                    break;
+            }
+        }
+        if (quitRequested_) break;
+
+        camInput.moveForward = (inputState.keyW ? 1.0f : 0.0f) - (inputState.keyS ? 1.0f : 0.0f);
+        camInput.moveRight = (inputState.keyD ? 1.0f : 0.0f) - (inputState.keyA ? 1.0f : 0.0f);
+        camInput.moveUp = (inputState.keyE ? 1.0f : 0.0f) - (inputState.keyQ ? 1.0f : 0.0f);
+        camInput.sprint = inputState.keyShift;
+
+        // Interactive 2D Inspector UI (rendered into DebugHudPass single DrawCall)
+        bool uiCapturesMouse = false;
+        if (uiVisible_) {
+            const float dpi = std::max(0.5f, host_->GetDpiScale());
+            renderer::ui::UiInputState uiIn{};
+            uiIn.mouseX = inputState.mouseLogicalX * dpi;
+            uiIn.mouseY = inputState.mouseLogicalY * dpi;
+            uiIn.mouseDown = inputState.mouseLeftDown;
+            uiIn.mousePressed = inputState.mouseLeftPressed;
+            uiIn.mouseReleased = inputState.mouseLeftReleased;
+            uiIn.wheelDeltaY = inputState.wheelDeltaY;
+            uiIn.fbWidth = curExtent.width;
+            uiIn.fbHeight = curExtent.height;
+            uiIn.dtSeconds = dtSeconds;
+            debugUi_.BeginFrame(uiIn);
+            OnBuildUi(world_, debugUi_, *sceneRenderer_, lastBridgeStats_);
+            debugUi_.EndFrame();
+            uiCapturesMouse = debugUi_.WantsCaptureMouse();
+            sceneRenderer_->SetCustomOverlayVertices(debugUi_.GetVertices());
+        } else {
+            sceneRenderer_->SetCustomOverlayVertices({});
+        }
+
+        // Fixed-timestep simulation ticks (deterministic, clamped against spiral of death)
+        const uint32_t fixedSteps = clock_.Advance(static_cast<double>(dtSeconds));
+        const float fixedDt = clock_.GetFixedStepF();
+        for (uint32_t s = 0; s < fixedSteps; ++s) {
+            world_.SnapshotPreviousTransforms();
+            OnFixedUpdate(world_, fixedDt);
+            events_.Flush();
+            (void)world_.UpdateTransformHierarchy();
+        }
+
+        // Variable-timestep presentation update (camera / orbit / demo logic)
+        if (!uiCapturesMouse &&
+            (camInput.moveForward != 0.0f || camInput.moveRight != 0.0f ||
+             camInput.moveUp != 0.0f ||
+             (inputState.mouseLeftDown &&
+              (camInput.rawMouseDx != 0.0f || camInput.rawMouseDy != 0.0f)))) {
+            renderer::scene::CameraInputState applied = camInput;
+            if (!inputState.mouseLeftDown) {
+                applied.rawMouseDx = 0.0f;
+                applied.rawMouseDy = 0.0f;
+            }
+            sceneRenderer_->UpdateCamera(applied, dtSeconds);
+        }
+        OnUpdate(world_, dtSeconds, camInput, uiCapturesMouse);
+
+        // Zero-WaitIdle incremental ECS World -> SceneRenderer synchronization
+        lastBridgeStats_ = bridge_.Sync(world_, static_cast<float>(clock_.GetInterpAlpha()),
+                                        *sceneRenderer_, config_.syncEcsPrimaryCamera);
+
+        // Render frame
+        r = sceneRenderer_->RenderFrame(frameIndex_, dtSeconds);
+        if (!r.ok()) {
+            std::cerr << "[XTEngine] RenderFrame failed at frame " << frameIndex_ << ": "
+                      << r.message << "\n";
+            ShutdownAll();
+            return 1;
+        }
+        ++frameIndex_;
+    }
+
+    const auto stats = sceneRenderer_->GetLastFrameStats();
+    std::cout << "[XTEngine] Completed " << frameIndex_ << " frames | Entities="
+              << world_.GetAliveEntityCount() << " | ActiveRenderSlots="
+              << lastBridgeStats_.activeMeshInstances << "/" << lastBridgeStats_.poolCapacity
+              << " | Lights=" << lastBridgeStats_.activeLights
+              << " | GPU=" << stats.gpuTotalMs << " ms\n";
+
+    ShutdownAll();
+    return 0;
+}
+
+}  // namespace engine::runtime

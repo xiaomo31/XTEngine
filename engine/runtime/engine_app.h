@@ -1,0 +1,122 @@
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+
+#include "engine/core/event_bus.h"
+#include "engine/core/fixed_clock.h"
+#include "engine/core/job_system.h"
+#include "engine/core/vfs.h"
+#include "engine/ecs/render_scene_bridge.h"
+#include "engine/ecs/world.h"
+#include "renderer/scene_renderer.h"
+#include "renderer/ui/debug_ui.h"
+#include "rhi/core/rhi.h"
+#include "rhi/platform/platform.h"
+
+namespace engine::runtime {
+
+struct EngineAppConfig {
+    std::string title = "XTEngine";
+    uint32_t width = 1280u;
+    uint32_t height = 720u;
+    uint32_t headlessMaxFrames = 12u;
+    uint32_t maxFrames = 0u;  // 0 = unlimited in real window mode
+    double fixedDeltaSeconds = 1.0 / 60.0;
+    uint32_t jobWorkerThreads = 0u;  // 0 = auto
+    uint32_t dynamicEntityCapacity = 256u;
+    bool forceHeadless = false;
+    bool showUiByDefault = true;
+    bool syncEcsPrimaryCamera = false;
+    std::string assetsMountRoot = ".";
+    std::string userMountRoot = "build";
+};
+
+// E1: XTEngine application runtime orchestrating FixedClock, JobSystem, EventBus, VFS,
+// Sparse-Set World, RenderSceneBridge, SceneRenderer, DebugUiContext, and WindowHost.
+// Strictly follows ENG-C-01 (zero native graphics/window types, zero WaitIdle).
+class EngineApp {
+public:
+    EngineApp() = default;
+    virtual ~EngineApp();
+
+    EngineApp(const EngineApp&) = delete;
+    EngineApp& operator=(const EngineApp&) = delete;
+
+    // Runs full Initialize -> Main Loop -> Shutdown lifecycle; returns process exit code (0 = ok)
+    int Run(const EngineAppConfig& config);
+
+    void RequestQuit() noexcept { quitRequested_ = true; }
+    bool IsRealWindow() const noexcept { return hasRealWindow_; }
+    bool IsUiVisible() const noexcept { return uiVisible_; }
+    void SetUiVisible(bool visible) noexcept;
+
+    engine::JobSystem& GetJobs() noexcept { return jobs_; }
+    engine::EventBus& GetEvents() noexcept { return events_; }
+    engine::Vfs& GetVfs() noexcept { return vfs_; }
+    engine::FixedClock& GetClock() noexcept { return clock_; }
+    ecs::World& GetWorld() noexcept { return world_; }
+    ecs::RenderSceneBridge& GetBridge() noexcept { return bridge_; }
+    renderer::SceneRenderer* GetRenderer() noexcept { return sceneRenderer_.get(); }
+    renderer::ui::DebugUiContext& GetDebugUi() noexcept { return debugUi_; }
+    const ecs::BridgeSyncStats& GetLastBridgeStats() const noexcept { return lastBridgeStats_; }
+    uint64_t GetFrameIndex() const noexcept { return frameIndex_; }
+
+protected:
+    // Override hooks for concrete games / demos
+    virtual void OnConfigureRenderer(renderer::SceneRendererConfig& cfg) { (void)cfg; }
+    virtual void OnInit(ecs::World& world) { (void)world; }
+    virtual void OnKeyDown(uint32_t keyCode) { (void)keyCode; }
+    virtual void OnFixedUpdate(ecs::World& world, float fixedDt) {
+        (void)world;
+        (void)fixedDt;
+    }
+    virtual void OnUpdate(ecs::World& world, float dtSeconds,
+                          const renderer::scene::CameraInputState& camInput,
+                          bool uiCapturesMouse) {
+        (void)world;
+        (void)dtSeconds;
+        (void)camInput;
+        (void)uiCapturesMouse;
+    }
+    virtual void OnBuildUi(ecs::World& world, renderer::ui::DebugUiContext& ui,
+                           renderer::SceneRenderer& renderer,
+                           const ecs::BridgeSyncStats& bridgeStats) {
+        (void)world;
+        (void)ui;
+        (void)renderer;
+        (void)bridgeStats;
+    }
+    virtual void OnShutdown(ecs::World& world) { (void)world; }
+
+private:
+    void ShutdownAll();
+
+    EngineAppConfig config_{};
+    engine::JobSystem jobs_;
+    engine::EventBus events_;
+    engine::Vfs vfs_;
+    engine::FixedClock clock_{};
+    ecs::World world_;
+    ecs::RenderSceneBridge bridge_;
+    ecs::BridgeSyncStats lastBridgeStats_{};
+
+    std::unique_ptr<rhi::platform::WindowHost> host_;
+    std::unique_ptr<rhi::platform::DisplayManager> displayMgr_;
+    std::unique_ptr<rhi::platform::InputController> inputCtrl_;
+    std::unique_ptr<rhi::platform::TextAndClipboardService> textSvc_;
+    std::unique_ptr<rhi::platform::PlatformPowerAndPresent> powerSvc_;
+
+    std::unique_ptr<rhi::Device> device_;
+    rhi::Handle<rhi::SwapChain> swapChain_{};
+    std::unique_ptr<renderer::SceneRenderer> sceneRenderer_;
+    renderer::ui::DebugUiContext debugUi_{};
+
+    bool hasRealWindow_ = false;
+    bool uiVisible_ = true;
+    bool quitRequested_ = false;
+    uint64_t frameIndex_ = 0u;
+};
+
+}  // namespace engine::runtime

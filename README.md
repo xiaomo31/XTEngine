@@ -1,6 +1,6 @@
 # XTEngine — 现代 C++20 跨平台 3D 游戏引擎与高阶 RHI 渲染架构（Null / Vulkan 1.4 / RenderGraph + GPU Profiler / GPU Compute 2D FFT 物理海洋水体・折射・焦散・白沫 / Hillaire 2020 物理多次散射大气 & 实时 3D 体积云 + 动态昼夜循环 / Nanite 同源 64-bit Visibility Buffer 零过绘管线 / 两阶段 Hi-Z + 3 级 GPU-Driven LOD & 10K 压力场景 / KTX2・ASTC 4×4/6×6/8×8 & BC7 硬件压缩纹理 / Bindless PBR+IBL+Clearcoat+Glass+Volume+Sheen+Anisotropy+Iridescence / SVGF 方差引导时空降噪 GI & 混合光追反射 / 局部聚光灯与点光源实时阴影 / glTF 骨骼动画 & GPU Compute 蒙皮 + 动态 BLAS Refit / Froxel 3D 体积雾光束 / 动态运动矢量 TAAU 超分 & DRS / 电影级运动模糊・物理散景景深 DOF・AgX & 3D LUT Color Grading / 内置零依赖交互式调试 UI & JSON 预设・拖放热重载 / RayQuery & 3 级 CSM 软阴影 / Clustered Forward+ 256 多光源 / GTAO / Compute 自动曝光 / `.hdr` IBL / 20 视图调试器 / Meshlet / Bloom / WSI 平台层）
 
-**XTEngine**（原 `rhi` 仓库平滑升级）是依据 [docs/README.md](docs/README.md) 索引下的 [引擎架构设计文档.md](docs/引擎架构设计文档.md)（v1.0，规划 E1～E8）、[RHI设计文档.md](docs/RHI设计文档.md)（v1.5）、[渲染架构设计文档.md](docs/渲染架构设计文档.md)（v1.25）、[高阶渲染管线技术实现文档.md](docs/高阶渲染管线技术实现文档.md)（v1.0）与 [平台与窗口设计文档.md](docs/平台与窗口设计文档.md)（v1.3）实现的现代 C++20 跨平台 3D 游戏引擎与底层渲染硬件接口（RHI）、高层声明式帧图（`RenderGraph` + GPU Pass 级时间戳剖析器）、**GPU Compute 2D FFT 物理海洋水体**（Phillips 波谱 + 共享内存 128 点 Radix-2 蝶形逆 FFT + 精确解析法线/Jacobian 浪尖折叠白沫 + 160×160 径向自适应海面 + 屏幕空间水下折射/焦散/Beer-Lambert 吸收/SSR+SkyView+体积云反射/GGX 碎金高光/波峰次表面透射/海岸接触泡沫）、**Hillaire 2020 (UE5) 物理多次散射大气 + 实时 3D 光线步进体积云 + 动态昼夜循环**（启动期 Compute 预烘焙 Transmittance LUT / 64 方向球面积分 Multi-Scattering LUT / 可无缝平铺 `64³` 3D Perlin-Worley 云噪声，每帧 `192×108` Sky-View LUT 与半分辨率 Beer-Powder + 双瓣 Henyey-Greenstein 银边散射 + 时域重投影体积云，支持 `-18°..85°` 全时段晴空→黄金日落→星空深夜平滑过渡）、Nanite 同源 **64-bit `RG32Uint` Visibility Buffer**（单次几何光栅 + Compute 解析透视校正重心与偏导数 `textureGrad` 零过绘延迟材质着色，支持与 Forward+ 零重建热切换）、GPU 驱动两阶段 Hi-Z / 3 级 GPU-Driven 几何 LOD（10,000+ 实例压力场景）/ Meshlet 渲染、KTX2 v2 + 原生 ASTC（4×4/6×6/8×8）& BC7 硬件压缩纹理管线、完整 glTF 2.0（含 `KHR_materials_clearcoat` 清漆、`KHR_materials_transmission` 物理折射、`KHR_materials_volume` Beer-Lambert 有色厚玻璃吸收、`KHR_materials_sheen` 天鹅绒绒毛、`KHR_materials_anisotropy` 拉丝金属各向异性、`KHR_materials_iridescence` Airy 薄膜干涉 + 节点层级/骨骼关键帧动画与 GPU Compute 蒙皮）+ Radiance `.hdr` 资产与真实感 PBR 光照及电影级后处理链（SVGF 方差引导时空降噪实时动态 GI / 混合 SSR→RayQuery 硬件反射 / 局部聚光灯与点光源实时阴影 / Froxel 3D 体积雾光束 / 逐像素运动矢量 TAAU 时域超分 & DRS / Tile-based 运动模糊 / 物理散景景深 DOF / AgX & 3D LUT 色彩分级 / 3 级 CSM / 动态 BLAS Refit RayQuery / Clustered Forward+）、内置零依赖即时模式交互调试 UI（实时滑块调参・JSON 预设保存/加载・`.glb`/`.hdr`/`.json` 文件拖放热重载）、20 视图调试器及游戏引擎窗口/输入/显示/电源平台层套件。
+**XTEngine**（原 `rhi` 仓库平滑升级）是依据 [docs/README.md](docs/README.md) 索引下的 [引擎架构设计文档.md](docs/引擎架构设计文档.md)（v1.1，**E1 已达成**，规划 E1～E8）、[RHI设计文档.md](docs/RHI设计文档.md)（v1.5）、[渲染架构设计文档.md](docs/渲染架构设计文档.md)（v1.25）、[高阶渲染管线技术实现文档.md](docs/高阶渲染管线技术实现文档.md)（v1.0）与 [平台与窗口设计文档.md](docs/平台与窗口设计文档.md)（v1.3）实现的现代 C++20 跨平台 3D 游戏引擎与底层渲染硬件接口（RHI）、高层声明式帧图（`RenderGraph` + GPU Pass 级时间戳剖析器）、**GPU Compute 2D FFT 物理海洋水体**（Phillips 波谱 + 共享内存 128 点 Radix-2 蝶形逆 FFT + 精确解析法线/Jacobian 浪尖折叠白沫 + 160×160 径向自适应海面 + 屏幕空间水下折射/焦散/Beer-Lambert 吸收/SSR+SkyView+体积云反射/GGX 碎金高光/波峰次表面透射/海岸接触泡沫）、**Hillaire 2020 (UE5) 物理多次散射大气 + 实时 3D 光线步进体积云 + 动态昼夜循环**（启动期 Compute 预烘焙 Transmittance LUT / 64 方向球面积分 Multi-Scattering LUT / 可无缝平铺 `64³` 3D Perlin-Worley 云噪声，每帧 `192×108` Sky-View LUT 与半分辨率 Beer-Powder + 双瓣 Henyey-Greenstein 银边散射 + 时域重投影体积云，支持 `-18°..85°` 全时段晴空→黄金日落→星空深夜平滑过渡）、Nanite 同源 **64-bit `RG32Uint` Visibility Buffer**（单次几何光栅 + Compute 解析透视校正重心与偏导数 `textureGrad` 零过绘延迟材质着色，支持与 Forward+ 零重建热切换）、GPU 驱动两阶段 Hi-Z / 3 级 GPU-Driven 几何 LOD（10,000+ 实例压力场景）/ Meshlet 渲染、KTX2 v2 + 原生 ASTC（4×4/6×6/8×8）& BC7 硬件压缩纹理管线、完整 glTF 2.0（含 `KHR_materials_clearcoat` 清漆、`KHR_materials_transmission` 物理折射、`KHR_materials_volume` Beer-Lambert 有色厚玻璃吸收、`KHR_materials_sheen` 天鹅绒绒毛、`KHR_materials_anisotropy` 拉丝金属各向异性、`KHR_materials_iridescence` Airy 薄膜干涉 + 节点层级/骨骼关键帧动画与 GPU Compute 蒙皮）+ Radiance `.hdr` 资产与真实感 PBR 光照及电影级后处理链（SVGF 方差引导时空降噪实时动态 GI / 混合 SSR→RayQuery 硬件反射 / 局部聚光灯与点光源实时阴影 / Froxel 3D 体积雾光束 / 逐像素运动矢量 TAAU 时域超分 & DRS / Tile-based 运动模糊 / 物理散景景深 DOF / AgX & 3D LUT 色彩分级 / 3 级 CSM / 动态 BLAS Refit RayQuery / Clustered Forward+）、内置零依赖即时模式交互调试 UI（实时滑块调参・JSON 预设保存/加载・`.glb`/`.hdr`/`.json` 文件拖放热重载）、20 视图调试器及游戏引擎窗口/输入/显示/电源平台层套件。
 
 ## 目录结构
 
@@ -45,6 +45,11 @@
   - `renderer/ui/debug_ui.{h,cpp}`：M18 内置零外部依赖即时模式交互调试 UI（可拖动/可折叠/可滚动悬浮面板、折叠分组、Checkbox、连续拖拽滑块、枚举选择器、双列按钮、操作 Toast 与鼠标/滚轮输入捕获隔离）
   - `renderer/scene_preset.{h,cpp}`：M18 零外部依赖渲染预设 JSON 序列化/反序列化与文件存取（支持全部光照/光追/体积雾/DOF/调色/资产路径参数与越界安全钳制）
   - `renderer/scene/fps_camera.{h,cpp}`：平台无关 3D FPS 漫游相机、`[0, 1]` 深度透视/逆透视矩阵、TAA Halton(2,3) 抖动投影与 Gribb-Hartmann 世界视锥平面提取
+- `engine/`：**XTEngine** 顶层游戏引擎运行时层（**E1 已达成**，严格遵循 `ENG-C-01` 零原生图形/窗口类型、帧内零 `WaitIdle`、仅依赖 `renderer/` 与 `rhi/platform/` 抽象契约，独立构建为 `libxtengine.a`）：
+  - `engine/core/`：`math.h`（`Vec3`/`Quat`/`Mat4`）、`job_system.{h,cpp}`（Work-Helping 防死锁多线程作业系统）、`event_bus.h`（类型安全同步+延迟事件总线）、`vfs.{h,cpp}`（`assets://`/`user://` 虚拟文件系统）与 `fixed_clock.h`（确定性固定步长与防死亡螺旋时钟）
+  - `engine/ecs/`：`entity.h`（64-bit 代际安全 `EntityId`）、`sparse_set.h`（`O(1)` 连续内存容器）、`components.h`（`Tag`/`Transform`/`Hierarchy`/`MeshRenderer`/`Light`/`Camera`/`Atmosphere`/`Ocean`）、`world.{h,cpp}`（拓扑缓存 10K 3 级层级稳态 `0.45 ms` 矩阵更新、环检测与零依赖 `.scene.json` 无损序列化）及 `render_scene_bridge.{h,cpp}`（零 `WaitIdle` 增量实体/插值/多光源/大气/海洋渲染桥接与槽位复用）
+  - `engine/runtime/`：`engine_app.{h,cpp}`（整合 `FixedClock`、`JobSystem`、`EventBus`、`VFS`、`World`、`RenderSceneBridge`、`SceneRenderer`、`DebugUiContext` 与 `WindowHost` 的统一应用主循环基类）
+- `examples/engine_demo/main.cpp`：XTEngine E1 交互式 3D 引擎示范程序（在 M23 FFT 海洋与 M22 黄金日落体积云之上运行 3 级父子层级旋转星盘、海港平台与动态多光源，支持 `+`/`-` 零重建实时增删实体、`S`/`L` 保存/重载 `user://e1_scene.json` 与内置 `XTENGINE E1 WORLD` 检查器面板）
 - `examples/window_app/main.cpp`：端到端高阶场景窗口主循环示例（默认启用 `SceneRendererConfig::HighEnd()`，支持 `--gltf <path>`、`--hdr <path>`、`--width <w>`、`--height <h>`、`--orbit` / `--no-orbit`、`--hiz`、`--ibl`、`--skybox`、`--normal-map`、`--point-lights`、`--soft-shadows`、`--bloom`、`--taa`、`--srgb`、`--mipmaps`、`--gtao`、`--auto-exposure`、`--csm`、`--prefer-csm`、`--clustered-lights`、`--ssr`、`--volumetric-fog`、`--fog-density <f>`、`--fog-anisotropy <f>`、`--gi`、`--gi-intensity <f>`、`--no-motion-vectors`、`--anim-speed <f>`、`--pause-anim`、`--no-anim`、`--ultra`、`--debug-view <final|depth|normal|albedo|rm|shadow|ao|meshlet|ssr|clusters|velocity|volumetric|gi>`、`--no-profiler`、`--dump-graph <dot>`、`--dump-trace <json>` 参数；真窗口模式默认开启自动环绕，支持左键/触屏拖拽旋转视角、`WASD`/`QE`/滚轮漫游、`O`/`Space` 开关自动环绕、`1`～`9` 切换 BL/RT/MESH/GTAO/AE/CSM/SSR/CLUSTER/FOG、`I` 开关实时 GI、`M`/`N` 暂停与切换动画倍速、`V`/`0` 切换/重置 13 种调试视图、`P` 开关 GPU 剖析面板、`G` 导出拓扑/Trace 与 `Esc` 退出）
 - `scripts/ci_check.py`：`T-01` 原生类型与 `WaitIdle` CI 静态契约扫描脚本
 - `tests/`：
@@ -70,15 +75,20 @@
   - `test_m21_visibility_buffer`：M21 Visibility Buffer 与 Forward+ 零重建热切换像素级一致性对比、glTF 2.0 高阶材质 + Surface MRT（SSR/GI/SVGF）集成、`VIS-BUF` 第 18 逐三角形马赛克调试视图以及 10,000 实例 3 级 LOD + 两阶段 Hi-Z 压力场景实机对比与 Resize 验证
   - `test_m22_atmosphere_clouds`：M22 Hillaire 2020 多次散射大气正午蓝天→黄金日落→星空深夜物理色温演化与零重建热切换、实时 3D 光线步进体积云覆盖率/密度响应/时域收敛稳定性与第 19 诊断视图 `CLOUDS`，以及 Visibility Buffer + 物理大气 + 体积云 + 动态昼夜循环 + `ScenePreset` JSON 往返 + 动态 Resize 全栈双端验证
   - `test_m23_fft_ocean`：M23 GPU Compute 2D Radix-2 FFT 物理海洋零重建热切换与波浪色散演进动画、动态风速重建 Phillips 频谱 / 浪高 / 浑浊度响应与第 20 诊断视图 `WATER`，以及 Visibility Buffer + Hillaire 大气 + 3D 体积云 + FFT 海洋正午/日落海天联动 + `ScenePreset` JSON 往返 + 动态 Resize 全栈双端验证
+  - `test_e1_engine_core_ecs`：XTEngine E1 核心运行时与 ECS 契约套件（`JobSystem` 并发与防死锁嵌套 Wait、`EventBus`、`VFS`、`FixedClock` 防死亡螺旋、64-bit 代际安全 `EntityId`、环检测与 10,000 实体 3 级层级 `0.45 ms` 基准、`.scene.json` 全组件无损往返）
+  - `test_e1_render_scene_bridge`：XTEngine E1 零重建动态实体池与 `RenderSceneBridge` 真实 Vulkan 端到端测试（Cube/Sphere/Cylinder/Plane 四图元动态增删、父子运动插值、多光源注入、销毁槽位复用、运行期 JSON 热重载与动态 Resize 像素验证）
 
 ## 构建与运行
 
-默认构建并运行全部 25 套契约/Vulkan 端到端测试与 `window_app`：
+默认构建并运行全部 27 套契约/Vulkan 端到端测试、`window_app` 与 `engine_demo`：
 
 ```bash
 make test
 # 在多 ICD 环境中按需指定 Lavapipe 覆盖全特性（Mesh/Task + RayTracingPipeline + RayQuery）：
 VK_ICD_FILENAMES=$PREFIX/share/vulkan/icd.d/lvp_icd.aarch64.json ./build/test_vulkan_backend
+# 启动 XTEngine E1 交互式引擎示范（支持 +/- 实时增删 ECS 实体，S/L 读写 .scene.json，Tab 显隐检查器）：
+make USE_GLFW=1 build/engine_demo
+DISPLAY=:0 ./build/engine_demo
 ```
 
 重新编译并校验全部 `shaders/` 下的 GLSL 着色器（需安装 `glslangValidator` 与 `spirv-val`）：

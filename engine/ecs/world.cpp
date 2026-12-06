@@ -1,0 +1,869 @@
+#include "engine/ecs/world.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <sstream>
+
+namespace engine::ecs {
+
+namespace {
+
+std::string EscapeJson(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 8u);
+    for (char c : s) {
+        if (c == '\\') out += "\\\\";
+        else if (c == '"') out += "\\\"";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else out.push_back(c);
+    }
+    return out;
+}
+
+std::string FmtFloat(float v) {
+    if (!std::isfinite(v)) return "0.0";
+    char buf[48]{};
+    std::snprintf(buf, sizeof(buf), "%.6g", static_cast<double>(v));
+    return std::string(buf);
+}
+
+struct JsonReader {
+    std::string_view src;
+    size_t pos = 0;
+
+    void SkipWs() {
+        while (pos < src.size() && std::isspace(static_cast<unsigned char>(src[pos]))) {
+            ++pos;
+        }
+    }
+
+    bool Consume(char ch) {
+        SkipWs();
+        if (pos < src.size() && src[pos] == ch) {
+            ++pos;
+            return true;
+        }
+        return false;
+    }
+
+    char Peek() {
+        SkipWs();
+        return (pos < src.size()) ? src[pos] : '\0';
+    }
+
+    bool ReadString(std::string& out) {
+        SkipWs();
+        if (pos >= src.size() || src[pos] != '"') return false;
+        ++pos;
+        out.clear();
+        while (pos < src.size()) {
+            const char c = src[pos++];
+            if (c == '"') return true;
+            if (c == '\\' && pos < src.size()) {
+                const char e = src[pos++];
+                if (e == 'n') out.push_back('\n');
+                else if (e == 'r') out.push_back('\r');
+                else if (e == 't') out.push_back('\t');
+                else out.push_back(e);
+            } else {
+                out.push_back(c);
+            }
+        }
+        return false;
+    }
+
+    bool ReadBool(bool& out) {
+        SkipWs();
+        if (src.substr(pos, 4) == "true") {
+            pos += 4;
+            out = true;
+            return true;
+        }
+        if (src.substr(pos, 5) == "false") {
+            pos += 5;
+            out = false;
+            return true;
+        }
+        return false;
+    }
+
+    bool ReadDouble(double& out) {
+        SkipWs();
+        if (pos >= src.size()) return false;
+        const size_t start = pos;
+        if (src[pos] == '-' || src[pos] == '+') ++pos;
+        bool hasDigit = false;
+        while (pos < src.size() && std::isdigit(static_cast<unsigned char>(src[pos]))) {
+            hasDigit = true;
+            ++pos;
+        }
+        if (pos < src.size() && src[pos] == '.') {
+            ++pos;
+            while (pos < src.size() && std::isdigit(static_cast<unsigned char>(src[pos]))) {
+                hasDigit = true;
+                ++pos;
+            }
+        }
+        if (pos < src.size() && (src[pos] == 'e' || src[pos] == 'E')) {
+            ++pos;
+            if (pos < src.size() && (src[pos] == '-' || src[pos] == '+')) ++pos;
+            while (pos < src.size() && std::isdigit(static_cast<unsigned char>(src[pos]))) {
+                ++pos;
+            }
+        }
+        if (!hasDigit) return false;
+        const std::string tok(src.substr(start, pos - start));
+        out = std::strtod(tok.c_str(), nullptr);
+        return true;
+    }
+
+    bool ReadFloat(float& out) {
+        double v = 0.0;
+        if (!ReadDouble(v)) return false;
+        out = static_cast<float>(v);
+        return true;
+    }
+
+    bool ReadInt(int& out) {
+        double v = 0.0;
+        if (!ReadDouble(v)) return false;
+        out = static_cast<int>(std::llround(v));
+        return true;
+    }
+
+    bool ReadUint(uint32_t& out) {
+        double v = 0.0;
+        if (!ReadDouble(v) || v < 0.0) return false;
+        out = static_cast<uint32_t>(std::llround(v));
+        return true;
+    }
+
+    bool ReadFloatArray(float* dst, size_t count) {
+        if (!Consume('[')) return false;
+        for (size_t i = 0; i < count; ++i) {
+            if (i > 0 && !Consume(',')) return false;
+            if (!ReadFloat(dst[i])) return false;
+        }
+        return Consume(']');
+    }
+
+    bool SkipValue() {
+        const char c = Peek();
+        if (c == '"') {
+            std::string tmp;
+            return ReadString(tmp);
+        }
+        if (c == '{') {
+            Consume('{');
+            if (Consume('}')) return true;
+            while (true) {
+                std::string k;
+                if (!ReadString(k) || !Consume(':') || !SkipValue()) return false;
+                if (Consume(',')) continue;
+                return Consume('}');
+            }
+        }
+        if (c == '[') {
+            Consume('[');
+            if (Consume(']')) return true;
+            while (true) {
+                if (!SkipValue()) return false;
+                if (Consume(',')) continue;
+                return Consume(']');
+            }
+        }
+        if (c == 't' || c == 'f') {
+            bool b = false;
+            return ReadBool(b);
+        }
+        if (src.substr(pos, 4) == "null") {
+            pos += 4;
+            return true;
+        }
+        double d = 0.0;
+        return ReadDouble(d);
+    }
+};
+
+}  // namespace
+
+EntityId World::CreateEntity(std::string_view name) {
+    uint32_t idx = 0;
+    if (!freeIndices_.empty()) {
+        idx = freeIndices_.back();
+        freeIndices_.pop_back();
+    } else {
+        idx = static_cast<uint32_t>(slots_.size());
+        slots_.push_back({});
+    }
+    slots_[idx].alive = true;
+    ++aliveCount_;
+    const EntityId e{idx, slots_[idx].generation};
+
+    Emplace<TagComponent>(e, TagComponent{std::string(name)});
+    Emplace<TransformComponent>(e);
+    Emplace<HierarchyComponent>(e);
+    return e;
+}
+
+bool World::IsAlive(EntityId e) const noexcept {
+    if (!e.IsValid() || e.index >= slots_.size()) return false;
+    const Slot& s = slots_[e.index];
+    return s.alive && s.generation == e.generation;
+}
+
+void World::DestroyEntity(EntityId e) {
+    if (!IsAlive(e)) return;
+
+    // Collect full subtree iteratively to avoid deep recursion
+    std::vector<EntityId> toDestroy;
+    toDestroy.push_back(e);
+    for (size_t i = 0; i < toDestroy.size(); ++i) {
+        const EntityId cur = toDestroy[i];
+        if (const auto* h = TryGet<HierarchyComponent>(cur)) {
+            EntityId ch = h->firstChild;
+            while (IsAlive(ch)) {
+                toDestroy.push_back(ch);
+                const auto* chH = TryGet<HierarchyComponent>(ch);
+                ch = chH ? chH->nextSibling : kInvalidEntity;
+            }
+        }
+    }
+
+    DetachFromParent(e);
+
+    // Destroy from leaves up to root
+    for (auto it = toDestroy.rbegin(); it != toDestroy.rend(); ++it) {
+        const EntityId victim = *it;
+        if (!IsAlive(victim)) continue;
+        for (auto& [_, pool] : pools_) {
+            pool->RemoveIfPresent(victim);
+        }
+        Slot& s = slots_[victim.index];
+        s.alive = false;
+        ++s.generation;
+        if (s.generation == 0u) s.generation = 1u;
+        freeIndices_.push_back(victim.index);
+        if (aliveCount_ > 0u) --aliveCount_;
+    }
+}
+
+std::vector<EntityId> World::GetAliveEntities() const {
+    std::vector<EntityId> out;
+    out.reserve(aliveCount_);
+    for (uint32_t i = 0; i < slots_.size(); ++i) {
+        if (slots_[i].alive) {
+            out.push_back({i, slots_[i].generation});
+        }
+    }
+    return out;
+}
+
+void World::Clear() {
+    for (auto& [_, pool] : pools_) {
+        pool->Clear();
+    }
+    for (uint32_t i = 0; i < slots_.size(); ++i) {
+        if (slots_[i].alive) {
+            slots_[i].alive = false;
+            ++slots_[i].generation;
+            if (slots_[i].generation == 0u) slots_[i].generation = 1u;
+            freeIndices_.push_back(i);
+        }
+    }
+    aliveCount_ = 0u;
+    depthBuckets_.clear();
+    topoNodes_.clear();
+    updatedMask_.clear();
+    topoDirty_ = true;
+}
+
+bool World::IsDescendantOf(EntityId candidate, EntityId potentialAncestor) const noexcept {
+    EntityId cur = candidate;
+    while (IsAlive(cur)) {
+        if (cur == potentialAncestor) return true;
+        const auto* h = TryGet<HierarchyComponent>(cur);
+        cur = h ? h->parent : kInvalidEntity;
+    }
+    return false;
+}
+
+void World::DetachFromParent(EntityId child) {
+    auto* ch = TryGet<HierarchyComponent>(child);
+    if (!ch || !IsAlive(ch->parent)) return;
+
+    auto* ph = TryGet<HierarchyComponent>(ch->parent);
+    if (ph && ph->firstChild == child) {
+        ph->firstChild = ch->nextSibling;
+    }
+    if (IsAlive(ch->prevSibling)) {
+        if (auto* prevH = TryGet<HierarchyComponent>(ch->prevSibling)) {
+            prevH->nextSibling = ch->nextSibling;
+        }
+    }
+    if (IsAlive(ch->nextSibling)) {
+        if (auto* nextH = TryGet<HierarchyComponent>(ch->nextSibling)) {
+            nextH->prevSibling = ch->prevSibling;
+        }
+    }
+    ch->parent = kInvalidEntity;
+    ch->prevSibling = kInvalidEntity;
+    ch->nextSibling = kInvalidEntity;
+}
+
+void World::UpdateSubtreeDepth(EntityId root, uint32_t depth) {
+    std::vector<std::pair<EntityId, uint32_t>> stack;
+    stack.push_back({root, depth});
+    while (!stack.empty()) {
+        const auto [cur, d] = stack.back();
+        stack.pop_back();
+        auto* h = TryGet<HierarchyComponent>(cur);
+        if (!h) continue;
+        h->depth = d;
+        EntityId ch = h->firstChild;
+        while (IsAlive(ch)) {
+            stack.push_back({ch, d + 1u});
+            const auto* chH = TryGet<HierarchyComponent>(ch);
+            ch = chH ? chH->nextSibling : kInvalidEntity;
+        }
+    }
+}
+
+void World::MarkSubtreeDirty(EntityId root) {
+    std::vector<EntityId> stack;
+    stack.push_back(root);
+    while (!stack.empty()) {
+        const EntityId cur = stack.back();
+        stack.pop_back();
+        if (auto* tr = TryGet<TransformComponent>(cur)) {
+            tr->dirty = true;
+        }
+        if (const auto* h = TryGet<HierarchyComponent>(cur)) {
+            EntityId ch = h->firstChild;
+            while (IsAlive(ch)) {
+                stack.push_back(ch);
+                const auto* chH = TryGet<HierarchyComponent>(ch);
+                ch = chH ? chH->nextSibling : kInvalidEntity;
+            }
+        }
+    }
+}
+
+bool World::SetParent(EntityId child, EntityId newParent) {
+    if (!IsAlive(child)) return false;
+    if (newParent.IsValid()) {
+        if (!IsAlive(newParent) || child == newParent) return false;
+        // ENG-C-03: Reject cyclic hierarchy links
+        if (IsDescendantOf(newParent, child)) return false;
+    }
+
+    auto* ch = TryGet<HierarchyComponent>(child);
+    if (!ch) ch = &Emplace<HierarchyComponent>(child);
+    if (ch->parent == newParent) return true;
+
+    DetachFromParent(child);
+
+    uint32_t newDepth = 0u;
+    if (newParent.IsValid()) {
+        auto* ph = TryGet<HierarchyComponent>(newParent);
+        if (!ph) ph = &Emplace<HierarchyComponent>(newParent);
+        ch->parent = newParent;
+        ch->nextSibling = ph->firstChild;
+        ch->prevSibling = kInvalidEntity;
+        if (IsAlive(ph->firstChild)) {
+            if (auto* oldFirst = TryGet<HierarchyComponent>(ph->firstChild)) {
+                oldFirst->prevSibling = child;
+            }
+        }
+        ph->firstChild = child;
+        newDepth = ph->depth + 1u;
+    }
+
+    UpdateSubtreeDepth(child, newDepth);
+    MarkSubtreeDirty(child);
+    topoDirty_ = true;
+    return true;
+}
+
+EntityId World::GetParent(EntityId e) const noexcept {
+    const auto* h = TryGet<HierarchyComponent>(e);
+    return (h && IsAlive(h->parent)) ? h->parent : kInvalidEntity;
+}
+
+std::vector<EntityId> World::GetChildren(EntityId parent) const {
+    std::vector<EntityId> out;
+    const auto* ph = TryGet<HierarchyComponent>(parent);
+    if (!ph) return out;
+    EntityId ch = ph->firstChild;
+    while (IsAlive(ch)) {
+        out.push_back(ch);
+        const auto* chH = TryGet<HierarchyComponent>(ch);
+        ch = chH ? chH->nextSibling : kInvalidEntity;
+    }
+    return out;
+}
+
+void World::SnapshotPreviousTransforms() {
+    auto* tPool = TryGetPool<TransformComponent>();
+    if (!tPool) return;
+    for (auto& tr : tPool->Data()) {
+        tr.SnapshotPrevious();
+    }
+}
+
+uint32_t World::UpdateTransformHierarchy() {
+    auto* tPool = TryGetPool<TransformComponent>();
+    if (!tPool) return 0u;
+
+    const auto& ents = tPool->Entities();
+    auto& trs = tPool->Data();
+    const size_t n = trs.size();
+    if (n == 0u) return 0u;
+
+    // Fast L1-contiguous early-out if no transform is dirty
+    bool anyDirty = false;
+    for (size_t i = 0; i < n; ++i) {
+        if (trs[i].dirty) {
+            anyDirty = true;
+            break;
+        }
+    }
+    if (!anyDirty) return 0u;
+
+    auto* hPool = TryGetPool<HierarchyComponent>();
+    const uint64_t tVer = tPool->Version();
+    const uint64_t hVer = hPool ? hPool->Version() : 0u;
+
+    // Rebuild flat topological parent->child array only when hierarchy or pool layout changed
+    if (topoDirty_ || tVer != cachedTransformVersion_ || hVer != cachedHierarchyVersion_) {
+        for (auto& b : depthBuckets_) b.clear();
+        uint32_t maxDepth = 0u;
+        for (size_t i = 0; i < n; ++i) {
+            const HierarchyComponent* h = hPool ? hPool->TryGet(ents[i]) : nullptr;
+            const uint32_t d = h ? h->depth : 0u;
+            if (d >= depthBuckets_.size()) {
+                depthBuckets_.resize(static_cast<size_t>(d) + 1u);
+            }
+            if (d > maxDepth) maxDepth = d;
+            uint32_t parentDense = SparseSet<TransformComponent>::kEmpty;
+            if (d > 0u && h && IsAlive(h->parent)) {
+                parentDense = tPool->DenseIndexOf(h->parent);
+            }
+            depthBuckets_[d].push_back({static_cast<uint32_t>(i), parentDense});
+        }
+        topoNodes_.clear();
+        topoNodes_.reserve(n);
+        for (uint32_t d = 0; d <= maxDepth; ++d) {
+            topoNodes_.insert(topoNodes_.end(), depthBuckets_[d].begin(), depthBuckets_[d].end());
+        }
+        topoDirty_ = false;
+        cachedTransformVersion_ = tVer;
+        cachedHierarchyVersion_ = hVer;
+    }
+
+    if (updatedMask_.size() < n) {
+        updatedMask_.resize(n, 0u);
+    }
+
+    constexpr uint32_t kNoParent = SparseSet<TransformComponent>::kEmpty;
+    uint32_t updatedCount = 0u;
+    for (const auto& node : topoNodes_) {
+        const uint32_t di = node.denseIdx;
+        const uint32_t pdi = node.parentDenseIdx;
+        TransformComponent& tr = trs[di];
+        const bool parentUpdated = (pdi != kNoParent) && (updatedMask_[pdi] != 0u);
+        if (!tr.dirty && !parentUpdated) {
+            updatedMask_[di] = 0u;
+            continue;
+        }
+
+        tr.localMatrix = Mat4::FromTRS(tr.position, tr.rotation, tr.scale);
+        if (pdi != kNoParent) {
+            tr.worldMatrix = Mat4::Multiply(trs[pdi].worldMatrix, tr.localMatrix);
+        } else {
+            tr.worldMatrix = tr.localMatrix;
+        }
+        if (!tr.hasPrevSnapshot) {
+            tr.prevWorldMatrix = tr.worldMatrix;
+            tr.hasPrevSnapshot = true;
+        }
+        tr.dirty = false;
+        updatedMask_[di] = 1u;
+        ++updatedCount;
+    }
+    return updatedCount;
+}
+
+std::string World::SerializeSceneJson() const {
+    const std::vector<EntityId> alive = GetAliveEntities();
+    std::unordered_map<uint64_t, int> idToIndex;
+    idToIndex.reserve(alive.size());
+    for (size_t i = 0; i < alive.size(); ++i) {
+        idToIndex[alive[i].Pack()] = static_cast<int>(i);
+    }
+
+    auto bstr = [](bool v) { return v ? "true" : "false"; };
+
+    std::ostringstream os;
+    os << "{\n  \"version\": 1,\n  \"engine\": \"XTEngine\",\n  \"entities\": [\n";
+    for (size_t i = 0; i < alive.size(); ++i) {
+        const EntityId e = alive[i];
+        const auto* tag = TryGet<TagComponent>(e);
+        const auto* tr = TryGet<TransformComponent>(e);
+        const EntityId par = GetParent(e);
+        int parentIdx = -1;
+        if (par.IsValid()) {
+            auto pit = idToIndex.find(par.Pack());
+            if (pit != idToIndex.end()) parentIdx = pit->second;
+        }
+
+        os << "    {\n";
+        os << "      \"name\": \"" << EscapeJson(tag ? tag->name : "Entity") << "\",\n";
+        os << "      \"parent\": " << parentIdx;
+        if (tr) {
+            os << ",\n      \"transform\": {\n";
+            os << "        \"position\": [" << FmtFloat(tr->position.x) << ", "
+               << FmtFloat(tr->position.y) << ", " << FmtFloat(tr->position.z) << "],\n";
+            os << "        \"rotation\": [" << FmtFloat(tr->rotation.x) << ", "
+               << FmtFloat(tr->rotation.y) << ", " << FmtFloat(tr->rotation.z) << ", "
+               << FmtFloat(tr->rotation.w) << "],\n";
+            os << "        \"scale\": [" << FmtFloat(tr->scale.x) << ", "
+               << FmtFloat(tr->scale.y) << ", " << FmtFloat(tr->scale.z) << "]\n";
+            os << "      }";
+        }
+        if (const auto* mr = TryGet<MeshRendererComponent>(e)) {
+            os << ",\n      \"meshRenderer\": {\n";
+            os << "        \"meshId\": " << mr->meshId << ",\n";
+            os << "        \"materialSlot\": " << mr->materialSlot << ",\n";
+            os << "        \"color\": [" << FmtFloat(mr->color[0]) << ", " << FmtFloat(mr->color[1])
+               << ", " << FmtFloat(mr->color[2]) << ", " << FmtFloat(mr->color[3]) << "],\n";
+            os << "        \"localBoundingRadius\": " << FmtFloat(mr->localBoundingRadius) << ",\n";
+            os << "        \"visible\": " << bstr(mr->visible) << "\n";
+            os << "      }";
+        }
+        if (const auto* lt = TryGet<LightComponent>(e)) {
+            os << ",\n      \"light\": {\n";
+            os << "        \"kind\": " << static_cast<uint32_t>(lt->kind) << ",\n";
+            os << "        \"color\": [" << FmtFloat(lt->color[0]) << ", " << FmtFloat(lt->color[1])
+               << ", " << FmtFloat(lt->color[2]) << "],\n";
+            os << "        \"intensity\": " << FmtFloat(lt->intensity) << ",\n";
+            os << "        \"range\": " << FmtFloat(lt->range) << ",\n";
+            os << "        \"innerConeDeg\": " << FmtFloat(lt->innerConeDeg) << ",\n";
+            os << "        \"outerConeDeg\": " << FmtFloat(lt->outerConeDeg) << ",\n";
+            os << "        \"enabled\": " << bstr(lt->enabled) << "\n";
+            os << "      }";
+        }
+        if (const auto* cam = TryGet<CameraComponent>(e)) {
+            os << ",\n      \"camera\": {\n";
+            os << "        \"fovYDeg\": " << FmtFloat(cam->fovYDeg) << ",\n";
+            os << "        \"nearZ\": " << FmtFloat(cam->nearZ) << ",\n";
+            os << "        \"farZ\": " << FmtFloat(cam->farZ) << ",\n";
+            os << "        \"yawRad\": " << FmtFloat(cam->yawRad) << ",\n";
+            os << "        \"pitchRad\": " << FmtFloat(cam->pitchRad) << ",\n";
+            os << "        \"primary\": " << bstr(cam->primary) << "\n";
+            os << "      }";
+        }
+        if (const auto* atmo = TryGet<AtmosphereComponent>(e)) {
+            os << ",\n      \"atmosphere\": {\n";
+            os << "        \"enabled\": " << bstr(atmo->enabled) << ",\n";
+            os << "        \"cloudsEnabled\": " << bstr(atmo->cloudsEnabled) << ",\n";
+            os << "        \"sunAzimuthDeg\": " << FmtFloat(atmo->sunAzimuthDeg) << ",\n";
+            os << "        \"sunElevationDeg\": " << FmtFloat(atmo->sunElevationDeg) << ",\n";
+            os << "        \"cloudCoverage\": " << FmtFloat(atmo->cloudCoverage) << ",\n";
+            os << "        \"cloudDensity\": " << FmtFloat(atmo->cloudDensity) << ",\n";
+            os << "        \"cloudWindSpeed\": " << FmtFloat(atmo->cloudWindSpeed) << ",\n";
+            os << "        \"timeOfDayCycle\": " << bstr(atmo->timeOfDayCycle) << ",\n";
+            os << "        \"timeOfDaySpeed\": " << FmtFloat(atmo->timeOfDaySpeed) << "\n";
+            os << "      }";
+        }
+        if (const auto* oc = TryGet<OceanComponent>(e)) {
+            os << ",\n      \"ocean\": {\n";
+            os << "        \"enabled\": " << bstr(oc->enabled) << ",\n";
+            os << "        \"waterLevel\": " << FmtFloat(oc->waterLevel) << ",\n";
+            os << "        \"windSpeed\": " << FmtFloat(oc->windSpeed) << ",\n";
+            os << "        \"choppiness\": " << FmtFloat(oc->choppiness) << ",\n";
+            os << "        \"waveAmplitude\": " << FmtFloat(oc->waveAmplitude) << ",\n";
+            os << "        \"turbidity\": " << FmtFloat(oc->turbidity) << "\n";
+            os << "      }";
+        }
+        os << "\n    }" << ((i + 1 < alive.size()) ? "," : "") << "\n";
+    }
+    os << "  ]\n}\n";
+    return os.str();
+}
+
+bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
+    auto fail = [&](const char* msg) {
+        if (outErr) *outErr = msg;
+        return false;
+    };
+
+    JsonReader r{json, 0};
+    if (!r.Consume('{')) return fail("Expected root JSON object");
+
+    struct ParsedEntity {
+        std::string name = "Entity";
+        int parent = -1;
+        bool hasTransform = false;
+        TransformComponent transform{};
+        bool hasMesh = false;
+        MeshRendererComponent mesh{};
+        bool hasLight = false;
+        LightComponent light{};
+        bool hasCamera = false;
+        CameraComponent camera{};
+        bool hasAtmo = false;
+        AtmosphereComponent atmo{};
+        bool hasOcean = false;
+        OceanComponent ocean{};
+    };
+
+    std::vector<ParsedEntity> parsed;
+    bool foundEntities = false;
+
+    if (!r.Consume('}')) {
+        while (true) {
+            std::string rootKey;
+            if (!r.ReadString(rootKey) || !r.Consume(':')) return fail("Malformed root key");
+            if (rootKey == "entities") {
+                foundEntities = true;
+                if (!r.Consume('[')) return fail("Expected entities array");
+                if (!r.Consume(']')) {
+                    while (true) {
+                        if (!r.Consume('{')) return fail("Expected entity object");
+                        ParsedEntity pe{};
+                        if (!r.Consume('}')) {
+                            while (true) {
+                                std::string ek;
+                                if (!r.ReadString(ek) || !r.Consume(':')) {
+                                    return fail("Malformed entity key");
+                                }
+                                if (ek == "name") {
+                                    if (!r.ReadString(pe.name)) return fail("Invalid entity name");
+                                } else if (ek == "parent") {
+                                    if (!r.ReadInt(pe.parent)) return fail("Invalid parent index");
+                                } else if (ek == "transform") {
+                                    pe.hasTransform = true;
+                                    if (!r.Consume('{')) return fail("Expected transform object");
+                                    if (!r.Consume('}')) {
+                                        while (true) {
+                                            std::string tk;
+                                            if (!r.ReadString(tk) || !r.Consume(':')) {
+                                                return fail("Malformed transform key");
+                                            }
+                                            if (tk == "position") {
+                                                float p[3]{};
+                                                if (!r.ReadFloatArray(p, 3)) return fail("Bad pos");
+                                                pe.transform.position = {p[0], p[1], p[2]};
+                                            } else if (tk == "rotation") {
+                                                float q[4]{};
+                                                if (!r.ReadFloatArray(q, 4)) return fail("Bad rot");
+                                                pe.transform.rotation = {q[0], q[1], q[2], q[3]};
+                                            } else if (tk == "scale") {
+                                                float s[3]{};
+                                                if (!r.ReadFloatArray(s, 3)) return fail("Bad scl");
+                                                pe.transform.scale = {s[0], s[1], s[2]};
+                                            } else if (!r.SkipValue()) {
+                                                return fail("Bad transform field");
+                                            }
+                                            if (r.Consume(',')) continue;
+                                            if (!r.Consume('}')) return fail("Unclosed transform");
+                                            break;
+                                        }
+                                    }
+                                } else if (ek == "meshRenderer") {
+                                    pe.hasMesh = true;
+                                    if (!r.Consume('{')) return fail("Expected meshRenderer");
+                                    if (!r.Consume('}')) {
+                                        while (true) {
+                                            std::string mk;
+                                            if (!r.ReadString(mk) || !r.Consume(':')) {
+                                                return fail("Bad mesh key");
+                                            }
+                                            if (mk == "meshId") {
+                                                if (!r.ReadUint(pe.mesh.meshId)) return fail("Bad meshId");
+                                            } else if (mk == "materialSlot") {
+                                                if (!r.ReadUint(pe.mesh.materialSlot)) return fail("Bad mat");
+                                            } else if (mk == "color") {
+                                                if (!r.ReadFloatArray(pe.mesh.color, 4)) return fail("Bad col");
+                                            } else if (mk == "localBoundingRadius") {
+                                                if (!r.ReadFloat(pe.mesh.localBoundingRadius)) return fail("Bad rad");
+                                            } else if (mk == "visible") {
+                                                if (!r.ReadBool(pe.mesh.visible)) return fail("Bad vis");
+                                            } else if (!r.SkipValue()) {
+                                                return fail("Bad mesh field");
+                                            }
+                                            if (r.Consume(',')) continue;
+                                            if (!r.Consume('}')) return fail("Unclosed meshRenderer");
+                                            break;
+                                        }
+                                    }
+                                } else if (ek == "light") {
+                                    pe.hasLight = true;
+                                    if (!r.Consume('{')) return fail("Expected light");
+                                    if (!r.Consume('}')) {
+                                        while (true) {
+                                            std::string lk;
+                                            if (!r.ReadString(lk) || !r.Consume(':')) return fail("Bad light key");
+                                            if (lk == "kind") {
+                                                uint32_t k = 0;
+                                                if (!r.ReadUint(k)) return fail("Bad light kind");
+                                                pe.light.kind = static_cast<LightComponent::Kind>(k);
+                                            } else if (lk == "color") {
+                                                if (!r.ReadFloatArray(pe.light.color, 3)) return fail("Bad lcol");
+                                            } else if (lk == "intensity") {
+                                                if (!r.ReadFloat(pe.light.intensity)) return fail("Bad lint");
+                                            } else if (lk == "range") {
+                                                if (!r.ReadFloat(pe.light.range)) return fail("Bad lrng");
+                                            } else if (lk == "innerConeDeg") {
+                                                if (!r.ReadFloat(pe.light.innerConeDeg)) return fail("Bad lic");
+                                            } else if (lk == "outerConeDeg") {
+                                                if (!r.ReadFloat(pe.light.outerConeDeg)) return fail("Bad loc");
+                                            } else if (lk == "enabled") {
+                                                if (!r.ReadBool(pe.light.enabled)) return fail("Bad len");
+                                            } else if (!r.SkipValue()) {
+                                                return fail("Bad light field");
+                                            }
+                                            if (r.Consume(',')) continue;
+                                            if (!r.Consume('}')) return fail("Unclosed light");
+                                            break;
+                                        }
+                                    }
+                                } else if (ek == "camera") {
+                                    pe.hasCamera = true;
+                                    if (!r.Consume('{')) return fail("Expected camera");
+                                    if (!r.Consume('}')) {
+                                        while (true) {
+                                            std::string ck;
+                                            if (!r.ReadString(ck) || !r.Consume(':')) return fail("Bad cam key");
+                                            if (ck == "fovYDeg") {
+                                                if (!r.ReadFloat(pe.camera.fovYDeg)) return fail("Bad fov");
+                                            } else if (ck == "nearZ") {
+                                                if (!r.ReadFloat(pe.camera.nearZ)) return fail("Bad near");
+                                            } else if (ck == "farZ") {
+                                                if (!r.ReadFloat(pe.camera.farZ)) return fail("Bad far");
+                                            } else if (ck == "yawRad") {
+                                                if (!r.ReadFloat(pe.camera.yawRad)) return fail("Bad yaw");
+                                            } else if (ck == "pitchRad") {
+                                                if (!r.ReadFloat(pe.camera.pitchRad)) return fail("Bad pitch");
+                                            } else if (ck == "primary") {
+                                                if (!r.ReadBool(pe.camera.primary)) return fail("Bad prim");
+                                            } else if (!r.SkipValue()) {
+                                                return fail("Bad cam field");
+                                            }
+                                            if (r.Consume(',')) continue;
+                                            if (!r.Consume('}')) return fail("Unclosed camera");
+                                            break;
+                                        }
+                                    }
+                                } else if (ek == "atmosphere") {
+                                    pe.hasAtmo = true;
+                                    if (!r.Consume('{')) return fail("Expected atmosphere");
+                                    if (!r.Consume('}')) {
+                                        while (true) {
+                                            std::string ak;
+                                            if (!r.ReadString(ak) || !r.Consume(':')) return fail("Bad atmo key");
+                                            if (ak == "enabled") { if (!r.ReadBool(pe.atmo.enabled)) return fail("Bad"); }
+                                            else if (ak == "cloudsEnabled") { if (!r.ReadBool(pe.atmo.cloudsEnabled)) return fail("Bad"); }
+                                            else if (ak == "sunAzimuthDeg") { if (!r.ReadFloat(pe.atmo.sunAzimuthDeg)) return fail("Bad"); }
+                                            else if (ak == "sunElevationDeg") { if (!r.ReadFloat(pe.atmo.sunElevationDeg)) return fail("Bad"); }
+                                            else if (ak == "cloudCoverage") { if (!r.ReadFloat(pe.atmo.cloudCoverage)) return fail("Bad"); }
+                                            else if (ak == "cloudDensity") { if (!r.ReadFloat(pe.atmo.cloudDensity)) return fail("Bad"); }
+                                            else if (ak == "cloudWindSpeed") { if (!r.ReadFloat(pe.atmo.cloudWindSpeed)) return fail("Bad"); }
+                                            else if (ak == "timeOfDayCycle") { if (!r.ReadBool(pe.atmo.timeOfDayCycle)) return fail("Bad"); }
+                                            else if (ak == "timeOfDaySpeed") { if (!r.ReadFloat(pe.atmo.timeOfDaySpeed)) return fail("Bad"); }
+                                            else if (!r.SkipValue()) return fail("Bad atmo field");
+                                            if (r.Consume(',')) continue;
+                                            if (!r.Consume('}')) return fail("Unclosed atmo");
+                                            break;
+                                        }
+                                    }
+                                } else if (ek == "ocean") {
+                                    pe.hasOcean = true;
+                                    if (!r.Consume('{')) return fail("Expected ocean");
+                                    if (!r.Consume('}')) {
+                                        while (true) {
+                                            std::string ok;
+                                            if (!r.ReadString(ok) || !r.Consume(':')) return fail("Bad ocean key");
+                                            if (ok == "enabled") { if (!r.ReadBool(pe.ocean.enabled)) return fail("Bad"); }
+                                            else if (ok == "waterLevel") { if (!r.ReadFloat(pe.ocean.waterLevel)) return fail("Bad"); }
+                                            else if (ok == "windSpeed") { if (!r.ReadFloat(pe.ocean.windSpeed)) return fail("Bad"); }
+                                            else if (ok == "choppiness") { if (!r.ReadFloat(pe.ocean.choppiness)) return fail("Bad"); }
+                                            else if (ok == "waveAmplitude") { if (!r.ReadFloat(pe.ocean.waveAmplitude)) return fail("Bad"); }
+                                            else if (ok == "turbidity") { if (!r.ReadFloat(pe.ocean.turbidity)) return fail("Bad"); }
+                                            else if (!r.SkipValue()) return fail("Bad ocean field");
+                                            if (r.Consume(',')) continue;
+                                            if (!r.Consume('}')) return fail("Unclosed ocean");
+                                            break;
+                                        }
+                                    }
+                                } else if (!r.SkipValue()) {
+                                    return fail("Bad entity field");
+                                }
+                                if (r.Consume(',')) continue;
+                                if (!r.Consume('}')) return fail("Unclosed entity object");
+                                break;
+                            }
+                        }
+                        parsed.push_back(std::move(pe));
+                        if (r.Consume(',')) continue;
+                        if (!r.Consume(']')) return fail("Unclosed entities array");
+                        break;
+                    }
+                }
+            } else if (!r.SkipValue()) {
+                return fail("Bad root value");
+            }
+            if (r.Consume(',')) continue;
+            if (!r.Consume('}')) return fail("Unclosed root object");
+            break;
+        }
+    }
+    if (!foundEntities) return fail("Missing 'entities' array");
+
+    Clear();
+    std::vector<EntityId> created;
+    created.reserve(parsed.size());
+    for (const auto& pe : parsed) {
+        const EntityId e = CreateEntity(pe.name);
+        created.push_back(e);
+        if (pe.hasTransform) {
+            auto* tr = TryGet<TransformComponent>(e);
+            *tr = pe.transform;
+            tr->dirty = true;
+            tr->hasPrevSnapshot = false;
+        }
+        if (pe.hasMesh) {
+            auto m = pe.mesh;
+            m.dirty = true;
+            Emplace<MeshRendererComponent>(e, m);
+        }
+        if (pe.hasLight) Emplace<LightComponent>(e, pe.light);
+        if (pe.hasCamera) Emplace<CameraComponent>(e, pe.camera);
+        if (pe.hasAtmo) {
+            auto a = pe.atmo;
+            a.dirty = true;
+            Emplace<AtmosphereComponent>(e, a);
+        }
+        if (pe.hasOcean) {
+            auto o = pe.ocean;
+            o.dirty = true;
+            Emplace<OceanComponent>(e, o);
+        }
+    }
+    for (size_t i = 0; i < parsed.size(); ++i) {
+        const int pIdx = parsed[i].parent;
+        if (pIdx >= 0 && static_cast<size_t>(pIdx) < created.size()) {
+            (void)SetParent(created[i], created[static_cast<size_t>(pIdx)]);
+        }
+    }
+    UpdateTransformHierarchy();
+    return true;
+}
+
+}  // namespace engine::ecs
