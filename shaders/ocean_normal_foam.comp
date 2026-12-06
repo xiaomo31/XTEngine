@@ -1,0 +1,54 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform OceanUBO {
+    vec4 params0;        // x = timeSec, y = windSpeed, z = choppiness, w = waveAmplitude
+    vec4 params1;        // x = waterLevel, y = turbidity, z = windDirX, w = windDirZ
+    vec4 params2;        // x = patchSizeL, y = detailPatchSizeL, z = skyMode, w = cloudBlend
+    vec4 sunColorAndDay; // rgb = physical sun color, w = dayFactor
+} uOcean;
+
+layout(set = 0, binding = 1) uniform texture2D tDisplacement;
+layout(rgba16f, set = 0, binding = 2) writeonly uniform image2D uNormalFoamOut;
+
+const int kN = 128;
+
+ivec2 WrapCoord(ivec2 c) {
+    return ivec2(c.x & (kN - 1), c.y & (kN - 1));
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= kN || px.y >= kN) return;
+
+    float patchL = max(uOcean.params2.x, 4.0);
+    float texelSize = patchL / float(kN);
+
+    vec3 dL = texelFetch(tDisplacement, WrapCoord(px + ivec2(-1, 0)), 0).xyz;
+    vec3 dR = texelFetch(tDisplacement, WrapCoord(px + ivec2( 1, 0)), 0).xyz;
+    vec3 dD = texelFetch(tDisplacement, WrapCoord(px + ivec2( 0,-1)), 0).xyz;
+    vec3 dU = texelFetch(tDisplacement, WrapCoord(px + ivec2( 0, 1)), 0).xyz;
+
+    float invTwoStep = 1.0 / max(2.0 * texelSize, 1e-4);
+    vec3 dDx = (dR - dL) * invTwoStep;
+    vec3 dDz = (dU - dD) * invTwoStep;
+
+    // Tangent vectors of displaced surface P(x, z) = (x + Dx, Dy, z + Dz)
+    vec3 tx = vec3(1.0 + dDx.x, dDx.y, dDx.z);
+    vec3 tz = vec3(dDz.x, dDz.y, 1.0 + dDz.z);
+    vec3 normal = normalize(cross(tz, tx));
+    if (normal.y < 0.0) normal = -normal;
+
+    // Jacobian determinant J = (1 + dDx/dx)*(1 + dDz/dz) - (dDx/dz)*(dDz/dx)
+    // J < 1 indicates surface compression / wave crest folding -> aerated whitecap foam
+    float jxx = 1.0 + dDx.x;
+    float jzz = 1.0 + dDz.z;
+    float jxz = dDz.x;
+    float jzx = dDx.z;
+    float jacobian = jxx * jzz - jxz * jzx;
+    float foldFoam = clamp(smoothstep(0.82, 0.22, jacobian), 0.0, 1.0);
+
+    imageStore(uNormalFoamOut, px, vec4(normal, foldFoam));
+}

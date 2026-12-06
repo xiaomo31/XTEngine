@@ -83,6 +83,12 @@ SHADER_SPECS = [
     ("atmosphere_skyview.comp", "kAtmosphereSkyViewCompSpv", "Compute", "vulkan1.2"),
     ("cloud_noise_bake.comp", "kCloudNoiseBakeCompSpv", "Compute", "vulkan1.2"),
     ("volumetric_clouds.comp", "kVolumetricCloudsCompSpv", "Compute", "vulkan1.2"),
+    ("ocean_spectrum_init.comp", "kOceanSpectrumInitCompSpv", "Compute", "vulkan1.2"),
+    ("ocean_spectrum_evolve.comp", "kOceanSpectrumEvolveCompSpv", "Compute", "vulkan1.2"),
+    ("ocean_fft_ifft.comp", "kOceanFftIfftCompSpv", "Compute", "vulkan1.2"),
+    ("ocean_normal_foam.comp", "kOceanNormalFoamCompSpv", "Compute", "vulkan1.2"),
+    ("ocean_water.vert", "kOceanWaterVertSpv", "Vertex", "vulkan1.2"),
+    ("ocean_water.frag", "kOceanWaterFragSpv", "Fragment", "vulkan1.2"),
 ]
 
 

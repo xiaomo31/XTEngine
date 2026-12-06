@@ -1,0 +1,63 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform OceanUBO {
+    vec4 params0;        // x = timeSec, y = windSpeed, z = choppiness, w = waveAmplitude
+    vec4 params1;        // x = waterLevel, y = turbidity, z = windDirX, w = windDirZ
+    vec4 params2;        // x = patchSizeL, y = detailPatchSizeL, z = skyMode, w = cloudBlend
+    vec4 sunColorAndDay; // rgb = physical sun color, w = dayFactor
+} uOcean;
+
+layout(set = 0, binding = 1) uniform texture2D tSpectrumH0;
+layout(rgba16f, set = 0, binding = 2) writeonly uniform image2D uSpecHDxOut;
+layout(rgba16f, set = 0, binding = 3) writeonly uniform image2D uSpecDzOut;
+
+const float kPi = 3.14159265359;
+const float kGravity = 9.81;
+const int kN = 128;
+
+vec2 ComplexMul(vec2 a, vec2 b) {
+    return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= kN || px.y >= kN) return;
+
+    float timeSec = uOcean.params0.x;
+    float patchL = max(uOcean.params2.x, 4.0);
+
+    vec2 n = vec2(px) - vec2(float(kN) * 0.5);
+    vec2 k = (2.0 * kPi / patchL) * n;
+    float kLen = length(k);
+    float omega = sqrt(kGravity * kLen);
+
+    vec4 h0Pack = texelFetch(tSpectrumH0, px, 0);
+    vec2 h0 = h0Pack.xy;
+    vec2 h0ConjNeg = h0Pack.zw;
+
+    float phase = omega * timeSec;
+    float c = cos(phase);
+    float s = sin(phase);
+    vec2 expPos = vec2(c, s);
+    vec2 expNeg = vec2(c, -s);
+
+    // Tessendorf height spectrum H(k, t)
+    vec2 ht = ComplexMul(h0, expPos) + ComplexMul(h0ConjNeg, expNeg);
+
+    // Horizontal choppy displacement spectra: D(k, t) = -i * (k / |k|) * H(k, t)
+    vec2 dx = vec2(0.0);
+    vec2 dz = vec2(0.0);
+    if (kLen > 1e-5) {
+        vec2 kNorm = k / kLen;
+        // -i * (re + i*im) = (im, -re)
+        vec2 negIH = vec2(ht.y, -ht.x);
+        dx = negIH * kNorm.x;
+        dz = negIH * kNorm.y;
+    }
+
+    imageStore(uSpecHDxOut, px, vec4(ht, dx));
+    imageStore(uSpecDzOut, px, vec4(dz, 0.0, 0.0));
+}

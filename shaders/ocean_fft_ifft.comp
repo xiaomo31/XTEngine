@@ -1,0 +1,102 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+// 128-point Radix-2 Shared-Memory 1D Inverse FFT (Horizontal when passAxis==0, Vertical when passAxis==1)
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D tInHDx;
+layout(set = 0, binding = 1) uniform texture2D tInDz;
+layout(rgba16f, set = 0, binding = 2) writeonly uniform image2D uOutHDx;
+layout(rgba16f, set = 0, binding = 3) writeonly uniform image2D uOutDz;
+
+layout(push_constant) uniform FftPC {
+    uint passAxis;    // 0 = horizontal (1D rows), 1 = vertical (1D cols -> real-space displacement)
+    float choppiness;
+    float amplitude;
+    float pad;
+} pc;
+
+const float kPi = 3.14159265359;
+const uint kN = 128u;
+const uint kLog2N = 7u;
+
+shared vec2 sH[kN];
+shared vec2 sDx[kN];
+shared vec2 sDz[kN];
+
+vec2 ComplexMul(vec2 a, vec2 b) {
+    return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+uint BitReverse7(uint x) {
+    uint r = 0u;
+    for (uint b = 0u; b < kLog2N; ++b) {
+        r = (r << 1u) | (x & 1u);
+        x >>= 1u;
+    }
+    return r;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lineIdx = (pc.passAxis == 0u) ? gl_WorkGroupID.y : gl_WorkGroupID.x;
+    uint rev = BitReverse7(tid);
+
+    ivec2 srcCoord = (pc.passAxis == 0u) ? ivec2(int(rev), int(lineIdx))
+                                         : ivec2(int(lineIdx), int(rev));
+    vec4 inHDx = texelFetch(tInHDx, srcCoord, 0);
+    vec4 inDz = texelFetch(tInDz, srcCoord, 0);
+
+    sH[tid] = inHDx.xy;
+    sDx[tid] = inHDx.zw;
+    sDz[tid] = inDz.xy;
+    barrier();
+
+    // 7 Radix-2 Cooley-Tukey Inverse FFT butterfly stages in shared memory
+    for (uint s = 1u; s <= kLog2N; ++s) {
+        uint m = 1u << s;
+        uint halfM = m >> 1u;
+        uint group = tid / m;
+        uint j = tid % m;
+        uint k = (j < halfM) ? j : (j - halfM);
+        uint idx0 = group * m + k;
+        uint idx1 = idx0 + halfM;
+
+        float angle = (2.0 * kPi * float(k)) / float(m);
+        vec2 twiddle = vec2(cos(angle), sin(angle));
+
+        vec2 uH = sH[idx0];
+        vec2 tH = ComplexMul(twiddle, sH[idx1]);
+        vec2 uDx = sDx[idx0];
+        vec2 tDx = ComplexMul(twiddle, sDx[idx1]);
+        vec2 uDz = sDz[idx0];
+        vec2 tDz = ComplexMul(twiddle, sDz[idx1]);
+        barrier();
+
+        if (j < halfM) {
+            sH[tid] = uH + tH;
+            sDx[tid] = uDx + tDx;
+            sDz[tid] = uDz + tDz;
+        } else {
+            sH[tid] = uH - tH;
+            sDx[tid] = uDx - tDx;
+            sDz[tid] = uDz - tDz;
+        }
+        barrier();
+    }
+
+    ivec2 dstCoord = (pc.passAxis == 0u) ? ivec2(int(tid), int(lineIdx))
+                                         : ivec2(int(lineIdx), int(tid));
+    if (pc.passAxis == 0u) {
+        imageStore(uOutHDx, dstCoord, vec4(sH[tid], sDx[tid]));
+        imageStore(uOutDz, dstCoord, vec4(sDz[tid], 0.0, 0.0));
+    } else {
+        // Frequency domain was centered at N/2 -> apply checkerboard sign (-1)^(x+y)
+        float signFlip = (((dstCoord.x + dstCoord.y) & 1) == 0) ? 1.0 : -1.0;
+        float scale = signFlip * (1.0 / float(kN));
+        float dx = sDx[tid].x * scale * pc.choppiness;
+        float dy = sH[tid].x * scale * pc.amplitude;
+        float dz = sDz[tid].x * scale * pc.choppiness;
+        imageStore(uOutHDx, dstCoord, vec4(dx, dy, dz, 1.0));
+    }
+}

@@ -22,6 +22,7 @@
 #include "renderer/passes/hiz_pyramid_pass.h"
 #include "renderer/passes/ibl_baker.h"
 #include "renderer/passes/meshlet_pass.h"
+#include "renderer/passes/ocean_pass.h"
 #include "renderer/passes/post_process_pass.h"
 #include "renderer/passes/skinning_pass.h"
 #include "renderer/passes/skybox_pass.h"
@@ -61,7 +62,8 @@ enum class DebugViewMode : uint32_t {
     LodLevel = 16,
     VisBuffer = 17,
     Clouds = 18,
-    Count = 19,
+    Water = 19,
+    Count = 20,
 };
 
 inline const char* DebugViewModeName(DebugViewMode mode) noexcept {
@@ -85,6 +87,7 @@ inline const char* DebugViewModeName(DebugViewMode mode) noexcept {
         case DebugViewMode::LodLevel: return "LOD";
         case DebugViewMode::VisBuffer: return "VIS-BUF";
         case DebugViewMode::Clouds: return "CLOUDS";
+        case DebugViewMode::Water: return "WATER";
         case DebugViewMode::Count: break;
     }
     return "FINAL";
@@ -232,6 +235,14 @@ struct SceneRendererConfig {
     bool enableTimeOfDayCycle = false;      // 开启昼夜循环自动推进太阳高度角与方位角
     float timeOfDaySpeed = 6.0f;            // 昼夜循环推进速度（度/秒）
 
+    // M23：GPU Compute 2D FFT 物理海洋与水体系统（Phillips 波谱 + Radix-2 蝶形 IFFT + 折射/焦散/泡沫）
+    bool enableOcean = false;               // 启用实时 Compute FFT 物理海洋水面
+    float oceanWaterLevel = -0.35f;         // 海洋平面世界高度 Y（米）
+    float oceanWindSpeed = 12.0f;           // 海面风速 [2..30 m/s]（动态重建 Phillips 频谱）
+    float oceanChoppiness = 1.25f;          // 水平浪尖卷曲度 [0.0..2.5]
+    float oceanWaveAmplitude = 1.0f;        // 波高振幅倍率 [0.1..3.0]
+    float oceanTurbidity = 1.0f;            // 水体浑浊度（Beer-Lambert 吸收系数倍率 [0.25..4.0]）
+
     // 可选 glTF 2.0 / GLB 场景路径（为空时使用内置程序化立方体场景）
     std::string gltfModelPath;
 
@@ -371,6 +382,9 @@ struct SceneRendererStats {
     bool volumetricCloudsActive = false;
     float sunElevationDeg = 53.4f;
     float sunDayFactor = 1.0f;
+    // M23：GPU Compute FFT 物理海洋状态
+    bool oceanActive = false;
+    float oceanWaterLevel = -0.35f;
 };
 
 // 新一代端到端场景渲染器：
@@ -516,6 +530,12 @@ public:
     bool IsAtmosphereActive() const noexcept { return atmosphereActive_; }
     bool IsVolumetricCloudsActive() const noexcept { return volumetricCloudsActive_; }
     bool IsTimeOfDayCycleEnabled() const noexcept { return config_.enableTimeOfDayCycle; }
+
+    // M23：运行期零重建控制 GPU Compute FFT 物理海洋水面
+    bool SetOceanEnabled(bool enabled) noexcept;
+    void SetOceanParams(float waterLevel, float windSpeed, float choppiness, float waveAmplitude,
+                        float turbidity) noexcept;
+    bool IsOceanActive() const noexcept { return oceanActive_; }
 
     // M18：运行期零重建实时参数调节器（供交互式调试 UI 与 JSON 预设热应用使用）
     void SetSunAngles(float azimuthDeg, float elevationDeg) noexcept;
@@ -690,9 +710,11 @@ private:
     // M22：物理大气与 3D 体积云运行态
     bool atmosphereActive_ = false;
     bool volumetricCloudsActive_ = false;
+    bool oceanActive_ = false;
     bool cloudHistoryValid_ = false;
     uint32_t currCloudSlot_ = 0;
     float atmosphereTimeSec_ = 0.0f;
+    float oceanTimeSec_ = 0.0f;
     float todPhaseRad_ = 0.6f;
     passes::AtmospherePass atmospherePass_;
 
@@ -717,6 +739,7 @@ private:
     passes::ClusteredLightPass clusteredLightPass_;
     passes::SsrPass ssrPass_;
     passes::IblBaker iblBaker_;
+    passes::OceanPass oceanPass_;
     passes::SkyboxPass skyboxPass_;
     passes::SkinningPass skinningPass_;
     passes::VelocityPass velocityPass_;
@@ -869,6 +892,7 @@ private:
     std::unordered_map<uint32_t, CachedViewEntry> pooledHdrVolViews_;
     std::unordered_map<uint32_t, CachedViewEntry> pooledHdrGiViews_;
     std::unordered_map<uint32_t, CachedViewEntry> pooledOpaqueBgViews_;
+    std::unordered_map<uint32_t, CachedViewEntry> pooledOceanDepthCopyViews_;
     std::unordered_map<uint32_t, CachedViewEntry> pooledHdrMotionBlurViews_;
     std::unordered_map<uint32_t, CachedViewEntry> pooledHdrDofViews_;
 

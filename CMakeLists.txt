@@ -81,6 +81,7 @@ add_library(minimal_renderer STATIC
     renderer/passes/ssr_pass.cpp
     renderer/passes/ibl_baker.cpp
     renderer/passes/atmosphere_pass.cpp
+    renderer/passes/ocean_pass.cpp
     renderer/passes/skybox_pass.cpp
     renderer/passes/skinning_pass.cpp
     renderer/passes/velocity_pass.cpp
@@ -121,7 +122,8 @@ foreach(test_name
     test_m19_svgf_advanced_materials
     test_m20_ktx2_lod_stress
     test_m21_visibility_buffer
-    test_m22_atmosphere_clouds)
+    test_m22_atmosphere_clouds
+    test_m23_fft_ocean)
     add_executable(${test_name} tests/${test_name}.cpp)
     target_link_libraries(${test_name} PRIVATE rhi_backends minimal_renderer)
     add_test(NAME ${test_name} COMMAND ${test_name} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

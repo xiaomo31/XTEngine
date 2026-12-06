@@ -511,7 +511,7 @@ rhi::Result DebugHudPass::PrepareFrameVertices(rhi::ResourcePool& resourcePool,
     const float lineStep = 10.0f * scale;
     const bool showM20Row = data.lodActive || !data.compressedTexLabel.empty() ||
                             data.visBufferActive || data.atmosphereActive ||
-                            data.volumetricCloudsActive;
+                            data.volumetricCloudsActive || data.oceanActive;
     const float panelW = std::min<float>(static_cast<float>(fbWidth) - 2.0f * pad, 244.0f * scale);
     const float panelH = std::min<float>(static_cast<float>(fbHeight) - 2.0f * pad,
                                          (showM20Row ? 106.0f : 96.0f) * scale);
@@ -611,12 +611,16 @@ rhi::Result DebugHudPass::PrepareFrameVertices(rhi::ResourcePool& resourcePool,
         const char* pipeTag = data.visBufferActive ? "VB" : "FWD";
         const char* skyTag = data.volumetricCloudsActive ? "ATMO+CLD"
                              : (data.atmosphereActive ? "ATMO" : "");
+        const char* oceanTag = data.oceanActive ? " OCEAN" : "";
         if (data.lodActive) {
-            std::snprintf(lineBuf, sizeof(lineBuf), "%s LOD %u/%u/%u | %s %.1fx", pipeTag,
+            std::snprintf(lineBuf, sizeof(lineBuf), "%s LOD %u/%u/%u | %s %.1fx%s", pipeTag,
                           data.gpuLod0Count, data.gpuLod1Count, data.gpuLod2Count, texTag,
-                          data.textureCompressionRatio);
+                          data.textureCompressionRatio, oceanTag);
         } else if (skyTag[0] != '\0') {
-            std::snprintf(lineBuf, sizeof(lineBuf), "%s SKY:%s | %s %.1fx", pipeTag, skyTag, texTag,
+            std::snprintf(lineBuf, sizeof(lineBuf), "%s SKY:%s%s | %s %.1fx", pipeTag, skyTag,
+                          oceanTag, texTag, data.textureCompressionRatio);
+        } else if (data.oceanActive) {
+            std::snprintf(lineBuf, sizeof(lineBuf), "%s FFT-OCEAN | %s %.1fx", pipeTag, texTag,
                           data.textureCompressionRatio);
         } else if (data.visBufferActive) {
             std::snprintf(lineBuf, sizeof(lineBuf), "PIPE:VISBUF | %s %.1fx", texTag,
