@@ -13,6 +13,7 @@
 #include "engine/ecs/render_scene_bridge.h"
 #include "engine/ecs/world.h"
 #include "engine/editor/editor_context.h"
+#include "engine/physics/physics_world.h"
 #include "renderer/scene_renderer.h"
 #include "renderer/ui/debug_ui.h"
 #include "rhi/core/rhi.h"
@@ -33,6 +34,8 @@ struct EngineAppConfig {
     bool showUiByDefault = true;
     bool enableEditor = true;
     bool startInPlayMode = false;
+    bool enablePhysics = true;
+    bool enableOceanBuoyancyReadback = true;
     bool syncEcsPrimaryCamera = false;
     float assetUploadBudgetMs = 2.0f;
     bool enableAssetHotReload = true;
@@ -58,6 +61,24 @@ public:
     bool IsRealWindow() const noexcept { return hasRealWindow_; }
     bool IsUiVisible() const noexcept { return uiVisible_; }
     void SetUiVisible(bool visible) noexcept;
+    void SetFreeCameraKeyboardEnabled(bool enabled) noexcept { freeCamKeyboardEnabled_ = enabled; }
+    bool IsFreeCameraKeyboardEnabled() const noexcept { return freeCamKeyboardEnabled_; }
+
+    struct GameplayInput {
+        float wasdForward = 0.0f;
+        float wasdRight = 0.0f;
+        float altForward = 0.0f;  // I/K or Up/Down arrows
+        float altRight = 0.0f;    // L/J or Right/Left arrows
+        bool sprint = false;
+        bool jumpDown = false;
+        bool jumpPressed = false;
+    };
+    const GameplayInput& GetGameplayInput() const noexcept { return gameplayInput_; }
+    bool ConsumeJumpPressed() noexcept {
+        const bool p = gameplayInput_.jumpPressed;
+        gameplayInput_.jumpPressed = false;
+        return p;
+    }
 
     engine::JobSystem& GetJobs() noexcept { return jobs_; }
     engine::EventBus& GetEvents() noexcept { return events_; }
@@ -67,6 +88,8 @@ public:
     ecs::World& GetWorld() noexcept { return world_; }
     ecs::RenderSceneBridge& GetBridge() noexcept { return bridge_; }
     editor::EditorContext& GetEditor() noexcept { return editor_; }
+    physics::PhysicsWorld& GetPhysics() noexcept { return physics_; }
+    const physics::PhysicsWorld& GetPhysics() const noexcept { return physics_; }
     renderer::SceneRenderer* GetRenderer() noexcept { return sceneRenderer_.get(); }
     renderer::ui::DebugUiContext& GetDebugUi() noexcept { return debugUi_; }
     const ecs::BridgeSyncStats& GetLastBridgeStats() const noexcept { return lastBridgeStats_; }
@@ -114,6 +137,10 @@ private:
     ecs::RenderSceneBridge bridge_;
     ecs::BridgeSyncStats lastBridgeStats_{};
     editor::EditorContext editor_;
+    physics::PhysicsWorld physics_;
+    uint64_t lastOceanFieldGen_ = 0u;
+    GameplayInput gameplayInput_{};
+    bool freeCamKeyboardEnabled_ = true;
     std::vector<renderer::passes::HudVertex> combinedOverlayVerts_;
 
     std::unique_ptr<rhi::platform::WindowHost> host_;

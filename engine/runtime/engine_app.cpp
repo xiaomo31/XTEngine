@@ -15,6 +15,15 @@ constexpr uint32_t kKeyA = 'A';
 constexpr uint32_t kKeyD = 'D';
 constexpr uint32_t kKeyE = 'E';
 constexpr uint32_t kKeyQ = 'Q';
+constexpr uint32_t kKeyI = 'I';
+constexpr uint32_t kKeyK = 'K';
+constexpr uint32_t kKeyJ = 'J';
+constexpr uint32_t kKeyL = 'L';
+constexpr uint32_t kKeySpace = 32u;
+constexpr uint32_t kKeyRight = 262u;
+constexpr uint32_t kKeyLeft = 263u;
+constexpr uint32_t kKeyDown = 264u;
+constexpr uint32_t kKeyUp = 265u;
 constexpr uint32_t kKeyShift = 340u;
 constexpr uint32_t kKeyRShift = 344u;
 constexpr uint32_t kKeyTab = 258u;
@@ -27,6 +36,15 @@ struct RuntimeInputState {
     bool keyD = false;
     bool keyE = false;
     bool keyQ = false;
+    bool keyI = false;
+    bool keyK = false;
+    bool keyJ = false;
+    bool keyL = false;
+    bool keyUp = false;
+    bool keyDown = false;
+    bool keyLeft = false;
+    bool keyRight = false;
+    bool keySpace = false;
     bool keyShift = false;
     float mouseLogicalX = 0.0f;
     float mouseLogicalY = 0.0f;
@@ -226,12 +244,25 @@ int EngineApp::Run(const EngineAppConfig& config) {
               << " | Clouds=" << (sceneRenderer_->IsVolumetricCloudsActive() ? "ON" : "OFF")
               << " | Ocean=" << (sceneRenderer_->IsOceanActive() ? "ON" : "OFF") << "\n";
 
-    // 5. Populate initial ECS world, configure Editor & perform initial bridge sync
+    // 5. Populate initial ECS world, configure Editor/Physics & perform initial bridge sync
+    physics_.ResetRuntimeState();
+    lastOceanFieldGen_ = 0u;
+    if (config_.enablePhysics && config_.enableOceanBuoyancyReadback &&
+        sceneRenderer_->IsOceanActive()) {
+        sceneRenderer_->SetOceanHeightReadbackEnabled(true, 2u);
+    }
     editor_.SetEnabled(config_.enableEditor);
-    editor_.SetWorldRestoredCallback([this](ecs::World& w) { OnWorldRestored(w); });
+    editor_.SetWorldRestoredCallback([this](ecs::World& w) {
+        physics_.ResetRuntimeState();
+        OnWorldRestored(w);
+        if (config_.enablePhysics) physics_.SyncBroadphase(w);
+    });
     OnInit(world_);
     (void)world_.UpdateTransformHierarchy();
     world_.SnapshotPreviousTransforms();
+    if (config_.enablePhysics) {
+        physics_.SyncBroadphase(world_);
+    }
     if (config_.enableEditor && config_.startInPlayMode) {
         (void)editor_.EnterPie(world_, nullptr);
     }
@@ -279,6 +310,10 @@ int EngineApp::Run(const EngineAppConfig& config) {
                 case rhi::platform::InputEventType::FocusLost:
                     inputState.keyW = inputState.keyS = inputState.keyA = inputState.keyD = false;
                     inputState.keyE = inputState.keyQ = inputState.keyShift = false;
+                    inputState.keyI = inputState.keyK = inputState.keyJ = inputState.keyL = false;
+                    inputState.keyUp = inputState.keyDown = inputState.keyLeft =
+                        inputState.keyRight = false;
+                    inputState.keySpace = false;
                     inputState.mouseLeftDown = false;
                     break;
                 case rhi::platform::InputEventType::KeyDown:
@@ -290,7 +325,18 @@ int EngineApp::Run(const EngineAppConfig& config) {
                     else if (ev.keyCode == kKeyD || ev.keyCode == 'd') inputState.keyD = down;
                     else if (ev.keyCode == kKeyE || ev.keyCode == 'e') inputState.keyE = down;
                     else if (ev.keyCode == kKeyQ || ev.keyCode == 'q') inputState.keyQ = down;
-                    else if (ev.keyCode == kKeyShift || ev.keyCode == kKeyRShift) {
+                    else if (ev.keyCode == kKeyI || ev.keyCode == 'i') inputState.keyI = down;
+                    else if (ev.keyCode == kKeyK || ev.keyCode == 'k') inputState.keyK = down;
+                    else if (ev.keyCode == kKeyJ || ev.keyCode == 'j') inputState.keyJ = down;
+                    else if (ev.keyCode == kKeyL || ev.keyCode == 'l') inputState.keyL = down;
+                    else if (ev.keyCode == kKeyUp) inputState.keyUp = down;
+                    else if (ev.keyCode == kKeyDown) inputState.keyDown = down;
+                    else if (ev.keyCode == kKeyLeft) inputState.keyLeft = down;
+                    else if (ev.keyCode == kKeyRight) inputState.keyRight = down;
+                    else if (ev.keyCode == kKeySpace) {
+                        if (down && !inputState.keySpace) gameplayInput_.jumpPressed = true;
+                        inputState.keySpace = down;
+                    } else if (ev.keyCode == kKeyShift || ev.keyCode == kKeyRShift) {
                         inputState.keyShift = down;
                     } else if (down && !ev.isRepeat) {
                         if (ev.keyCode == kKeyEscape && hasRealWindow_) {
@@ -342,12 +388,41 @@ int EngineApp::Run(const EngineAppConfig& config) {
         }
         if (quitRequested_) break;
 
-        camInput.moveForward = (inputState.keyW ? 1.0f : 0.0f) - (inputState.keyS ? 1.0f : 0.0f);
-        camInput.moveRight = (inputState.keyD ? 1.0f : 0.0f) - (inputState.keyA ? 1.0f : 0.0f);
-        camInput.moveUp = (inputState.keyE ? 1.0f : 0.0f) - (inputState.keyQ ? 1.0f : 0.0f);
-        camInput.sprint = inputState.keyShift;
+        gameplayInput_.wasdForward =
+            (inputState.keyW ? 1.0f : 0.0f) - (inputState.keyS ? 1.0f : 0.0f);
+        gameplayInput_.wasdRight =
+            (inputState.keyD ? 1.0f : 0.0f) - (inputState.keyA ? 1.0f : 0.0f);
+        gameplayInput_.altForward =
+            ((inputState.keyI || inputState.keyUp) ? 1.0f : 0.0f) -
+            ((inputState.keyK || inputState.keyDown) ? 1.0f : 0.0f);
+        gameplayInput_.altRight =
+            ((inputState.keyL || inputState.keyRight) ? 1.0f : 0.0f) -
+            ((inputState.keyJ || inputState.keyLeft) ? 1.0f : 0.0f);
+        gameplayInput_.sprint = inputState.keyShift;
+        gameplayInput_.jumpDown = inputState.keySpace;
 
-        // Interactive 2D Inspector / Built-in E3 3D Scene Editor & Gizmo Overlay
+        if (freeCamKeyboardEnabled_) {
+            camInput.moveForward = gameplayInput_.wasdForward;
+            camInput.moveRight = gameplayInput_.wasdRight;
+            camInput.moveUp = (inputState.keyE ? 1.0f : 0.0f) - (inputState.keyQ ? 1.0f : 0.0f);
+            camInput.sprint = inputState.keyShift;
+        }
+
+        // Feed latest async M23 FFT Ocean height-field readback into PhysicsWorld (zero WaitIdle!)
+        if (config_.enablePhysics && config_.enableOceanBuoyancyReadback) {
+            renderer::OceanHeightFieldSnapshot oceanSnap{};
+            if (sceneRenderer_->GetLatestOceanHeightField(oceanSnap) &&
+                oceanSnap.generation != lastOceanFieldGen_) {
+                physics_.SetOceanHeightField(
+                    oceanSnap.heights.data(), renderer::OceanHeightFieldSnapshot::kGridRes,
+                    oceanSnap.patchSizeL1, oceanSnap.waterLevel, oceanSnap.patchSizeL2,
+                    oceanSnap.dispX.data(), oceanSnap.dispZ.data(), oceanSnap.generation,
+                    oceanSnap.oceanTimeSec);
+                lastOceanFieldGen_ = oceanSnap.generation;
+            }
+        }
+
+        // Interactive 2D Inspector / Built-in E3+E4 3D Scene Editor & Gizmo Overlay
         bool uiCapturesMouse = false;
         if (uiVisible_) {
             const float dpi = std::max(0.5f, host_->GetDpiScale());
@@ -366,7 +441,8 @@ int EngineApp::Run(const EngineAppConfig& config) {
             if (editor_.IsEnabled()) {
                 uiCapturesMouse = editor_.UpdateAndBuildOverlay(
                     world_, bridge_, *sceneRenderer_, assets_, vfs_, debugUi_, uiIn,
-                    lastBridgeStats_, combinedOverlayVerts_);
+                    lastBridgeStats_, combinedOverlayVerts_,
+                    config_.enablePhysics ? &physics_ : nullptr);
             } else {
                 OnBuildUi(world_, debugUi_, *sceneRenderer_, lastBridgeStats_);
                 uiCapturesMouse = debugUi_.WantsCaptureMouse();
@@ -383,13 +459,25 @@ int EngineApp::Run(const EngineAppConfig& config) {
         const uint32_t fixedSteps = clock_.Advance(static_cast<double>(dtSeconds));
         const float fixedDt = clock_.GetFixedStepF();
         const bool runSimTicks = !editor_.IsEnabled() || editor_.IsInPlayMode();
-        for (uint32_t s = 0; s < fixedSteps; ++s) {
-            world_.SnapshotPreviousTransforms();
-            if (runSimTicks) {
+        if (runSimTicks) {
+            for (uint32_t s = 0; s < fixedSteps; ++s) {
+                world_.SnapshotPreviousTransforms();
                 OnFixedUpdate(world_, fixedDt);
+                if (config_.enablePhysics) {
+                    physics_.Step(world_, fixedDt);
+                }
+                events_.Flush();
+                (void)world_.UpdateTransformHierarchy();
             }
-            events_.Flush();
-            (void)world_.UpdateTransformHierarchy();
+        } else {
+            for (uint32_t s = 0; s < fixedSteps; ++s) {
+                world_.SnapshotPreviousTransforms();
+                events_.Flush();
+                (void)world_.UpdateTransformHierarchy();
+            }
+            if (config_.enablePhysics) {
+                physics_.SyncBroadphase(world_);
+            }
         }
 
         // Variable-timestep presentation update (camera / orbit / demo logic)

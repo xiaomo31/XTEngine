@@ -27,6 +27,7 @@ class XTEngineE1Demo final : public EngineApp {
 public:
     bool orbitCamera = true;
     bool startOrbitRequested = false;
+    bool playerControlCam = false;
     std::string initialLoadScenePath;
     std::string dumpScenePath;
 
@@ -89,10 +90,10 @@ protected:
         // Preload HDR environment asynchronously via E2 AssetManager (non-blocking worker job)
         envHandle_ = GetAssets().LoadEnvironmentAsync("assets://assets/env/studio_sunset.hdr");
 
-        // In Editor Edit mode, pre-select the streamed glTF robot so the 3D Transform Gizmo shines on launch
+        // In Editor Edit mode, pre-select BuoyantBoat so the 3D Gizmo + E4 Buoyancy Inspector shine
         if (GetEditor().IsEnabled()) {
             world.ForEach<TagComponent>([&](EntityId eid, const TagComponent& tag) {
-                if (tag.name == "StreamedGltf_Robot") {
+                if (tag.name == "BuoyantBoat") {
                     GetEditor().SelectEntity(eid, editor::PickMethod::HierarchyPanel);
                 }
             });
@@ -109,8 +110,8 @@ protected:
         }
 
         if (auto* r = GetRenderer()) {
-            r->GetCamera().SetPosition(6.8f, 5.1f, 8.6f);
-            r->GetCamera().SetAngles(-0.66f, -0.32f);
+            r->GetCamera().SetPosition(6.6f, 5.5f, 13.6f);
+            r->GetCamera().SetAngles(-0.36f, -0.31f);
         }
     }
 
@@ -128,8 +129,23 @@ protected:
             char buf[64];
             std::snprintf(buf, sizeof(buf), "ASSET GC RECLAIMED: %u", freed);
             GetDebugUi().ShowToast(buf, 2.0f, false);
-        } else if (keyCode == 'O' || keyCode == 'o' || keyCode == 32u) {
+        } else if (keyCode == 'B' || keyCode == 'b') {
+            SpawnPhysicsCrate(GetWorld());
+        } else if (keyCode == 'C' || keyCode == 'c') {
+            playerControlCam = !playerControlCam;
+            if (playerControlCam) {
+                orbitCamera = false;
+            }
+            SetFreeCameraKeyboardEnabled(!playerControlCam);
+            GetDebugUi().ShowToast(playerControlCam ? "KCC PLAYER CAM: ON (WASD+SPACE)"
+                                                    : "FREE CAMERA: ON (IJKL+SPACE FOR KCC)",
+                                   2.2f);
+        } else if (keyCode == 'O' || keyCode == 'o') {
             orbitCamera = !orbitCamera;
+            if (orbitCamera) {
+                playerControlCam = false;
+                SetFreeCameraKeyboardEnabled(true);
+            }
             GetDebugUi().ShowToast(orbitCamera ? "CAMERA ORBIT: ON" : "CAMERA ORBIT: OFF", 1.8f);
         } else if (keyCode == 'V' || keyCode == 'v') {
             if (auto* r = GetRenderer()) {
@@ -183,8 +199,33 @@ protected:
             }
         }
 
-        // 2. Gently bob spawned user entities above the harbor deck
+        // 2. Drive E4 Playable Character Controller (KCC) from camera-relative WASD (in C mode) or IJKL/Arrows + Space
+        if (auto* kcc = world.TryGet<CharacterControllerComponent>(playerEntity_)) {
+            const auto& gp = GetGameplayInput();
+            float fwdIn = gp.altForward;
+            float rightIn = gp.altRight;
+            if (playerControlCam) {
+                fwdIn = (std::fabs(gp.wasdForward) > 0.01f) ? gp.wasdForward : gp.altForward;
+                rightIn = (std::fabs(gp.wasdRight) > 0.01f) ? gp.wasdRight : gp.altRight;
+            }
+            if (auto* r = GetRenderer()) {
+                const auto f = r->GetCamera().GetForwardDir();
+                Vec3 camFwd{f.x, 0.0f, f.z};
+                camFwd = Normalize(camFwd, {0.0f, 0.0f, -1.0f});
+                Vec3 camRight = Normalize(Cross(camFwd, {0.0f, 1.0f, 0.0f}), {1.0f, 0.0f, 0.0f});
+                kcc->desiredMoveDir = camFwd * fwdIn + camRight * rightIn;
+            } else {
+                kcc->desiredMoveDir = {rightIn, 0.0f, -fwdIn};
+            }
+            kcc->sprint = gp.sprint;
+            if (ConsumeJumpPressed()) {
+                kcc->jumpRequested = true;
+            }
+        }
+
+        // 3. Gently bob non-physics spawned props above the harbor deck
         for (size_t i = 0; i < spawnedProps_.size(); ++i) {
+            if (world.Has<RigidBodyComponent>(spawnedProps_[i])) continue;
             if (auto* tr = world.TryGet<TransformComponent>(spawnedProps_[i])) {
                 const float phase = simTime_ * 1.9f + static_cast<float>(i) * 0.9f;
                 Vec3 p = tr->position;
@@ -194,22 +235,36 @@ protected:
         }
     }
 
-    void OnUpdate(World&, float dtSeconds, const renderer::scene::CameraInputState& camInput,
+    void OnUpdate(World& world, float dtSeconds, const renderer::scene::CameraInputState& camInput,
                   bool uiCapturesMouse) override {
-        if (!uiCapturesMouse && (camInput.moveForward != 0.0f || camInput.moveRight != 0.0f ||
-                                 camInput.moveUp != 0.0f)) {
+        if (!uiCapturesMouse && !playerControlCam &&
+            (camInput.moveForward != 0.0f || camInput.moveRight != 0.0f ||
+             camInput.moveUp != 0.0f)) {
             orbitCamera = false;
         }
-        if (orbitCamera) {
-            orbitAngle_ += dtSeconds * 0.24f;
+        if (playerControlCam) {
+            if (const auto* pTr = world.TryGet<TransformComponent>(playerEntity_)) {
+                if (auto* r = GetRenderer()) {
+                    const Vec3 p = pTr->worldMatrix.ExtractTranslation();
+                    const Vec3 target = p + Vec3{0.0f, 0.55f, 0.0f};
+                    const Vec3 eye = p + Vec3{0.0f, 3.1f, 5.6f};
+                    const Vec3 d = target - eye;
+                    const float horiz = std::sqrt(d.x * d.x + d.z * d.z);
+                    r->GetCamera().SetPosition(eye.x, eye.y, eye.z);
+                    r->GetCamera().SetAngles(std::atan2(d.x, -d.z),
+                                             std::atan2(d.y, std::max(horiz, 1e-4f)));
+                }
+            }
+        } else if (orbitCamera) {
+            orbitAngle_ += dtSeconds * 0.22f;
             if (auto* r = GetRenderer()) {
-                constexpr float kRadius = 11.6f;
+                constexpr float kRadius = 12.6f;
                 const float cx = std::sin(orbitAngle_) * kRadius;
-                const float cz = std::cos(orbitAngle_) * kRadius;
-                const float cy = 5.25f + 0.30f * std::sin(orbitAngle_ * 0.7f);
+                const float cz = std::cos(orbitAngle_) * kRadius + 2.2f;
+                const float cy = 5.45f + 0.30f * std::sin(orbitAngle_ * 0.7f);
                 const float dx = -cx;
-                const float dy = 1.65f - cy;
-                const float dz = -cz;
+                const float dy = 1.35f - cy;
+                const float dz = 2.2f - cz;
                 const float horiz = std::sqrt(dx * dx + dz * dz);
                 const float yaw = std::atan2(dx, -dz);
                 const float pitch = std::atan2(dy, std::max(horiz, 1e-4f));
@@ -360,7 +415,7 @@ private:
         auto& hrTr = world.Emplace<TransformComponent>(harborRoot);
         hrTr.SetPosition({0.0f, 0.35f, 0.0f});
 
-        // Main tiled marble/stone deck slab
+        // Main tiled marble/stone deck slab (exact static collider matching Plane half-extents 0.70x0.08x0.70)
         const EntityId deck = world.CreateEntity("HarborDeck");
         auto& deckTr = world.Emplace<TransformComponent>(deck);
         deckTr.SetPosition({0.0f, 0.0f, 0.0f});
@@ -371,9 +426,12 @@ private:
         deckMr.color[0] = 0.88f;
         deckMr.color[1] = 0.83f;
         deckMr.color[2] = 0.76f;
+        auto& deckCol = world.Emplace<ColliderComponent>(deck);
+        deckCol.shape = ColliderShape::Box;
+        deckCol.halfExtents = {0.70f, 0.08f, 0.70f};
         world.SetParent(deck, harborRoot);
 
-        // Stepped inner plinth
+        // Stepped inner plinth (0.144m step above deck -> smoothly climbable by KCC!)
         const EntityId plinth = world.CreateEntity("HarborPlinth");
         auto& plTr = world.Emplace<TransformComponent>(plinth);
         plTr.SetPosition({0.0f, 0.36f, 0.0f});
@@ -384,6 +442,9 @@ private:
         plMr.color[0] = 0.78f;
         plMr.color[1] = 0.82f;
         plMr.color[2] = 0.88f;
+        auto& plCol = world.Emplace<ColliderComponent>(plinth);
+        plCol.shape = ColliderShape::Box;
+        plCol.halfExtents = {0.70f, 0.08f, 0.70f};
         world.SetParent(plinth, harborRoot);
 
         // Central pedestal anchoring the floating Orrery cleanly to the harbor deck
@@ -397,6 +458,10 @@ private:
         pedMr.color[0] = 0.76f;
         pedMr.color[1] = 0.82f;
         pedMr.color[2] = 0.90f;
+        auto& pedCol = world.Emplace<ColliderComponent>(pedestal);
+        pedCol.shape = ColliderShape::Capsule;
+        pedCol.radius = 0.56f;
+        pedCol.halfHeight = 0.55f;
         world.SetParent(pedestal, harborRoot);
 
         // 4 corner mooring pillars piercing into the FFT ocean + glowing beacon spheres & lights
@@ -417,6 +482,9 @@ private:
             pMr.color[0] = 0.86f;
             pMr.color[1] = 0.74f;
             pMr.color[2] = 0.52f;
+            auto& pCol = world.Emplace<ColliderComponent>(pillar);
+            pCol.shape = ColliderShape::Box;
+            pCol.halfExtents = {0.56f, 0.82f, 0.56f};
             world.SetParent(pillar, harborRoot);
 
             const EntityId beacon = world.CreateEntity("PierBeacon_" + std::to_string(i));
@@ -534,12 +602,276 @@ private:
             gMr.color[2] = ex.b;
             world.SetParent(gEnt, harborRoot);
         }
+
+        // 5. E4 Physics, KCC Staircase/Jetty, Stackable Crates & M23 FFT Ocean Buoyancy Fleet
+        // (All rendered meshes use uniform scale so visual geometry matches physics colliders 1:1!)
+        // 5a. Two-segment Wooden Jetty extending straight out over the live FFT waves (top y = 0.74m)
+        for (int j = 0; j < 2; ++j) {
+            const EntityId jetty = world.CreateEntity("OceanJetty_" + std::to_string(j));
+            auto& jTr = world.Emplace<TransformComponent>(jetty);
+            jTr.SetPosition({0.0f, 0.56f, 4.85f + static_cast<float>(j) * 2.85f});
+            jTr.SetUniformScale(2.25f);
+            auto& jMr = world.Emplace<MeshRendererComponent>(jetty);
+            jMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Plane);
+            jMr.materialSlot = 1u;
+            jMr.color[0] = 0.72f;
+            jMr.color[1] = 0.54f;
+            jMr.color[2] = 0.36f;
+            auto& jCol = world.Emplace<ColliderComponent>(jetty);
+            jCol.shape = ColliderShape::Box;
+            jCol.halfExtents = {0.70f, 0.08f, 0.70f};
+        }
+
+        // 5b. 3-Step Uniform Staircase inside East deck edge for KCC automatic step-up testing
+        for (int s = 0; s < 3; ++s) {
+            const EntityId step = world.CreateEntity("DeckStep_" + std::to_string(s));
+            auto& sTr = world.Emplace<TransformComponent>(step);
+            // Each Plane slab at uniform scale 1.25 has half-height 0.10m; step rises 0.22m/step
+            sTr.SetPosition({2.35f, 0.88f + static_cast<float>(s) * 0.22f,
+                             1.55f - static_cast<float>(s) * 1.05f});
+            sTr.SetUniformScale(1.25f);
+            auto& sMr = world.Emplace<MeshRendererComponent>(step);
+            sMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Plane);
+            sMr.materialSlot = 2u;
+            sMr.color[0] = 0.76f + 0.05f * static_cast<float>(s);
+            sMr.color[1] = 0.80f + 0.04f * static_cast<float>(s);
+            sMr.color[2] = 0.88f;
+            auto& sCol = world.Emplace<ColliderComponent>(step);
+            sCol.shape = ColliderShape::Box;
+            sCol.halfExtents = {0.70f, 0.08f, 0.70f};
+        }
+
+        // 5c. Playable KCC Character standing on the Wooden Jetty (press P then C or IJKL+Space!)
+        {
+            playerEntity_ = world.CreateEntity("PlayerCharacter");
+            auto& pTr = world.Emplace<TransformComponent>(playerEntity_);
+            pTr.SetPosition({-0.42f, 1.54f, 5.25f});
+            pTr.SetUniformScale(0.62f);
+            auto& pMr = world.Emplace<MeshRendererComponent>(playerEntity_);
+            pMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Cylinder);
+            pMr.materialSlot = 2u;
+            pMr.color[0] = 0.20f;
+            pMr.color[1] = 0.76f;
+            pMr.color[2] = 0.98f;
+            auto& kcc = world.Emplace<CharacterControllerComponent>(playerEntity_);
+            kcc.radius = 0.34f;
+            kcc.halfHeight = 0.44f;
+            kcc.maxSlopeAngleDeg = 46.0f;
+            kcc.stepHeight = 0.38f;
+            kcc.moveSpeed = 4.8f;
+            kcc.jumpSpeed = 6.4f;
+
+            const EntityId head = world.CreateEntity("PlayerHead");
+            auto& hTr = world.Emplace<TransformComponent>(head);
+            hTr.SetPosition({0.0f, 1.25f, 0.0f});
+            hTr.SetUniformScale(0.56f);
+            auto& hMr = world.Emplace<MeshRendererComponent>(head);
+            hMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Sphere);
+            hMr.materialSlot = 3u;
+            hMr.color[0] = 0.98f;
+            hMr.color[1] = 0.84f;
+            hMr.color[2] = 0.44f;
+            world.SetParent(head, playerEntity_);
+        }
+
+        // 5d. 3 Pushable Dynamic Buoyant Crates stacked cleanly on the Jetty end
+        const float crateColors[3][3] = {
+            {0.86f, 0.58f, 0.28f},
+            {0.76f, 0.48f, 0.26f},
+            {0.92f, 0.70f, 0.36f},
+        };
+        const float crateYaws[3] = {0.0f, 0.16f, -0.12f};
+        for (int c = 0; c < 3; ++c) {
+            const EntityId crate = world.CreateEntity("StackCrate_" + std::to_string(c));
+            auto& cTr = world.Emplace<TransformComponent>(crate);
+            constexpr float kScale = 0.58f;
+            constexpr float kHalfY = 0.57735f * kScale;
+            cTr.SetPosition({0.55f,
+                             0.74f + kHalfY + static_cast<float>(c) * (2.0f * kHalfY + 0.004f),
+                             7.65f});
+            cTr.SetRotation(Quat::FromAxisAngle({0.0f, 1.0f, 0.0f}, crateYaws[c]));
+            cTr.SetUniformScale(kScale);
+            auto& cMr = world.Emplace<MeshRendererComponent>(crate);
+            cMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Cube);
+            cMr.materialSlot = static_cast<uint32_t>((c + 1) % 4);
+            cMr.color[0] = crateColors[c][0];
+            cMr.color[1] = crateColors[c][1];
+            cMr.color[2] = crateColors[c][2];
+            auto& rb = world.Emplace<RigidBodyComponent>(crate);
+            rb.motionType = BodyMotionType::Dynamic;
+            rb.mass = 155.0f;
+            rb.restitution = 0.08f;
+            rb.friction = 0.65f;
+            auto& col = world.Emplace<ColliderComponent>(crate);
+            col.shape = ColliderShape::Box;
+            col.halfExtents = {0.57735f, 0.57735f, 0.57735f};
+            auto& bu = world.Emplace<BuoyancyComponent>(crate);
+            bu.waterDensity = 1025.0f;
+            bu.volumeScale = 1.0f;
+            bu.linearWaterDrag = 2.8f;
+            bu.angularWaterDrag = 3.2f;
+        }
+
+        // 5e. Multi-Part Floating Wooden Harbor Boat with 6-point Archimedes buoyancy + Lantern
+        // Placed in clear sunlit center-right foreground water so pitch/roll/heave shine on camera!
+        {
+            const EntityId boat = world.CreateEntity("BuoyantBoat");
+            auto& bTr = world.Emplace<TransformComponent>(boat);
+            bTr.SetPosition({3.65f, -0.22f, 6.75f});
+            bTr.SetUniformScale(1.0f);
+            auto& rb = world.Emplace<RigidBodyComponent>(boat);
+            rb.motionType = BodyMotionType::Dynamic;
+            rb.mass = 760.0f;
+            rb.linearDamping = 0.14f;
+            rb.angularDamping = 0.25f;
+            rb.allowSleep = false;
+            auto& col = world.Emplace<ColliderComponent>(boat);
+            col.shape = ColliderShape::Box;
+            col.halfExtents = {0.85f, 0.28f, 1.75f};
+            auto& bu = world.Emplace<BuoyancyComponent>(boat);
+            bu.waterDensity = 1025.0f;
+            bu.volumeScale = 1.18f;
+            bu.linearWaterDrag = 2.4f;
+            bu.angularWaterDrag = 3.2f;
+            bu.waveHorizontalPush = 0.28f;
+            bu.pointCount = 6u;
+            bu.points[0] = {{-0.72f, -0.22f, -1.35f}, 0.44f};
+            bu.points[1] = {{0.72f, -0.22f, -1.35f}, 0.44f};
+            bu.points[2] = {{-0.78f, -0.24f, 0.0f}, 0.46f};
+            bu.points[3] = {{0.78f, -0.24f, 0.0f}, 0.46f};
+            bu.points[4] = {{-0.62f, -0.22f, 1.35f}, 0.44f};
+            bu.points[5] = {{0.62f, -0.22f, 1.35f}, 0.44f};
+
+            // 3 uniform-scale mahogany hull sections -> visually pitches & rolls with boat quaternion!
+            struct HullPart {
+                const char* name;
+                float y, z, scale;
+                float r, g, b;
+            };
+            const HullPart hullParts[3] = {
+                {"BoatHull_Stern", 0.02f, -1.05f, 1.25f, 0.64f, 0.36f, 0.18f},
+                {"BoatHull_Mid", 0.00f, 0.00f, 1.42f, 0.72f, 0.42f, 0.22f},
+                {"BoatHull_Bow", 0.06f, 1.05f, 1.12f, 0.68f, 0.38f, 0.20f},
+            };
+            for (const auto& hp : hullParts) {
+                const EntityId seg = world.CreateEntity(hp.name);
+                auto& sTr = world.Emplace<TransformComponent>(seg);
+                sTr.SetPosition({0.0f, hp.y, hp.z});
+                sTr.SetUniformScale(hp.scale);
+                auto& sMr = world.Emplace<MeshRendererComponent>(seg);
+                sMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Plane);
+                sMr.materialSlot = 1u;
+                sMr.color[0] = hp.r;
+                sMr.color[1] = hp.g;
+                sMr.color[2] = hp.b;
+                world.SetParent(seg, boat);
+            }
+
+            // Wheelhouse cabin riding with the boat's pitch & roll
+            const EntityId cabin = world.CreateEntity("BoatCabin");
+            auto& cTr = world.Emplace<TransformComponent>(cabin);
+            cTr.SetPosition({0.0f, 0.46f, -0.45f});
+            cTr.SetUniformScale(0.68f);
+            auto& cMr = world.Emplace<MeshRendererComponent>(cabin);
+            cMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Cube);
+            cMr.materialSlot = 0u;
+            cMr.color[0] = 0.94f;
+            cMr.color[1] = 0.90f;
+            cMr.color[2] = 0.82f;
+            world.SetParent(cabin, boat);
+
+            // Brass mast + warm stern lantern casting dynamic reflections across the FFT swells
+            const EntityId mast = world.CreateEntity("BoatMast");
+            auto& mTr = world.Emplace<TransformComponent>(mast);
+            mTr.SetPosition({0.0f, 0.72f, 0.48f});
+            mTr.SetUniformScale(0.56f);
+            auto& mMr = world.Emplace<MeshRendererComponent>(mast);
+            mMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Cylinder);
+            mMr.materialSlot = 2u;
+            mMr.color[0] = 0.88f;
+            mMr.color[1] = 0.72f;
+            mMr.color[2] = 0.42f;
+            world.SetParent(mast, boat);
+
+            const EntityId lantern = world.CreateEntity("BoatLantern");
+            auto& lTr = world.Emplace<TransformComponent>(lantern);
+            lTr.SetPosition({0.0f, 1.38f, 0.48f});
+            lTr.SetUniformScale(0.28f);
+            auto& lMr = world.Emplace<MeshRendererComponent>(lantern);
+            lMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Sphere);
+            lMr.materialSlot = 3u;
+            lMr.color[0] = 1.0f;
+            lMr.color[1] = 0.76f;
+            lMr.color[2] = 0.34f;
+            auto& lLt = world.Emplace<LightComponent>(lantern);
+            lLt.kind = LightComponent::Kind::Point;
+            lLt.color[0] = 1.0f;
+            lLt.color[1] = 0.72f;
+            lLt.color[2] = 0.30f;
+            lLt.intensity = 18.0f;
+            lLt.range = 14.0f;
+            world.SetParent(lantern, boat);
+        }
+
+        // 5f. Floating Ocean Cargo Crates & Navigation Buoy bobbing on the FFT waves
+        const float oceanCratePos[2][3] = {
+            {-2.75f, -0.18f, 6.85f},
+            {1.95f, -0.18f, 10.15f},
+        };
+        for (int i = 0; i < 2; ++i) {
+            const EntityId ocEnt = world.CreateEntity("OceanCrate_" + std::to_string(i));
+            auto& tr = world.Emplace<TransformComponent>(ocEnt);
+            tr.SetPosition({oceanCratePos[i][0], oceanCratePos[i][1], oceanCratePos[i][2]});
+            tr.SetUniformScale(0.70f + 0.06f * static_cast<float>(i));
+            auto& mr = world.Emplace<MeshRendererComponent>(ocEnt);
+            mr.meshId = static_cast<uint32_t>(PrimitiveMesh::Cube);
+            mr.materialSlot = 1u;
+            mr.color[0] = 0.88f;
+            mr.color[1] = 0.56f + 0.14f * static_cast<float>(i);
+            mr.color[2] = 0.28f;
+            auto& rb = world.Emplace<RigidBodyComponent>(ocEnt);
+            rb.motionType = BodyMotionType::Dynamic;
+            rb.mass = 210.0f;
+            rb.allowSleep = false;
+            auto& col = world.Emplace<ColliderComponent>(ocEnt);
+            col.shape = ColliderShape::Box;
+            col.halfExtents = {0.57735f, 0.57735f, 0.57735f};
+            auto& bu = world.Emplace<BuoyancyComponent>(ocEnt);
+            bu.waterDensity = 1025.0f;
+            bu.volumeScale = 1.05f;
+        }
+
+        {
+            const EntityId buoy = world.CreateEntity("ChannelBuoy");
+            auto& tr = world.Emplace<TransformComponent>(buoy);
+            tr.SetPosition({-4.25f, -0.15f, 3.95f});
+            tr.SetUniformScale(0.72f);
+            auto& mr = world.Emplace<MeshRendererComponent>(buoy);
+            mr.meshId = static_cast<uint32_t>(PrimitiveMesh::Cylinder);
+            mr.materialSlot = 3u;
+            mr.color[0] = 0.96f;
+            mr.color[1] = 0.26f;
+            mr.color[2] = 0.22f;
+            auto& rb = world.Emplace<RigidBodyComponent>(buoy);
+            rb.motionType = BodyMotionType::Dynamic;
+            rb.mass = 260.0f;
+            rb.allowSleep = false;
+            auto& col = world.Emplace<ColliderComponent>(buoy);
+            col.shape = ColliderShape::Capsule;
+            col.radius = 0.56f;
+            col.halfHeight = 0.45f;
+            auto& bu = world.Emplace<BuoyancyComponent>(buoy);
+            bu.waterDensity = 1025.0f;
+            bu.volumeScale = 1.15f;
+            bu.angularWaterDrag = 4.2f;
+        }
     }
 
     void RebindNamedHandles(World& world) {
         atmosphereEntity_ = kInvalidEntity;
         oceanEntity_ = kInvalidEntity;
         orreryRoot_ = kInvalidEntity;
+        playerEntity_ = kInvalidEntity;
         armRoots_.clear();
         spawnedProps_.clear();
 
@@ -550,12 +882,49 @@ private:
                 oceanEntity_ = eid;
             } else if (tag.name == "OrreryRoot") {
                 orreryRoot_ = eid;
+            } else if (tag.name == "PlayerCharacter") {
+                playerEntity_ = eid;
             } else if (tag.name.rfind("OrbitalArm_", 0) == 0) {
                 armRoots_.push_back(eid);
-            } else if (tag.name.rfind("DynamicProp_", 0) == 0) {
+            } else if (tag.name.rfind("DynamicProp_", 0) == 0 ||
+                       tag.name.rfind("DroppedCrate_", 0) == 0) {
                 spawnedProps_.push_back(eid);
             }
         });
+    }
+
+    void SpawnPhysicsCrate(World& world) {
+        const uint32_t idx = ++spawnCounter_;
+        const float jitterX = std::sin(static_cast<float>(idx) * 1.7f) * 1.4f;
+        const float jitterZ = 6.2f + std::cos(static_cast<float>(idx) * 1.3f) * 2.2f;
+        const EntityId e = world.CreateEntity("DroppedCrate_" + std::to_string(idx));
+        auto& tr = world.Emplace<TransformComponent>(e);
+        tr.SetPosition({jitterX, 3.85f, jitterZ});
+        tr.SetUniformScale(0.62f);
+
+        auto& mr = world.Emplace<MeshRendererComponent>(e);
+        mr.meshId = static_cast<uint32_t>(PrimitiveMesh::Cube);
+        mr.materialSlot = idx % 4u;
+        mr.color[0] = 0.88f;
+        mr.color[1] = 0.60f + 0.25f * std::sin(static_cast<float>(idx));
+        mr.color[2] = 0.32f;
+
+        auto& rb = world.Emplace<RigidBodyComponent>(e);
+        rb.motionType = BodyMotionType::Dynamic;
+        rb.mass = 175.0f;
+        rb.restitution = 0.14f;
+        rb.friction = 0.62f;
+
+        auto& col = world.Emplace<ColliderComponent>(e);
+        col.shape = ColliderShape::Box;
+        col.halfExtents = {0.57735f, 0.57735f, 0.57735f};
+
+        auto& bu = world.Emplace<BuoyancyComponent>(e);
+        bu.waterDensity = 1025.0f;
+        bu.volumeScale = 1.05f;
+
+        spawnedProps_.push_back(e);
+        GetEvents().Publish(DemoSpawnedEvent{e, idx});
     }
 
     void SpawnDynamicProp(World& world) {
@@ -648,6 +1017,7 @@ private:
     EntityId atmosphereEntity_ = kInvalidEntity;
     EntityId oceanEntity_ = kInvalidEntity;
     EntityId orreryRoot_ = kInvalidEntity;
+    EntityId playerEntity_ = kInvalidEntity;
     assets::AssetHandle<assets::EnvironmentAsset> envHandle_{};
     std::vector<EntityId> armRoots_;
     std::vector<EntityId> spawnedProps_;
@@ -660,7 +1030,7 @@ private:
 
 int main(int argc, char** argv) {
     EngineAppConfig cfg{};
-    cfg.title = "XTEngine E3 — Built-In 3D Scene Editor + VisBuf Picking + Gizmo + PIE";
+    cfg.title = "XTEngine E4 — Physics, KCC & M23 FFT Ocean Buoyancy + 3D Editor";
     cfg.width = 1280u;
     cfg.height = 720u;
     cfg.headlessMaxFrames = 10u;
@@ -694,9 +1064,10 @@ int main(int argc, char** argv) {
         } else if (arg == "--help" || arg == "-h") {
             std::cout << "Usage: engine_demo [--width W] [--height H] [--frames N] [--play] "
                          "[--no-editor] [--no-ui] [--no-orbit] [--load-scene <path>] [--save-scene <path>]\n"
-                         "Editor Controls: Click=1x1 VisBuf Pick, Drag RGB Axis=3D Gizmo, "
-                         "1/2/3=Move/Rotate/Scale, P=Play/Stop PIE, Z/X=Undo/Redo, F=Focus, "
-                         "Del=Delete, G=Stream glTF, O/Space=Orbit, Tab=Toggle UI, WASD/QE=Camera, Esc=Quit\n";
+                         "Controls: P=Play/Stop PIE (runs Physics+Buoyancy+KCC), C=3rd-Person KCC Cam "
+                         "(WASD+Shift+Space), IJKL/Arrows+Space=Move/Jump KCC, B=Drop Buoyant Crate, "
+                         "Click=1x1 VisBuf Pick, Drag RGB=3D Gizmo, 1/2/3=Move/Rotate/Scale, "
+                         "Z/X=Undo/Redo, F=Focus, Del=Delete, G=Stream glTF, O=Orbit, Tab=UI, Esc=Quit\n";
             return 0;
         }
     }

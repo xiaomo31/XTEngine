@@ -12,6 +12,7 @@
 #include "engine/ecs/world.h"
 #include "engine/editor/gizmo_3d.h"
 #include "engine/editor/undo_stack.h"
+#include "engine/physics/physics_world.h"
 #include "renderer/scene_renderer.h"
 #include "renderer/ui/debug_ui.h"
 
@@ -88,10 +89,11 @@ public:
                          renderer::SceneRenderer& renderer,
                          renderer::ui::DebugUiContext* ui = nullptr);
 
-    // Requests a 1x1 GPU VisBuffer pick (or immediate raycast when VisBuffer is disabled)
+    // Requests a 1x1 GPU VisBuffer pick (or Physics BVH / analytical raycast when VisBuffer is off)
     void TriggerViewportPick(ecs::World& world, renderer::SceneRenderer& renderer, float mouseX,
                              float mouseY, uint32_t fbW, uint32_t fbH,
-                             renderer::ui::DebugUiContext* ui = nullptr);
+                             renderer::ui::DebugUiContext* ui = nullptr,
+                             const physics::PhysicsWorld* physicsWorld = nullptr);
 
     // Undo / Redo / Delete / Duplicate / Focus convenience actions
     bool Undo(ecs::World& world, renderer::ui::DebugUiContext* ui = nullptr);
@@ -112,7 +114,8 @@ public:
                                const Vfs& vfs, renderer::ui::DebugUiContext& ui,
                                const renderer::ui::UiInputState& uiInput,
                                const ecs::BridgeSyncStats& bridgeStats,
-                               std::vector<renderer::passes::HudVertex>& outOverlayVertices);
+                               std::vector<renderer::passes::HudVertex>& outOverlayVertices,
+                               physics::PhysicsWorld* physicsWorld = nullptr);
 
     // Keyboard shortcuts (returns true if consumed)
     bool HandleKeyDown(uint32_t keyCode, bool ctrlHeld, ecs::World& world,
@@ -123,9 +126,11 @@ private:
     void BuildHierarchyPanel(ecs::World& world, ecs::RenderSceneBridge& bridge,
                              renderer::SceneRenderer& renderer, assets::AssetManager& assets,
                              const Vfs& vfs, renderer::ui::DebugUiContext& ui,
-                             const ecs::BridgeSyncStats& bridgeStats);
+                             const ecs::BridgeSyncStats& bridgeStats,
+                             const physics::PhysicsWorld* physicsWorld);
     void BuildInspectorPanel(ecs::World& world, renderer::SceneRenderer& renderer,
-                             renderer::ui::DebugUiContext& ui);
+                             renderer::ui::DebugUiContext& ui,
+                             physics::PhysicsWorld* physicsWorld);
     void CollectHierarchyTree(const ecs::World& world, ecs::EntityId node, uint32_t depth,
                               std::vector<std::pair<ecs::EntityId, uint32_t>>& outList) const;
     ecs::EntityId FindEntityByName(const ecs::World& world, const std::string& name) const;

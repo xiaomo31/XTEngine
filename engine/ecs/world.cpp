@@ -600,6 +600,72 @@ std::string World::SerializeSceneJson() const {
             os << "        \"turbidity\": " << FmtFloat(oc->turbidity) << "\n";
             os << "      }";
         }
+        if (const auto* rb = TryGet<RigidBodyComponent>(e)) {
+            os << ",\n      \"rigidBody\": {\n";
+            os << "        \"motionType\": " << static_cast<uint32_t>(rb->motionType) << ",\n";
+            os << "        \"mass\": " << FmtFloat(rb->mass) << ",\n";
+            os << "        \"linearDamping\": " << FmtFloat(rb->linearDamping) << ",\n";
+            os << "        \"angularDamping\": " << FmtFloat(rb->angularDamping) << ",\n";
+            os << "        \"restitution\": " << FmtFloat(rb->restitution) << ",\n";
+            os << "        \"friction\": " << FmtFloat(rb->friction) << ",\n";
+            os << "        \"gravityScale\": " << FmtFloat(rb->gravityScale) << ",\n";
+            os << "        \"lockRotation\": " << bstr(rb->lockRotation) << ",\n";
+            os << "        \"allowSleep\": " << bstr(rb->allowSleep) << ",\n";
+            os << "        \"linearVelocity\": [" << FmtFloat(rb->linearVelocity.x) << ", "
+               << FmtFloat(rb->linearVelocity.y) << ", " << FmtFloat(rb->linearVelocity.z)
+               << "],\n";
+            os << "        \"angularVelocity\": [" << FmtFloat(rb->angularVelocity.x) << ", "
+               << FmtFloat(rb->angularVelocity.y) << ", " << FmtFloat(rb->angularVelocity.z)
+               << "],\n";
+            os << "        \"sleeping\": " << bstr(rb->sleeping) << "\n";
+            os << "      }";
+        }
+        if (const auto* col = TryGet<ColliderComponent>(e)) {
+            os << ",\n      \"collider\": {\n";
+            os << "        \"shape\": " << static_cast<uint32_t>(col->shape) << ",\n";
+            os << "        \"halfExtents\": [" << FmtFloat(col->halfExtents.x) << ", "
+               << FmtFloat(col->halfExtents.y) << ", " << FmtFloat(col->halfExtents.z) << "],\n";
+            os << "        \"radius\": " << FmtFloat(col->radius) << ",\n";
+            os << "        \"halfHeight\": " << FmtFloat(col->halfHeight) << ",\n";
+            os << "        \"offset\": [" << FmtFloat(col->offset.x) << ", "
+               << FmtFloat(col->offset.y) << ", " << FmtFloat(col->offset.z) << "],\n";
+            os << "        \"isTrigger\": " << bstr(col->isTrigger) << ",\n";
+            os << "        \"collisionLayer\": " << col->collisionLayer << ",\n";
+            os << "        \"collisionMask\": " << col->collisionMask << "\n";
+            os << "      }";
+        }
+        if (const auto* bu = TryGet<BuoyancyComponent>(e)) {
+            const uint32_t cnt = std::min(bu->pointCount, BuoyancyComponent::kMaxPoints);
+            os << ",\n      \"buoyancy\": {\n";
+            os << "        \"enabled\": " << bstr(bu->enabled) << ",\n";
+            os << "        \"waterDensity\": " << FmtFloat(bu->waterDensity) << ",\n";
+            os << "        \"volumeScale\": " << FmtFloat(bu->volumeScale) << ",\n";
+            os << "        \"linearWaterDrag\": " << FmtFloat(bu->linearWaterDrag) << ",\n";
+            os << "        \"angularWaterDrag\": " << FmtFloat(bu->angularWaterDrag) << ",\n";
+            os << "        \"waveHorizontalPush\": " << FmtFloat(bu->waveHorizontalPush) << ",\n";
+            os << "        \"points\": [";
+            for (uint32_t pi = 0; pi < cnt; ++pi) {
+                const auto& pt = bu->points[pi];
+                os << "[" << FmtFloat(pt.localOffset.x) << ", " << FmtFloat(pt.localOffset.y)
+                   << ", " << FmtFloat(pt.localOffset.z) << ", " << FmtFloat(pt.radius) << "]";
+                if (pi + 1u < cnt) os << ", ";
+            }
+            os << "]\n";
+            os << "      }";
+        }
+        if (const auto* kcc = TryGet<CharacterControllerComponent>(e)) {
+            os << ",\n      \"characterController\": {\n";
+            os << "        \"radius\": " << FmtFloat(kcc->radius) << ",\n";
+            os << "        \"halfHeight\": " << FmtFloat(kcc->halfHeight) << ",\n";
+            os << "        \"maxSlopeAngleDeg\": " << FmtFloat(kcc->maxSlopeAngleDeg) << ",\n";
+            os << "        \"stepHeight\": " << FmtFloat(kcc->stepHeight) << ",\n";
+            os << "        \"moveSpeed\": " << FmtFloat(kcc->moveSpeed) << ",\n";
+            os << "        \"sprintMultiplier\": " << FmtFloat(kcc->sprintMultiplier) << ",\n";
+            os << "        \"jumpSpeed\": " << FmtFloat(kcc->jumpSpeed) << ",\n";
+            os << "        \"gravity\": " << FmtFloat(kcc->gravity) << ",\n";
+            os << "        \"swimBuoyancyAccel\": " << FmtFloat(kcc->swimBuoyancyAccel) << "\n";
+            os << "      }";
+        }
         os << "\n    }" << ((i + 1 < alive.size()) ? "," : "") << "\n";
     }
     os << "  ]\n}\n";
@@ -630,6 +696,14 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
         AtmosphereComponent atmo{};
         bool hasOcean = false;
         OceanComponent ocean{};
+        bool hasRigidBody = false;
+        RigidBodyComponent rigidBody{};
+        bool hasCollider = false;
+        ColliderComponent collider{};
+        bool hasBuoyancy = false;
+        BuoyancyComponent buoyancy{};
+        bool hasKcc = false;
+        CharacterControllerComponent kcc{};
     };
 
     std::vector<ParsedEntity> parsed;
@@ -819,6 +893,182 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
                                             break;
                                         }
                                     }
+                                } else if (ek == "rigidBody") {
+                                    pe.hasRigidBody = true;
+                                    if (!r.Consume('{')) return fail("Expected rigidBody");
+                                    if (!r.Consume('}')) {
+                                        while (true) {
+                                            std::string rk;
+                                            if (!r.ReadString(rk) || !r.Consume(':')) {
+                                                return fail("Bad rigidBody key");
+                                            }
+                                            if (rk == "motionType") {
+                                                uint32_t m = 1u;
+                                                if (!r.ReadUint(m)) return fail("Bad motionType");
+                                                pe.rigidBody.motionType =
+                                                    static_cast<BodyMotionType>(std::min(m, 2u));
+                                            } else if (rk == "mass") {
+                                                if (!r.ReadFloat(pe.rigidBody.mass)) return fail("Bad mass");
+                                            } else if (rk == "linearDamping") {
+                                                if (!r.ReadFloat(pe.rigidBody.linearDamping)) return fail("Bad ld");
+                                            } else if (rk == "angularDamping") {
+                                                if (!r.ReadFloat(pe.rigidBody.angularDamping)) return fail("Bad ad");
+                                            } else if (rk == "restitution") {
+                                                if (!r.ReadFloat(pe.rigidBody.restitution)) return fail("Bad rest");
+                                            } else if (rk == "friction") {
+                                                if (!r.ReadFloat(pe.rigidBody.friction)) return fail("Bad fric");
+                                            } else if (rk == "gravityScale") {
+                                                if (!r.ReadFloat(pe.rigidBody.gravityScale)) return fail("Bad g");
+                                            } else if (rk == "lockRotation") {
+                                                if (!r.ReadBool(pe.rigidBody.lockRotation)) return fail("Bad lr");
+                                            } else if (rk == "allowSleep") {
+                                                if (!r.ReadBool(pe.rigidBody.allowSleep)) return fail("Bad as");
+                                            } else if (rk == "linearVelocity") {
+                                                float v[3]{};
+                                                if (!r.ReadFloatArray(v, 3)) return fail("Bad lv");
+                                                pe.rigidBody.linearVelocity = {v[0], v[1], v[2]};
+                                            } else if (rk == "angularVelocity") {
+                                                float v[3]{};
+                                                if (!r.ReadFloatArray(v, 3)) return fail("Bad av");
+                                                pe.rigidBody.angularVelocity = {v[0], v[1], v[2]};
+                                            } else if (rk == "sleeping") {
+                                                if (!r.ReadBool(pe.rigidBody.sleeping)) return fail("Bad slp");
+                                            } else if (!r.SkipValue()) {
+                                                return fail("Bad rigidBody field");
+                                            }
+                                            if (r.Consume(',')) continue;
+                                            if (!r.Consume('}')) return fail("Unclosed rigidBody");
+                                            break;
+                                        }
+                                    }
+                                } else if (ek == "collider") {
+                                    pe.hasCollider = true;
+                                    if (!r.Consume('{')) return fail("Expected collider");
+                                    if (!r.Consume('}')) {
+                                        while (true) {
+                                            std::string ck;
+                                            if (!r.ReadString(ck) || !r.Consume(':')) {
+                                                return fail("Bad collider key");
+                                            }
+                                            if (ck == "shape") {
+                                                uint32_t s = 0u;
+                                                if (!r.ReadUint(s)) return fail("Bad shape");
+                                                pe.collider.shape =
+                                                    static_cast<ColliderShape>(std::min(s, 3u));
+                                            } else if (ck == "halfExtents") {
+                                                float h[3]{};
+                                                if (!r.ReadFloatArray(h, 3)) return fail("Bad he");
+                                                pe.collider.halfExtents = {h[0], h[1], h[2]};
+                                            } else if (ck == "radius") {
+                                                if (!r.ReadFloat(pe.collider.radius)) return fail("Bad rad");
+                                            } else if (ck == "halfHeight") {
+                                                if (!r.ReadFloat(pe.collider.halfHeight)) return fail("Bad hh");
+                                            } else if (ck == "offset") {
+                                                float o[3]{};
+                                                if (!r.ReadFloatArray(o, 3)) return fail("Bad off");
+                                                pe.collider.offset = {o[0], o[1], o[2]};
+                                            } else if (ck == "isTrigger") {
+                                                if (!r.ReadBool(pe.collider.isTrigger)) return fail("Bad trg");
+                                            } else if (ck == "collisionLayer") {
+                                                if (!r.ReadUint(pe.collider.collisionLayer)) return fail("Bad cl");
+                                            } else if (ck == "collisionMask") {
+                                                if (!r.ReadUint(pe.collider.collisionMask)) return fail("Bad cm");
+                                            } else if (!r.SkipValue()) {
+                                                return fail("Bad collider field");
+                                            }
+                                            if (r.Consume(',')) continue;
+                                            if (!r.Consume('}')) return fail("Unclosed collider");
+                                            break;
+                                        }
+                                    }
+                                } else if (ek == "buoyancy") {
+                                    pe.hasBuoyancy = true;
+                                    if (!r.Consume('{')) return fail("Expected buoyancy");
+                                    if (!r.Consume('}')) {
+                                        while (true) {
+                                            std::string bk;
+                                            if (!r.ReadString(bk) || !r.Consume(':')) {
+                                                return fail("Bad buoyancy key");
+                                            }
+                                            if (bk == "enabled") {
+                                                if (!r.ReadBool(pe.buoyancy.enabled)) return fail("Bad ben");
+                                            } else if (bk == "waterDensity") {
+                                                if (!r.ReadFloat(pe.buoyancy.waterDensity)) return fail("Bad wd");
+                                            } else if (bk == "volumeScale") {
+                                                if (!r.ReadFloat(pe.buoyancy.volumeScale)) return fail("Bad vs");
+                                            } else if (bk == "linearWaterDrag") {
+                                                if (!r.ReadFloat(pe.buoyancy.linearWaterDrag)) return fail("Bad lwd");
+                                            } else if (bk == "angularWaterDrag") {
+                                                if (!r.ReadFloat(pe.buoyancy.angularWaterDrag)) return fail("Bad awd");
+                                            } else if (bk == "waveHorizontalPush") {
+                                                if (!r.ReadFloat(pe.buoyancy.waveHorizontalPush)) return fail("Bad whp");
+                                            } else if (bk == "points") {
+                                                if (!r.Consume('[')) return fail("Expected buoyancy points");
+                                                pe.buoyancy.pointCount = 0u;
+                                                if (!r.Consume(']')) {
+                                                    while (true) {
+                                                        float pt[4]{};
+                                                        if (!r.ReadFloatArray(pt, 4)) {
+                                                            return fail("Bad buoyancy point");
+                                                        }
+                                                        if (pe.buoyancy.pointCount <
+                                                            BuoyancyComponent::kMaxPoints) {
+                                                            auto& dst =
+                                                                pe.buoyancy
+                                                                    .points[pe.buoyancy.pointCount++];
+                                                            dst.localOffset = {pt[0], pt[1], pt[2]};
+                                                            dst.radius = pt[3];
+                                                        }
+                                                        if (r.Consume(',')) continue;
+                                                        if (!r.Consume(']')) {
+                                                            return fail("Unclosed buoyancy points");
+                                                        }
+                                                        break;
+                                                    }
+                                                }
+                                            } else if (!r.SkipValue()) {
+                                                return fail("Bad buoyancy field");
+                                            }
+                                            if (r.Consume(',')) continue;
+                                            if (!r.Consume('}')) return fail("Unclosed buoyancy");
+                                            break;
+                                        }
+                                    }
+                                } else if (ek == "characterController") {
+                                    pe.hasKcc = true;
+                                    if (!r.Consume('{')) return fail("Expected characterController");
+                                    if (!r.Consume('}')) {
+                                        while (true) {
+                                            std::string kk;
+                                            if (!r.ReadString(kk) || !r.Consume(':')) {
+                                                return fail("Bad kcc key");
+                                            }
+                                            if (kk == "radius") {
+                                                if (!r.ReadFloat(pe.kcc.radius)) return fail("Bad krad");
+                                            } else if (kk == "halfHeight") {
+                                                if (!r.ReadFloat(pe.kcc.halfHeight)) return fail("Bad khh");
+                                            } else if (kk == "maxSlopeAngleDeg") {
+                                                if (!r.ReadFloat(pe.kcc.maxSlopeAngleDeg)) return fail("Bad kslp");
+                                            } else if (kk == "stepHeight") {
+                                                if (!r.ReadFloat(pe.kcc.stepHeight)) return fail("Bad kstp");
+                                            } else if (kk == "moveSpeed") {
+                                                if (!r.ReadFloat(pe.kcc.moveSpeed)) return fail("Bad kspd");
+                                            } else if (kk == "sprintMultiplier") {
+                                                if (!r.ReadFloat(pe.kcc.sprintMultiplier)) return fail("Bad kspr");
+                                            } else if (kk == "jumpSpeed") {
+                                                if (!r.ReadFloat(pe.kcc.jumpSpeed)) return fail("Bad kjmp");
+                                            } else if (kk == "gravity") {
+                                                if (!r.ReadFloat(pe.kcc.gravity)) return fail("Bad kgrv");
+                                            } else if (kk == "swimBuoyancyAccel") {
+                                                if (!r.ReadFloat(pe.kcc.swimBuoyancyAccel)) return fail("Bad kswm");
+                                            } else if (!r.SkipValue()) {
+                                                return fail("Bad kcc field");
+                                            }
+                                            if (r.Consume(',')) continue;
+                                            if (!r.Consume('}')) return fail("Unclosed characterController");
+                                            break;
+                                        }
+                                    }
                                 } else if (!r.SkipValue()) {
                                     return fail("Bad entity field");
                                 }
@@ -872,6 +1122,10 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
             o.dirty = true;
             Emplace<OceanComponent>(e, o);
         }
+        if (pe.hasRigidBody) Emplace<RigidBodyComponent>(e, pe.rigidBody);
+        if (pe.hasCollider) Emplace<ColliderComponent>(e, pe.collider);
+        if (pe.hasBuoyancy) Emplace<BuoyancyComponent>(e, pe.buoyancy);
+        if (pe.hasKcc) Emplace<CharacterControllerComponent>(e, pe.kcc);
     }
     for (size_t i = 0; i < parsed.size(); ++i) {
         const int pIdx = parsed[i].parent;

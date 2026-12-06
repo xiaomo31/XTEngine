@@ -88,6 +88,10 @@ ENGINE_SRCS := \
 	engine/assets/asset_manager.cpp \
 	engine/ecs/world.cpp \
 	engine/ecs/render_scene_bridge.cpp \
+	engine/physics/dynamic_bvh.cpp \
+	engine/physics/ocean_height_field.cpp \
+	engine/physics/narrow_phase.cpp \
+	engine/physics/physics_world.cpp \
 	engine/editor/undo_stack.cpp \
 	engine/editor/gizmo_3d.cpp \
 	engine/editor/editor_context.cpp \
@@ -127,7 +131,8 @@ TEST_BINS := \
 	build/test_e1_engine_core_ecs \
 	build/test_e1_render_scene_bridge \
 	build/test_e2_async_asset_streaming \
-	build/test_e3_editor_gizmo_pie
+	build/test_e3_editor_gizmo_pie \
+	build/test_e4_physics_buoyancy
 
 .PHONY: all shaders test ci clean
 

@@ -179,7 +179,8 @@ bool EditorContext::PollPickResults(ecs::World& world, const ecs::RenderSceneBri
 
 void EditorContext::TriggerViewportPick(ecs::World& world, renderer::SceneRenderer& renderer,
                                         float mouseX, float mouseY, uint32_t fbW, uint32_t fbH,
-                                        renderer::ui::DebugUiContext* ui) {
+                                        renderer::ui::DebugUiContext* ui,
+                                        const physics::PhysicsWorld* physicsWorld) {
     if (fbW == 0u || fbH == 0u) return;
     const float normX = std::clamp(mouseX / static_cast<float>(fbW), 0.0f, 1.0f);
     const float normY = std::clamp(mouseY / static_cast<float>(fbH), 0.0f, 1.0f);
@@ -189,9 +190,21 @@ void EditorContext::TriggerViewportPick(ecs::World& world, renderer::SceneRender
         return;
     }
 
-    // Fallback when Forward+ is active: immediate analytical raycast
+    // Q-03: Fallback when Forward+ is active — Physics BVH Raycast first, then analytical sphere raycast
     const float aspect = static_cast<float>(fbW) / static_cast<float>(fbH);
-    const ecs::EntityId hit = PickEntityByRay(world, renderer.GetCamera(), normX, normY, aspect);
+    ecs::EntityId hit = ecs::kInvalidEntity;
+    if (physicsWorld) {
+        Vec3 rayOrigin{}, rayDir{};
+        Gizmo3D::ScreenToWorldRay(mouseX, mouseY, fbW, fbH, renderer.GetCamera(), rayOrigin,
+                                  rayDir);
+        const auto phit = physicsWorld->Raycast(rayOrigin, rayDir, 260.0f);
+        if (phit.hit && world.IsAlive(phit.entity)) {
+            hit = phit.entity;
+        }
+    }
+    if (!hit.IsValid()) {
+        hit = PickEntityByRay(world, renderer.GetCamera(), normX, normY, aspect);
+    }
     SelectEntity(hit, PickMethod::CpuRaycast);
     if (ui && hit.IsValid()) {
         const auto* tag = world.TryGet<ecs::TagComponent>(hit);
@@ -373,8 +386,9 @@ void EditorContext::BuildHierarchyPanel(ecs::World& world, ecs::RenderSceneBridg
                                         renderer::SceneRenderer& renderer,
                                         assets::AssetManager& assets, const Vfs& vfs,
                                         renderer::ui::DebugUiContext& ui,
-                                        const ecs::BridgeSyncStats& bridgeStats) {
-    const char* title = (mode_ == EditorMode::Play) ? "EDITOR [PLAYING PIE]" : "XTENGINE E3 EDITOR";
+                                        const ecs::BridgeSyncStats& bridgeStats,
+                                        const physics::PhysicsWorld* physicsWorld) {
+    const char* title = (mode_ == EditorMode::Play) ? "EDITOR [PLAYING PIE]" : "XTENGINE E4 EDITOR";
     if (ui.BeginPanel("e3_hierarchy", title, 12.0f, 266.0f, 318.0f, 444.0f)) {
         const auto aStats = assets.GetStats();
         char line[128];
@@ -387,6 +401,14 @@ void EditorContext::BuildHierarchyPanel(ecs::World& world, ecs::RenderSceneBridg
         std::snprintf(line, sizeof(line), "ASSETS:%u/%u | UNDO:%zu REDO:%zu", aStats.readyCount,
                       aStats.totalRegistered, undoStack_.GetUndoCount(), undoStack_.GetRedoCount());
         ui.Label(line, {0.80f, 0.88f, 0.96f, 1.0f});
+
+        if (physicsWorld) {
+            const auto pStats = physicsWorld->GetStats();
+            std::snprintf(line, sizeof(line), "PHYS:%uB %uC %.2fms WAV#%llu",
+                          pStats.totalBodies, pStats.activeContacts, pStats.lastStepMs,
+                          static_cast<unsigned long long>(pStats.oceanFieldGeneration));
+            ui.Label(line, {0.72f, 0.92f, 0.98f, 1.0f});
+        }
 
         // PIE Play / Stop + Undo/Redo controls
         const int pieAct = ui.ButtonRow2(
@@ -438,11 +460,20 @@ void EditorContext::BuildHierarchyPanel(ecs::World& world, ecs::RenderSceneBridg
                 const auto* tag = world.TryGet<ecs::TagComponent>(e);
                 const auto* mr = world.TryGet<ecs::MeshRendererComponent>(e);
                 const bool hasLight = world.Has<ecs::LightComponent>(e);
+                const bool hasBuoy = world.Has<ecs::BuoyancyComponent>(e);
+                const bool hasKcc = world.Has<ecs::CharacterControllerComponent>(e);
+                const bool hasRb = world.Has<ecs::RigidBodyComponent>(e);
                 const bool isEnv =
                     world.Has<ecs::AtmosphereComponent>(e) || world.Has<ecs::OceanComponent>(e);
 
-                const char* badge = isEnv ? "[E]" : (mr ? (mr->meshAssetPath.empty() ? "[M]" : "[G]")
-                                                        : (hasLight ? "[L]" : "[N]"));
+                const char* badge =
+                    isEnv ? "[E]"
+                          : (hasKcc ? "[K]"
+                                    : (hasBuoy ? "[B]"
+                                               : (hasRb ? "[P]"
+                                                        : (mr ? (mr->meshAssetPath.empty() ? "[M]"
+                                                                                           : "[G]")
+                                                              : (hasLight ? "[L]" : "[N]")))));
                 std::string label(depth * 2u, ' ');
                 if (depth > 0u) label += "- ";
                 label += badge;
@@ -461,7 +492,8 @@ void EditorContext::BuildHierarchyPanel(ecs::World& world, ecs::RenderSceneBridg
 }
 
 void EditorContext::BuildInspectorPanel(ecs::World& world, renderer::SceneRenderer& renderer,
-                                        renderer::ui::DebugUiContext& ui) {
+                                        renderer::ui::DebugUiContext& ui,
+                                        physics::PhysicsWorld* /*physicsWorld*/) {
     if (ui.BeginPanel("e3_inspector", "INSPECTOR & GIZMO", 932.0f, 286.0f, 336.0f, 424.0f)) {
         // Gizmo mode bar
         const int gRow1 = ui.ButtonRow2("g_trans", "MOVE (1)",
@@ -522,9 +554,13 @@ void EditorContext::BuildInspectorPanel(ecs::World& world, renderer::SceneRender
             }
         }
 
-        // 2. MeshRenderer Component Inspector
+        // 2. MeshRenderer Component Inspector (auto-collapse when Physics/Buoyancy/KCC present so live physics controls stay above the fold)
         if (auto* mr = world.TryGet<ecs::MeshRendererComponent>(selectedEntity_)) {
-            if (ui.Section("ins_mr", "MESH RENDERER", true)) {
+            const bool hasPhysInspector =
+                world.Has<ecs::RigidBodyComponent>(selectedEntity_) ||
+                world.Has<ecs::BuoyancyComponent>(selectedEntity_) ||
+                world.Has<ecs::CharacterControllerComponent>(selectedEntity_);
+            if (ui.Section("ins_mr", "MESH RENDERER", !hasPhysInspector)) {
                 const ecs::MeshRendererComponent before = *mr;
                 bool changed = false;
 
@@ -609,6 +645,61 @@ void EditorContext::BuildInspectorPanel(ecs::World& world, renderer::SceneRender
                 if (ch) oc->dirty = true;
             }
         }
+
+        // 5. E4 Physics / Buoyancy / KCC Component Inspectors
+        if (auto* rb = world.TryGet<ecs::RigidBodyComponent>(selectedEntity_)) {
+            if (ui.Section("ins_rb", "RIGID BODY", true)) {
+                static const char* kMotionNames[3] = {"STATIC", "DYNAMIC", "KINEMATIC"};
+                const int mStep = ui.CycleSelector(
+                    "rb_mot", "MOTION",
+                    kMotionNames[std::min<uint32_t>(static_cast<uint32_t>(rb->motionType), 2u)]);
+                if (mStep != 0) {
+                    const uint32_t next =
+                        (static_cast<uint32_t>(rb->motionType) + static_cast<uint32_t>(mStep + 3)) %
+                        3u;
+                    rb->motionType = static_cast<ecs::BodyMotionType>(next);
+                    rb->WakeUp();
+                }
+                if (rb->motionType == ecs::BodyMotionType::Dynamic) {
+                    (void)ui.SliderFloat("rb_mass", "MASS KG", &rb->mass, 1.0f, 1500.0f, "%.0f");
+                    (void)ui.SliderFloat("rb_rest", "BOUNCE", &rb->restitution, 0.0f, 0.9f, "%.2f");
+                    (void)ui.SliderFloat("rb_fric", "FRICTION", &rb->friction, 0.0f, 1.5f, "%.2f");
+                    char st[64];
+                    std::snprintf(st, sizeof(st), "STATE:%s  V:%.2f M/S",
+                                  rb->sleeping ? "SLEEP" : "AWAKE", Length(rb->linearVelocity));
+                    ui.Label(st, rb->sleeping ? renderer::ui::UiColor{0.68f, 0.74f, 0.82f, 1.0f}
+                                              : renderer::ui::UiColor{0.46f, 0.96f, 0.68f, 1.0f});
+                    const int act =
+                        ui.ButtonRow2("rb_hop", "IMPULSE UP", false, "rb_wake", "WAKE UP", false);
+                    if (act == 1) rb->AddImpulse({0.0f, rb->mass * 4.5f, 0.0f});
+                    if (act == 2) rb->WakeUp();
+                }
+            }
+        }
+        if (auto* bu = world.TryGet<ecs::BuoyancyComponent>(selectedEntity_)) {
+            if (ui.Section("ins_bu", "OCEAN BUOYANCY", true)) {
+                (void)ui.Checkbox("bu_en", "ENABLED", &bu->enabled);
+                (void)ui.SliderFloat("bu_den", "DENSITY", &bu->waterDensity, 400.0f, 1800.0f,
+                                     "%.0f");
+                (void)ui.SliderFloat("bu_vol", "LIFT X", &bu->volumeScale, 0.25f, 2.5f, "%.2f");
+                char bl[64];
+                std::snprintf(bl, sizeof(bl), "SUBM:%.0f%%  WAVE Y:%.2fM",
+                              bu->lastSubmersionRatio * 100.0f, bu->lastWaveHeight);
+                ui.Label(bl, {0.42f, 0.90f, 1.0f, 1.0f});
+            }
+        }
+        if (auto* kcc = world.TryGet<ecs::CharacterControllerComponent>(selectedEntity_)) {
+            if (ui.Section("ins_kcc", "CHARACTER (KCC)", true)) {
+                (void)ui.SliderFloat("kcc_spd", "SPEED", &kcc->moveSpeed, 1.5f, 10.0f, "%.1f");
+                (void)ui.SliderFloat("kcc_jmp", "JUMP", &kcc->jumpSpeed, 2.0f, 12.0f, "%.1f");
+                (void)ui.SliderFloat("kcc_stp", "STEP H", &kcc->stepHeight, 0.05f, 0.75f, "%.2f");
+                char kl[64];
+                std::snprintf(kl, sizeof(kl), "STATE: %s",
+                              kcc->isSwimming ? "SWIMMING"
+                                              : (kcc->isGrounded ? "GROUNDED" : "AIRBORNE"));
+                ui.Label(kl, {0.96f, 0.86f, 0.42f, 1.0f});
+            }
+        }
     }
     ui.EndPanel();
 }
@@ -619,7 +710,8 @@ bool EditorContext::UpdateAndBuildOverlay(ecs::World& world, ecs::RenderSceneBri
                                           renderer::ui::DebugUiContext& ui,
                                           const renderer::ui::UiInputState& uiInput,
                                           const ecs::BridgeSyncStats& bridgeStats,
-                                          std::vector<renderer::passes::HudVertex>& outOverlayVertices) {
+                                          std::vector<renderer::passes::HudVertex>& outOverlayVertices,
+                                          physics::PhysicsWorld* physicsWorld) {
     outOverlayVertices.clear();
     if (!enabled_) return false;
 
@@ -631,8 +723,8 @@ bool EditorContext::UpdateAndBuildOverlay(ecs::World& world, ecs::RenderSceneBri
     }
 
     // 2. Build Hierarchy & Inspector UI panels first so UI hit-testing takes priority over 3D viewport
-    BuildHierarchyPanel(world, bridge, renderer, assets, vfs, ui, bridgeStats);
-    BuildInspectorPanel(world, renderer, ui);
+    BuildHierarchyPanel(world, bridge, renderer, assets, vfs, ui, bridgeStats, physicsWorld);
+    BuildInspectorPanel(world, renderer, ui, physicsWorld);
     const bool uiCaptured = ui.WantsCaptureMouse();
 
     // 3. 3D Gizmo interaction (only in Edit mode and when mouse is not captured by UI panels)
@@ -664,7 +756,7 @@ bool EditorContext::UpdateAndBuildOverlay(ecs::World& world, ecs::RenderSceneBri
             const float dy = uiInput.mouseY - viewportPressY_;
             if (dx * dx + dy * dy <= 49.0f) {
                 TriggerViewportPick(world, renderer, uiInput.mouseX, uiInput.mouseY,
-                                    uiInput.fbWidth, uiInput.fbHeight, &ui);
+                                    uiInput.fbWidth, uiInput.fbHeight, &ui, physicsWorld);
             }
             viewportPressActive_ = false;
         }
