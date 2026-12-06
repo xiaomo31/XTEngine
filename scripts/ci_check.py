@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-T-01 / C-01 / C-02 / C-19 CI 契约扫描脚本：
-检查 renderer/ 与 rhi/core/ 中是否出现禁止的原生类型、受控泄漏接口或帧内 WaitIdle。
+T-01 / C-01 / C-02 / C-19 / ENG-C-01 CI 契约扫描脚本：
+检查 rhi/、renderer/ 与 engine/ 中的四层单向依赖约束、零原生图形/窗口类型泄漏、
+零受控泄漏接口滥用以及零帧内 WaitIdle。
 """
 import os
 import re
@@ -23,7 +24,18 @@ CONTROLLED_LEAK_PATTERNS = [
 ]
 
 RENDERER_EXTRA_BANNED = [
-    (r"\bWaitIdle\b", "WaitIdle forbidden in renderer general code (C-19)"),
+    (r"\bWaitIdle\b", "WaitIdle forbidden in renderer/engine general code (C-19 / ENG-C-01)"),
+]
+
+WINDOW_BANNED_PATTERNS = [
+    (r"\bGLFW\w*", "GLFW native window type forbidden in engine/ (ENG-C-01)"),
+    (r"\bSDL_\w*", "SDL native window type forbidden in engine/ (ENG-C-01)"),
+    (r"#include\s*<GLFW/", "GLFW header include forbidden in engine/ (ENG-C-01)"),
+    (r"#include\s*<SDL", "SDL header include forbidden in engine/ (ENG-C-01)"),
+]
+
+ENGINE_REVERSE_DEP_PATTERNS = [
+    (r'#include\s*["<]engine/', "Reverse dependency from rhi/renderer to engine/ forbidden (ENG-C-01)"),
 ]
 
 
@@ -64,19 +76,35 @@ def main():
             exclude_for_patterns=core_excludes,
         )
     )
+    # rhi/ 禁止反向依赖 engine/ (ENG-C-01)
+    violations.extend(
+        scan_dir(
+            os.path.join(repo_root, "rhi"),
+            ENGINE_REVERSE_DEP_PATTERNS,
+        )
+    )
     violations.extend(
         scan_dir(
             os.path.join(repo_root, "renderer"),
-            NATIVE_BANNED_PATTERNS + CONTROLLED_LEAK_PATTERNS + RENDERER_EXTRA_BANNED,
+            NATIVE_BANNED_PATTERNS + CONTROLLED_LEAK_PATTERNS + RENDERER_EXTRA_BANNED +
+            ENGINE_REVERSE_DEP_PATTERNS,
+        )
+    )
+    # engine/ 禁止出现原生图形/窗口类型、受控泄漏或 WaitIdle (ENG-C-01)
+    violations.extend(
+        scan_dir(
+            os.path.join(repo_root, "engine"),
+            NATIVE_BANNED_PATTERNS + WINDOW_BANNED_PATTERNS + CONTROLLED_LEAK_PATTERNS +
+            RENDERER_EXTRA_BANNED,
         )
     )
 
     if violations:
-        print("CI CONTRACT CHECK FAILED (T-01):")
+        print("CI CONTRACT CHECK FAILED (T-01 / ENG-C-01):")
         for v in violations:
             print("  " + v)
         return 1
-    print("CI CONTRACT CHECK PASSED (T-01): 0 native leaks, 0 WaitIdle violations.")
+    print("CI CONTRACT CHECK PASSED (T-01 / ENG-C-01): 0 native leaks, 0 reverse deps, 0 WaitIdle violations.")
     return 0
 
 

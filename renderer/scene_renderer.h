@@ -243,6 +243,11 @@ struct SceneRendererConfig {
     float oceanWaveAmplitude = 1.0f;        // 波高振幅倍率 [0.1..3.0]
     float oceanTurbidity = 1.0f;            // 水体浑浊度（Beer-Lambert 吸收系数倍率 [0.25..4.0]）
 
+    // XTEngine E1：零重建动态实体池（预构建 Cube/Sphere/Cylinder/Plane 4 种内置 PBR 图元 + 4 BLAS，
+    // 帧内通过 SyncDynamicInstance / ClearDynamicInstance 零 WaitIdle 增量同步 ECS 实体）
+    bool enableDynamicEntityPool = false;
+    uint32_t dynamicEntityCapacity = 256;
+
     // 可选 glTF 2.0 / GLB 场景路径（为空时使用内置程序化立方体场景）
     std::string gltfModelPath;
 
@@ -385,6 +390,22 @@ struct SceneRendererStats {
     // M23：GPU Compute FFT 物理海洋状态
     bool oceanActive = false;
     float oceanWaterLevel = -0.35f;
+    // XTEngine E1：动态实体池运行态
+    bool dynamicEntityPoolActive = false;
+    uint32_t dynamicEntityCapacity = 0;
+    uint32_t activeDynamicEntities = 0;
+};
+
+// XTEngine E1：供 RenderSceneBridge 使用的零重建动态实例描述（与内置 4 图元目录对接）
+struct DynamicInstanceDesc {
+    float posX = 0.0f;
+    float posY = 0.0f;
+    float posZ = 0.0f;
+    float radius = 0.5f;
+    float color[4] = {1.0f, 1.0f, 1.0f, 1.0f};  // rgb = 线型染色, a 忽略（材质由 materialSlot 编码）
+    uint32_t meshId = 0;        // 0=Cube, 1=Sphere, 2=Cylinder, 3=Plane
+    uint32_t materialSlot = 0;  // 0..3 内置 PBR 材质槽位
+    bool visible = true;
 };
 
 // 新一代端到端场景渲染器：
@@ -413,6 +434,18 @@ public:
     // 动态更新单个实例的世界包围球（帧内经池化 Upload 缓冲异步同步到 GPU，零 WaitIdle）
     void UpdateInstanceBound(uint32_t instanceIdx, float cx, float cy, float cz,
                              float radius) noexcept;
+
+    // XTEngine E1：动态实体池零重建增量同步接口（仅在 enableDynamicEntityPool=true 时激活，零 WaitIdle）
+    bool SyncDynamicInstance(uint32_t slot, const DynamicInstanceDesc& desc) noexcept;
+    void ClearDynamicInstance(uint32_t slot) noexcept;
+    bool IsDynamicEntityPoolActive() const noexcept { return dynamicEntityPoolActive_; }
+    uint32_t GetDynamicEntityCapacity() const noexcept {
+        return dynamicEntityPoolActive_ ? static_cast<uint32_t>(cpuInstances_.size()) : 0u;
+    }
+    uint32_t GetDynamicMeshCount() const noexcept {
+        return static_cast<uint32_t>(dynamicMeshRanges_.size());
+    }
+    uint32_t GetActiveDynamicEntityCount() const noexcept { return activeDynamicEntityCount_; }
 
     // 动态更新点光源列表（最多 kMaxPointLights 盏，帧内异步同步到 GPU，零 WaitIdle）
     void SetPointLights(std::span<const PointLightGpu> lights);
@@ -717,6 +750,18 @@ private:
     float oceanTimeSec_ = 0.0f;
     float todPhaseRad_ = 0.6f;
     passes::AtmospherePass atmospherePass_;
+
+    // XTEngine E1：零重建动态实体池内置图元目录（Cube=0, Sphere=1, Cylinder=2, Plane=3）
+    struct DynamicMeshRange {
+        uint32_t indexCount = 0;
+        uint32_t firstIndex = 0;
+        int32_t vertexOffset = 0;
+        uint32_t blasIndex = 0;
+    };
+    bool dynamicEntityPoolActive_ = false;
+    uint32_t activeDynamicEntityCount_ = 0;
+    std::vector<DynamicMeshRange> dynamicMeshRanges_;
+    std::vector<uint8_t> dynamicSlotOccupied_;
 
     rhi::Format hdrFormat_ = rhi::Format::RGBA16Float;
     rhi::Format depthFormat_ = rhi::Format::D32Float;

@@ -81,9 +81,17 @@ RENDERER_SRCS := \
 	renderer/scene/fps_camera.cpp \
 	renderer/scene/gltf_animator.cpp
 
+ENGINE_SRCS := \
+	engine/core/job_system.cpp \
+	engine/core/vfs.cpp \
+	engine/ecs/world.cpp \
+	engine/ecs/render_scene_bridge.cpp \
+	engine/runtime/engine_app.cpp
+
 LIB_SRCS := $(CORE_SRCS) $(NULL_SRCS) $(VULKAN_SRCS) $(PLATFORM_SRCS) $(RENDERER_SRCS)
 LIB_OBJS := $(patsubst %.cpp,build/%.o,$(LIB_SRCS))
-LIB_DEPS := $(LIB_OBJS:.o=.d)
+ENGINE_OBJS := $(patsubst %.cpp,build/%.o,$(ENGINE_SRCS))
+LIB_DEPS := $(LIB_OBJS:.o=.d) $(ENGINE_OBJS:.o=.d)
 
 TEST_BINS := \
 	build/test_m1_core_device \
@@ -110,11 +118,13 @@ TEST_BINS := \
 	build/test_m20_ktx2_lod_stress \
 	build/test_m21_visibility_buffer \
 	build/test_m22_atmosphere_clouds \
-	build/test_m23_fft_ocean
+	build/test_m23_fft_ocean \
+	build/test_e1_engine_core_ecs \
+	build/test_e1_render_scene_bridge
 
 .PHONY: all shaders test ci clean
 
-all: $(TEST_BINS) build/window_app
+all: $(TEST_BINS) build/window_app build/engine_demo
 
 shaders:
 	python3 scripts/compile_shaders.py
@@ -127,6 +137,14 @@ build/librhi.a: $(LIB_OBJS)
 	@mkdir -p $(dir $@)
 	ar rcs $@ $^
 
+build/libxtengine.a: $(ENGINE_OBJS)
+	@mkdir -p $(dir $@)
+	ar rcs $@ $^
+
+build/test_e%: tests/test_e%.cpp build/libxtengine.a build/librhi.a
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $< build/libxtengine.a build/librhi.a $(LDFLAGS) -o $@
+
 build/test_%: tests/test_%.cpp build/librhi.a
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $< build/librhi.a $(LDFLAGS) -o $@
@@ -134,6 +152,10 @@ build/test_%: tests/test_%.cpp build/librhi.a
 build/window_app: examples/window_app/main.cpp build/librhi.a
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $< build/librhi.a $(LDFLAGS) -o $@
+
+build/engine_demo: examples/engine_demo/main.cpp build/libxtengine.a build/librhi.a
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $< build/libxtengine.a build/librhi.a $(LDFLAGS) -o $@
 
 -include $(LIB_DEPS)
 
@@ -144,7 +166,9 @@ test: all ci
 	done
 	@echo "=== Running build/window_app ==="
 	./build/window_app
-	@echo "ALL RHI CONTRACT, VULKAN & WINDOW_APP TESTS PASSED!"
+	@echo "=== Running build/engine_demo ==="
+	./build/engine_demo --frames 6
+	@echo "ALL XTENGINE RHI, RENDERER, ECS & APP TESTS PASSED!"
 
 ci:
 	python3 scripts/ci_check.py

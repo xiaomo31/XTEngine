@@ -167,6 +167,137 @@ void BuildUvSphereGeometry(uint32_t segU, uint32_t segV, float radius, float lod
     }
 }
 
+void BuildCylinderGeometry(uint32_t segs, float radius, float halfHeight,
+                           std::vector<SceneVertex>& outVerts,
+                           std::vector<uint32_t>& outIndices) {
+    constexpr float kTwoPi = 6.28318530717958647692f;
+    outVerts.clear();
+    outIndices.clear();
+    const uint32_t n = std::max<uint32_t>(8u, segs);
+
+    // 1. 侧面（顺时针角递增 -> 右手 CCW 朝外）
+    const uint32_t sideBase = 0u;
+    for (uint32_t i = 0; i <= n; ++i) {
+        const float uf = static_cast<float>(i) / static_cast<float>(n);
+        const float a = uf * kTwoPi;
+        const float ca = std::cos(a);
+        const float sa = std::sin(a);
+        const float nx = ca;
+        const float nz = -sa;
+        SceneVertex vb{};
+        vb.px = nx * radius;
+        vb.py = -halfHeight;
+        vb.pz = nz * radius;
+        vb.nx = nx;
+        vb.ny = 0.0f;
+        vb.nz = nz;
+        vb.u = uf * 2.0f;
+        vb.v = 1.0f;
+        outVerts.push_back(vb);
+
+        SceneVertex vt = vb;
+        vt.py = halfHeight;
+        vt.v = 0.0f;
+        outVerts.push_back(vt);
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t b0 = sideBase + i * 2u;
+        const uint32_t t0 = b0 + 1u;
+        const uint32_t b1 = b0 + 2u;
+        const uint32_t t1 = b0 + 3u;
+        outIndices.push_back(b0);
+        outIndices.push_back(b1);
+        outIndices.push_back(t1);
+        outIndices.push_back(b0);
+        outIndices.push_back(t1);
+        outIndices.push_back(t0);
+    }
+
+    // 2. 顶盖 (+Y)
+    const uint32_t topCenterIdx = static_cast<uint32_t>(outVerts.size());
+    outVerts.push_back({0.0f, halfHeight, 0.0f, 0.0f, 1.0f, 0.0f, 0.5f, 0.5f});
+    const uint32_t topRingBase = static_cast<uint32_t>(outVerts.size());
+    for (uint32_t i = 0; i <= n; ++i) {
+        const float a = (static_cast<float>(i) / static_cast<float>(n)) * kTwoPi;
+        const float ca = std::cos(a);
+        const float sa = std::sin(a);
+        outVerts.push_back({ca * radius, halfHeight, -sa * radius, 0.0f, 1.0f, 0.0f,
+                            0.5f + ca * 0.5f, 0.5f - sa * 0.5f});
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        outIndices.push_back(topCenterIdx);
+        outIndices.push_back(topRingBase + i);
+        outIndices.push_back(topRingBase + i + 1u);
+    }
+
+    // 3. 底盖 (-Y)
+    const uint32_t botCenterIdx = static_cast<uint32_t>(outVerts.size());
+    outVerts.push_back({0.0f, -halfHeight, 0.0f, 0.0f, -1.0f, 0.0f, 0.5f, 0.5f});
+    const uint32_t botRingBase = static_cast<uint32_t>(outVerts.size());
+    for (uint32_t i = 0; i <= n; ++i) {
+        const float a = (static_cast<float>(i) / static_cast<float>(n)) * kTwoPi;
+        const float ca = std::cos(a);
+        const float sa = std::sin(a);
+        outVerts.push_back({ca * radius, -halfHeight, -sa * radius, 0.0f, -1.0f, 0.0f,
+                            0.5f + ca * 0.5f, 0.5f + sa * 0.5f});
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        outIndices.push_back(botCenterIdx);
+        outIndices.push_back(botRingBase + i + 1u);
+        outIndices.push_back(botRingBase + i);
+    }
+
+    assets::ComputeVertexTangents(outVerts, outIndices);
+}
+
+void BuildSlabGeometry(float hx, float hy, float hz, std::vector<SceneVertex>& outVerts,
+                       std::vector<uint32_t>& outIndices) {
+    outVerts = {
+        // +Z
+        {-hx, -hy,  hz,  0.0f,  0.0f,  1.0f, 0.0f, 1.0f},
+        { hx, -hy,  hz,  0.0f,  0.0f,  1.0f, 2.0f, 1.0f},
+        { hx,  hy,  hz,  0.0f,  0.0f,  1.0f, 2.0f, 0.0f},
+        {-hx,  hy,  hz,  0.0f,  0.0f,  1.0f, 0.0f, 0.0f},
+        // -Z
+        { hx, -hy, -hz,  0.0f,  0.0f, -1.0f, 0.0f, 1.0f},
+        {-hx, -hy, -hz,  0.0f,  0.0f, -1.0f, 2.0f, 1.0f},
+        {-hx,  hy, -hz,  0.0f,  0.0f, -1.0f, 2.0f, 0.0f},
+        { hx,  hy, -hz,  0.0f,  0.0f, -1.0f, 0.0f, 0.0f},
+        // +X
+        { hx, -hy,  hz,  1.0f,  0.0f,  0.0f, 0.0f, 1.0f},
+        { hx, -hy, -hz,  1.0f,  0.0f,  0.0f, 2.0f, 1.0f},
+        { hx,  hy, -hz,  1.0f,  0.0f,  0.0f, 2.0f, 0.0f},
+        { hx,  hy,  hz,  1.0f,  0.0f,  0.0f, 0.0f, 0.0f},
+        // -X
+        {-hx, -hy, -hz, -1.0f,  0.0f,  0.0f, 0.0f, 1.0f},
+        {-hx, -hy,  hz, -1.0f,  0.0f,  0.0f, 2.0f, 1.0f},
+        {-hx,  hy,  hz, -1.0f,  0.0f,  0.0f, 2.0f, 0.0f},
+        {-hx,  hy, -hz, -1.0f,  0.0f,  0.0f, 0.0f, 0.0f},
+        // +Y
+        {-hx,  hy,  hz,  0.0f,  1.0f,  0.0f, 0.0f, 2.0f},
+        { hx,  hy,  hz,  0.0f,  1.0f,  0.0f, 2.0f, 2.0f},
+        { hx,  hy, -hz,  0.0f,  1.0f,  0.0f, 2.0f, 0.0f},
+        {-hx,  hy, -hz,  0.0f,  1.0f,  0.0f, 0.0f, 0.0f},
+        // -Y
+        {-hx, -hy, -hz,  0.0f, -1.0f,  0.0f, 0.0f, 2.0f},
+        { hx, -hy, -hz,  0.0f, -1.0f,  0.0f, 2.0f, 2.0f},
+        { hx, -hy,  hz,  0.0f, -1.0f,  0.0f, 2.0f, 0.0f},
+        {-hx, -hy,  hz,  0.0f, -1.0f,  0.0f, 0.0f, 0.0f},
+    };
+    outIndices.resize(kCubeIndexCount);
+    for (uint32_t face = 0; face < 6; ++face) {
+        const uint32_t base = face * 4;
+        const uint32_t idx = face * 6;
+        outIndices[idx + 0] = base + 0;
+        outIndices[idx + 1] = base + 1;
+        outIndices[idx + 2] = base + 2;
+        outIndices[idx + 3] = base + 0;
+        outIndices[idx + 4] = base + 2;
+        outIndices[idx + 5] = base + 3;
+    }
+    assets::ComputeVertexTangents(outVerts, outIndices);
+}
+
 void BuildProceduralLodGeometry(std::vector<SceneVertex>& outVerts,
                                 std::vector<uint32_t>& outIndices,
                                 uint32_t outLodRanges[3][4]) {
@@ -555,17 +686,26 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
                              std::max<uint32_t>(1u, caps.maxDrawIndirectCount));
     config_.workerContextCount = std::clamp<uint32_t>(config_.workerContextCount, 1u, 8u);
 
+    const bool wantDynamicPool =
+        config_.gltfModelPath.empty() && config_.enableDynamicEntityPool;
+    const uint32_t clampedDynCap =
+        std::clamp<uint32_t>(config_.dynamicEntityCapacity, 16u,
+                             std::min<uint32_t>(4096u, std::max<uint32_t>(16u, caps.maxDrawIndirectCount)));
+
     const uint32_t expectedProceduralCount =
         config_.gltfModelPath.empty()
-            ? (config_.enableStressScene
-                   ? std::max<uint32_t>(10000u, config_.instanceCount)
-                   : (config_.customProceduralInstances.empty()
-                          ? config_.instanceCount
-                          : static_cast<uint32_t>(config_.customProceduralInstances.size())))
+            ? (wantDynamicPool
+                   ? clampedDynCap
+                   : (config_.enableStressScene
+                          ? std::max<uint32_t>(10000u, config_.instanceCount)
+                          : (config_.customProceduralInstances.empty()
+                                 ? config_.instanceCount
+                                 : static_cast<uint32_t>(config_.customProceduralInstances.size()))))
             : 0u;
     const bool highInstanceStress = (expectedProceduralCount > 512u);
     const bool wantLod =
-        config_.gltfModelPath.empty() && (config_.enableLod || config_.enableStressScene);
+        !wantDynamicPool && config_.gltfModelPath.empty() &&
+        (config_.enableLod || config_.enableStressScene);
 
     const bool wantBindless = config_.enableBindlessMaterials || config_.enableIbl ||
                               config_.enableNormalMapping || config_.enablePointLights ||
@@ -597,7 +737,7 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         depthSampledOk;
 
     const bool canActivateMeshlet =
-        !wantLod && !highInstanceStress && config_.enableMeshletPipeline &&
+        !wantDynamicPool && !wantLod && !highInstanceStress && config_.enableMeshletPipeline &&
         !config_.forceCpuCullingFallback && caps.meshShader && caps.taskShader &&
         caps.maxMeshOutputVertices >= assets::kMaxMeshletVertices &&
         caps.maxMeshOutputPrimitives >= assets::kMaxMeshletTriangles &&
@@ -970,6 +1110,80 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
                 doubleSidedOpaqueIndices_.push_back(p);
             }
         }
+    } else if (wantDynamicPool) {
+        gltfLoaded_ = false;
+        hasSpecialMaterials_ = false;
+        materialCount_ = kPbrMaterialCount;
+        lodGeometryBuilt_ = false;
+        lodActive_ = false;
+        dynamicEntityPoolActive_ = true;
+        activeDynamicEntityCount_ = 0u;
+        dynamicMeshRanges_.clear();
+
+        auto appendDynamicMesh = [&](const std::vector<SceneVertex>& verts,
+                                     const std::vector<uint32_t>& indices) {
+            const uint32_t firstVert = static_cast<uint32_t>(sceneVerts.size());
+            const uint32_t firstIdx = static_cast<uint32_t>(sceneIndices.size());
+            const uint32_t blasIdx = static_cast<uint32_t>(blasRanges_.size());
+            sceneVerts.insert(sceneVerts.end(), verts.begin(), verts.end());
+            sceneIndices.insert(sceneIndices.end(), indices.begin(), indices.end());
+            blasRanges_.push_back({firstVert, static_cast<uint32_t>(verts.size()), firstIdx,
+                                   static_cast<uint32_t>(indices.size()), false});
+            dynamicMeshRanges_.push_back({static_cast<uint32_t>(indices.size()), firstIdx,
+                                          static_cast<int32_t>(firstVert), blasIdx});
+        };
+
+        // 0: Cube
+        {
+            std::array<SceneVertex, 24> cv{};
+            std::array<uint32_t, kCubeIndexCount> ci{};
+            BuildUnitSphereInscribedCube(cv, ci);
+            appendDynamicMesh(std::vector<SceneVertex>(cv.begin(), cv.end()),
+                              std::vector<uint32_t>(ci.begin(), ci.end()));
+        }
+        // 1: Sphere
+        {
+            std::vector<SceneVertex> sv;
+            std::vector<uint32_t> si;
+            BuildUvSphereGeometry(16u, 12u, 0.96f, 1.0f, sv, si);
+            appendDynamicMesh(sv, si);
+        }
+        // 2: Cylinder
+        {
+            std::vector<SceneVertex> cyv;
+            std::vector<uint32_t> cyi;
+            BuildCylinderGeometry(20u, 0.56f, 0.82f, cyv, cyi);
+            appendDynamicMesh(cyv, cyi);
+        }
+        // 3: Plane / Architectural Slab
+        {
+            std::vector<SceneVertex> pv;
+            std::vector<uint32_t> pi;
+            BuildSlabGeometry(0.70f, 0.08f, 0.70f, pv, pi);
+            appendDynamicMesh(pv, pi);
+        }
+
+        cpuInstances_.resize(clampedDynCap);
+        for (uint32_t i = 0; i < clampedDynCap; ++i) {
+            auto& inst = cpuInstances_[i];
+            inst.centerAndRadius[0] = 0.0f;
+            inst.centerAndRadius[1] = -100000.0f;
+            inst.centerAndRadius[2] = 0.0f;
+            inst.centerAndRadius[3] = 0.0f;
+            inst.color[0] = 1.0f;
+            inst.color[1] = 1.0f;
+            inst.color[2] = 1.0f;
+            inst.color[3] = 2.0f;
+            inst.indexCount = 0u;
+            inst.firstIndex = 0u;
+            inst.vertexOffset = 0;
+            inst.firstInstance = i;
+        }
+        standardOpaqueCount_ = clampedDynCap;
+        instanceBlasIndices_.assign(clampedDynCap, 0u);
+        instanceIsTransparent_.assign(clampedDynCap, 1u);
+        instanceMeshletCounts_.assign(clampedDynCap, 0u);
+        dynamicSlotOccupied_.assign(clampedDynCap, 0u);
     } else {
         gltfLoaded_ = false;
         hasSpecialMaterials_ = false;
@@ -2617,6 +2831,82 @@ void SceneRenderer::UpdateInstanceBound(uint32_t instanceIdx, float cx, float cy
     instancesDirty_ = true;
 }
 
+bool SceneRenderer::SyncDynamicInstance(uint32_t slot, const DynamicInstanceDesc& desc) noexcept {
+    if (!dynamicEntityPoolActive_ || slot >= cpuInstances_.size() || dynamicMeshRanges_.empty()) {
+        return false;
+    }
+    const uint32_t meshIdx = desc.meshId % static_cast<uint32_t>(dynamicMeshRanges_.size());
+    const auto& rng = dynamicMeshRanges_[meshIdx];
+    auto& inst = cpuInstances_[slot];
+
+    const bool active = desc.visible && (desc.radius > 1e-4f);
+    if (active) {
+        inst.centerAndRadius[0] = desc.posX;
+        inst.centerAndRadius[1] = desc.posY;
+        inst.centerAndRadius[2] = desc.posZ;
+        inst.centerAndRadius[3] = desc.radius;
+        inst.color[0] = desc.color[0];
+        inst.color[1] = desc.color[1];
+        inst.color[2] = desc.color[2];
+        inst.color[3] = static_cast<float>(desc.materialSlot % std::max<uint32_t>(1u, materialCount_)) + 2.0f;
+        inst.indexCount = rng.indexCount;
+        inst.firstIndex = rng.firstIndex;
+        inst.vertexOffset = rng.vertexOffset;
+        inst.firstInstance = slot;
+        if (slot < instanceIsTransparent_.size()) {
+            instanceIsTransparent_[slot] = 0u;
+        }
+        if (slot < instanceBlasIndices_.size() && instanceBlasIndices_[slot] != rng.blasIndex) {
+            instanceBlasIndices_[slot] = rng.blasIndex;
+            // 更换 BLAS 地址须触发单次 TLAS Build 以满足光追更新约束（帧内零 WaitIdle）
+            tlasBuiltOnce_ = false;
+        }
+        if (slot < dynamicSlotOccupied_.size() && dynamicSlotOccupied_[slot] == 0u) {
+            dynamicSlotOccupied_[slot] = 1u;
+            ++activeDynamicEntityCount_;
+        }
+    } else {
+        inst.centerAndRadius[0] = 0.0f;
+        inst.centerAndRadius[1] = -100000.0f;
+        inst.centerAndRadius[2] = 0.0f;
+        inst.centerAndRadius[3] = 0.0f;
+        inst.indexCount = 0u;
+        inst.firstIndex = 0u;
+        inst.vertexOffset = 0;
+        inst.firstInstance = slot;
+        if (slot < instanceIsTransparent_.size()) {
+            instanceIsTransparent_[slot] = 1u;
+        }
+        if (slot < dynamicSlotOccupied_.size() && dynamicSlotOccupied_[slot] != 0u) {
+            dynamicSlotOccupied_[slot] = 0u;
+            if (activeDynamicEntityCount_ > 0u) --activeDynamicEntityCount_;
+        }
+    }
+    instancesDirty_ = true;
+    return true;
+}
+
+void SceneRenderer::ClearDynamicInstance(uint32_t slot) noexcept {
+    if (!dynamicEntityPoolActive_ || slot >= cpuInstances_.size()) return;
+    auto& inst = cpuInstances_[slot];
+    inst.centerAndRadius[0] = 0.0f;
+    inst.centerAndRadius[1] = -100000.0f;
+    inst.centerAndRadius[2] = 0.0f;
+    inst.centerAndRadius[3] = 0.0f;
+    inst.indexCount = 0u;
+    inst.firstIndex = 0u;
+    inst.vertexOffset = 0;
+    inst.firstInstance = slot;
+    if (slot < instanceIsTransparent_.size()) {
+        instanceIsTransparent_[slot] = 1u;
+    }
+    if (slot < dynamicSlotOccupied_.size() && dynamicSlotOccupied_[slot] != 0u) {
+        dynamicSlotOccupied_[slot] = 0u;
+        if (activeDynamicEntityCount_ > 0u) --activeDynamicEntityCount_;
+    }
+    instancesDirty_ = true;
+}
+
 void SceneRenderer::SetPointLights(std::span<const PointLightGpu> lights) {
     const size_t n = std::min<size_t>(lights.size(), kMaxPointLights);
     cpuPointLights_.assign(lights.begin(), lights.begin() + static_cast<std::ptrdiff_t>(n));
@@ -3403,6 +3693,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
 
     uint32_t cpuVisibleEstimate = 0;
     for (const auto& inst : cpuInstances_) {
+        if (inst.indexCount == 0u) continue;
         if (gpu_driven::IndirectDrawDispatcher::TestSphereFrustumCpu(inst, frustum)) {
             ++cpuVisibleEstimate;
         }
@@ -5638,9 +5929,10 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                             cl.DrawIndexedIndirect(res.GetBuffer(vIndirectArgs), 0, opaqueCount,
                                                    sizeof(gpu_driven::DrawIndexedIndirectCmd));
                         }
-                    } else if (gltfLoaded_) {
+                    } else if (gltfLoaded_ || dynamicEntityPoolActive_) {
                         for (uint32_t i = 0; i < opaqueCount; ++i) {
                             const auto& inst = cpuInstances_[i];
+                            if (inst.indexCount == 0u) continue;
                             cl.DrawIndexed(inst.indexCount, 1, inst.firstIndex, inst.vertexOffset,
                                            inst.firstInstance);
                         }
@@ -6037,7 +6329,8 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                 rhi::Result vr = velocityPass_.RecordVelocityPass(
                     cl, *descriptorCache_, pooledVelocityUbo, instanceBuffer_, sceneVertexBuffer_,
                     prevVb, sceneIndexBuffer_, pooledVelocityView, pooledDepthView, width, height,
-                    cpuInstances_, instanceIsTransparent_, gltfLoaded_, kCubeIndexCount);
+                    cpuInstances_, instanceIsTransparent_, gltfLoaded_ || dynamicEntityPoolActive_,
+                    kCubeIndexCount);
                 if (!vr.ok() && postRecordErr.ok()) postRecordErr = vr;
             });
     }
@@ -6497,6 +6790,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                 } else {
                     for (uint32_t i = firstIdx; i < firstIdx + count; ++i) {
                         const auto& inst = cpuInstances_[i];
+                        if (inst.indexCount == 0u) continue;
                         if (!gpu_driven::IndirectDrawDispatcher::TestSphereFrustumCpu(inst,
                                                                                       frustum)) {
                             continue;
@@ -7709,6 +8003,10 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     lastStats_.sunDayFactor = physDayFactor;
     lastStats_.oceanActive = runOceanThisFrame;
     lastStats_.oceanWaterLevel = config_.oceanWaterLevel;
+    lastStats_.dynamicEntityPoolActive = dynamicEntityPoolActive_;
+    lastStats_.dynamicEntityCapacity =
+        dynamicEntityPoolActive_ ? static_cast<uint32_t>(cpuInstances_.size()) : 0u;
+    lastStats_.activeDynamicEntities = activeDynamicEntityCount_;
     activeLocalShadowLightCount_ = activeLocalShadowCount;
 
     if (outFinalToken) *outFinalToken = finalTok;
@@ -7998,6 +8296,10 @@ void SceneRenderer::ShutdownResources() {
     textureGpuBytes_ = 0;
     lodGeometryBuilt_ = false;
     lodActive_ = false;
+    dynamicEntityPoolActive_ = false;
+    activeDynamicEntityCount_ = 0u;
+    dynamicMeshRanges_.clear();
+    dynamicSlotOccupied_.clear();
     lodBias_ = 1.0f;
     std::memset(lodRanges_, 0, sizeof(lodRanges_));
     visBufferActive_ = false;

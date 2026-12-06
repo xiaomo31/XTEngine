@@ -97,8 +97,20 @@ add_library(minimal_renderer STATIC
 )
 target_link_libraries(minimal_renderer PUBLIC rhi_core Threads::Threads)
 
+add_library(xtengine STATIC
+    engine/core/job_system.cpp
+    engine/core/vfs.cpp
+    engine/ecs/world.cpp
+    engine/ecs/render_scene_bridge.cpp
+    engine/runtime/engine_app.cpp
+)
+target_link_libraries(xtengine PUBLIC minimal_renderer rhi_platform rhi_backends Threads::Threads)
+
 add_executable(window_app examples/window_app/main.cpp)
 target_link_libraries(window_app PRIVATE rhi_backends rhi_platform minimal_renderer)
+
+add_executable(engine_demo examples/engine_demo/main.cpp)
+target_link_libraries(engine_demo PRIVATE xtengine)
 
 enable_testing()
 foreach(test_name
@@ -136,4 +148,12 @@ foreach(plat_test_name
     add_executable(${plat_test_name} tests/${plat_test_name}.cpp)
     target_link_libraries(${plat_test_name} PRIVATE rhi_backends rhi_platform minimal_renderer)
     add_test(NAME ${plat_test_name} COMMAND ${plat_test_name} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+endforeach()
+
+foreach(eng_test_name
+    test_e1_engine_core_ecs
+    test_e1_render_scene_bridge)
+    add_executable(${eng_test_name} tests/${eng_test_name}.cpp)
+    target_link_libraries(${eng_test_name} PRIVATE xtengine)
+    add_test(NAME ${eng_test_name} COMMAND ${eng_test_name} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endforeach()
