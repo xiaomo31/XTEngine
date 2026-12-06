@@ -84,6 +84,8 @@ RENDERER_SRCS := \
 ENGINE_SRCS := \
 	engine/core/job_system.cpp \
 	engine/core/vfs.cpp \
+	engine/assets/file_watcher.cpp \
+	engine/assets/asset_manager.cpp \
 	engine/ecs/world.cpp \
 	engine/ecs/render_scene_bridge.cpp \
 	engine/runtime/engine_app.cpp
@@ -120,7 +122,8 @@ TEST_BINS := \
 	build/test_m22_atmosphere_clouds \
 	build/test_m23_fft_ocean \
 	build/test_e1_engine_core_ecs \
-	build/test_e1_render_scene_bridge
+	build/test_e1_render_scene_bridge \
+	build/test_e2_async_asset_streaming
 
 .PHONY: all shaders test ci clean
 

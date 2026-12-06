@@ -22,14 +22,24 @@ bool RenderSceneBridge::NearlyEqualDesc(const renderer::DynamicInstanceDesc& a,
            NearlyEq(a.color[1], b.color[1]) && NearlyEq(a.color[2], b.color[2]);
 }
 
-void RenderSceneBridge::Reset(renderer::SceneRenderer* renderer) {
+void RenderSceneBridge::Reset(renderer::SceneRenderer* renderer,
+                              assets::AssetManager* assetManager) {
     if (renderer && renderer->IsDynamicEntityPoolActive()) {
         for (const auto& [entity, slot] : entityToSlot_) {
             (void)entity;
             renderer->ClearDynamicInstance(slot);
         }
     }
+    if (assetManager) {
+        for (const auto& [entity, bound] : entityAssets_) {
+            (void)entity;
+            if (bound.handle.IsValid()) {
+                (void)assetManager->Release(bound.handle.id);
+            }
+        }
+    }
     entityToSlot_.clear();
+    entityAssets_.clear();
     freeSlots_.clear();
     slotCache_.clear();
     nextFreshSlot_ = 0u;
@@ -43,15 +53,15 @@ uint32_t RenderSceneBridge::FindSlot(EntityId e) const noexcept {
 }
 
 BridgeSyncStats RenderSceneBridge::Sync(World& world, float interpAlpha,
-                                        renderer::SceneRenderer& renderer,
-                                        bool syncPrimaryCamera) {
+                                        renderer::SceneRenderer& renderer, bool syncPrimaryCamera,
+                                        assets::AssetManager* assetManager) {
     BridgeSyncStats stats{};
     const float alpha = std::clamp(interpAlpha, 0.0f, 1.0f);
 
     // Ensure world matrices are strictly up to date before rendering extraction
     (void)world.UpdateTransformHierarchy();
 
-    // 1. Dynamic MeshRenderer sync (zero WaitIdle, recycled GPU slots)
+    // 1. Dynamic MeshRenderer sync (zero WaitIdle, recycled GPU slots, async mesh streaming)
     const uint32_t poolCap = renderer.GetDynamicEntityCapacity();
     stats.poolCapacity = poolCap;
 
@@ -60,7 +70,7 @@ BridgeSyncStats RenderSceneBridge::Sync(World& world, float interpAlpha,
             slotCache_.resize(poolCap);
         }
 
-        // 1a. Reclaim slots whose entities were destroyed or lost MeshRendererComponent / TransformComponent
+        // 1a. Reclaim slots & release asset references for destroyed/detached entities
         for (auto it = entityToSlot_.begin(); it != entityToSlot_.end();) {
             const EntityId eid = it->first;
             if (!world.IsAlive(eid) || !world.Has<MeshRendererComponent>(eid) ||
@@ -71,6 +81,13 @@ BridgeSyncStats RenderSceneBridge::Sync(World& world, float interpAlpha,
                     slotCache_[slot].valid = false;
                 }
                 freeSlots_.push_back(slot);
+                auto ait = entityAssets_.find(eid);
+                if (ait != entityAssets_.end()) {
+                    if (assetManager && ait->second.handle.IsValid()) {
+                        (void)assetManager->Release(ait->second.handle.id);
+                    }
+                    entityAssets_.erase(ait);
+                }
                 it = entityToSlot_.erase(it);
                 ++stats.removalsThisFrame;
             } else {
@@ -78,7 +95,7 @@ BridgeSyncStats RenderSceneBridge::Sync(World& world, float interpAlpha,
             }
         }
 
-        // 1b. Upsert live renderable entities with interpolated world transforms
+        // 1b. Upsert live renderable entities with interpolated world transforms & async mesh resolution
         world.ForEach<TransformComponent, MeshRendererComponent>(
             [&](EntityId eid, const TransformComponent& tr, MeshRendererComponent& mr) {
                 uint32_t slot = std::numeric_limits<uint32_t>::max();
@@ -95,6 +112,39 @@ BridgeSyncStats RenderSceneBridge::Sync(World& world, float interpAlpha,
                 } else {
                     ++stats.droppedDueToCapacity;
                     return;
+                }
+
+                // Resolve streamed glTF asset (placeholder while Loading -> real meshId when Ready)
+                uint32_t resolvedMeshId = mr.meshId;
+                if (assetManager) {
+                    auto ait = entityAssets_.find(eid);
+                    if (!mr.meshAssetPath.empty()) {
+                        if (ait == entityAssets_.end() || ait->second.vfsPath != mr.meshAssetPath) {
+                            if (ait != entityAssets_.end() && ait->second.handle.IsValid()) {
+                                (void)assetManager->Release(ait->second.handle.id);
+                            }
+                            auto handle = assetManager->LoadMeshAsync(mr.meshAssetPath,
+                                                                      mr.placeholderMeshId);
+                            entityAssets_[eid] = {mr.meshAssetPath, handle};
+                            ait = entityAssets_.find(eid);
+                        }
+                        if (ait != entityAssets_.end() && ait->second.handle.IsValid()) {
+                            const uint32_t candidate = assetManager->ResolveGpuMeshId(
+                                ait->second.handle, mr.placeholderMeshId);
+                            resolvedMeshId = candidate;
+                            if (assetManager->IsReady(ait->second.handle.id) &&
+                                renderer.IsDynamicMeshValid(candidate)) {
+                                ++stats.streamedReadyInstances;
+                            } else {
+                                ++stats.streamedPlaceholderInstances;
+                            }
+                        }
+                    } else if (ait != entityAssets_.end()) {
+                        if (ait->second.handle.IsValid()) {
+                            (void)assetManager->Release(ait->second.handle.id);
+                        }
+                        entityAssets_.erase(ait);
+                    }
                 }
 
                 const Vec3 currPos = tr.worldMatrix.ExtractTranslation();
@@ -117,7 +167,7 @@ BridgeSyncStats RenderSceneBridge::Sync(World& world, float interpAlpha,
                 desc.color[1] = mr.color[1];
                 desc.color[2] = mr.color[2];
                 desc.color[3] = 1.0f;
-                desc.meshId = mr.meshId;
+                desc.meshId = resolvedMeshId;
                 desc.materialSlot = mr.materialSlot;
                 desc.visible = mr.visible;
 
