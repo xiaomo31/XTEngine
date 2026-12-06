@@ -1,19 +1,26 @@
 # 设计文档索引与架构边界
 
-本目录存放仓库的三篇核心架构设计文档，按代码分层一一对应，严格遵守**单一权威来源（Single Source of Truth）**与**单向依赖**原则。
+本目录存放仓库的核心架构设计文档，按代码分层一一对应，严格遵守**单一权威来源（Single Source of Truth）**与**单向依赖**原则。
 
 ## 1. 整体分层
 
 ```
 +-----------------------------------------------------------------------+
-|                       examples/ (应用主循环示例)                        |
+|                games/ & examples/ (游戏项目 / 演示应用入口)             |
++-----------------------------------+-----------------------------------+
+                                    | 仅依赖 engine/ (规划 E1~E8)
+                                    v
++-----------------------------------------------------------------------+
+|                  engine/ (顶层游戏引擎运行时，规划中)                   |
+|   ECS / JobSystem / AsyncAssets / Physics / AnimFSM / Audio / Editor  |
+|                     规范: 引擎架构设计文档.md (ENG-)                    |
 +-------------------+-----------------------------------+---------------+
-                    |                                   |
+                    | RenderScene 增量提取               | 窗口/输入/拖放
                     v                                   v
 +---------------------------------------+   +---------------------------+
 | renderer/ + shaders/ (上层渲染架构)     |   | rhi/platform/ (平台与窗口) |
-| RenderGraph / Hi-Z / Meshlet / Assets |   | Window / WSI / Display /  |
-| SceneRenderer (IBL/Bloom/TAA/HUD)     |   | Input / IME / Power       |
+| RenderGraph / VisBuf / Ocean / Clouds |   | Window / WSI / Display /  |
+| SceneRenderer (45-Pass / 20 Views)    |   | Input / IME / Drop / Power|
 | 规范: 渲染架构设计文档.md (RA-)         |   | 规范: 平台与窗口设计文档.md (WIN-) |
 +-------------------+-------------------+   +-------------+-------------+
                     | 仅依赖 rhi/core（零原生类型）          | 受控 WSI 桥接
@@ -30,6 +37,7 @@
 
 | 文档 | 编号前缀 | 覆盖目录 | 核心职责 | 明确不管什么 |
 | --- | --- | --- | --- | --- |
+| [引擎架构设计文档.md](./引擎架构设计文档.md) | `ENG-` | `engine/`（规划 E1～E8） | 顶层游戏引擎运行时架构：Sparse-Set ECS、JobSystem、固定步长主循环、`RenderScene` 增量解耦、异步流式资产管线、物理与 M23 海洋浮力、动画状态机/IK、3D 空间音频、反射/热重载与内置 3D 场景编辑器（含 M21 VisBuffer 拾取与 PIE） | RHI 底层接口、Shader 具体着色算法、原生 WSI 细节 |
 | [RHI设计文档.md](./RHI设计文档.md) | `RHI-` | `rhi/core/`、`rhi/backends/` | 底层 RHI 接口与句柄/错误码契约、`CommandList` 主次级状态机与 `DrawIndexedIndirectCount`、两阶段屏障与跨 API 映射、异步纹理/缓冲回读、`rhi/core` 工具层（`CommandContext` / `DescriptorCache` / `ResourcePool`）、Null / Vulkan / D3D12 / Metal 后端约束、M1～M9 验收与决策档案 | 场景图、材质、帧图调度、窗口/输入事件 |
 | [渲染架构设计文档.md](./渲染架构设计文档.md) | `RA-` | `renderer/`、`shaders/` | 声明式 `RenderGraph`（DAG 拓扑、`R-01` 异步计算重叠、AS 调度、瞬态别名）、GPU-Driven / 两阶段 Hi-Z 遮挡剔除（`R-02`）/ `R-03` `MeshletPass`、glTF 2.0 + Meshlet 资产与着色器管线、多通道 `SceneRenderer` 基础架构契约、能力回退策略与全里程碑总览 | RHI 底层接口签名、原生 API 映射、系统窗口与输入 |
 | [高阶渲染管线技术实现文档.md](./高阶渲染管线技术实现文档.md) | `RA-` | `renderer/`、`shaders/`（M10～M23） | M10～M23 全部高阶渲染子系统的深入技术规格与数学/工程实现（KTX2/ASTC/BC7、3 级 GPU LOD、64-bit Visibility Buffer `textureGrad`、Hillaire 2020 物理多次散射大气 & 3D 体积云、Compute 2D Radix-2 FFT 物理海洋、SVGF/GI/混合 RT 反射/局部阴影/Froxel 体积雾、160B 影视级 PBR 扩展、TAAU/电影级后处理、20 视图调试器、零依赖交互 UI 与双端实机性能基线） | RHI 底层接口签名、窗口/输入系统规范 |
@@ -37,11 +45,11 @@
 
 ## 3. 跨文档编号命名空间
 
-三篇文档各自维护独立的 `C-*`（契约）、`T-*`（验收测试）、`Q-*`（决策）、`R-*`（遗留项）、`M*`（里程碑）编号序列，互不冲突：
+各文档各自维护独立的 `C-*`（契约）、`T-*`（验收测试）、`Q-*`（决策）、`R-*`（遗留项）、`M*`/`E*`（里程碑）编号序列，互不冲突：
 
-- **文档内部引用**：使用裸编号（如 `C-09`、`R-03`）。
-- **跨文档引用**：必须加前缀——`RHI-`、`RA-`、`WIN-`（如 `RHI-C-48`、`RA-R-02`、`RA-R-03`、`WIN-C-05`）。
-- **代码与测试注释**：默认指向所在模块对应的文档（`rhi/core`、`rhi/backends`、`tests/test_m*`、`tests/test_vulkan_backend.cpp` → `RHI-`；`renderer/`、`shaders/`、`tests/test_graphics_architecture.cpp`、`tests/test_scene_renderer.cpp`、`tests/test_asset_pipeline.cpp`、`tests/test_hiz_occlusion_culling.cpp`、`tests/test_lighting_postprocess.cpp` → `RA-`；`rhi/platform/`、`tests/test_window_platform.cpp` → `WIN-`）；跨模块引用须加前缀。
+- **文档内部引用**：使用裸编号（如 `C-09`、`R-03`、`E1`）。
+- **跨文档引用**：必须加前缀——`RHI-`、`RA-`、`WIN-`、`ENG-`（如 `RHI-C-48`、`RA-R-02`、`WIN-C-05`、`ENG-C-05`）。
+- **代码与测试注释**：默认指向所在模块对应的文档（`rhi/core`、`rhi/backends` → `RHI-`；`renderer/`、`shaders/` → `RA-`；`rhi/platform/` → `WIN-`；`engine/` → `ENG-`）；跨模块引用须加前缀。
 
 ## 4. 文档维护原则
 
