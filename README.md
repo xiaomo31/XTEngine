@@ -4,7 +4,7 @@
 
 ## 目录结构
 
-- `docs/`：设计文档总览（[docs/README.md](docs/README.md)）及三篇按层拆分的设计文档
+- `docs/`：设计文档总览（[docs/README.md](docs/README.md)）、三篇按层拆分的核心架构设计文档及 M10～M23 深入技术规格（[高阶渲染管线技术实现文档.md](docs/高阶渲染管线技术实现文档.md)）
 - `rhi/core/`：句柄、错误码、基础枚举、`Caps` 完整性校验（含 `multiDrawIndirectCount`）、`FormatInfo`、全量描述结构（含 `ReadbackDesc` 异步缓冲回读）、纯虚接口定义（含 `DrawIndexedIndirectCount`），以及持久化命令上下文 `CommandContext`、阶段拆分描述符缓存 `DescriptorCache` 与多队列水位安全资源池 `ResourcePool`（仅依赖 C++20 标准库，零原生 API 泄漏）
 - `rhi/backends/device_factory.cpp`：后端路由分发（`Null` / `Vulkan` / `Auto`）
 - `rhi/backends/null/`：完整覆盖 M1～M9、v1.4 扩展（`DrawIndexedIndirectCount` 与 `ReadbackDesc::srcBuffer` 异步缓冲回读）及主/次级命令缓冲（`Primary` / `Secondary`）契约的 Null 契约验证后端（含 `NullSwapChain`）
