@@ -69,6 +69,8 @@ struct HudOverlayData {
     uint32_t gpuLod2Count = 0;
     std::string compressedTexLabel;
     float textureCompressionRatio = 1.0f;
+    // M21：Visibility Buffer 管线激活状态
+    bool visBufferActive = false;
 
     // M11：当前 Debug 视图与实时 GPU Profiler 数据
     std::string debugViewLabel = "FINAL";

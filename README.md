@@ -1,6 +1,6 @@
-# RHI v1.5 与渲染/窗口平台参考实现（Null / Vulkan 1.4 / RenderGraph + GPU Profiler / 两阶段 Hi-Z + 3 级 GPU-Driven LOD & 10K 压力场景 / KTX2・ASTC 4×4/6×6/8×8 & BC7 硬件压缩纹理 / Bindless PBR+IBL+Clearcoat+Glass+Volume+Sheen+Anisotropy+Iridescence / SVGF 方差引导时空降噪 GI & 混合光追反射 / 局部聚光灯与点光源实时阴影 / glTF 骨骼动画 & GPU Compute 蒙皮 + 动态 BLAS Refit / Froxel 3D 体积雾光束 / 动态运动矢量 TAAU 超分 & DRS / 电影级运动模糊・物理散景景深 DOF・AgX & 3D LUT Color Grading / 内置零依赖交互式调试 UI & JSON 预设・拖放热重载 / RayQuery & 3 级 CSM 软阴影 / Clustered Forward+ 256 多光源 / GTAO / Compute 自动曝光 / `.hdr` IBL / 17 视图调试器 / Meshlet / Bloom / WSI 平台层）
+# RHI v1.5 与渲染/窗口平台参考实现（Null / Vulkan 1.4 / RenderGraph + GPU Profiler / Nanite 同源 64-bit Visibility Buffer 零过绘管线 / 两阶段 Hi-Z + 3 级 GPU-Driven LOD & 10K 压力场景 / KTX2・ASTC 4×4/6×6/8×8 & BC7 硬件压缩纹理 / Bindless PBR+IBL+Clearcoat+Glass+Volume+Sheen+Anisotropy+Iridescence / SVGF 方差引导时空降噪 GI & 混合光追反射 / 局部聚光灯与点光源实时阴影 / glTF 骨骼动画 & GPU Compute 蒙皮 + 动态 BLAS Refit / Froxel 3D 体积雾光束 / 动态运动矢量 TAAU 超分 & DRS / 电影级运动模糊・物理散景景深 DOF・AgX & 3D LUT Color Grading / 内置零依赖交互式调试 UI & JSON 预设・拖放热重载 / RayQuery & 3 级 CSM 软阴影 / Clustered Forward+ 256 多光源 / GTAO / Compute 自动曝光 / `.hdr` IBL / 18 视图调试器 / Meshlet / Bloom / WSI 平台层）
 
-依据 [docs/README.md](docs/README.md) 索引下的 [RHI设计文档.md](docs/RHI设计文档.md)（v1.5）、[渲染架构设计文档.md](docs/渲染架构设计文档.md)（v1.22）与 [平台与窗口设计文档.md](docs/平台与窗口设计文档.md)（v1.3）实现的现代 C++20 跨平台渲染硬件接口（RHI）、高层声明式帧图（`RenderGraph` + GPU Pass 级时间戳剖析器）、GPU 驱动两阶段 Hi-Z / 3 级 GPU-Driven 几何 LOD（10,000+ 实例压力场景）/ Meshlet 渲染、KTX2 v2 + 原生 ASTC（4×4/6×6/8×8）& BC7 硬件压缩纹理管线、完整 glTF 2.0（含 `KHR_materials_clearcoat` 清漆、`KHR_materials_transmission` 物理折射、`KHR_materials_volume` Beer-Lambert 有色厚玻璃吸收、`KHR_materials_sheen` 天鹅绒绒毛、`KHR_materials_anisotropy` 拉丝金属各向异性、`KHR_materials_iridescence` Airy 薄膜干涉 + 节点层级/骨骼关键帧动画与 GPU Compute 蒙皮）+ Radiance `.hdr` 资产与真实感 PBR 光照及电影级后处理链（SVGF 方差引导时空降噪实时动态 GI / 混合 SSR→RayQuery 硬件反射 / 局部聚光灯与点光源实时阴影 / Froxel 3D 体积雾光束 / 逐像素运动矢量 TAAU 时域超分 & DRS / Tile-based 运动模糊 / 物理散景景深 DOF / AgX & 3D LUT 色彩分级 / 3 级 CSM / 动态 BLAS Refit RayQuery / Clustered Forward+）、内置零依赖即时模式交互调试 UI（实时滑块调参・JSON 预设保存/加载・`.glb`/`.hdr`/`.json` 文件拖放热重载）、17 视图调试器及游戏引擎窗口/输入/显示/电源平台层套件。
+依据 [docs/README.md](docs/README.md) 索引下的 [RHI设计文档.md](docs/RHI设计文档.md)（v1.5）、[渲染架构设计文档.md](docs/渲染架构设计文档.md)（v1.23）与 [平台与窗口设计文档.md](docs/平台与窗口设计文档.md)（v1.3）实现的现代 C++20 跨平台渲染硬件接口（RHI）、高层声明式帧图（`RenderGraph` + GPU Pass 级时间戳剖析器）、Nanite 同源 **64-bit `RG32Uint` Visibility Buffer**（单次几何光栅 + Compute 解析透视校正重心与偏导数 `textureGrad` 零过绘延迟材质着色，支持与 Forward+ 零重建热切换）、GPU 驱动两阶段 Hi-Z / 3 级 GPU-Driven 几何 LOD（10,000+ 实例压力场景）/ Meshlet 渲染、KTX2 v2 + 原生 ASTC（4×4/6×6/8×8）& BC7 硬件压缩纹理管线、完整 glTF 2.0（含 `KHR_materials_clearcoat` 清漆、`KHR_materials_transmission` 物理折射、`KHR_materials_volume` Beer-Lambert 有色厚玻璃吸收、`KHR_materials_sheen` 天鹅绒绒毛、`KHR_materials_anisotropy` 拉丝金属各向异性、`KHR_materials_iridescence` Airy 薄膜干涉 + 节点层级/骨骼关键帧动画与 GPU Compute 蒙皮）+ Radiance `.hdr` 资产与真实感 PBR 光照及电影级后处理链（SVGF 方差引导时空降噪实时动态 GI / 混合 SSR→RayQuery 硬件反射 / 局部聚光灯与点光源实时阴影 / Froxel 3D 体积雾光束 / 逐像素运动矢量 TAAU 时域超分 & DRS / Tile-based 运动模糊 / 物理散景景深 DOF / AgX & 3D LUT 色彩分级 / 3 级 CSM / 动态 BLAS Refit RayQuery / Clustered Forward+）、内置零依赖即时模式交互调试 UI（实时滑块调参・JSON 预设保存/加载・`.glb`/`.hdr`/`.json` 文件拖放热重载）、18 视图调试器及游戏引擎窗口/输入/显示/电源平台层套件。
 
 ## 目录结构
 
@@ -25,6 +25,7 @@
   - `renderer/passes/ssr_pass.{h,cpp}`：M12 + M17 Hi-Z 层级加速屏幕空间反射（SSR）+ 硬件 RayQuery TLAS 混合反射回退（屏幕外/边缘/背向相机无缝光追 + `RT-REFL` 来源诊断视图）与粗糙度感知 3×3 双边合成通道
   - `renderer/passes/skinning_pass.{h,cpp}`：M13 GPU Compute 线性混合骨骼蒙皮通道（每帧零阻塞原地形变顶点缓冲与动态 BLAS 位置缓冲）
   - `renderer/passes/velocity_pass.{h,cpp}`：M14 逐像素动态运动矢量通道（`RG16Float`，复用只读深度零过绘捕获相机运动与 GPU 骨骼蒙皮/刚体形变速度）
+  - `renderer/passes/visbuffer_pass.{h,cpp}`：M21 Nanite 同源 64-bit Visibility Buffer 通道（单次几何光栅写入 `RG32Uint` `InstanceID+PrimID+LOD` 与 `D32Float` 深度，配合 8×8 Compute 解析透视校正重心坐标与屏幕空间偏导数 `textureGrad` 完成零 Quad 过绘全特性 Bindless PBR + Surface MRT 着色）
   - `renderer/passes/volumetric_fog_pass.{h,cpp}`：M14 `96×54×48` 3D Froxel 体积雾与实时光束通道（支持 RayQuery TLAS 与 3 级 CSM 实时阴影光束、Clustered Forward+ 彩色聚光/点光、3D 时域重投影与 Beer-Lambert 能量守恒前向积分）
   - `renderer/passes/gi_pass.{h,cpp}`：M15 半分辨率实时动态全局光照通道（6 射线黄金比例 IGN 余弦半球步进 + 可选 RayQuery TLAS 3D 遮挡验证、5×5 深度/法线边保持双边空间滤波与运动矢量时域累积、全分辨率漫反射合成）
   - `renderer/passes/cinematic_post_pass.{h,cpp}`：M16 电影级相机后处理套件（16×16 TileMax + 3×3 NeighborMax + McGuire 深度感知双向动态运动模糊、薄透镜有符号 CoC + 半分辨率 16-tap Vogel Disk 物理散景景深 DOF 与 CoC 热力图、4 套 `16×16×16` `Texture3D` 色彩分级 LUT 银行：`Neutral`/`FilmicWarm`/`CyberTealOrange`/`NoirMonochrome`）
@@ -64,10 +65,11 @@
   - `test_m18_interactive_debug_ui`：M18 零依赖即时模式 `DebugUiContext` 交互/拖拽/折叠/滚动/输入捕获契约、`ScenePreset` JSON 往返序列化与文件 I/O、Vulkan 零重建实时调参（太阳角/调色/雾）与交互 UI 合批绘制像素验证及平台 FileDrop 热重载回调链路验证
   - `test_m19_svgf_advanced_materials`：M19 glTF 2.0 四大高级材质扩展（`volume`/`sheen`/`anisotropy`/`iridescence`）解析与 GPU 实机渲染像素验证、SVGF 方差引导时空降噪（GI 3 级 À-Trous Wavelet + 混合 RT 反射降噪 + `VARIANCE` 调试视图）及 45-Pass `--cinematic` 全栈双端 Resize 零验证错误实测
   - `test_m20_ktx2_lod_stress`：M20 KTX2 v2 编解码往返与真机硬件 ASTC（4×4/6×6/8×8，UNORM & sRGB）+ BC7 完整 Mip 链解码精度验证、`SceneRenderer` 压缩 PBR 纹理 4×～15.5× 显存节省对比、GPU-Driven 3 级几何 LOD 实时挑选/LOD Bias 响应/`LOD` 第 17 调试视图像素验证及 10,000 实例两阶段 Hi-Z + `DrawIndexedIndirectCount` + 3 级 CSM 压力场景 Resize 实测
+  - `test_m21_visibility_buffer`：M21 Visibility Buffer 与 Forward+ 零重建热切换像素级一致性对比、glTF 2.0 高阶材质 + Surface MRT（SSR/GI/SVGF）集成、`VIS-BUF` 第 18 逐三角形马赛克调试视图以及 10,000 实例 3 级 LOD + 两阶段 Hi-Z 压力场景实机对比与 Resize 验证
 
 ## 构建与运行
 
-默认构建并运行全部 22 套契约/Vulkan 端到端测试与 `window_app`：
+默认构建并运行全部 23 套契约/Vulkan 端到端测试与 `window_app`：
 
 ```bash
 make test

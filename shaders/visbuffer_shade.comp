@@ -1,0 +1,783 @@
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform CameraUBO {
+    mat4 viewProj;
+    vec4 cameraPosAndTime;
+    vec4 lightDirAndAmbient;
+    mat4 invViewProj;
+    vec4 invViewportAndFlags;
+    uvec4 bindlessSlots;        // [iblIrradianceSlot, linearSamplerSlot, matBufSlot, matCount]
+    mat4 prevViewProj;
+    vec4 hizParams;
+    vec4 jitterAndPrevJitter;
+    uvec4 extraSlots;           // [iblPrefilterSlot, iblBrdfLutSlot, pointLightBufSlot, pointLightCount]
+    vec4 lightingParams;        // [iblEnabled, normalMapEnabled, softShadowConeRad, iblIntensity]
+    vec4 reserved[4];
+} uCam;
+
+struct InstanceData {
+    vec4 centerAndRadius;
+    vec4 color;
+    uint indexCount;
+    uint firstIndex;
+    int vertexOffset;
+    uint firstInstance;
+};
+
+struct PackedSceneVertex {
+    float px, py, pz;
+    float nx, ny, nz;
+    float u, v;
+    float tx, ty, tz, tw;
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer InstanceBuf {
+    InstanceData instances[];
+} bInst;
+
+layout(std430, set = 0, binding = 2) readonly buffer VertexBuf {
+    PackedSceneVertex vertices[];
+} bVerts;
+
+layout(std430, set = 0, binding = 3) readonly buffer IndexBuf {
+    uint indices[];
+} bIndices;
+
+layout(set = 0, binding = 4) uniform VisShadeUBO {
+    uvec4 lodRanges[3];       // [lod]: x=indexCount, y=firstIndex, z=vertexOffset, w=pad
+    uvec4 screenAndFlags;     // x=width, y=height, z=lodEnabled, w=surfaceMrtEnabled
+} uVis;
+
+layout(set = 0, binding = 5) uniform utexture2D tVisBuffer;
+layout(set = 0, binding = 6) uniform texture2D tSceneDepth;
+layout(set = 0, binding = 7) uniform texture2D tShadowAo;
+layout(set = 0, binding = 8) uniform sampler sLinear;
+layout(rgba16f, set = 0, binding = 9) writeonly uniform image2D uHdrOut;
+layout(rgba16f, set = 0, binding = 10) writeonly uniform image2D uSurfaceOut;
+
+struct PbrMaterialGpu {
+    uvec4 slotInfo;
+    uvec4 extraSlots;
+    vec4 baseTint;
+    vec4 pbrParams;
+    vec4 emissiveAndScales;
+    vec4 occlusionAndAlpha;
+    vec4 clearcoatAndTransmission;
+    vec4 volumeAttenuation;
+    vec4 sheenColorAndRough;
+    vec4 iridescenceAndAniso;
+};
+
+struct PointLightGpu {
+    vec4 posAndRadius;
+    vec4 colorAndIntensity;
+};
+
+struct ClusterLightGpu {
+    vec4 posAndRadius;
+    vec4 colorAndIntensity;
+    vec4 dirAndInnerCos;
+    vec4 outerCosAndType;
+};
+
+layout(set = 1, binding = 0) uniform texture2D uBindlessTex[];
+layout(set = 1, binding = 2) uniform sampler uBindlessSamplers[];
+layout(std430, set = 1, binding = 3) readonly buffer MaterialTableBuf {
+    PbrMaterialGpu materials[];
+} uBindlessMatBuf[];
+layout(std430, set = 1, binding = 3) readonly buffer PointLightTableBuf {
+    PointLightGpu lights[];
+} uBindlessLightBuf[];
+layout(std430, set = 1, binding = 3) readonly buffer ClusterLightTableBuf {
+    ClusterLightGpu lights[];
+} uBindlessClusterLights[];
+layout(std430, set = 1, binding = 3) readonly buffer ClusterGridTableBuf {
+    uvec2 cells[];
+} uBindlessClusterGrid[];
+layout(std430, set = 1, binding = 3) readonly buffer ClusterIndexTableBuf {
+    uint indices[];
+} uBindlessClusterIndices[];
+
+const float kPi = 3.14159265359;
+const uint kMatFlagLegacyMrEmissive = 1u;
+const uint kMatFlagDoubleSided = 2u;
+const uint kMatFlagUnlit = 4u;
+
+float DistributionGGX(vec3 N, vec3 H, float roughness) {
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float NdotH = max(dot(N, H), 0.0);
+    float NdotH2 = NdotH * NdotH;
+    float denom = (NdotH2 * (a2 - 1.0) + 1.0);
+    return a2 / max(kPi * denom * denom, 1e-5);
+}
+
+float GeometrySchlickGGX(float NdotV, float roughness) {
+    float r = roughness + 1.0;
+    float k = (r * r) / 8.0;
+    return NdotV / max(NdotV * (1.0 - k) + k, 1e-5);
+}
+
+float GeometrySmith(vec3 N, vec3 V, vec3 L, float roughness) {
+    float NdotV = max(dot(N, V), 0.0);
+    float NdotL = max(dot(N, L), 0.0);
+    return GeometrySchlickGGX(NdotV, roughness) * GeometrySchlickGGX(NdotL, roughness);
+}
+
+vec3 FresnelSchlick(float cosTheta, vec3 F0) {
+    return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+vec3 FresnelSchlickRoughness(float cosTheta, vec3 F0, float roughness) {
+    return F0 + (max(vec3(1.0 - roughness), F0) - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+vec2 DirToEquirectUv(vec3 d) {
+    float phi = atan(d.z, d.x);
+    float theta = acos(clamp(d.y, -1.0, 1.0));
+    return vec2(phi / (2.0 * kPi) + 0.5, theta / kPi);
+}
+
+float DistributionGGXAniso(vec3 N, vec3 T, vec3 B, vec3 H, float at, float ab) {
+    float TdotH = dot(T, H);
+    float BdotH = dot(B, H);
+    float NdotH = max(dot(N, H), 0.0);
+    float a2 = at * ab;
+    vec3 v = vec3(ab * TdotH, at * BdotH, a2 * NdotH);
+    float v2 = dot(v, v);
+    float w2 = a2 / max(v2, 1e-6);
+    return a2 * w2 * w2 / kPi;
+}
+
+float VisibilityGGXAniso(float NdotL, float NdotV, float TdotL, float BdotL,
+                         float TdotV, float BdotV, float at, float ab) {
+    float lambdaV = NdotL * length(vec3(at * TdotV, ab * BdotV, NdotV));
+    float lambdaL = NdotV * length(vec3(at * TdotL, ab * BdotL, NdotL));
+    return 0.5 / max(lambdaV + lambdaL, 1e-5);
+}
+
+float DistributionCharlie(float sheenRoughness, float NdotH) {
+    float r = clamp(sheenRoughness, 0.07, 1.0);
+    float invR = 1.0 / (r * r);
+    float sin2H = max(1.0 - NdotH * NdotH, 0.0001);
+    return (2.0 + invR) * pow(sin2H, invR * 0.5) / (2.0 * kPi);
+}
+
+float VisibilityAshikhmin(float NdotL, float NdotV) {
+    return 1.0 / max(4.0 * (NdotL + NdotV - NdotL * NdotV), 1e-4);
+}
+
+vec3 EvalSensitivity(float opd, vec3 shift) {
+    float phase = 2.0 * kPi * opd * 1e-9;
+    const vec3 val = vec3(5.4856e-13, 4.4201e-13, 5.2481e-13);
+    const vec3 pos = vec3(1.6810e+06, 1.7953e+06, 2.2084e+06);
+    const vec3 var = vec3(4.3278e+09, 9.3046e+09, 6.6121e+09);
+    vec3 xyz = val * sqrt(2.0 * kPi * var) * cos(pos * phase + shift) *
+               exp(-phase * phase * var);
+    xyz.x += 9.7470e-14 * sqrt(2.0 * kPi * 4.5282e+09) *
+             cos(2.2399e+06 * phase + shift.x) * exp(-4.5282e+09 * phase * phase);
+    xyz /= 1.0685e-7;
+    const mat3 xyzToRgb = mat3(
+         3.2404542, -0.9692660,  0.0556434,
+        -1.5371385,  1.8760108, -0.2040259,
+        -0.4985314,  0.0415560,  1.0572252
+    );
+    return xyzToRgb * xyz;
+}
+
+vec3 EvalIridescence(float outsideIor, float eta2, float cosTheta1, float thinFilmThickness,
+                     vec3 baseF0) {
+    float iridIor = mix(outsideIor, eta2, smoothstep(0.0, 0.03, thinFilmThickness));
+    float sinTheta2Sq = (outsideIor / iridIor) * (outsideIor / iridIor) *
+                        max(1.0 - cosTheta1 * cosTheta1, 0.0);
+    float cosTheta2Sq = 1.0 - sinTheta2Sq;
+    if (cosTheta2Sq < 0.0) return vec3(1.0);
+    float cosTheta2 = sqrt(cosTheta2Sq);
+    float r0 = (iridIor - outsideIor) / (iridIor + outsideIor);
+    r0 *= r0;
+    float R12 = r0 + (1.0 - r0) * pow(clamp(1.0 - cosTheta1, 0.0, 1.0), 5.0);
+    float T121 = 1.0 - R12;
+    float phi12 = (iridIor < outsideIor) ? kPi : 0.0;
+    vec3 baseIor = (vec3(1.0) + sqrt(clamp(baseF0, vec3(0.0), vec3(0.999)))) /
+                   max(vec3(1.0) - sqrt(clamp(baseF0, vec3(0.0), vec3(0.999))), vec3(1e-4));
+    vec3 R23 = clamp(
+        ((baseIor - vec3(iridIor)) / (baseIor + vec3(iridIor))) *
+            ((baseIor - vec3(iridIor)) / (baseIor + vec3(iridIor))),
+        vec3(0.0), vec3(1.0));
+    R23 = R23 + (vec3(1.0) - R23) * pow(clamp(1.0 - cosTheta2, 0.0, 1.0), 5.0);
+    vec3 phi23 = vec3(
+        (baseIor.r < iridIor) ? kPi : 0.0,
+        (baseIor.g < iridIor) ? kPi : 0.0,
+        (baseIor.b < iridIor) ? kPi : 0.0
+    );
+    float opd = 2.0 * iridIor * thinFilmThickness * cosTheta2;
+    vec3 phi = vec3(phi12) + phi23;
+    vec3 R123 = clamp(R12 * R23, vec3(1e-5), vec3(0.9999));
+    vec3 r123 = sqrt(R123);
+    vec3 Rs = (T121 * T121) * R23 / max(vec3(1.0) - R123, vec3(1e-4));
+    vec3 C0 = vec3(R12) + Rs;
+    vec3 I = C0;
+    vec3 Cm = Rs - vec3(T121);
+    for (int m = 1; m <= 2; ++m) {
+        Cm *= r123;
+        vec3 Sm = 2.0 * EvalSensitivity(float(m) * opd, float(m) * phi);
+        I += Cm * Sm;
+    }
+    return max(I, vec3(0.0));
+}
+
+vec3 EvalLightBrdf(vec3 N, vec3 Ta, vec3 Ba, vec3 V, vec3 L, vec3 baseColor, float roughness,
+                   float metallic, vec3 F0, float anisoStrength, float iridFactor, float iridIor,
+                   float iridThick, vec3 sheenColor, float sheenRough, vec3 radiance) {
+    float NdotL = max(dot(N, L), 0.0);
+    float NdotV = max(dot(N, V), 1e-4);
+    if (NdotL <= 0.0) return vec3(0.0);
+    vec3 H = normalize(V + L);
+    float HdotV = max(dot(H, V), 0.0);
+    vec3 F = FresnelSchlick(HdotV, F0);
+    if (iridFactor > 0.001) {
+        vec3 iridF = EvalIridescence(1.0, iridIor, HdotV, iridThick, F0);
+        F = mix(F, iridF, iridFactor);
+    }
+    vec3 spec;
+    if (anisoStrength > 0.01) {
+        float alpha = roughness * roughness;
+        float at = clamp(mix(alpha, 1.0, anisoStrength * anisoStrength), 0.008, 1.0);
+        float ab = max(alpha, 0.008);
+        float D = DistributionGGXAniso(N, Ta, Ba, H, at, ab);
+        float Vis = VisibilityGGXAniso(NdotL, NdotV, dot(Ta, L), dot(Ba, L),
+                                       dot(Ta, V), dot(Ba, V), at, ab);
+        spec = D * Vis * F;
+    } else {
+        float NDF = DistributionGGX(N, H, roughness);
+        float G = GeometrySmith(N, V, L, roughness);
+        spec = (NDF * G * F) / max(4.0 * NdotV * NdotL, 0.001);
+    }
+    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+    vec3 brdf = kD * baseColor / kPi + spec;
+    float maxSheen = max(sheenColor.r, max(sheenColor.g, sheenColor.b));
+    if (maxSheen > 0.001) {
+        float NdotH = max(dot(N, H), 0.0);
+        float D_sh = DistributionCharlie(sheenRough, NdotH);
+        float V_sh = VisibilityAshikhmin(NdotL, NdotV);
+        vec3 sheenTerm = sheenColor * D_sh * V_sh;
+        float sheenScale = clamp(1.0 - maxSheen * 0.35 * (1.0 - sheenRough * 0.4), 0.25, 1.0);
+        brdf = brdf * sheenScale + sheenTerm;
+    }
+    return brdf * radiance * NdotL;
+}
+
+vec3 HashColor(uint id) {
+    uint h = id * 747796405u + 2891336453u;
+    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+    h = (h >> 22u) ^ h;
+    float hue = float(h & 0xFFFu) / 4096.0;
+    float sat = 0.62 + 0.28 * float((h >> 12u) & 0xFFu) / 255.0;
+    float val = 0.72 + 0.24 * float((h >> 20u) & 0xFFu) / 255.0;
+    vec3 k = vec3(1.0, 2.0 / 3.0, 1.0 / 3.0);
+    vec3 p = abs(fract(vec3(hue) + k) * 6.0 - 3.0);
+    return mix(vec3(1.0), clamp(p - 1.0, 0.0, 1.0), sat) * val;
+}
+
+float ComputeLinearDepthVis(float fragDepth, float nearP, float farP) {
+    float linD = (nearP * farP) / max(farP - fragDepth * (farP - nearP), 1e-5);
+    return 1.0 - clamp(log2(1.0 + max(linD - nearP, 0.0)) / log2(1.0 + max(farP - nearP, 1.0)),
+                       0.0, 1.0);
+}
+
+vec2 OctEncode(vec3 n) {
+    n /= max(abs(n.x) + abs(n.y) + abs(n.z), 1e-5);
+    if (n.z < 0.0) {
+        vec2 signNotZero = vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+        n.xy = (1.0 - abs(n.yx)) * signNotZero;
+    }
+    return n.xy;
+}
+
+vec3 ClusterHeatmapColor(float t) {
+    t = clamp(t, 0.0, 1.0);
+    if (t < 0.25) return mix(vec3(0.05, 0.08, 0.22), vec3(0.08, 0.58, 0.88), t * 4.0);
+    if (t < 0.50) return mix(vec3(0.08, 0.58, 0.88), vec3(0.18, 0.85, 0.36), (t - 0.25) * 4.0);
+    if (t < 0.75) return mix(vec3(0.18, 0.85, 0.36), vec3(0.98, 0.82, 0.16), (t - 0.50) * 4.0);
+    return mix(vec3(0.98, 0.82, 0.16), vec3(0.96, 0.18, 0.14), (t - 0.75) * 4.0);
+}
+
+void WriteOutputs(ivec2 px, vec4 hdrColor, vec3 N, float roughness, float metallic) {
+    imageStore(uHdrOut, px, hdrColor);
+    if (uVis.screenAndFlags.w != 0u) {
+        imageStore(uSurfaceOut, px, vec4(OctEncode(N), roughness, metallic));
+    }
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(uVis.screenAndFlags.x) || px.y >= int(uVis.screenAndFlags.y)) {
+        return;
+    }
+
+    uvec2 vis = texelFetch(usampler2D(tVisBuffer, sLinear), px, 0).rg;
+    if (vis.x == 0u) {
+        // Sky / empty background pixel (early exit: zero material shading work!)
+        imageStore(uHdrOut, px, vec4(0.04, 0.07, 0.14, 1.0));
+        if (uVis.screenAndFlags.w != 0u) {
+            imageStore(uSurfaceOut, px, vec4(0.0, 0.0, 1.0, 0.0));
+        }
+        return;
+    }
+
+    uint instIdx = vis.x - 1u;
+    uint primId = vis.y & 0x3FFFFFFFu;
+    uint lodLevel = (vis.y >> 30u) & 3u;
+    uint debugMode = uint(uCam.reserved[0].x + 0.5);
+
+    InstanceData inst = bInst.instances[instIdx];
+    uint firstIndex = inst.firstIndex;
+    int vertexOffset = inst.vertexOffset;
+    if (uVis.screenAndFlags.z != 0u && lodLevel < 3u && uVis.lodRanges[lodLevel].x > 0u) {
+        firstIndex = uVis.lodRanges[lodLevel].y;
+        vertexOffset = int(uVis.lodRanges[lodLevel].z);
+    }
+
+    uint idxBase = firstIndex + primId * 3u;
+    uint i0 = uint(int(bIndices.indices[idxBase + 0u]) + vertexOffset);
+    uint i1 = uint(int(bIndices.indices[idxBase + 1u]) + vertexOffset);
+    uint i2 = uint(int(bIndices.indices[idxBase + 2u]) + vertexOffset);
+
+    PackedSceneVertex v0 = bVerts.vertices[i0];
+    PackedSceneVertex v1 = bVerts.vertices[i1];
+    PackedSceneVertex v2 = bVerts.vertices[i2];
+
+    vec3 wp0 = vec3(v0.px, v0.py, v0.pz) * inst.centerAndRadius.w + inst.centerAndRadius.xyz;
+    vec3 wp1 = vec3(v1.px, v1.py, v1.pz) * inst.centerAndRadius.w + inst.centerAndRadius.xyz;
+    vec3 wp2 = vec3(v2.px, v2.py, v2.pz) * inst.centerAndRadius.w + inst.centerAndRadius.xyz;
+
+    vec4 p0 = uCam.viewProj * vec4(wp0, 1.0);
+    vec4 p1 = uCam.viewProj * vec4(wp1, 1.0);
+    vec4 p2 = uCam.viewProj * vec4(wp2, 1.0);
+
+    vec3 invW = 1.0 / vec3(
+        abs(p0.w) > 1e-6 ? p0.w : 1e-6,
+        abs(p1.w) > 1e-6 ? p1.w : 1e-6,
+        abs(p2.w) > 1e-6 ? p2.w : 1e-6
+    );
+    vec2 ndc0 = p0.xy * invW.x;
+    vec2 ndc1 = p1.xy * invW.y;
+    vec2 ndc2 = p2.xy * invW.z;
+
+    vec2 invVp = uCam.invViewportAndFlags.xy;
+    vec2 screenUv = (vec2(px) + vec2(0.5)) * invVp;
+    vec2 ndc = vec2(screenUv.x * 2.0 - 1.0, 1.0 - screenUv.y * 2.0);
+
+    // Exact analytical screen-space barycentrics + perspective-correct quotient-rule partial derivatives
+    vec2 e1 = ndc1 - ndc0;
+    vec2 e2 = ndc2 - ndc0;
+    float det = e1.x * e2.y - e1.y * e2.x;
+    float invDet = (abs(det) > 1e-10) ? (1.0 / det) : 0.0;
+    bool isFrontFacing = (det >= 0.0);
+
+    vec2 d = ndc - ndc0;
+    float a1 = (d.x * e2.y - d.y * e2.x) * invDet;
+    float a2 = (e1.x * d.y - e1.y * d.x) * invDet;
+    float a0 = 1.0 - a1 - a2;
+
+    float da1_dx = ( e2.y * invDet) * (2.0 * invVp.x);
+    float da2_dx = (-e1.y * invDet) * (2.0 * invVp.x);
+    float da0_dx = -(da1_dx + da2_dx);
+
+    float da1_dy = ( e2.x * invDet) * (2.0 * invVp.y);
+    float da2_dy = (-e1.x * invDet) * (2.0 * invVp.y);
+    float da0_dy = -(da1_dy + da2_dy);
+
+    vec3 q = vec3(a0, a1, a2) * invW;
+    float sumQ = q.x + q.y + q.z;
+    float invSumQ = (abs(sumQ) > 1e-10) ? (1.0 / sumQ) : 0.0;
+    vec3 b = (abs(det) > 1e-10) ? (q * invSumQ) : vec3(1.0 / 3.0);
+
+    vec3 dq_dx = vec3(da0_dx, da1_dx, da2_dx) * invW;
+    vec3 db_dx = (dq_dx - b * (dq_dx.x + dq_dx.y + dq_dx.z)) * invSumQ;
+
+    vec3 dq_dy = vec3(da0_dy, da1_dy, da2_dy) * invW;
+    vec3 db_dy = (dq_dy - b * (dq_dy.x + dq_dy.y + dq_dy.z)) * invSumQ;
+
+    vec3 worldPos = wp0 * b.x + wp1 * b.y + wp2 * b.z;
+    vec3 interpN = normalize(vec3(v0.nx, v0.ny, v0.nz) * b.x +
+                             vec3(v1.nx, v1.ny, v1.nz) * b.y +
+                             vec3(v2.nx, v2.ny, v2.nz) * b.z);
+    vec2 uv0 = vec2(v0.u, v0.v);
+    vec2 uv1 = vec2(v1.u, v1.v);
+    vec2 uv2 = vec2(v2.u, v2.v);
+    vec2 uv = uv0 * b.x + uv1 * b.y + uv2 * b.z;
+    vec2 dUvDx = clamp(uv0 * db_dx.x + uv1 * db_dx.y + uv2 * db_dx.z, vec2(-0.5), vec2(0.5));
+    vec2 dUvDy = clamp(uv0 * db_dy.x + uv1 * db_dy.y + uv2 * db_dy.z, vec2(-0.5), vec2(0.5));
+
+    vec3 tVec = vec3(v0.tx, v0.ty, v0.tz) * b.x +
+                vec3(v1.tx, v1.ty, v1.tz) * b.y +
+                vec3(v2.tx, v2.ty, v2.tz) * b.z;
+    float tLen = length(tVec);
+    vec4 interpTangent = vec4((tLen > 1e-5) ? (tVec / tLen) : vec3(1.0, 0.0, 0.0),
+                              (v0.tw < 0.0) ? -1.0 : 1.0);
+
+    // M21 DebugViewMode::VisBuffer (17): Nanite-style per-triangle Visibility Buffer ID mosaic!
+    if (debugMode == 17u) {
+        vec3 Ldbg = normalize(uCam.lightDirAndAmbient.xyz);
+        float shade = 0.45 + 0.55 * max(dot(interpN, Ldbg), 0.0);
+        uint triHashKey = ((instIdx + 1u) * 2654435761u) ^ ((primId + 1u) * 2246822519u);
+        vec3 triCol = HashColor(max(triHashKey, 1u));
+        WriteOutputs(px, vec4(triCol * shade, 1.0), interpN, 0.5, 0.0);
+        return;
+    }
+
+    uint matBufSlot = uCam.bindlessSlots.z;
+    uint matCount = max(1u, uCam.bindlessSlots.w);
+    uint matIdx = (inst.color.a >= 1.5)
+                      ? (uint(inst.color.a - 2.0 + 0.5) % matCount)
+                      : (inst.firstInstance % matCount);
+    matIdx = min(matIdx, matCount - 1u);
+
+    PbrMaterialGpu mat = uBindlessMatBuf[nonuniformEXT(matBufSlot)].materials[matIdx];
+    uint albSlot = mat.slotInfo.x;
+    uint mrSlot = mat.slotInfo.y;
+    uint sampSlot = mat.slotInfo.z;
+    uint normalSlot = mat.slotInfo.w;
+    uint occSlot = mat.extraSlots.x;
+    uint emissiveSlot = mat.extraSlots.y;
+    uint matFlags = mat.extraSlots.z;
+
+    vec4 albSample = textureGrad(
+        sampler2D(uBindlessTex[nonuniformEXT(albSlot)],
+                  uBindlessSamplers[nonuniformEXT(sampSlot)]),
+        uv, dUvDx, dUvDy);
+    vec3 baseColor = albSample.rgb * mat.baseTint.rgb;
+    baseColor = mix(baseColor, baseColor * inst.color.rgb, clamp(mat.pbrParams.w, 0.0, 1.0));
+
+    if ((matFlags & kMatFlagUnlit) != 0u &&
+        (debugMode == 0u || debugMode == 3u || debugMode == 8u)) {
+        WriteOutputs(px, vec4(baseColor, 1.0), interpN, 1.0, 0.0);
+        return;
+    }
+
+    vec4 mrSample = textureGrad(
+        sampler2D(uBindlessTex[nonuniformEXT(mrSlot)],
+                  uBindlessSamplers[nonuniformEXT(sampSlot)]),
+        uv, dUvDx, dUvDy);
+    float roughness = clamp(mrSample.g * mat.pbrParams.x, 0.08, 1.0);
+    float metallic = clamp(mrSample.b * mat.pbrParams.y, 0.0, 1.0);
+
+    vec2 shadowAo = textureLod(sampler2D(tShadowAo, sLinear), screenUv, 0.0).rg;
+    float sunVis = (uCam.invViewportAndFlags.w > 0.5) ? shadowAo.r : 1.0;
+    float ao = (uCam.invViewportAndFlags.w > 0.5) ? shadowAo.g : 1.0;
+
+    if (occSlot != 0u) {
+        float occR = textureGrad(
+            sampler2D(uBindlessTex[nonuniformEXT(occSlot)],
+                      uBindlessSamplers[nonuniformEXT(sampSlot)]),
+            uv, dUvDx, dUvDy).r;
+        ao *= mix(1.0, occR, clamp(mat.occlusionAndAlpha.x, 0.0, 1.0));
+    }
+
+    vec3 N = interpN;
+    if (uCam.lightingParams.y > 0.5 && normalSlot != 0u) {
+        vec3 mapN = textureGrad(
+            sampler2D(uBindlessTex[nonuniformEXT(normalSlot)],
+                      uBindlessSamplers[nonuniformEXT(sampSlot)]),
+            uv, dUvDx, dUvDy).xyz * 2.0 - vec3(1.0);
+        mapN.xy *= mat.emissiveAndScales.w;
+        vec3 T = interpTangent.xyz - N * dot(N, interpTangent.xyz);
+        float lenT = length(T);
+        if (lenT > 1e-5) {
+            T /= lenT;
+            vec3 B = cross(N, T) * interpTangent.w;
+            N = normalize(T * mapN.x + B * mapN.y + N * mapN.z);
+        }
+    }
+    if ((matFlags & kMatFlagDoubleSided) != 0u && !isFrontFacing) {
+        N = -N;
+    }
+
+    float fragDepth = texelFetch(sampler2D(tSceneDepth, sLinear), px, 0).r;
+
+    if (debugMode != 0u && debugMode != 8u) {
+        vec3 Ldbg = normalize(uCam.lightDirAndAmbient.xyz);
+        if (debugMode == 1u) {
+            float dVis = ComputeLinearDepthVis(fragDepth, max(uCam.reserved[0].y, 1e-3),
+                                               max(uCam.reserved[0].z, 1.0));
+            WriteOutputs(px, vec4(vec3(dVis), 1.0), N, roughness, metallic);
+            return;
+        } else if (debugMode == 2u) {
+            WriteOutputs(px, vec4(N * 0.5 + vec3(0.5), 1.0), N, roughness, metallic);
+            return;
+        } else if (debugMode == 3u) {
+            WriteOutputs(px, vec4(baseColor, 1.0), N, roughness, metallic);
+            return;
+        } else if (debugMode == 4u) {
+            WriteOutputs(px, vec4(metallic, roughness, ao, 1.0), N, roughness, metallic);
+            return;
+        } else if (debugMode == 5u) {
+            WriteOutputs(px, vec4(vec3(sunVis), 1.0), N, roughness, metallic);
+            return;
+        } else if (debugMode == 6u) {
+            WriteOutputs(px, vec4(vec3(ao), 1.0), N, roughness, metallic);
+            return;
+        } else if (debugMode == 7u) {
+            float shade = 0.50 + 0.50 * max(dot(N, Ldbg), 0.0);
+            WriteOutputs(px, vec4(HashColor(instIdx + 1u) * shade, 1.0), N, roughness, metallic);
+            return;
+        } else if (debugMode == 9u) {
+            uint cGridSlot = uint(uCam.reserved[1].y + 0.5);
+            uint clusterHits = 0u;
+            if (cGridSlot != 0u) {
+                uint gx = max(uint(uCam.reserved[2].z + 0.5), 1u);
+                uint gy = max(uint(uCam.reserved[2].w + 0.5), 1u);
+                uint gz = max(uint(uCam.reserved[3].w + 0.5), 1u);
+                uint cx = min(uint(screenUv.x * float(gx)), gx - 1u);
+                uint cy = min(uint(screenUv.y * float(gy)), gy - 1u);
+                float nearP = max(uCam.reserved[0].y, 1e-3);
+                float farP = max(uCam.reserved[0].z, 1.0);
+                float linZ = (nearP * farP) / max(farP - fragDepth * (farP - nearP), 1e-5);
+                int sliceI = int(log2(max(linZ, nearP)) * uCam.reserved[2].x + uCam.reserved[2].y);
+                uint cz = uint(clamp(sliceI, 0, int(gz) - 1));
+                uint cellIdx = cx + cy * gx + cz * (gx * gy);
+                clusterHits = uBindlessClusterGrid[nonuniformEXT(cGridSlot)].cells[cellIdx].y;
+            }
+            float shade = 0.55 + 0.45 * max(dot(N, Ldbg), 0.0);
+            WriteOutputs(px, vec4(ClusterHeatmapColor(float(clusterHits) / 12.0) * shade, 1.0),
+                         N, roughness, metallic);
+            return;
+        } else if (debugMode == 16u) {
+            float shade = 0.45 + 0.55 * max(dot(N, Ldbg), 0.0);
+            vec3 lodCol = (lodLevel == 0u) ? vec3(0.14, 0.88, 0.34)
+                          : ((lodLevel == 1u) ? vec3(0.96, 0.80, 0.14) : vec3(0.18, 0.54, 0.98));
+            WriteOutputs(px, vec4(lodCol * shade, 1.0), N, roughness, metallic);
+            return;
+        }
+    }
+
+    vec3 V = normalize(uCam.cameraPosAndTime.xyz - worldPos);
+    vec3 L = normalize(uCam.lightDirAndAmbient.xyz);
+    vec3 F0 = mix(vec3(0.04), baseColor, metallic);
+
+    float anisoStrength = clamp(mat.occlusionAndAlpha.w, 0.0, 1.0);
+    float anisoRot = mat.iridescenceAndAniso.w;
+    float iridFactor = clamp(mat.iridescenceAndAniso.x, 0.0, 1.0);
+    float iridIor = clamp(mat.iridescenceAndAniso.y, 1.01, 2.5);
+    float iridThick = clamp(mat.iridescenceAndAniso.z, 50.0, 1200.0);
+    vec3 sheenColor = max(mat.sheenColorAndRough.rgb, vec3(0.0));
+    float sheenRough = clamp(mat.sheenColorAndRough.w, 0.07, 1.0);
+
+    vec3 baseT = interpTangent.xyz - N * dot(N, interpTangent.xyz);
+    if (dot(baseT, baseT) < 1e-5) {
+        vec3 upRef = (abs(N.y) < 0.99) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+        baseT = normalize(cross(upRef, N));
+    } else {
+        baseT = normalize(baseT);
+    }
+    vec3 baseB = normalize(cross(N, baseT)) * interpTangent.w;
+    float ca = cos(anisoRot);
+    float sa = sin(anisoRot);
+    vec3 Ta = normalize(baseT * ca + baseB * sa);
+    vec3 Ba = normalize(cross(N, Ta));
+
+    // 1. Direct sun light
+    vec3 sunRadiance = vec3(3.15, 2.95, 2.65);
+    vec3 direct = EvalLightBrdf(N, Ta, Ba, V, L, baseColor, roughness, metallic, F0, anisoStrength,
+                                iridFactor, iridIor, iridThick, sheenColor, sheenRough,
+                                sunRadiance * sunVis);
+
+    // 2. Dynamic point lights
+    uint lightBufSlot = uCam.extraSlots.z;
+    uint lightCount = min(uCam.extraSlots.w, 16u);
+    if (lightBufSlot != 0u && lightCount > 0u) {
+        for (uint li = 0u; li < lightCount; ++li) {
+            PointLightGpu pl = uBindlessLightBuf[nonuniformEXT(lightBufSlot)].lights[li];
+            vec3 toLight = pl.posAndRadius.xyz - worldPos;
+            float dist = length(toLight);
+            float radius = max(pl.posAndRadius.w, 0.1);
+            if (dist < radius && dist > 1e-4) {
+                vec3 Lp = toLight / dist;
+                float normD = dist / radius;
+                float smoothWin = clamp(1.0 - normD * normD * normD * normD, 0.0, 1.0);
+                float atten = (smoothWin * smoothWin) / (dist * dist + 0.25);
+                direct += EvalLightBrdf(N, Ta, Ba, V, Lp, baseColor, roughness, metallic, F0,
+                                        anisoStrength, iridFactor, iridIor, iridThick, sheenColor,
+                                        sheenRough,
+                                        pl.colorAndIntensity.rgb * pl.colorAndIntensity.w * atten);
+            }
+        }
+    }
+
+    // 2.5. Clustered Forward+ 256 lights + Local light shadows
+    uint clusterLightSlot = uint(uCam.reserved[1].x + 0.5);
+    uint clusterGridSlot = uint(uCam.reserved[1].y + 0.5);
+    uint clusterIndexSlot = uint(uCam.reserved[1].z + 0.5);
+    uint localShadowSlot = uint(uCam.reserved[0].w + 0.5);
+    vec4 localShadowMask = (localShadowSlot != 0u)
+                               ? textureLod(sampler2D(uBindlessTex[nonuniformEXT(localShadowSlot)],
+                                                      sLinear),
+                                            screenUv, 0.0)
+                               : vec4(1.0);
+    if (clusterLightSlot != 0u && clusterGridSlot != 0u && clusterIndexSlot != 0u) {
+        uint gx = max(uint(uCam.reserved[2].z + 0.5), 1u);
+        uint gy = max(uint(uCam.reserved[2].w + 0.5), 1u);
+        uint gz = max(uint(uCam.reserved[3].w + 0.5), 1u);
+        uint cx = min(uint(screenUv.x * float(gx)), gx - 1u);
+        uint cy = min(uint(screenUv.y * float(gy)), gy - 1u);
+        float nearP = max(uCam.reserved[0].y, 1e-3);
+        float farP = max(uCam.reserved[0].z, 1.0);
+        float linZ = (nearP * farP) / max(farP - fragDepth * (farP - nearP), 1e-5);
+        int sliceI = int(log2(max(linZ, nearP)) * uCam.reserved[2].x + uCam.reserved[2].y);
+        uint cz = uint(clamp(sliceI, 0, int(gz) - 1));
+        uint cellIdx = cx + cy * gx + cz * (gx * gy);
+
+        uvec2 cell = uBindlessClusterGrid[nonuniformEXT(clusterGridSlot)].cells[cellIdx];
+        uint offset = cell.x;
+        uint count = min(cell.y, 64u);
+        for (uint k = 0u; k < count; ++k) {
+            uint lightId =
+                uBindlessClusterIndices[nonuniformEXT(clusterIndexSlot)].indices[offset + k];
+            ClusterLightGpu cl =
+                uBindlessClusterLights[nonuniformEXT(clusterLightSlot)].lights[lightId];
+            vec3 toLight = cl.posAndRadius.xyz - worldPos;
+            float dist = length(toLight);
+            float radius = max(cl.posAndRadius.w, 0.1);
+            if (dist < radius && dist > 1e-4) {
+                vec3 Lp = toLight / dist;
+                float normD = dist / radius;
+                float win = clamp(1.0 - normD * normD * normD * normD, 0.0, 1.0);
+                float atten = (win * win) / (dist * dist + 0.25);
+                if (cl.outerCosAndType.y > 0.5) {
+                    float cosAng = dot(-Lp, normalize(cl.dirAndInnerCos.xyz));
+                    float innerC = cl.dirAndInnerCos.w;
+                    float outerC = cl.outerCosAndType.x;
+                    float spotFade = clamp((cosAng - outerC) / max(innerC - outerC, 1e-4), 0.0, 1.0);
+                    atten *= spotFade * spotFade;
+                }
+                int shChan = int(floor(cl.outerCosAndType.z + 0.5));
+                float localVis = 1.0;
+                if (shChan == 0) localVis = localShadowMask.r;
+                else if (shChan == 1) localVis = localShadowMask.g;
+                else if (shChan == 2) localVis = localShadowMask.b;
+                else if (shChan == 3) localVis = localShadowMask.a;
+                atten *= localVis;
+                if (atten > 1e-5) {
+                    direct += EvalLightBrdf(N, Ta, Ba, V, Lp, baseColor, roughness, metallic, F0,
+                                            anisoStrength, iridFactor, iridIor, iridThick,
+                                            sheenColor, sheenRough,
+                                            cl.colorAndIntensity.rgb * cl.colorAndIntensity.w * atten);
+                }
+            }
+        }
+    }
+
+    // 3. Split-Sum IBL / Hemisphere ambient
+    float NdotV = max(dot(N, V), 1e-4);
+    vec3 N_ibl = N;
+    if (anisoStrength > 0.01) {
+        vec3 anisoDir = Ba;
+        vec3 anisoTan = cross(anisoDir, V);
+        vec3 anisoNorm = cross(anisoTan, anisoDir);
+        float lenAn = length(anisoNorm);
+        if (lenAn > 1e-4) {
+            anisoNorm /= lenAn;
+            float bendFactor = anisoStrength * clamp(1.5 * roughness, 0.0, 1.0);
+            N_ibl = normalize(mix(N, anisoNorm, bendFactor));
+        }
+    }
+    vec3 R = reflect(-V, N_ibl);
+    vec3 F_env = FresnelSchlickRoughness(NdotV, F0, roughness);
+    if (iridFactor > 0.001) {
+        vec3 iridEnv = EvalIridescence(1.0, iridIor, NdotV, iridThick, F0);
+        F_env = mix(F_env, iridEnv, iridFactor * (1.0 - roughness * 0.5));
+    }
+    vec3 kD_env = (vec3(1.0) - F_env) * (1.0 - metallic);
+
+    vec3 ambient;
+    vec3 envSpec;
+    if (uCam.lightingParams.x > 0.5 && uCam.bindlessSlots.x != 0u &&
+        uCam.extraSlots.x != 0u && uCam.extraSlots.y != 0u) {
+        float iblGain = max(uCam.lightingParams.w, 0.1);
+        vec3 irradiance = textureLod(
+            sampler2D(uBindlessTex[nonuniformEXT(uCam.bindlessSlots.x)], sLinear),
+            DirToEquirectUv(N), 0.0).rgb;
+        vec3 prefiltered = textureLod(
+            sampler2D(uBindlessTex[nonuniformEXT(uCam.extraSlots.x)], sLinear),
+            DirToEquirectUv(R), roughness * 4.0).rgb;
+        vec2 brdfLut = textureLod(
+            sampler2D(uBindlessTex[nonuniformEXT(uCam.extraSlots.y)], sLinear),
+            vec2(clamp(NdotV, 0.01, 0.99), clamp(roughness, 0.02, 0.99)), 0.0).rg;
+
+        ambient = kD_env * baseColor * irradiance * iblGain * ao;
+        envSpec = prefiltered * (F_env * brdfLut.x + vec3(brdfLut.y)) * iblGain * ao;
+    } else {
+        vec3 skyColor = vec3(0.32, 0.44, 0.65);
+        vec3 groundColor = vec3(0.14, 0.12, 0.10);
+        vec3 hemi = mix(groundColor, skyColor, N.y * 0.5 + 0.5);
+        ambient = kD_env * baseColor * hemi * (uCam.lightDirAndAmbient.w * 2.1) * ao;
+        vec3 envRefl = mix(groundColor, skyColor * 1.5, R.y * 0.5 + 0.5);
+        envSpec = envRefl * F_env * (1.0 - roughness * 0.65) * ao;
+    }
+
+    float maxSheenEnv = max(sheenColor.r, max(sheenColor.g, sheenColor.b));
+    if (maxSheenEnv > 0.001) {
+        float grazing = pow(1.0 - clamp(NdotV, 0.0, 1.0), mix(2.2, 4.2, sheenRough));
+        vec3 sheenEnvCol = (uCam.lightingParams.x > 0.5 && uCam.bindlessSlots.x != 0u)
+                               ? textureLod(sampler2D(uBindlessTex[nonuniformEXT(uCam.bindlessSlots.x)], sLinear),
+                                            DirToEquirectUv(N), 0.0).rgb
+                               : vec3(0.45, 0.52, 0.62);
+        envSpec += sheenColor * sheenEnvCol * grazing * 0.65 * ao;
+    }
+
+    // 4. Emissive
+    vec3 emissive = vec3(0.0);
+    if ((matFlags & kMatFlagLegacyMrEmissive) != 0u) {
+        emissive = baseColor * (mrSample.r * mat.pbrParams.z);
+    } else if (emissiveSlot != 0u) {
+        vec3 emTex = textureGrad(
+            sampler2D(uBindlessTex[nonuniformEXT(emissiveSlot)],
+                      uBindlessSamplers[nonuniformEXT(sampSlot)]),
+            uv, dUvDx, dUvDy).rgb;
+        emissive = emTex * mat.emissiveAndScales.rgb;
+    } else {
+        emissive = mat.emissiveAndScales.rgb;
+    }
+
+    vec3 baseLit = direct + ambient + envSpec;
+
+    // 5. Clearcoat
+    float clearcoatFactor = clamp(mat.clearcoatAndTransmission.x, 0.0, 1.0);
+    if (clearcoatFactor > 0.001) {
+        float ccRough = clamp(mat.clearcoatAndTransmission.y, 0.04, 1.0);
+        vec3 F_cc_view = FresnelSchlickRoughness(NdotV, vec3(0.04), ccRough);
+        float NdotL_sun = max(dot(N, L), 0.0);
+        vec3 ccDirect = vec3(0.0);
+        if (NdotL_sun > 0.0) {
+            vec3 H_cc = normalize(V + L);
+            float D_cc = DistributionGGX(N, H_cc, ccRough);
+            float G_cc = GeometrySmith(N, V, L, ccRough);
+            vec3 F_cc_l = FresnelSchlick(max(dot(H_cc, V), 0.0), vec3(0.04));
+            ccDirect = (D_cc * G_cc * F_cc_l) / max(4.0 * NdotV * NdotL_sun, 1e-4) *
+                       (sunRadiance * sunVis) * NdotL_sun;
+        }
+        vec3 ccEnv = vec3(0.0);
+        if (uCam.lightingParams.x > 0.5 && uCam.extraSlots.x != 0u && uCam.extraSlots.y != 0u) {
+            vec3 ccPre = textureLod(
+                sampler2D(uBindlessTex[nonuniformEXT(uCam.extraSlots.x)], sLinear),
+                DirToEquirectUv(R), ccRough * 4.0).rgb;
+            vec2 ccBrdf = textureLod(
+                sampler2D(uBindlessTex[nonuniformEXT(uCam.extraSlots.y)], sLinear),
+                vec2(clamp(NdotV, 0.01, 0.99), clamp(ccRough, 0.02, 0.99)), 0.0).rg;
+            ccEnv = ccPre * (F_cc_view * ccBrdf.x + vec3(ccBrdf.y)) *
+                    max(uCam.lightingParams.w, 0.1) * ao;
+        } else {
+            vec3 skyC = vec3(0.32, 0.44, 0.65);
+            vec3 gndC = vec3(0.14, 0.12, 0.10);
+            ccEnv = mix(gndC, skyC * 1.5, R.y * 0.5 + 0.5) * F_cc_view * (1.0 - ccRough * 0.6) * ao;
+        }
+        baseLit = baseLit * (1.0 - clearcoatFactor * F_cc_view.r) +
+                  clearcoatFactor * (ccDirect + ccEnv);
+    }
+
+    WriteOutputs(px, vec4(baseLit + emissive, 1.0), N, roughness, metallic);
+}

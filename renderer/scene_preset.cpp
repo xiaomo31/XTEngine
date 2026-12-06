@@ -85,6 +85,7 @@ const char* DebugViewToJsonName(DebugViewMode m) noexcept {
         case DebugViewMode::RtReflections: return "rt-refl";
         case DebugViewMode::SvgfVariance: return "variance";
         case DebugViewMode::LodLevel: return "lod";
+        case DebugViewMode::VisBuffer: return "visbuf";
         case DebugViewMode::Final:
         case DebugViewMode::Count: break;
     }
@@ -108,6 +109,7 @@ DebugViewMode DebugViewFromJsonName(const std::string& s) noexcept {
     if (s == "rt-refl") return DebugViewMode::RtReflections;
     if (s == "variance") return DebugViewMode::SvgfVariance;
     if (s == "lod") return DebugViewMode::LodLevel;
+    if (s == "visbuf") return DebugViewMode::VisBuffer;
     return DebugViewMode::Final;
 }
 
@@ -278,6 +280,7 @@ std::string SerializeRenderPresetJson(const SceneRendererConfig& cfg) {
     os << "  \"enableLod\": " << bstr(cfg.enableLod) << ",\n";
     os << "  \"lodBias\": " << fmtFloat(cfg.lodBias) << ",\n";
     os << "  \"enableStressScene\": " << bstr(cfg.enableStressScene) << ",\n";
+    os << "  \"enableVisBuffer\": " << bstr(cfg.enableVisBuffer) << ",\n";
     os << "  \"enableVolumetricFog\": " << bstr(cfg.enableVolumetricFog) << ",\n";
     os << "  \"volumetricFogDensity\": " << fmtFloat(cfg.volumetricFogDensity) << ",\n";
     os << "  \"volumetricFogAnisotropy\": " << fmtFloat(cfg.volumetricFogAnisotropy) << ",\n";
@@ -366,6 +369,7 @@ bool DeserializeRenderPresetJson(std::string_view jsonText, SceneRendererConfig&
         else if (key == "enableLod") ok = readBool(tmp.enableLod);
         else if (key == "lodBias") ok = readFloat(tmp.lodBias, 0.1f, 5.0f);
         else if (key == "enableStressScene") ok = readBool(tmp.enableStressScene);
+        else if (key == "enableVisBuffer") ok = readBool(tmp.enableVisBuffer);
         else if (key == "enableVolumetricFog") ok = readBool(tmp.enableVolumetricFog);
         else if (key == "volumetricFogDensity") ok = readFloat(tmp.volumetricFogDensity, 0.0f, 0.25f);
         else if (key == "volumetricFogAnisotropy") ok = readFloat(tmp.volumetricFogAnisotropy, -0.85f, 0.85f);

@@ -195,7 +195,7 @@ enum class Format : uint16_t {
     R8Unorm, R8Snorm, R8Uint, R8Sint,
     R16Unorm, R16Float, R16Uint, R16Sint,
     R32Float, R32Uint, R32Sint,
-    RG8Unorm, RG16Float, RG32Float,
+    RG8Unorm, RG16Float, RG32Float, RG32Uint,
     RGB32Float, RGB32Uint, RGB32Sint,
     RGBA8Unorm, RGBA8UnormSrgb, RGBA8Uint, RGBA8Sint,
     BGRA8Unorm, BGRA8UnormSrgb,

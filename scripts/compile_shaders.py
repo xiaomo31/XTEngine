@@ -74,6 +74,10 @@ SHADER_SPECS = [
     ("local_light_shadow_depth.vert", "kLocalLightShadowDepthVertSpv", "Vertex", "vulkan1.2"),
     ("local_light_shadow.comp", "kLocalLightShadowAtlasCompSpv", "Compute", "vulkan1.2"),
     ("local_light_shadow.comp", "kLocalLightShadowRtCompSpv", "Compute", "vulkan1.2", ("ENABLE_LOCAL_SHADOW_RAYQUERY=1",)),
+    ("visbuffer_write.vert", "kVisBufferWriteVertSpv", "Vertex", "vulkan1.2"),
+    ("visbuffer_write.frag", "kVisBufferWriteFragSpv", "Fragment", "vulkan1.2"),
+    ("visbuffer_write_alphamask.frag", "kVisBufferWriteAlphaMaskFragSpv", "Fragment", "vulkan1.2"),
+    ("visbuffer_shade.comp", "kVisBufferShadeCompSpv", "Compute", "vulkan1.2"),
 ]
 
 

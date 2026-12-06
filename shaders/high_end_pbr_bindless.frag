@@ -435,6 +435,11 @@ void main() {
                           : ((lodLevel == 1u) ? vec3(0.96, 0.80, 0.14) : vec3(0.18, 0.54, 0.98));
             outHdrColor = vec4(lodCol * shade, outAlpha);
             return;
+        } else if (debugMode == 17u) {
+            float shade = 0.45 + 0.55 * max(dot(N, Ldbg), 0.0);
+            uint triKey = (max(clusterId, 1u) * 2654435761u) ^ ((uint(gl_PrimitiveID) + 1u) * 2246822519u);
+            outHdrColor = vec4(HashClusterColor(max(triKey, 1u)) * shade, outAlpha);
+            return;
         }
     }
 
