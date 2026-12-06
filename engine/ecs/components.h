@@ -119,4 +119,130 @@ struct OceanComponent {
     bool dirty = true;
 };
 
+// --- E4: Physics, Collision, M23 Ocean Buoyancy & Kinematic Character Controller ---
+
+enum class BodyMotionType : uint8_t {
+    Static = 0u,
+    Dynamic = 1u,
+    Kinematic = 2u,
+};
+
+struct RigidBodyComponent {
+    BodyMotionType motionType = BodyMotionType::Dynamic;
+    float mass = 1.0f;
+    float linearDamping = 0.04f;
+    float angularDamping = 0.08f;
+    float restitution = 0.12f;
+    float friction = 0.58f;
+    float gravityScale = 1.0f;
+    bool lockRotation = false;
+    bool allowSleep = true;
+
+    // Runtime dynamic state (serialized so PIE & scene snapshots restore identically)
+    Vec3 linearVelocity{0.0f, 0.0f, 0.0f};
+    Vec3 angularVelocity{0.0f, 0.0f, 0.0f};
+    Vec3 accumulatedForce{0.0f, 0.0f, 0.0f};
+    Vec3 accumulatedTorque{0.0f, 0.0f, 0.0f};
+    float sleepTimer = 0.0f;
+    bool sleeping = false;
+
+    void AddForce(const Vec3& f) noexcept {
+        accumulatedForce += f;
+        sleeping = false;
+        sleepTimer = 0.0f;
+    }
+
+    void AddForceAtPoint(const Vec3& f, const Vec3& worldPoint, const Vec3& com) noexcept {
+        accumulatedForce += f;
+        accumulatedTorque += Cross(worldPoint - com, f);
+        sleeping = false;
+        sleepTimer = 0.0f;
+    }
+
+    void AddImpulse(const Vec3& imp) noexcept {
+        if (motionType == BodyMotionType::Dynamic && mass > 1e-6f) {
+            linearVelocity += imp * (1.0f / mass);
+            sleeping = false;
+            sleepTimer = 0.0f;
+        }
+    }
+
+    void WakeUp() noexcept {
+        sleeping = false;
+        sleepTimer = 0.0f;
+    }
+};
+
+enum class ColliderShape : uint8_t {
+    Box = 0u,
+    Sphere = 1u,
+    Capsule = 2u,
+    StaticMesh = 3u,
+};
+
+struct ColliderComponent {
+    ColliderShape shape = ColliderShape::Box;
+    Vec3 halfExtents{0.57735f, 0.57735f, 0.57735f};  // Local half-extents (before Transform::scale)
+    float radius = 0.50f;                             // Local Sphere / Capsule radius
+    float halfHeight = 0.50f;                         // Local Capsule cylinder half-height
+    Vec3 offset{0.0f, 0.0f, 0.0f};                    // Local offset in entity space
+    bool isTrigger = false;
+    uint32_t collisionLayer = 1u;
+    uint32_t collisionMask = 0xFFFFFFFFu;
+};
+
+struct BuoyancyPoint {
+    Vec3 localOffset{0.0f, 0.0f, 0.0f};  // Local sample offset (scaled by Transform::scale)
+    float radius = 0.42f;                // Effective spherical hull radius at sample point
+};
+
+struct BuoyancyComponent {
+    static constexpr uint32_t kMaxPoints = 8u;
+
+    bool enabled = true;
+    float waterDensity = 1025.0f;       // Seawater density (kg/m^3)
+    float volumeScale = 1.0f;           // Buoyancy lift multiplier
+    float linearWaterDrag = 2.6f;       // Linear fluid drag when submerged
+    float angularWaterDrag = 3.2f;      // Angular fluid drag when submerged
+    float waveHorizontalPush = 0.35f;   // Horizontal wave surge coupling
+    uint32_t pointCount = 4u;
+    BuoyancyPoint points[kMaxPoints] = {
+        {{-0.45f, -0.22f, -0.45f}, 0.42f},
+        {{0.45f, -0.22f, -0.45f}, 0.42f},
+        {{0.45f, -0.22f, 0.45f}, 0.42f},
+        {{-0.45f, -0.22f, 0.45f}, 0.42f},
+        {},
+        {},
+        {},
+        {},
+    };
+
+    // Runtime read-only telemetry updated by PhysicsWorld::Step
+    float lastSubmersionRatio = 0.0f;
+    float lastWaveHeight = 0.0f;
+};
+
+struct CharacterControllerComponent {
+    float radius = 0.36f;
+    float halfHeight = 0.48f;           // Total height = 2*halfHeight + 2*radius = 1.68 m
+    float maxSlopeAngleDeg = 46.0f;     // Steepest walkable ground angle
+    float stepHeight = 0.38f;           // Automatic step-up clearance (stairs / ledges)
+    float moveSpeed = 4.6f;
+    float sprintMultiplier = 1.60f;
+    float jumpSpeed = 6.2f;
+    float gravity = 18.0f;
+    float swimBuoyancyAccel = 24.0f;    // Upward acceleration when swimming in FFT ocean
+
+    // Gameplay input per fixed tick
+    Vec3 desiredMoveDir{0.0f, 0.0f, 0.0f};
+    bool sprint = false;
+    bool jumpRequested = false;
+
+    // Runtime controller state
+    Vec3 velocity{0.0f, 0.0f, 0.0f};
+    bool isGrounded = false;
+    bool isSwimming = false;
+    Vec3 groundNormal{0.0f, 1.0f, 0.0f};
+};
+
 }  // namespace engine::ecs

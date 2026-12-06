@@ -37,14 +37,15 @@ rhi::Result OceanPass::Initialize(rhi::Device& device, rhi::Format hdrFormat,
 
     auto createFftTex = [&](const char* texName, const char* viewName,
                             rhi::Handle<rhi::Texture>& outTex,
-                            rhi::Handle<rhi::TextureView>& outView) -> rhi::Result {
+                            rhi::Handle<rhi::TextureView>& outView,
+                            rhi::TextureUsage extraUsage = rhi::TextureUsage::None) -> rhi::Result {
         rhi::TextureDesc td{};
         td.type = rhi::TextureType::Texture2D;
         td.format = rhi::Format::RGBA16Float;
         td.extent = {kFftSize, kFftSize, 1};
         td.mipLevels = 1;
         td.arrayLayers = 1;
-        td.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage;
+        td.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage | extraUsage;
         td.memory = rhi::MemoryType::GpuOnly;
         td.debugName = texName;
         rhi::Result r = device.CreateTexture(td, outTex);
@@ -70,7 +71,7 @@ rhi::Result OceanPass::Initialize(rhi::Device& device, rhi::Format hdrFormat,
     r = createFftTex("OceanFftTmpDz", "OceanFftTmpDzView", fftTmpDzTex_, fftTmpDzView_);
     if (!r.ok()) return r;
     r = createFftTex("OceanDisplacement", "OceanDisplacementView", displacementTex_,
-                     displacementView_);
+                     displacementView_, rhi::TextureUsage::CopySrc);
     if (!r.ok()) return r;
     r = createFftTex("OceanNormalFoam", "OceanNormalFoamView", normalFoamTex_, normalFoamView_);
     if (!r.ok()) return r;

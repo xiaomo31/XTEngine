@@ -974,6 +974,16 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
             r = device_.CreateBuffer(prbDesc, frameSlots_[s].pickReadbackBuf);
             if (!r.ok()) return r;
         }
+        if (oceanPass_.IsSupported()) {
+            rhi::BufferDesc orbDesc{};
+            orbDesc.size = static_cast<uint64_t>(passes::OceanPass::kFftSize) *
+                           static_cast<uint64_t>(passes::OceanPass::kFftSize) * 8ull;
+            orbDesc.usage = rhi::BufferUsage::CopyDst;
+            orbDesc.memory = rhi::MemoryType::Readback;
+            orbDesc.debugName = "FrameSlotOceanHeightReadback";
+            r = device_.CreateBuffer(orbDesc, frameSlots_[s].oceanHeightReadbackBuf);
+            if (!r.ok()) return r;
+        }
     }
 
     // 3. 加载外部 glTF 2.0 / GLB 资产或生成内置程序化场景，并同步切分/打包 Meshlet 簇数据
@@ -3574,7 +3584,7 @@ void SceneRenderer::PollPendingPixelPicks() noexcept {
             hasCompletedPickResult_ = true;
             slot.pickReadbackPending = false;
             slot.pickReadbackTicket = {};
-        } else if (rr.code != rhi::ErrorCode::Timeout) {
+        } else if (rr.code != rhi::ErrorCode::Timeout && rr.code != rhi::ErrorCode::NotReady) {
             slot.pickReadbackPending = false;
             slot.pickReadbackTicket = {};
         }
@@ -3586,6 +3596,109 @@ bool SceneRenderer::ConsumePixelPickResult(PixelPickResult& outResult) noexcept 
     if (!hasCompletedPickResult_) return false;
     outResult = completedPickResult_;
     hasCompletedPickResult_ = false;
+    return true;
+}
+
+namespace {
+inline float HalfBitsToFloat(uint16_t h) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16u;
+    const uint32_t exp = (h >> 10u) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t bits = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;
+        } else {
+            uint32_t m = mant;
+            int32_t e = -14;
+            while ((m & 0x0400u) == 0u) {
+                m <<= 1u;
+                --e;
+            }
+            m &= 0x03FFu;
+            bits = sign | (static_cast<uint32_t>(e + 127) << 23u) | (m << 13u);
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7F800000u | (mant << 13u);
+    } else {
+        bits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return std::isfinite(out) ? out : 0.0f;
+}
+}  // namespace
+
+void SceneRenderer::SetOceanHeightReadbackEnabled(bool enabled, uint32_t frameInterval) noexcept {
+    oceanHeightReadbackEnabled_ = enabled;
+    oceanHeightReadbackInterval_ = std::clamp(frameInterval, 1u, 16u);
+}
+
+void SceneRenderer::PollPendingOceanHeightReadbacks() noexcept {
+    auto* rbm = device_.GetReadbackManager();
+    if (!rbm) return;
+    constexpr uint32_t kFftN = passes::OceanPass::kFftSize;
+    constexpr uint32_t kGridN = OceanHeightFieldSnapshot::kGridRes;
+    constexpr uint32_t kBlock = kFftN / kGridN;  // 4x4 box downsample from 128x128 -> 32x32
+    constexpr size_t kExpectedBytes = static_cast<size_t>(kFftN) * kFftN * 8u;
+
+    for (auto& slot : frameSlots_) {
+        if (!slot.oceanHeightReadbackPending || !slot.oceanHeightReadbackTicket.ready.IsValid()) {
+            continue;
+        }
+        if (oceanHeightScratchBytes_.size() < kExpectedBytes) {
+            oceanHeightScratchBytes_.resize(kExpectedBytes);
+        }
+        rhi::Result rr = rbm->WaitFor(slot.oceanHeightReadbackTicket,
+                                      std::span<std::byte>(oceanHeightScratchBytes_.data(),
+                                                           kExpectedBytes),
+                                      0ull);
+        if (rr.ok()) {
+            const auto* halfData =
+                reinterpret_cast<const uint16_t*>(oceanHeightScratchBytes_.data());
+            constexpr float kInvBox = 1.0f / static_cast<float>(kBlock * kBlock);
+            for (uint32_t gz = 0u; gz < kGridN; ++gz) {
+                for (uint32_t gx = 0u; gx < kGridN; ++gx) {
+                    float sumX = 0.0f;
+                    float sumY = 0.0f;
+                    float sumZ = 0.0f;
+                    const uint32_t baseZ = gz * kBlock;
+                    const uint32_t baseX = gx * kBlock;
+                    for (uint32_t dz = 0u; dz < kBlock; ++dz) {
+                        const uint32_t row = (baseZ + dz) * kFftN;
+                        for (uint32_t dx = 0u; dx < kBlock; ++dx) {
+                            const size_t idx = static_cast<size_t>(row + baseX + dx) * 4u;
+                            sumX += HalfBitsToFloat(halfData[idx + 0u]);
+                            sumY += HalfBitsToFloat(halfData[idx + 1u]);
+                            sumZ += HalfBitsToFloat(halfData[idx + 2u]);
+                        }
+                    }
+                    const size_t outIdx = static_cast<size_t>(gz) * kGridN + gx;
+                    latestOceanHeightField_.dispX[outIdx] = sumX * kInvBox;
+                    latestOceanHeightField_.heights[outIdx] = sumY * kInvBox;
+                    latestOceanHeightField_.dispZ[outIdx] = sumZ * kInvBox;
+                }
+            }
+            latestOceanHeightField_.valid = true;
+            latestOceanHeightField_.generation += 1u;
+            latestOceanHeightField_.waterLevel = slot.oceanReadbackWaterLevel;
+            latestOceanHeightField_.patchSizeL1 = 28.0f;
+            latestOceanHeightField_.patchSizeL2 = 7.5f;
+            latestOceanHeightField_.waveAmplitude = slot.oceanReadbackWaveAmp;
+            latestOceanHeightField_.oceanTimeSec = slot.oceanReadbackTimeSec;
+            slot.oceanHeightReadbackPending = false;
+            slot.oceanHeightReadbackTicket = {};
+        } else if (rr.code != rhi::ErrorCode::Timeout && rr.code != rhi::ErrorCode::NotReady) {
+            slot.oceanHeightReadbackPending = false;
+            slot.oceanHeightReadbackTicket = {};
+        }
+    }
+}
+
+bool SceneRenderer::GetLatestOceanHeightField(OceanHeightFieldSnapshot& outSnapshot) noexcept {
+    PollPendingOceanHeightReadbacks();
+    if (!latestOceanHeightField_.valid) return false;
+    outSnapshot = latestOceanHeightField_;
     return true;
 }
 
@@ -3650,6 +3763,7 @@ rhi::Result SceneRenderer::RenderFrame(uint64_t frameIndex, float dtSeconds) {
         slot.exposureReadbackPending = false;
     }
     PollPendingPixelPicks();
+    PollPendingOceanHeightReadbacks();
 
     rhi::AcquireResult acq{};
     rhi::Result r = sc->AcquireNextImage(acq, 1000000000ull);
@@ -3714,6 +3828,7 @@ rhi::Result SceneRenderer::RenderToTexture(uint64_t frameIndex, float dtSeconds,
         slot.exposureReadbackPending = false;
     }
     PollPendingPixelPicks();
+    PollPendingOceanHeightReadbacks();
 
     rhi::SubmissionToken finalTok{};
     rhi::Result r =
@@ -6138,6 +6253,11 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     }
     uint32_t vOceanDepthCopy = 0;
     uint32_t vOceanNormFoam = 0;
+    uint32_t vOceanHeightStaging = 0;
+    const bool runOceanHeightReadback =
+        runOceanThisFrame && oceanHeightReadbackEnabled_ &&
+        slot.oceanHeightReadbackBuf.IsValid() && !slot.oceanHeightReadbackPending &&
+        ((frameIndex % std::max<uint32_t>(1u, oceanHeightReadbackInterval_)) == 0u);
     if (runOceanThisFrame) {
         vOceanDepthCopy = renderGraph_.ImportExternalTexture(
             pooledOceanDepthCopyTex, rhi::ResourceState::Undefined, rhi::ResourceState::ShaderRead);
@@ -6146,6 +6266,11 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                                               : rhi::ResourceState::Undefined;
         vOceanNormFoam = renderGraph_.ImportExternalTexture(
             oceanPass_.GetNormalFoamTexture(), nfInit, rhi::ResourceState::ShaderRead);
+        if (runOceanHeightReadback) {
+            vOceanHeightStaging = renderGraph_.ImportExternalBuffer(
+                slot.oceanHeightReadbackBuf, rhi::ResourceState::Common,
+                rhi::ResourceState::CopyDst);
+        }
     }
 
     uint32_t vOutput = 0;
@@ -6164,6 +6289,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     rhi::Result statsEnqueueErr = rhi::Result::Success();
     rhi::ReadbackTicket pendingStatsTicket{};
     rhi::ReadbackTicket pendingPickTicket{};
+    rhi::ReadbackTicket pendingOceanHeightTicket{};
 
     // Pass 0A-0 (E2 可选): 流式动态网格 VB/IB/BLAS 零 WaitIdle 异步上传与 BLAS 首次构建
     if (hasStreamedMeshUploads) {
@@ -7941,6 +8067,44 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                 if (!dr.ok() && oceanRecordErr.ok()) oceanRecordErr = dr;
                 cl.EndRenderPass();
             });
+
+        // XTEngine E4: 非阻塞异步回读 128x128 FFT 位移场供物理浮力引擎降采样至 32x32 高度场（零 WaitIdle）
+        if (runOceanHeightReadback && vOceanHeightStaging != 0) {
+            std::array<graph::PassResourceUsage, 2> ohUsages{{
+                {vOceanNormFoam, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+                {vOceanHeightStaging, graph::ResourceAccess::CopyDst, {}},
+            }};
+            renderGraph_.AddPass(
+                "OceanHeightReadbackPass", rhi::QueueType::Graphics, ohUsages,
+                [this, vOceanHeightStaging, &pendingOceanHeightTicket, &oceanRecordErr](
+                    rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
+                    const auto dispTex = oceanPass_.GetDisplacementTexture();
+                    rhi::BarrierDesc pre{};
+                    pre.texture = dispTex;
+                    pre.range = {0, 1, 0, 1};
+                    pre.before = rhi::ResourceState::ShaderRead;
+                    pre.after = rhi::ResourceState::CopySrc;
+                    cl.ResourceBarriers({&pre, 1});
+
+                    rhi::ReadbackDesc rd{};
+                    rd.stagingBuffer = res.GetBuffer(vOceanHeightStaging);
+                    rd.texture = dispTex;
+                    rd.mip = 0u;
+                    rd.arrayLayer = 0u;
+                    rd.aspect = rhi::TextureAspect::All;
+                    rd.extent = {passes::OceanPass::kFftSize, passes::OceanPass::kFftSize, 1u};
+                    rhi::Result rr =
+                        device_.GetReadbackManager()->Enqueue(cl, rd, &pendingOceanHeightTicket);
+                    if (!rr.ok() && oceanRecordErr.ok()) oceanRecordErr = rr;
+
+                    rhi::BarrierDesc post{};
+                    post.texture = dispTex;
+                    post.range = {0, 1, 0, 1};
+                    post.before = rhi::ResourceState::CopySrc;
+                    post.after = rhi::ResourceState::ShaderRead;
+                    cl.ResourceBarriers({&post, 1});
+                });
+        }
     }
 
     // Pass 3A-2 (可选): TransparentPass —— glTF BLEND 半透明与 KHR_materials_transmission 物理折射材质由远及近排序绘制
@@ -8441,6 +8605,15 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             slot.pickNormY = framePickReq.normY;
         }
     }
+    if (runOceanHeightReadback && pendingOceanHeightTicket.size > 0 && finalTok.IsValid()) {
+        if (device_.GetReadbackManager()->Register(finalTok, pendingOceanHeightTicket).ok()) {
+            slot.oceanHeightReadbackTicket = pendingOceanHeightTicket;
+            slot.oceanHeightReadbackPending = true;
+            slot.oceanReadbackWaterLevel = config_.oceanWaterLevel;
+            slot.oceanReadbackWaveAmp = config_.oceanWaveAmplitude;
+            slot.oceanReadbackTimeSec = oceanTimeSec_;
+        }
+    }
 
     if (hasInstanceUpload) {
         instancesDirty_ = false;
@@ -8684,6 +8857,12 @@ void SceneRenderer::ShutdownResources() {
             slot.pickReadbackBuf = {};
         }
         slot.pickReadbackPending = false;
+        if (slot.oceanHeightReadbackBuf.IsValid()) {
+            (void)device_.Destroy(slot.oceanHeightReadbackBuf);
+            slot.oceanHeightReadbackBuf = {};
+        }
+        slot.oceanHeightReadbackPending = false;
+        slot.oceanHeightReadbackTicket = {};
         for (auto& sc : slot.secondaryContexts) {
             if (sc) sc->Shutdown();
         }

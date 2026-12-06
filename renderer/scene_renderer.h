@@ -423,6 +423,21 @@ struct PixelPickResult {
     float normY = 0.0f;
 };
 
+// XTEngine E4：M23 FFT 海洋位移场异步降采样回读快照（32x32 周期格网，供物理浮力引擎零 WaitIdle 采样）
+struct OceanHeightFieldSnapshot {
+    static constexpr uint32_t kGridRes = 32u;
+    bool valid = false;
+    uint64_t generation = 0u;
+    float waterLevel = -0.35f;
+    float patchSizeL1 = 28.0f;
+    float patchSizeL2 = 7.5f;
+    float waveAmplitude = 1.0f;
+    float oceanTimeSec = 0.0f;
+    std::array<float, kGridRes * kGridRes> heights{};
+    std::array<float, kGridRes * kGridRes> dispX{};
+    std::array<float, kGridRes * kGridRes> dispZ{};
+};
+
 // 新一代端到端场景渲染器：
 // 串联 RenderGraph（含 R-01 Async Compute 重叠与 AccelerationStructure 依赖调度）、
 // CommandContext、阶段拆分 DescriptorCache、ResourcePool、Bindless 多材质 GGX PBR、
@@ -601,6 +616,11 @@ public:
                         float turbidity) noexcept;
     bool IsOceanActive() const noexcept { return oceanActive_; }
 
+    // XTEngine E4：非阻塞异步回读 M23 FFT 海洋位移场（默认关闭，开启后每 N 帧通过 ReadbackManager 回读）
+    void SetOceanHeightReadbackEnabled(bool enabled, uint32_t frameInterval = 2u) noexcept;
+    bool IsOceanHeightReadbackEnabled() const noexcept { return oceanHeightReadbackEnabled_; }
+    bool GetLatestOceanHeightField(OceanHeightFieldSnapshot& outSnapshot) noexcept;
+
     // M18：运行期零重建实时参数调节器（供交互式调试 UI 与 JSON 预设热应用使用）
     void SetSunAngles(float azimuthDeg, float elevationDeg) noexcept;
     void SetIblIntensity(float intensity) noexcept;
@@ -666,6 +686,7 @@ private:
 
     [[nodiscard]] rhi::Result EnsureOutputPipelines(rhi::Format outputFormat);
     void PollPendingPixelPicks() noexcept;
+    void PollPendingOceanHeightReadbacks() noexcept;
     rhi::Handle<rhi::TextureView> GetOrCreatePooledView(
         std::unordered_map<uint32_t, CachedViewEntry>& cache, rhi::Handle<rhi::Texture> tex,
         rhi::Format format, const char* debugName);
@@ -877,6 +898,12 @@ private:
         uint64_t pickRequestId = 0;
         float pickNormX = 0.0f;
         float pickNormY = 0.0f;
+        rhi::Handle<rhi::Buffer> oceanHeightReadbackBuf{};
+        rhi::ReadbackTicket oceanHeightReadbackTicket{};
+        bool oceanHeightReadbackPending = false;
+        float oceanReadbackWaterLevel = -0.35f;
+        float oceanReadbackWaveAmp = 1.0f;
+        float oceanReadbackTimeSec = 0.0f;
     };
     std::vector<FrameSlot> frameSlots_;
 
@@ -889,6 +916,11 @@ private:
     PendingPickRequest pendingPickRequest_{};
     PixelPickResult completedPickResult_{};
     bool hasCompletedPickResult_ = false;
+
+    bool oceanHeightReadbackEnabled_ = false;
+    uint32_t oceanHeightReadbackInterval_ = 2u;
+    OceanHeightFieldSnapshot latestOceanHeightField_{};
+    std::vector<std::byte> oceanHeightScratchBytes_;
 
     // 静态常驻场景几何、实例、Meshlet 簇数据与基础纹理
     struct TransparentInstanceRef {
