@@ -69,6 +69,7 @@ add_library(minimal_renderer STATIC
     renderer/assets/meshlet_builder.cpp
     renderer/assets/gltf_loader.cpp
     renderer/assets/hdr_loader.cpp
+    renderer/assets/ktx2_loader.cpp
     renderer/graph/gpu_profiler.cpp
     renderer/graph/render_graph.cpp
     renderer/passes/gpu_driven_culler.cpp
@@ -115,7 +116,8 @@ foreach(test_name
     test_m15_gi_clearcoat_transmission
     test_m16_cinematic_postprocess
     test_m17_hybrid_rt_reflections_local_shadows
-    test_m19_svgf_advanced_materials)
+    test_m19_svgf_advanced_materials
+    test_m20_ktx2_lod_stress)
     add_executable(${test_name} tests/${test_name}.cpp)
     target_link_libraries(${test_name} PRIVATE rhi_backends minimal_renderer)
     add_test(NAME ${test_name} COMMAND ${test_name} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

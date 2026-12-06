@@ -46,8 +46,9 @@ void main() {
     uint matId = (inst.color.a >= 1.5)
                      ? (uint(inst.color.a - 2.0 + 0.5) % matCount)
                      : (inst.firstInstance % matCount);
-    uint clusterId = (uint(gl_InstanceIndex) + 1u) & 0xFFFFu;
-    outMaterialId = (matId & 0xFFFFu) | (clusterId << 16u);
+    uint lodLevel = (abs(inTangent.w) > 2.5) ? 2u : ((abs(inTangent.w) > 1.5) ? 1u : 0u);
+    uint clusterId = (uint(gl_InstanceIndex) + 1u) & 0x3FFFu;
+    outMaterialId = (matId & 0xFFFFu) | (clusterId << 16u) | ((lodLevel & 3u) << 30u);
     float tLen = length(inTangent.xyz);
     outTangent = vec4((tLen > 1e-5) ? (inTangent.xyz / tLen) : vec3(1.0, 0.0, 0.0),
                       (inTangent.w < 0.0) ? -1.0 : 1.0);

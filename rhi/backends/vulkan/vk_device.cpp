@@ -815,6 +815,10 @@ Result CreateVulkanDevice(const DeviceDesc& desc, std::unique_ptr<Device>& out) 
         probed.f2.features.shaderStorageImageArrayDynamicIndexing;
     enable10.shaderUniformBufferArrayDynamicIndexing =
         probed.f2.features.shaderUniformBufferArrayDynamicIndexing;
+    // M20：启用硬件块压缩纹理（ASTC LDR / BC7 / ETC2）
+    enable10.textureCompressionETC2 = probed.f2.features.textureCompressionETC2;
+    enable10.textureCompressionASTC_LDR = probed.f2.features.textureCompressionASTC_LDR;
+    enable10.textureCompressionBC = probed.f2.features.textureCompressionBC;
 
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -883,6 +887,9 @@ VulkanDevice::VulkanDevice(DeviceId id, VkInstance instance, const VkInstancePro
 
     VkProbedDeviceInfo probed = ProbePhysicalDevice(ip_, physDev_);
     nullDescriptorEnabled_ = (probed.hasRobustness2 && probed.rob2.nullDescriptor == VK_TRUE);
+    astcLdrEnabled_ = (probed.f2.features.textureCompressionASTC_LDR == VK_TRUE);
+    bcEnabled_ = (probed.f2.features.textureCompressionBC == VK_TRUE);
+    etc2Enabled_ = (probed.f2.features.textureCompressionETC2 == VK_TRUE);
     if (desc.enableDebugLayer && !debugMessenger_ && ip_.vkCreateDebugUtilsMessengerEXT) {
         VkDebugUtilsMessengerCreateInfoEXT dmci{};
         dmci.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
@@ -987,6 +994,33 @@ Result VulkanDevice::GetLastError() const {
 }
 
 FormatSupport VulkanDevice::QueryFormatSupport(Format f) const {
+    switch (f) {
+        case Format::ASTC4x4Unorm:
+        case Format::ASTC4x4UnormSrgb:
+        case Format::ASTC6x6Unorm:
+        case Format::ASTC6x6UnormSrgb:
+        case Format::ASTC8x8Unorm:
+        case Format::ASTC8x8UnormSrgb:
+            if (!astcLdrEnabled_) return FormatSupport::None;
+            break;
+        case Format::BC1Unorm:
+        case Format::BC3Unorm:
+        case Format::BC4Unorm:
+        case Format::BC5Unorm:
+        case Format::BC6HUFloat:
+        case Format::BC7Unorm:
+        case Format::BC7UnormSrgb:
+            if (!bcEnabled_) return FormatSupport::None;
+            break;
+        case Format::ETC2RGB8Unorm:
+        case Format::ETC2RGBA8Unorm:
+        case Format::EACR11Unorm:
+        case Format::EACRG11Unorm:
+            if (!etc2Enabled_) return FormatSupport::None;
+            break;
+        default:
+            break;
+    }
     VkFormat vf = ToVkFormat(f);
     if (vf == VK_FORMAT_UNDEFINED) return FormatSupport::None;
     VkFormatProperties fp{};

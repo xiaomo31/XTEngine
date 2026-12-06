@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "renderer/assets/ktx2_loader.h"
 #include "renderer/graph/gpu_profiler.h"
 #include "renderer/graph/render_graph.h"
 #include "renderer/passes/cinematic_post_pass.h"
@@ -55,7 +56,8 @@ enum class DebugViewMode : uint32_t {
     DepthOfField = 13,
     RtReflections = 14,
     SvgfVariance = 15,
-    Count = 16,
+    LodLevel = 16,
+    Count = 17,
 };
 
 inline const char* DebugViewModeName(DebugViewMode mode) noexcept {
@@ -76,6 +78,7 @@ inline const char* DebugViewModeName(DebugViewMode mode) noexcept {
         case DebugViewMode::DepthOfField: return "DOF-COC";
         case DebugViewMode::RtReflections: return "RT-REFL";
         case DebugViewMode::SvgfVariance: return "VARIANCE";
+        case DebugViewMode::LodLevel: return "LOD";
         case DebugViewMode::Count: break;
     }
     return "FINAL";
@@ -204,6 +207,13 @@ struct SceneRendererConfig {
     // M19：SVGF 方差引导时空降噪（GI 3 级 À-Trous Wavelet + 混合 RT 反射时域方差降噪）
     bool enableSvgf = true;
 
+    // M20：KTX2/ASTC & BC7 硬件压缩纹理 + GPU-Driven 3 级几何 LOD + 10,000+ 实例压力测试场景
+    bool enableCompressedTextures = false;  // 开启硬件 ASTC/BC7 压缩 PBR 纹理上传（不支持时优雅回退 RGBA8）
+    assets::CompressedTextureMode compressedTextureMode = assets::CompressedTextureMode::Auto;
+    bool enableLod = false;                 // 开启 3 级几何 LOD（LOD0 384tri / LOD1 96tri / LOD2 12tri）由 GPU Compute 实时挑选
+    float lodBias = 1.0f;                   // LOD 距离阈值倍率（越大越偏向高细节 LOD0）
+    bool enableStressScene = false;         // 开启 10,000+ 实例建筑群与前排遮挡墙压力场景（自动联动 3 级 LOD）
+
     // 可选 glTF 2.0 / GLB 场景路径（为空时使用内置程序化立方体场景）
     std::string gltfModelPath;
 
@@ -326,6 +336,16 @@ struct SceneRendererStats {
     // M19：SVGF 方差引导时空降噪与高阶材质扩展统计
     bool svgfActive = false;
     uint32_t advancedPbrMaterialCount = 0;
+    // M20：硬件压缩纹理 + 3 级 GPU-Driven 几何 LOD 统计
+    bool compressedTexturesActive = false;
+    rhi::Format activeCompressedTextureFormat = rhi::Format::Undefined;
+    uint64_t textureRawBytes = 0;
+    uint64_t textureGpuBytes = 0;
+    float textureCompressionRatio = 1.0f;
+    bool lodActive = false;
+    uint32_t gpuLod0Count = 0;
+    uint32_t gpuLod1Count = 0;
+    uint32_t gpuLod2Count = 0;
 };
 
 // 新一代端到端场景渲染器：
@@ -446,6 +466,17 @@ public:
     // M19：运行期零重建即时开关 SVGF 方差引导时空降噪（GI + 混合 RT 反射）
     void SetSvgfEnabled(bool enabled) noexcept;
     bool IsSvgfActive() const noexcept { return svgfActive_; }
+
+    // M20：运行期零重建即时开关 3 级 GPU-Driven 几何 LOD 与调节 LOD 距离偏移
+    bool SetLodEnabled(bool enabled) noexcept;
+    void SetLodBias(float bias) noexcept;
+    bool IsLodActive() const noexcept { return lodActive_; }
+    bool IsLodGeometryBuilt() const noexcept { return lodGeometryBuilt_; }
+    float GetLodBias() const noexcept { return lodBias_; }
+    bool IsCompressedTexturesActive() const noexcept { return compressedTexturesActive_; }
+    rhi::Format GetActiveCompressedTextureFormat() const noexcept {
+        return activeCompressedLinearFormat_;
+    }
 
     // M18：运行期零重建实时参数调节器（供交互式调试 UI 与 JSON 预设热应用使用）
     void SetSunAngles(float azimuthDeg, float elevationDeg) noexcept;
@@ -600,6 +631,17 @@ private:
 
     bool gpuStatsValid_ = false;
     gpu_driven::GpuCullStats lastGpuCullStats_{};
+
+    // M20：硬件压缩纹理与 3 级 GPU-Driven 几何 LOD 运行态
+    bool compressedTexturesActive_ = false;
+    rhi::Format activeCompressedColorFormat_ = rhi::Format::Undefined;
+    rhi::Format activeCompressedLinearFormat_ = rhi::Format::Undefined;
+    uint64_t textureRawBytes_ = 0;
+    uint64_t textureGpuBytes_ = 0;
+    bool lodGeometryBuilt_ = false;
+    bool lodActive_ = false;
+    float lodBias_ = 1.0f;
+    uint32_t lodRanges_[3][4] = {};
 
     rhi::Format hdrFormat_ = rhi::Format::RGBA16Float;
     rhi::Format depthFormat_ = rhi::Format::D32Float;

@@ -300,7 +300,8 @@ void main() {
     uint matBufSlot = uCam.bindlessSlots.z;
     uint matCount = max(1u, uCam.bindlessSlots.w);
     uint matIdx = min(inMaterialId & 0xFFFFu, matCount - 1u);
-    uint clusterId = inMaterialId >> 16u;
+    uint clusterId = (inMaterialId >> 16u) & 0x3FFFu;
+    uint lodLevel = (inMaterialId >> 30u) & 3u;
     uint debugMode = uint(uCam.reserved[0].x + 0.5);
 
     PbrMaterialGpu mat = uBindlessMatBuf[nonuniformEXT(matBufSlot)].materials[matIdx];
@@ -427,6 +428,12 @@ void main() {
             float shade = 0.55 + 0.45 * max(dot(N, Ldbg), 0.0);
             vec3 heat = ClusterHeatmapColor(float(clusterHits) / 12.0);
             outHdrColor = vec4(heat * shade, outAlpha);
+            return;
+        } else if (debugMode == 16u) {
+            float shade = 0.45 + 0.55 * max(dot(N, Ldbg), 0.0);
+            vec3 lodCol = (lodLevel == 0u) ? vec3(0.14, 0.88, 0.34)
+                          : ((lodLevel == 1u) ? vec3(0.96, 0.80, 0.14) : vec3(0.18, 0.54, 0.98));
+            outHdrColor = vec4(lodCol * shade, outAlpha);
             return;
         }
     }

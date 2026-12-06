@@ -62,6 +62,13 @@ struct HudOverlayData {
     bool rtReflectionsActive = false;
     bool localLightShadowsActive = false;
     uint32_t activeLocalShadowLights = 0;
+    // M20：3 级 GPU-Driven LOD 与硬件压缩纹理状态
+    bool lodActive = false;
+    uint32_t gpuLod0Count = 0;
+    uint32_t gpuLod1Count = 0;
+    uint32_t gpuLod2Count = 0;
+    std::string compressedTexLabel;
+    float textureCompressionRatio = 1.0f;
 
     // M11：当前 Debug 视图与实时 GPU Profiler 数据
     std::string debugViewLabel = "FINAL";

@@ -69,9 +69,13 @@ VkFormat ToVkFormat(Format fmt) {
         case Format::BC5Unorm: return VK_FORMAT_BC5_UNORM_BLOCK;
         case Format::BC6HUFloat: return VK_FORMAT_BC6H_UFLOAT_BLOCK;
         case Format::BC7Unorm: return VK_FORMAT_BC7_UNORM_BLOCK;
+        case Format::BC7UnormSrgb: return VK_FORMAT_BC7_SRGB_BLOCK;
         case Format::ASTC4x4Unorm: return VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
+        case Format::ASTC4x4UnormSrgb: return VK_FORMAT_ASTC_4x4_SRGB_BLOCK;
         case Format::ASTC6x6Unorm: return VK_FORMAT_ASTC_6x6_UNORM_BLOCK;
+        case Format::ASTC6x6UnormSrgb: return VK_FORMAT_ASTC_6x6_SRGB_BLOCK;
         case Format::ASTC8x8Unorm: return VK_FORMAT_ASTC_8x8_UNORM_BLOCK;
+        case Format::ASTC8x8UnormSrgb: return VK_FORMAT_ASTC_8x8_SRGB_BLOCK;
         case Format::ETC2RGB8Unorm: return VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK;
         case Format::ETC2RGBA8Unorm: return VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK;
         case Format::EACR11Unorm: return VK_FORMAT_EAC_R11_UNORM_BLOCK;

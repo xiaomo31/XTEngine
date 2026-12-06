@@ -509,8 +509,10 @@ rhi::Result DebugHudPass::PrepareFrameVertices(rhi::ResourcePool& resourcePool,
     const float scale = (fbWidth >= 640 && fbHeight >= 360) ? 2.0f : 1.0f;
     const float pad = 6.0f * scale;
     const float lineStep = 10.0f * scale;
-    const float panelW = std::min<float>(static_cast<float>(fbWidth) - 2.0f * pad, 232.0f * scale);
-    const float panelH = std::min<float>(static_cast<float>(fbHeight) - 2.0f * pad, 96.0f * scale);
+    const bool showM20Row = data.lodActive || !data.compressedTexLabel.empty();
+    const float panelW = std::min<float>(static_cast<float>(fbWidth) - 2.0f * pad, 244.0f * scale);
+    const float panelH = std::min<float>(static_cast<float>(fbHeight) - 2.0f * pad,
+                                         (showM20Row ? 106.0f : 96.0f) * scale);
 
     // 1. 顶部半透明深色统计面板与高亮边框条
     PushSolidRect(cpuVertices_, pad, pad, panelW, panelH, {0.05f, 0.08f, 0.14f, 0.80f});
@@ -600,6 +602,21 @@ rhi::Result DebugHudPass::PrepareFrameVertices(rhi::ResourcePool& resourcePool,
                   data.motionBlurActive ? "ON" : "--", data.dofActive ? "ON" : "--");
     PushUtf8Text(cpuVertices_, pad + 4.0f * scale, pad + 5.0f * scale + 7.0f * lineStep, scale,
                  lineBuf, {0.96f, 0.78f, 0.92f, 1.0f});
+
+    if (showM20Row) {
+        const char* texTag =
+            data.compressedTexLabel.empty() ? "RGBA8" : data.compressedTexLabel.c_str();
+        if (data.lodActive) {
+            std::snprintf(lineBuf, sizeof(lineBuf), "LOD %u/%u/%u | %s %.1fx", data.gpuLod0Count,
+                          data.gpuLod1Count, data.gpuLod2Count, texTag,
+                          data.textureCompressionRatio);
+        } else {
+            std::snprintf(lineBuf, sizeof(lineBuf), "TEX %s (%.1fx VRAM SAVED)", texTag,
+                          data.textureCompressionRatio);
+        }
+        PushUtf8Text(cpuVertices_, pad + 4.0f * scale, pad + 5.0f * scale + 8.0f * lineStep, scale,
+                     lineBuf, {0.55f, 0.96f, 0.58f, 1.0f});
+    }
 
     // 2. 右上角实时 GPU Profiler 面板（逐 Pass 耗时条形图 + 60 帧耗时波形）
     if (data.showGpuProfiler && fbWidth >= 480 && fbHeight >= 240) {
