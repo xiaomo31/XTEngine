@@ -108,7 +108,21 @@ renderer::DebugViewMode ParseDebugViewArg(const std::string& s) {
     if (s == "variance" || s == "svgf" || s == "var") {
         return renderer::DebugViewMode::SvgfVariance;
     }
+    if (s == "lod" || s == "lodlevel") {
+        return renderer::DebugViewMode::LodLevel;
+    }
     return renderer::DebugViewMode::Final;
+}
+
+renderer::assets::CompressedTextureMode ParseCompressionArg(const std::string& s) {
+    if (s == "astc4x4" || s == "astc4") return renderer::assets::CompressedTextureMode::Astc4x4;
+    if (s == "astc6x6" || s == "astc6") return renderer::assets::CompressedTextureMode::Astc6x6;
+    if (s == "astc8x8" || s == "astc8") return renderer::assets::CompressedTextureMode::Astc8x8;
+    if (s == "bc7") return renderer::assets::CompressedTextureMode::Bc7;
+    if (s == "none" || s == "rgba8" || s == "off") {
+        return renderer::assets::CompressedTextureMode::None;
+    }
+    return renderer::assets::CompressedTextureMode::Auto;
 }
 
 renderer::passes::ToneMapOperator ParseToneMapArg(const std::string& s) {
@@ -475,6 +489,13 @@ int main(int argc, char** argv) {
     bool cliLocalShadows = false;
     bool cliPreferLocalAtlas = false;
     bool cliSvgf = true;
+    bool cliCompressedTextures = false;
+    renderer::assets::CompressedTextureMode cliCompressionMode =
+        renderer::assets::CompressedTextureMode::Auto;
+    bool cliLod = false;
+    float cliLodBias = 1.0f;
+    bool cliStress10k = false;
+    uint32_t cliInstances = 64u;
     bool cliMotionVectors = true;
     float cliFogDensity = 0.012f;
     float cliFogAnisotropy = 0.65f;
@@ -593,6 +614,30 @@ int main(int argc, char** argv) {
             cliSvgf = true;
         } else if (arg == "--no-svgf") {
             cliSvgf = false;
+        } else if (arg == "--compressed-textures") {
+            cliCompressedTextures = true;
+        } else if (arg == "--no-compressed-textures") {
+            cliCompressedTextures = false;
+        } else if (arg == "--compression" && i + 1 < argc) {
+            cliCompressionMode = ParseCompressionArg(argv[++i]);
+            cliCompressedTextures =
+                (cliCompressionMode != renderer::assets::CompressedTextureMode::None);
+        } else if (arg == "--lod") {
+            cliLod = true;
+        } else if (arg == "--no-lod") {
+            cliLod = false;
+        } else if (arg == "--lod-bias" && i + 1 < argc) {
+            const float lb = static_cast<float>(std::atof(argv[++i]));
+            if (lb >= 0.1f && lb <= 5.0f) cliLodBias = lb;
+        } else if (arg == "--instances" && i + 1 < argc) {
+            const int n = std::atoi(argv[++i]);
+            if (n >= 1 && n <= 100000) cliInstances = static_cast<uint32_t>(n);
+        } else if (arg == "--stress-10k") {
+            cliStress10k = true;
+            cliLod = true;
+            cliCompressedTextures = true;
+            cliHiZ = true;
+            if (cliInstances < 10000u) cliInstances = 10000u;
         } else if (arg == "--cinematic") {
             cliHiZ = cliIbl = cliSkybox = cliNormalMap = cliPointLights = cliSoftShadows =
                 cliBloom = cliTaa = cliSrgb = cliMipmaps = cliGtao = cliAutoExposure =
@@ -631,9 +676,11 @@ int main(int argc, char** argv) {
                          "[--render-scale <0.5..1.0>] [--drs] [--tonemap <aces|agx|agx-punchy>] "
                          "[--lut <neutral|warm|teal-orange|noir>] [--chromatic <f>] [--film-grain <f>] "
                          "[--rt-reflections] [--local-shadows] [--prefer-local-atlas] [--svgf|--no-svgf] "
+                         "[--compressed-textures|--no-compressed-textures] [--compression <auto|astc4x4|astc6x6|astc8x8|bc7|none>] "
+                         "[--lod|--no-lod] [--lod-bias <f>] [--instances <N>] [--stress-10k] "
                          "[--preset <json>] [--ui|--no-ui] "
                          "[--anim-speed <f>] [--pause-anim] [--no-anim] [--ultra] [--cinematic] "
-                         "[--debug-view <final|depth|normal|albedo|rm|shadow|ao|meshlet|ssr|clusters|velocity|volumetric|gi|dof|rt-refl|variance>] "
+                         "[--debug-view <final|depth|normal|albedo|rm|shadow|ao|meshlet|ssr|clusters|velocity|volumetric|gi|dof|rt-refl|variance|lod>] "
                          "[--no-profiler] [--dump-graph <dot>] [--dump-trace <json>]\n"
                          "Controls (real window): Drag/Touch=Look, WASD/QE=Move, Wheel=Zoom, "
                          "Tab/H=Toggle Interactive Debug UI, O/Space=Toggle Auto-Orbit, "
@@ -775,7 +822,7 @@ int main(int argc, char** argv) {
 
     // 4. 初始化高阶多通道场景渲染器（Bindless PBR + 动态 TLAS RayQuery 阴影/AO + R-03 Meshlet + HUD）
     renderer::SceneRendererConfig sceneCfg = renderer::SceneRendererConfig::HighEnd();
-    sceneCfg.instanceCount = 64;
+    sceneCfg.instanceCount = cliInstances;
     sceneCfg.workerContextCount = 2;
     sceneCfg.useSecondaryInOpaquePass = true;
     sceneCfg.enableHudOverlay = true;
@@ -784,7 +831,7 @@ int main(int argc, char** argv) {
     sceneCfg.hdrEnvironmentPath = hdrEnvPath;
     sceneCfg.enableHiZOcclusionCulling = cliHiZ;
     sceneCfg.enableTwoPhaseHiZ = cliHiZ;
-    sceneCfg.enableGpuStatsReadback = cliHiZ;
+    sceneCfg.enableGpuStatsReadback = cliHiZ || cliLod || cliStress10k;
     sceneCfg.enableIbl = cliIbl;
     sceneCfg.enableSkybox = cliSkybox;
     sceneCfg.enableNormalMapping = cliNormalMap;
@@ -823,6 +870,11 @@ int main(int argc, char** argv) {
     sceneCfg.enableLocalLightShadows = cliLocalShadows;
     sceneCfg.preferLocalShadowAtlas = cliPreferLocalAtlas;
     sceneCfg.enableSvgf = cliSvgf;
+    sceneCfg.enableCompressedTextures = cliCompressedTextures;
+    sceneCfg.compressedTextureMode = cliCompressionMode;
+    sceneCfg.enableLod = cliLod;
+    sceneCfg.lodBias = cliLodBias;
+    sceneCfg.enableStressScene = cliStress10k;
     sceneCfg.enableAnimation = cliEnableAnim;
     sceneCfg.animationPaused = cliPauseAnim;
     sceneCfg.animationSpeed = cliAnimSpeed;
@@ -1044,11 +1096,29 @@ int main(int argc, char** argv) {
                         debugUi.ShowToast("SCENE: PBR SHOWCASE");
                     }
 
-                    if (debugUi.Button("btn_proc", "PROCEDURAL CUBES",
-                                       sceneCfg.gltfModelPath.empty())) {
+                    const int procRow = debugUi.ButtonRow2(
+                        "btn_proc", "PROC CUBES",
+                        sceneCfg.gltfModelPath.empty() && !sceneCfg.enableStressScene,
+                        "btn_stress10k", "10K LOD STRESS",
+                        sceneCfg.gltfModelPath.empty() && sceneCfg.enableStressScene);
+                    if (procRow == 1) {
                         sceneCfg.gltfModelPath.clear();
+                        sceneCfg.enableStressScene = false;
+                        sceneCfg.instanceCount = 64u;
                         rebuildRequested = true;
                         debugUi.ShowToast("SCENE: PROCEDURAL CUBES");
+                    } else if (procRow == 2) {
+                        sceneCfg.gltfModelPath.clear();
+                        sceneCfg.enableStressScene = true;
+                        sceneCfg.enableLod = true;
+                        sceneCfg.enableCompressedTextures = true;
+                        sceneCfg.enableHiZOcclusionCulling = true;
+                        sceneCfg.enableTwoPhaseHiZ = true;
+                        sceneCfg.enableGpuStatsReadback = true;
+                        sceneCfg.enableCsmShadows = true;
+                        sceneCfg.instanceCount = 10000u;
+                        rebuildRequested = true;
+                        debugUi.ShowToast("SCENE: 10,000-INST LOD STRESS");
                     }
 
                     const int envRow = debugUi.ButtonRow2(
@@ -1145,6 +1215,25 @@ int main(int argc, char** argv) {
                         sceneCfg.enableSvgf = svgfOn;
                         sceneRenderer->SetSvgfEnabled(svgfOn);
                         debugUi.ShowToast(svgfOn ? "SVGF DENOISER: ON" : "SVGF DENOISER: OFF");
+                    }
+                    bool lodOn = sceneRenderer->IsLodActive();
+                    if (debugUi.Checkbox("chk_lod", "GPU 3-Level LOD", &lodOn)) {
+                        sceneCfg.enableLod = lodOn;
+                        if (!sceneRenderer->SetLodEnabled(lodOn)) {
+                            rebuildRequested = true;
+                        }
+                        debugUi.ShowToast(lodOn ? "GPU 3-LEVEL LOD: ON" : "GPU 3-LEVEL LOD: OFF");
+                    }
+                    if (debugUi.SliderFloat("sld_lod_bias", "LOD Bias", &sceneCfg.lodBias, 0.25f,
+                                            3.0f, "%.2fx")) {
+                        sceneRenderer->SetLodBias(sceneCfg.lodBias);
+                    }
+                    bool compTexOn = sceneCfg.enableCompressedTextures;
+                    if (debugUi.Checkbox("chk_comptex", "ASTC/BC7 Textures", &compTexOn)) {
+                        sceneCfg.enableCompressedTextures = compTexOn;
+                        rebuildRequested = true;
+                        debugUi.ShowToast(compTexOn ? "COMPRESSED TEX: ON"
+                                                    : "COMPRESSED TEX: RGBA8");
                     }
                 }
 
@@ -1607,6 +1696,10 @@ int main(int argc, char** argv) {
               << ",GI:" << (st.giActive ? (st.giRayQueryActive ? "RT" : "SSGI") : "OFF")
               << ",SVGF:" << (st.svgfActive ? "ON" : "OFF")
               << ",ADVMAT:" << st.advancedPbrMaterialCount
+              << ",CTEX:" << (st.compressedTexturesActive ? "ON" : "OFF")
+              << "(" << st.textureCompressionRatio << "x)"
+              << ",LOD:" << (st.lodActive ? "ON" : "OFF")
+              << "(" << st.gpuLod0Count << "/" << st.gpuLod1Count << "/" << st.gpuLod2Count << ")"
               << ",MB:" << (st.motionBlurActive ? "ON" : "OFF")
               << ",DOF:" << (st.dofActive ? "ON" : "OFF")
               << ",TM:" << renderer::passes::ToneMapOperatorName(st.toneMapOperator)

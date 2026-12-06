@@ -202,9 +202,9 @@ enum class Format : uint16_t {
     RGBA16Float, RGBA32Float,
     R11G11B10Float,
     D16Unorm, D24UnormS8Uint, D32Float, D32FloatS8Uint,
-    // 压缩格式
-    BC1Unorm, BC3Unorm, BC4Unorm, BC5Unorm, BC6HUFloat, BC7Unorm,
-    ASTC4x4Unorm, ASTC6x6Unorm, ASTC8x8Unorm,
+    // 压缩格式（含 M20 硬件 sRGB 变体）
+    BC1Unorm, BC3Unorm, BC4Unorm, BC5Unorm, BC6HUFloat, BC7Unorm, BC7UnormSrgb,
+    ASTC4x4Unorm, ASTC4x4UnormSrgb, ASTC6x6Unorm, ASTC6x6UnormSrgb, ASTC8x8Unorm, ASTC8x8UnormSrgb,
     ETC2RGB8Unorm, ETC2RGBA8Unorm, EACR11Unorm, EACRG11Unorm,
 };
 

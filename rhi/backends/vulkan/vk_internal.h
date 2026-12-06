@@ -1147,6 +1147,9 @@ private:
     uint32_t asScratchAlign_ = 256;
     uint32_t maxTaskWorkgroupSize_[3] = {0, 0, 0};
     bool nullDescriptorEnabled_ = false;
+    bool astcLdrEnabled_ = false;
+    bool bcEnabled_ = false;
+    bool etc2Enabled_ = false;
 
     AdapterInfo adapterInfo_{};
     Caps caps_{};

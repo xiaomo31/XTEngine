@@ -136,6 +136,15 @@ FormatInfo GetStaticFormatInfo(Format format, TextureAspect aspect) {
             info.compressed = true;
             return info;
 
+        case Format::BC7UnormSrgb:
+        case Format::ASTC4x4UnormSrgb:
+            if (aspect != TextureAspect::All) return info;
+            info.bytesPerBlock = 16;
+            info.blockExtent = {4, 4};
+            info.compressed = true;
+            info.srgb = true;
+            return info;
+
         case Format::ASTC6x6Unorm:
             if (aspect != TextureAspect::All) return info;
             info.bytesPerBlock = 16;
@@ -143,11 +152,27 @@ FormatInfo GetStaticFormatInfo(Format format, TextureAspect aspect) {
             info.compressed = true;
             return info;
 
+        case Format::ASTC6x6UnormSrgb:
+            if (aspect != TextureAspect::All) return info;
+            info.bytesPerBlock = 16;
+            info.blockExtent = {6, 6};
+            info.compressed = true;
+            info.srgb = true;
+            return info;
+
         case Format::ASTC8x8Unorm:
             if (aspect != TextureAspect::All) return info;
             info.bytesPerBlock = 16;
             info.blockExtent = {8, 8};
             info.compressed = true;
+            return info;
+
+        case Format::ASTC8x8UnormSrgb:
+            if (aspect != TextureAspect::All) return info;
+            info.bytesPerBlock = 16;
+            info.blockExtent = {8, 8};
+            info.compressed = true;
+            info.srgb = true;
             return info;
     }
     return info;
@@ -163,6 +188,16 @@ bool AreFormatsCopyCompatible(Format a, Format b) {
     }
     if ((a == Format::BGRA8Unorm && b == Format::BGRA8UnormSrgb) ||
         (a == Format::BGRA8UnormSrgb && b == Format::BGRA8Unorm)) {
+        return true;
+    }
+    if ((a == Format::BC7Unorm && b == Format::BC7UnormSrgb) ||
+        (a == Format::BC7UnormSrgb && b == Format::BC7Unorm) ||
+        (a == Format::ASTC4x4Unorm && b == Format::ASTC4x4UnormSrgb) ||
+        (a == Format::ASTC4x4UnormSrgb && b == Format::ASTC4x4Unorm) ||
+        (a == Format::ASTC6x6Unorm && b == Format::ASTC6x6UnormSrgb) ||
+        (a == Format::ASTC6x6UnormSrgb && b == Format::ASTC6x6Unorm) ||
+        (a == Format::ASTC8x8Unorm && b == Format::ASTC8x8UnormSrgb) ||
+        (a == Format::ASTC8x8UnormSrgb && b == Format::ASTC8x8Unorm)) {
         return true;
     }
     return false;

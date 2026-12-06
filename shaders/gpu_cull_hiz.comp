@@ -9,6 +9,8 @@ layout(set = 0, binding = 0) uniform CullUBO {
     vec4 cameraPosAndNear;  // xyz = camPos, w = nearZ
     vec4 hizParams;         // x = hizW, y = hizH, z = mipCount, w = hizEnabled
     uvec4 countsAndFlags;   // x = instanceCount, y = phase (0=Phase1, 1=Phase2), z = compact, w = twoPhase
+    uvec4 lodRanges[3];     // [lod]: x = indexCount, y = firstIndex, z = vertexOffset, w = pad
+    vec4 lodParams;         // x = lod0Thresh, y = lod1Thresh, z = lodBias, w = lodEnabled
 } uCull;
 
 struct InstanceData {
@@ -56,6 +58,10 @@ layout(std430, set = 0, binding = 5) buffer GpuStatsBuf {
     uint frustumCulled;
     uint hizCulled;
     uint visibleMeshlets;
+    uint lod0Count;
+    uint lod1Count;
+    uint lod2Count;
+    uint pad0;
 } bStats;
 
 layout(set = 0, binding = 6) uniform texture2D tHiZ;
@@ -135,6 +141,32 @@ void EmitDraw(uint slot, InstanceData inst, bool visible) {
     cmd.pad0 = 0u;
     cmd.pad1 = 0u;
     cmd.pad2 = 0u;
+
+    if (visible) {
+        uint lod = 0u;
+        if (uCull.lodParams.w > 0.5 && uCull.lodRanges[0].x > 0u) {
+            float distToCam = max(length(inst.centerAndRadius.xyz - uCull.cameraPosAndNear.xyz), 0.15);
+            float screenMetric = (inst.centerAndRadius.w / distToCam) * max(uCull.lodParams.z, 0.05);
+            if (screenMetric >= uCull.lodParams.x) {
+                lod = 0u;
+            } else if (screenMetric >= uCull.lodParams.y) {
+                lod = 1u;
+            } else {
+                lod = 2u;
+            }
+            cmd.indexCount = uCull.lodRanges[lod].x;
+            cmd.firstIndex = uCull.lodRanges[lod].y;
+            cmd.vertexOffset = int(uCull.lodRanges[lod].z);
+        }
+        if (lod == 0u) {
+            atomicAdd(bStats.lod0Count, 1u);
+        } else if (lod == 1u) {
+            atomicAdd(bStats.lod1Count, 1u);
+        } else {
+            atomicAdd(bStats.lod2Count, 1u);
+        }
+    }
+
     bOutArgs.cmds[slot] = cmd;
 }
 

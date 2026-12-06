@@ -111,6 +111,218 @@ void BuildUnitSphereInscribedCube(std::array<SceneVertex, 24>& outVerts,
     assets::ComputeVertexTangents(outVerts, outIndices);
 }
 
+void BuildUvSphereGeometry(uint32_t segU, uint32_t segV, float radius, float lodTagScale,
+                           std::vector<SceneVertex>& outVerts, std::vector<uint32_t>& outIndices) {
+    constexpr float kPi = 3.14159265358979323846f;
+    constexpr float kTwoPi = 6.28318530717958647692f;
+    outVerts.clear();
+    outIndices.clear();
+    outVerts.reserve(static_cast<size_t>(segU + 1u) * (segV + 1u));
+    outIndices.reserve(static_cast<size_t>(segU) * segV * 6u);
+
+    for (uint32_t v = 0; v <= segV; ++v) {
+        const float vf = static_cast<float>(v) / static_cast<float>(segV);
+        const float theta = vf * kPi;
+        const float sinT = std::sin(theta);
+        const float cosT = std::cos(theta);
+        for (uint32_t u = 0; u <= segU; ++u) {
+            const float uf = static_cast<float>(u) / static_cast<float>(segU);
+            const float phi = uf * kTwoPi;
+            const float sinP = std::sin(phi);
+            const float cosP = std::cos(phi);
+            const float nx = sinT * cosP;
+            const float ny = cosT;
+            const float nz = sinT * sinP;
+            SceneVertex sv{};
+            sv.px = nx * radius;
+            sv.py = ny * radius;
+            sv.pz = nz * radius;
+            sv.nx = nx;
+            sv.ny = ny;
+            sv.nz = nz;
+            sv.u = uf * 2.0f;
+            sv.v = vf;
+            sv.tx = -sinP;
+            sv.ty = 0.0f;
+            sv.tz = cosP;
+            sv.tw = lodTagScale;
+            outVerts.push_back(sv);
+        }
+    }
+
+    const uint32_t rowStride = segU + 1u;
+    for (uint32_t v = 0; v < segV; ++v) {
+        for (uint32_t u = 0; u < segU; ++u) {
+            const uint32_t i00 = v * rowStride + u;
+            const uint32_t i10 = i00 + 1u;
+            const uint32_t i01 = i00 + rowStride;
+            const uint32_t i11 = i01 + 1u;
+            outIndices.push_back(i00);
+            outIndices.push_back(i10);
+            outIndices.push_back(i11);
+            outIndices.push_back(i00);
+            outIndices.push_back(i11);
+            outIndices.push_back(i01);
+        }
+    }
+}
+
+void BuildProceduralLodGeometry(std::vector<SceneVertex>& outVerts,
+                                std::vector<uint32_t>& outIndices,
+                                uint32_t outLodRanges[3][4]) {
+    outVerts.clear();
+    outIndices.clear();
+
+    // LOD2 (偏移 0，兼作 CSM 轻量阴影代理): 12-tri 单位球内接立方体，tangent.w = ±3.0
+    std::array<SceneVertex, 24> cubeVerts{};
+    std::array<uint32_t, kCubeIndexCount> cubeIndices{};
+    BuildUnitSphereInscribedCube(cubeVerts, cubeIndices);
+    for (auto& v : cubeVerts) {
+        v.tw = (v.tw < 0.0f) ? -3.0f : 3.0f;
+    }
+    const uint32_t lod2VertOff = 0u;
+    const uint32_t lod2FirstIdx = 0u;
+    const uint32_t lod2IdxCount = static_cast<uint32_t>(cubeIndices.size());
+    outVerts.insert(outVerts.end(), cubeVerts.begin(), cubeVerts.end());
+    outIndices.insert(outIndices.end(), cubeIndices.begin(), cubeIndices.end());
+
+    // LOD1 (中细节): 8x6 UV 球 (96 triangles, 288 indices), tangent.w = +2.0
+    std::vector<SceneVertex> lod1Verts;
+    std::vector<uint32_t> lod1Indices;
+    BuildUvSphereGeometry(8u, 6u, 0.94f, 2.0f, lod1Verts, lod1Indices);
+    const uint32_t lod1VertOff = static_cast<uint32_t>(outVerts.size());
+    const uint32_t lod1FirstIdx = static_cast<uint32_t>(outIndices.size());
+    const uint32_t lod1IdxCount = static_cast<uint32_t>(lod1Indices.size());
+    outVerts.insert(outVerts.end(), lod1Verts.begin(), lod1Verts.end());
+    outIndices.insert(outIndices.end(), lod1Indices.begin(), lod1Indices.end());
+
+    // LOD0 (高细节): 16x12 UV 球 (384 triangles, 1152 indices), tangent.w = +1.0
+    std::vector<SceneVertex> lod0Verts;
+    std::vector<uint32_t> lod0Indices;
+    BuildUvSphereGeometry(16u, 12u, 0.96f, 1.0f, lod0Verts, lod0Indices);
+    const uint32_t lod0VertOff = static_cast<uint32_t>(outVerts.size());
+    const uint32_t lod0FirstIdx = static_cast<uint32_t>(outIndices.size());
+    const uint32_t lod0IdxCount = static_cast<uint32_t>(lod0Indices.size());
+    outVerts.insert(outVerts.end(), lod0Verts.begin(), lod0Verts.end());
+    outIndices.insert(outIndices.end(), lod0Indices.begin(), lod0Indices.end());
+
+    outLodRanges[0][0] = lod0IdxCount;
+    outLodRanges[0][1] = lod0FirstIdx;
+    outLodRanges[0][2] = lod0VertOff;
+    outLodRanges[0][3] = 0u;
+
+    outLodRanges[1][0] = lod1IdxCount;
+    outLodRanges[1][1] = lod1FirstIdx;
+    outLodRanges[1][2] = lod1VertOff;
+    outLodRanges[1][3] = 0u;
+
+    outLodRanges[2][0] = lod2IdxCount;
+    outLodRanges[2][1] = lod2FirstIdx;
+    outLodRanges[2][2] = lod2VertOff;
+    outLodRanges[2][3] = 0u;
+}
+
+void BuildStress10kSceneInstances(uint32_t count, const uint32_t lod0Range[4],
+                                  std::vector<gpu_driven::GpuInstanceInput>& out) {
+    const uint32_t total = std::max<uint32_t>(10000u, count);
+    out.clear();
+    out.resize(total);
+
+    auto initBase = [&](uint32_t i) -> gpu_driven::GpuInstanceInput& {
+        auto& inst = out[i];
+        inst.indexCount = lod0Range[0];
+        inst.firstIndex = lod0Range[1];
+        inst.vertexOffset = static_cast<int32_t>(lod0Range[2]);
+        inst.firstInstance = i;
+        return inst;
+    };
+
+    // 0..3: 近景主角高模球体（必定处于 LOD0 绿色高细节带）
+    const float heroPos[4][4] = {
+        {0.0f, 1.6f, 4.5f, 1.45f},
+        {-4.2f, 1.9f, 5.2f, 1.15f},
+        {4.2f, 1.7f, 4.8f, 1.15f},
+        {0.0f, 4.1f, 0.8f, 1.05f},
+    };
+    const float heroCol[4][3] = {
+        {0.96f, 0.84f, 0.68f},
+        {1.00f, 0.82f, 0.36f},
+        {0.46f, 0.78f, 1.00f},
+        {0.34f, 0.96f, 0.72f},
+    };
+    for (uint32_t i = 0; i < 4u; ++i) {
+        auto& inst = initBase(i);
+        inst.centerAndRadius[0] = heroPos[i][0];
+        inst.centerAndRadius[1] = heroPos[i][1];
+        inst.centerAndRadius[2] = heroPos[i][2];
+        inst.centerAndRadius[3] = heroPos[i][3];
+        inst.color[0] = heroCol[i][0];
+        inst.color[1] = heroCol[i][1];
+        inst.color[2] = heroCol[i][2];
+        inst.color[3] = 1.0f;
+    }
+
+    // 4..9: 前排大型建筑遮挡柱廊（触发两阶段 Hi-Z 遮挡剔除后排数百~数千个实例）
+    for (uint32_t k = 0; k < 6u; ++k) {
+        const uint32_t idx = 4u + k;
+        auto& inst = initBase(idx);
+        const float xPos = -13.5f + static_cast<float>(k) * 5.4f;
+        inst.centerAndRadius[0] = xPos;
+        inst.centerAndRadius[1] = 2.6f;
+        inst.centerAndRadius[2] = -7.5f;
+        inst.centerAndRadius[3] = 2.35f;
+        inst.color[0] = 0.74f + 0.05f * static_cast<float>(k % 3u);
+        inst.color[1] = 0.80f;
+        inst.color[2] = 0.92f;
+        inst.color[3] = 1.0f;
+    }
+
+    // 10..total-1: 100x100 多层级宏大建筑/晶体广场阵列（自然分布于 LOD0 / LOD1 / LOD2 三个距离带）
+    const uint32_t gridCount = total - 10u;
+    const uint32_t cols = 100u;
+    const uint32_t rows = std::max<uint32_t>(1u, (gridCount + cols - 1u) / cols);
+    for (uint32_t g = 0; g < gridCount; ++g) {
+        const uint32_t idx = 10u + g;
+        auto& inst = initBase(idx);
+        const uint32_t col = g % cols;
+        const uint32_t row = g / cols;
+        const float fx = (static_cast<float>(col) - static_cast<float>(cols - 1u) * 0.5f) * 2.35f;
+        const float fz = 10.0f - static_cast<float>(row) * 2.15f;
+        const float wave =
+            std::sin(fx * 0.14f) * std::cos(fz * 0.12f) * 1.85f +
+            static_cast<float>((col * 7u + row * 13u) % 5u) * 0.55f;
+        const float tierLift = (row > 22u) ? (static_cast<float>(row - 22u) * 0.045f) : 0.0f;
+        const float fy = std::max(0.25f, 0.85f + wave * 0.55f + tierLift);
+        const float rad = 0.62f + 0.14f * static_cast<float>((col + row * 3u) % 4u);
+
+        inst.centerAndRadius[0] = fx;
+        inst.centerAndRadius[1] = fy;
+        inst.centerAndRadius[2] = fz;
+        inst.centerAndRadius[3] = rad;
+
+        const float tx = static_cast<float>(col) / static_cast<float>(cols);
+        const float tz = static_cast<float>(row) / static_cast<float>(rows);
+        inst.color[0] = 0.42f + 0.52f * std::sin(tx * 6.28318f + 0.4f) * 0.5f + 0.25f;
+        inst.color[1] = 0.44f + 0.48f * std::cos(tz * 6.28318f + 1.1f) * 0.5f + 0.22f;
+        inst.color[2] = 0.48f + 0.48f * std::sin((tx + tz) * 6.28318f) * 0.5f + 0.22f;
+        inst.color[3] = 1.0f;
+    }
+}
+
+const char* CompressedFormatShortName(rhi::Format fmt) noexcept {
+    switch (fmt) {
+        case rhi::Format::ASTC4x4Unorm:
+        case rhi::Format::ASTC4x4UnormSrgb: return "ASTC4x4";
+        case rhi::Format::ASTC6x6Unorm:
+        case rhi::Format::ASTC6x6UnormSrgb: return "ASTC6x6";
+        case rhi::Format::ASTC8x8Unorm:
+        case rhi::Format::ASTC8x8UnormSrgb: return "ASTC8x8";
+        case rhi::Format::BC7Unorm:
+        case rhi::Format::BC7UnormSrgb: return "BC7";
+        default: return "";
+    }
+}
+
 void BuildProceduralSceneInstances(uint32_t count, bool highEndLayout,
                                    std::vector<gpu_driven::GpuInstanceInput>& out) {
     out.clear();
@@ -343,12 +555,26 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
                              std::max<uint32_t>(1u, caps.maxDrawIndirectCount));
     config_.workerContextCount = std::clamp<uint32_t>(config_.workerContextCount, 1u, 8u);
 
+    const uint32_t expectedProceduralCount =
+        config_.gltfModelPath.empty()
+            ? (config_.enableStressScene
+                   ? std::max<uint32_t>(10000u, config_.instanceCount)
+                   : (config_.customProceduralInstances.empty()
+                          ? config_.instanceCount
+                          : static_cast<uint32_t>(config_.customProceduralInstances.size())))
+            : 0u;
+    const bool highInstanceStress = (expectedProceduralCount > 512u);
+    const bool wantLod =
+        config_.gltfModelPath.empty() && (config_.enableLod || config_.enableStressScene);
+
     const bool wantBindless = config_.enableBindlessMaterials || config_.enableIbl ||
                               config_.enableNormalMapping || config_.enablePointLights ||
-                              config_.enableClusteredLighting || config_.enableSsr;
+                              config_.enableClusteredLighting || config_.enableSsr ||
+                              config_.enableCompressedTextures || config_.enableStressScene;
     anyHighEndRequested_ = wantBindless || config_.enableRayTracedShadows ||
                            config_.enableMeshletPipeline || config_.enableGtao ||
-                           config_.enableCsmShadows ||
+                           config_.enableCsmShadows || config_.enableLod ||
+                           config_.enableStressScene ||
                            (config_.debugView != DebugViewMode::Final);
     currentDebugView_ = config_.debugView;
     showProfilerHud_ = config_.showProfilerHud;
@@ -362,14 +588,17 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     const auto depthSup = device_.QueryFormatSupport(depthFormat_);
     const bool depthSampledOk =
         rhi::Has(depthSup, rhi::FormatSupport::DepthStencil | rhi::FormatSupport::Sampled);
+    // 10,000+ 实例压力场景自动绕过逐实例 CPU TLAS 构建，转由 3 级 CSM 级联阴影承接实时阴影
     rayTracedShadowsActive_ =
-        config_.enableRayTracedShadows && caps.rayQuery && caps.computeShader &&
+        !highInstanceStress && config_.enableRayTracedShadows && caps.rayQuery &&
+        caps.computeShader &&
         rhi::Has(rgba8Sup, rhi::FormatSupport::Storage | rhi::FormatSupport::Sampled) &&
         depthSampledOk;
 
     const bool canActivateMeshlet =
-        config_.enableMeshletPipeline && !config_.forceCpuCullingFallback && caps.meshShader &&
-        caps.taskShader && caps.maxMeshOutputVertices >= assets::kMaxMeshletVertices &&
+        !wantLod && !highInstanceStress && config_.enableMeshletPipeline &&
+        !config_.forceCpuCullingFallback && caps.meshShader && caps.taskShader &&
+        caps.maxMeshOutputVertices >= assets::kMaxMeshletVertices &&
         caps.maxMeshOutputPrimitives >= assets::kMaxMeshletTriangles &&
         caps.maxMeshWorkgroupSize[0] >= assets::kMaxMeshletVertices;
 
@@ -378,7 +607,8 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         rhi::Has(rgba8Sup, rhi::FormatSupport::Storage | rhi::FormatSupport::Sampled);
 
     const bool canActivateCsm =
-        config_.enableCsmShadows && caps.computeShader && depthSampledOk &&
+        (config_.enableCsmShadows || (highInstanceStress && config_.enableRayTracedShadows)) &&
+        caps.computeShader && depthSampledOk &&
         rhi::Has(rgba8Sup, rhi::FormatSupport::Storage | rhi::FormatSupport::Sampled);
 
     useHighEndShading_ = bindlessActive_ || rayTracedShadowsActive_ || canActivateMeshlet ||
@@ -727,38 +957,74 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         gltfLoaded_ = false;
         hasSpecialMaterials_ = false;
         materialCount_ = kPbrMaterialCount;
-        std::array<SceneVertex, 24> cubeVerts{};
-        std::array<uint32_t, kCubeIndexCount> cubeIndices{};
-        BuildUnitSphereInscribedCube(cubeVerts, cubeIndices);
-        sceneVerts.assign(cubeVerts.begin(), cubeVerts.end());
-        sceneIndices.assign(cubeIndices.begin(), cubeIndices.end());
-        meshletData = assets::BuildMeshlets(sceneVerts, sceneIndices, 0u);
-        if (!config_.customProceduralInstances.empty()) {
-            cpuInstances_ = config_.customProceduralInstances;
-            for (uint32_t i = 0; i < cpuInstances_.size(); ++i) {
-                cpuInstances_[i].indexCount = kCubeIndexCount;
-                cpuInstances_[i].firstIndex = 0;
-                cpuInstances_[i].vertexOffset = 0;
-                cpuInstances_[i].firstInstance = i;
+        lodGeometryBuilt_ = false;
+        lodActive_ = false;
+        lodBias_ = std::clamp(config_.lodBias, 0.1f, 5.0f);
+
+        if (wantLod) {
+            BuildProceduralLodGeometry(sceneVerts, sceneIndices, lodRanges_);
+            lodGeometryBuilt_ = true;
+            lodActive_ = culler_.IsGpuDrivenActive();
+            if (!config_.customProceduralInstances.empty()) {
+                cpuInstances_ = config_.customProceduralInstances;
+                for (uint32_t i = 0; i < cpuInstances_.size(); ++i) {
+                    cpuInstances_[i].indexCount = lodRanges_[0][0];
+                    cpuInstances_[i].firstIndex = lodRanges_[0][1];
+                    cpuInstances_[i].vertexOffset = static_cast<int32_t>(lodRanges_[0][2]);
+                    cpuInstances_[i].firstInstance = i;
+                }
+            } else if (config_.enableStressScene) {
+                BuildStress10kSceneInstances(config_.instanceCount, lodRanges_[0], cpuInstances_);
+            } else {
+                BuildProceduralSceneInstances(config_.instanceCount, anyHighEndRequested_,
+                                              cpuInstances_);
+                for (auto& inst : cpuInstances_) {
+                    inst.indexCount = lodRanges_[0][0];
+                    inst.firstIndex = lodRanges_[0][1];
+                    inst.vertexOffset = static_cast<int32_t>(lodRanges_[0][2]);
+                }
             }
         } else {
-            BuildProceduralSceneInstances(config_.instanceCount, anyHighEndRequested_,
-                                          cpuInstances_);
+            std::array<SceneVertex, 24> cubeVerts{};
+            std::array<uint32_t, kCubeIndexCount> cubeIndices{};
+            BuildUnitSphereInscribedCube(cubeVerts, cubeIndices);
+            sceneVerts.assign(cubeVerts.begin(), cubeVerts.end());
+            sceneIndices.assign(cubeIndices.begin(), cubeIndices.end());
+            if (!config_.customProceduralInstances.empty()) {
+                cpuInstances_ = config_.customProceduralInstances;
+                for (uint32_t i = 0; i < cpuInstances_.size(); ++i) {
+                    cpuInstances_[i].indexCount = kCubeIndexCount;
+                    cpuInstances_[i].firstIndex = 0;
+                    cpuInstances_[i].vertexOffset = 0;
+                    cpuInstances_[i].firstInstance = i;
+                }
+            } else {
+                BuildProceduralSceneInstances(config_.instanceCount, anyHighEndRequested_,
+                                              cpuInstances_);
+            }
         }
 
         const uint32_t instCount = static_cast<uint32_t>(cpuInstances_.size());
         standardOpaqueCount_ = instCount;
-        const uint32_t cubeMeshletCount = static_cast<uint32_t>(meshletData.meshlets.size());
-        instanceMeshletCounts_.assign(instCount, cubeMeshletCount);
         instanceBlasIndices_.assign(instCount, 0u);
         instanceIsTransparent_.assign(instCount, 0u);
-        blasRanges_.push_back({0u, static_cast<uint32_t>(sceneVerts.size()), 0u,
-                               static_cast<uint32_t>(sceneIndices.size()), false});
-        clusterItems.reserve(static_cast<size_t>(instCount) * cubeMeshletCount);
-        for (uint32_t i = 0; i < instCount; ++i) {
-            for (uint32_t m = 0; m < cubeMeshletCount; ++m) {
-                clusterItems.push_back({i, m});
+        blasRanges_.push_back({0u, static_cast<uint32_t>(lodGeometryBuilt_ ? 24u : sceneVerts.size()),
+                               0u,
+                               static_cast<uint32_t>(lodGeometryBuilt_ ? kCubeIndexCount
+                                                                       : sceneIndices.size()),
+                               false});
+        if (canActivateMeshlet) {
+            meshletData = assets::BuildMeshlets(sceneVerts, sceneIndices, 0u);
+            const uint32_t cubeMeshletCount = static_cast<uint32_t>(meshletData.meshlets.size());
+            instanceMeshletCounts_.assign(instCount, cubeMeshletCount);
+            clusterItems.reserve(static_cast<size_t>(instCount) * cubeMeshletCount);
+            for (uint32_t i = 0; i < instCount; ++i) {
+                for (uint32_t m = 0; m < cubeMeshletCount; ++m) {
+                    clusterItems.push_back({i, m});
+                }
             }
+        } else {
+            instanceMeshletCounts_.assign(instCount, 0u);
         }
     }
     totalClusterCount_ = static_cast<uint32_t>(clusterItems.size());
@@ -1180,12 +1446,33 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
                 return static_cast<uint8_t>(std::clamp(std::lround(s * 255.0f), 0l, 255l));
             };
 
+            compressedTexturesActive_ = false;
+            activeCompressedColorFormat_ = rhi::Format::Undefined;
+            activeCompressedLinearFormat_ = rhi::Format::Undefined;
+            textureRawBytes_ = 0;
+            textureGpuBytes_ = 0;
+            if (config_.enableCompressedTextures &&
+                config_.compressedTextureMode != assets::CompressedTextureMode::None) {
+                activeCompressedLinearFormat_ = assets::SelectBestCompressedFormat(
+                    device_, config_.compressedTextureMode, false);
+                activeCompressedColorFormat_ = assets::SelectBestCompressedFormat(
+                    device_, config_.compressedTextureMode, srgbTexturesActive_);
+                if (activeCompressedLinearFormat_ != rhi::Format::Undefined &&
+                    rhi::GetStaticFormatInfo(activeCompressedLinearFormat_).compressed) {
+                    compressedTexturesActive_ = true;
+                }
+            }
+
             auto uploadBindlessTex = [&](uint32_t w, uint32_t h, const uint8_t* rgba,
                                          bool isColorSrgb, bool allowMipmaps, const char* dbgName,
                                          uint32_t& outSlot) -> rhi::Result {
                 const bool useSrgbFmt = isColorSrgb && srgbTexturesActive_;
+                const bool compressThis = compressedTexturesActive_ && (w >= 4u && h >= 4u);
                 const rhi::Format texFmt =
-                    useSrgbFmt ? rhi::Format::RGBA8UnormSrgb : rhi::Format::RGBA8Unorm;
+                    compressThis
+                        ? (useSrgbFmt ? activeCompressedColorFormat_
+                                      : activeCompressedLinearFormat_)
+                        : (useSrgbFmt ? rhi::Format::RGBA8UnormSrgb : rhi::Format::RGBA8Unorm);
                 uint32_t mipLevels = 1u;
                 if (allowMipmaps && mipmapsActive_ && (w > 1u || h > 1u)) {
                     uint32_t dim = std::max(w, h);
@@ -1220,15 +1507,26 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
                 pbrTextureViews_.push_back(view);
 
                 std::vector<uint8_t> currData(rgba, rgba + static_cast<size_t>(w) * h * 4u);
+                std::vector<uint8_t> encodedData;
                 uint32_t mw = w;
                 uint32_t mh = h;
                 for (uint32_t mip = 0; mip < mipLevels; ++mip) {
+                    textureRawBytes_ += static_cast<uint64_t>(mw) * mh * 4ull;
                     rhi::UploadTextureDesc utd{};
                     utd.texture = tex;
                     utd.mip = mip;
                     utd.extent = {mw, mh, 1};
-                    utd.data = currData.data();
-                    utd.dataSize = currData.size();
+                    if (compressThis) {
+                        ur = assets::EncodeRgba8ToCompressed(currData, mw, mh, texFmt, encodedData);
+                        if (!ur.ok()) return ur;
+                        utd.data = encodedData.data();
+                        utd.dataSize = encodedData.size();
+                        textureGpuBytes_ += encodedData.size();
+                    } else {
+                        utd.data = currData.data();
+                        utd.dataSize = currData.size();
+                        textureGpuBytes_ += currData.size();
+                    }
                     ur = device_.GetUploadManager()->UploadTexture(utd);
                     if (!ur.ok()) return ur;
 
@@ -2198,8 +2496,14 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         device_.CollectGarbage();
     }
 
-    camera_.SetPosition(0.0f, 3.2f, 10.5f);
-    camera_.SetAngles(0.0f, -0.24f);
+    if (config_.enableStressScene && !gltfLoaded_) {
+        camera_.SetProjection(60.0f, 0.2f, 260.0f);
+        camera_.SetPosition(0.0f, 6.2f, 15.5f);
+        camera_.SetAngles(0.0f, -0.22f);
+    } else {
+        camera_.SetPosition(0.0f, 3.2f, 10.5f);
+        camera_.SetAngles(0.0f, -0.24f);
+    }
     initialized_ = true;
     return rhi::Result::Success();
 }
@@ -2519,6 +2823,21 @@ void SceneRenderer::SetLensEffects(float chromaticAberration, float filmGrain) n
     config_.filmGrainStrength = std::clamp(filmGrain, 0.0f, 0.25f);
 }
 
+bool SceneRenderer::SetLodEnabled(bool enabled) noexcept {
+    config_.enableLod = enabled;
+    if (!lodGeometryBuilt_ || !culler_.IsGpuDrivenActive()) {
+        lodActive_ = false;
+        return !enabled;
+    }
+    lodActive_ = enabled;
+    return true;
+}
+
+void SceneRenderer::SetLodBias(float bias) noexcept {
+    lodBias_ = std::clamp(bias, 0.1f, 5.0f);
+    config_.lodBias = lodBias_;
+}
+
 void SceneRenderer::ApplyLivePresetConfig(const SceneRendererConfig& preset) noexcept {
     SetSunAngles(preset.sunAzimuthDeg, preset.sunElevationDeg);
     SetIblIntensity(preset.iblIntensity);
@@ -2532,6 +2851,8 @@ void SceneRenderer::ApplyLivePresetConfig(const SceneRendererConfig& preset) noe
     (void)SetGiEnabled(preset.enableGi);
     SetGiIntensity(preset.giIntensity);
     SetSvgfEnabled(preset.enableSvgf);
+    (void)SetLodEnabled(preset.enableLod);
+    SetLodBias(preset.lodBias);
     (void)SetVolumetricFogEnabled(preset.enableVolumetricFog);
     SetVolumetricFogParams(preset.volumetricFogDensity, preset.volumetricFogAnisotropy,
                            preset.volumetricFogStrength);
@@ -2810,10 +3131,12 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     const bool usePrevHiZ =
         hizOcclusionActive_ && prevHiZValid_ && hizPass_.IsPyramidInitialized(prevHiZIdx);
     const bool vertexHiZMode =
-        hizOcclusionActive_ && !meshletActive && culler_.IsGpuDrivenActive() && opaqueCount > 0u;
+        (hizOcclusionActive_ || lodActive_) && !meshletActive && culler_.IsGpuDrivenActive() &&
+        opaqueCount > 0u;
     const bool useIndirectCount = vertexHiZMode && culler_.IsMultiDrawIndirectCountActive();
     const bool runTwoPhase =
-        usePrevHiZ && twoPhaseHiZActive_ && (meshletActive || useIndirectCount);
+        hizOcclusionActive_ && usePrevHiZ && twoPhaseHiZActive_ &&
+        (meshletActive || useIndirectCount);
     const bool useVertexHiZCuller =
         vertexHiZMode ||
         (!meshletActive && gpuStatsReadbackActive_ && culler_.IsGpuDrivenActive() &&
@@ -3152,11 +3475,20 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         hc1.hizParams[0] = static_cast<float>(std::max<uint32_t>(1u, hizPass_.GetWidth()));
         hc1.hizParams[1] = static_cast<float>(std::max<uint32_t>(1u, hizPass_.GetHeight()));
         hc1.hizParams[2] = static_cast<float>(hizMips);
-        hc1.hizParams[3] = (vertexHiZMode && usePrevHiZ) ? 1.0f : 0.0f;
+        hc1.hizParams[3] = (hizOcclusionActive_ && usePrevHiZ) ? 1.0f : 0.0f;
         hc1.countsAndFlags[0] = opaqueCount;
         hc1.countsAndFlags[1] = 0u;  // Phase 1
         hc1.countsAndFlags[2] = useIndirectCount ? 1u : 0u;
         hc1.countsAndFlags[3] = runTwoPhase ? 1u : 0u;
+        for (int li = 0; li < 3; ++li) {
+            for (int lj = 0; lj < 4; ++lj) {
+                hc1.lodRanges[li][lj] = lodRanges_[li][lj];
+            }
+        }
+        hc1.lodParams[0] = 0.068f;
+        hc1.lodParams[1] = 0.024f;
+        hc1.lodParams[2] = lodBias_;
+        hc1.lodParams[3] = (lodActive_ && lodGeometryBuilt_) ? 1.0f : 0.0f;
 
         void* mapped = nullptr;
         r = device_.MapBuffer(pooledHiZCullUbo1, &mapped);
@@ -3951,6 +4283,18 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         hud.rtReflectionsActive = useRtReflThisFrame;
         hud.localLightShadowsActive = runLocalShadowsThisFrame && activeLocalShadowCount > 0u;
         hud.activeLocalShadowLights = activeLocalShadowCount;
+        hud.lodActive = lodActive_ && lodGeometryBuilt_;
+        hud.gpuLod0Count = gpuStatsValid_ ? lastGpuCullStats_.lod0Count : 0u;
+        hud.gpuLod1Count = gpuStatsValid_ ? lastGpuCullStats_.lod1Count : 0u;
+        hud.gpuLod2Count = gpuStatsValid_ ? lastGpuCullStats_.lod2Count : 0u;
+        hud.compressedTexLabel =
+            compressedTexturesActive_ ? CompressedFormatShortName(activeCompressedLinearFormat_)
+                                      : "";
+        hud.textureCompressionRatio =
+            (textureGpuBytes_ > 0ull)
+                ? static_cast<float>(static_cast<double>(textureRawBytes_) /
+                                     static_cast<double>(textureGpuBytes_))
+                : 1.0f;
         hud.meshletActive = meshletActive;
         hud.gtaoActive = gtaoActive_;
         hud.autoExposureActive = autoExposureActive_;
@@ -4896,6 +5240,9 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                             cl.DrawIndexed(inst.indexCount, 1, inst.firstIndex, inst.vertexOffset,
                                            inst.firstInstance);
                         }
+                    } else if (lodGeometryBuilt_) {
+                        cl.DrawIndexed(lodRanges_[0][0], opaqueCount, lodRanges_[0][1],
+                                       static_cast<int32_t>(lodRanges_[0][2]), 0);
                     } else {
                         cl.DrawIndexed(kCubeIndexCount, opaqueCount, 0, 0, 0);
                     }
@@ -6678,6 +7025,20 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     lastStats_.activeLocalShadowLightCount = activeLocalShadowCount;
     lastStats_.svgfActive = (runGiSvgfAtrous || runSsrSvgfThisFrame);
     lastStats_.advancedPbrMaterialCount = advancedPbrMaterialCount_;
+    lastStats_.compressedTexturesActive = compressedTexturesActive_;
+    lastStats_.activeCompressedTextureFormat =
+        compressedTexturesActive_ ? activeCompressedLinearFormat_ : rhi::Format::Undefined;
+    lastStats_.textureRawBytes = textureRawBytes_;
+    lastStats_.textureGpuBytes = textureGpuBytes_;
+    lastStats_.textureCompressionRatio =
+        (textureGpuBytes_ > 0ull)
+            ? static_cast<float>(static_cast<double>(textureRawBytes_) /
+                                 static_cast<double>(textureGpuBytes_))
+            : 1.0f;
+    lastStats_.lodActive = lodActive_ && lodGeometryBuilt_;
+    lastStats_.gpuLod0Count = lastGpuCullStats_.lod0Count;
+    lastStats_.gpuLod1Count = lastGpuCullStats_.lod1Count;
+    lastStats_.gpuLod2Count = lastGpuCullStats_.lod2Count;
     activeLocalShadowLightCount_ = activeLocalShadowCount;
 
     if (outFinalToken) *outFinalToken = finalTok;
@@ -6955,6 +7316,15 @@ void SceneRenderer::ShutdownResources() {
     pointLightsDirty_ = false;
     gpuStatsValid_ = false;
     lastGpuCullStats_ = {};
+    compressedTexturesActive_ = false;
+    activeCompressedColorFormat_ = rhi::Format::Undefined;
+    activeCompressedLinearFormat_ = rhi::Format::Undefined;
+    textureRawBytes_ = 0;
+    textureGpuBytes_ = 0;
+    lodGeometryBuilt_ = false;
+    lodActive_ = false;
+    lodBias_ = 1.0f;
+    std::memset(lodRanges_, 0, sizeof(lodRanges_));
     tlasBuiltOnce_ = false;
     tlasBuildCount_ = 0;
     tlasUpdateCount_ = 0;

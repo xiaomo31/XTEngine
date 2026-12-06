@@ -77,9 +77,16 @@ void main() {
             outHdrColor = vec4(vec3(ao), 1.0);
             return;
         } else if (debugMode == 7u) {
-            uint clusterId = max(inMaterialId >> 16u, 1u);
+            uint clusterId = max((inMaterialId >> 16u) & 0x3FFFu, 1u);
             float shade = 0.50 + 0.50 * max(dot(N, L), 0.0);
             outHdrColor = vec4(HashClusterColor(clusterId) * shade, 1.0);
+            return;
+        } else if (debugMode == 16u) {
+            uint lodLevel = (inMaterialId >> 30u) & 3u;
+            float shade = 0.45 + 0.55 * max(dot(N, L), 0.0);
+            vec3 lodCol = (lodLevel == 0u) ? vec3(0.14, 0.88, 0.34)
+                          : ((lodLevel == 1u) ? vec3(0.96, 0.80, 0.14) : vec3(0.18, 0.54, 0.98));
+            outHdrColor = vec4(lodCol * shade, 1.0);
             return;
         }
     }

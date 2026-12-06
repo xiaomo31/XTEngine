@@ -53,8 +53,12 @@ struct alignas(16) GpuCullStats {
     uint32_t frustumCulled = 0;
     uint32_t hizCulled = 0;
     uint32_t visibleMeshlets = 0;
+    uint32_t lod0Count = 0;
+    uint32_t lod1Count = 0;
+    uint32_t lod2Count = 0;
+    uint32_t pad0 = 0;
 };
-static_assert(sizeof(GpuCullStats) == 16, "GpuCullStats must match 16-byte std430 layout");
+static_assert(sizeof(GpuCullStats) == 32, "GpuCullStats must match 32-byte std430 layout");
 
 struct alignas(16) HiZCullUniformBlock {
     float planes[6][4] = {};
@@ -63,8 +67,10 @@ struct alignas(16) HiZCullUniformBlock {
     float cameraPosAndNear[4] = {0.0f, 0.0f, 0.0f, 0.1f};
     float hizParams[4] = {1.0f, 1.0f, 1.0f, 0.0f};  // [w, h, mipCount, enabled]
     uint32_t countsAndFlags[4] = {0u, 0u, 0u, 0u};  // [instanceCount, phase, compact, twoPhase]
+    uint32_t lodRanges[3][4] = {};                  // [lod]: [indexCount, firstIndex, vertexOffset, pad]
+    float lodParams[4] = {0.085f, 0.032f, 1.0f, 0.0f};  // [lod0Thresh, lod1Thresh, lodBias, lodEnabled]
 };
-static_assert(sizeof(HiZCullUniformBlock) == 272, "HiZCullUniformBlock must match std140 layout");
+static_assert(sizeof(HiZCullUniformBlock) == 336, "HiZCullUniformBlock must match std140 layout");
 
 struct GpuHiZCullPassDesc {
     rhi::Handle<rhi::Buffer> cullUboBuffer;         // Upload/Uniform buffer holding HiZCullUniformBlock
