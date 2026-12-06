@@ -316,6 +316,7 @@ struct ReadbackDesc {
     Handle<Buffer> srcBuffer{};   // 非空时执行 Buffer -> ReadbackBuffer 异步回读
     uint64_t srcOffset = 0;
     uint64_t srcSize = 0;
+    Offset3D textureOffset{};     // 纹理区域回读起始像素偏移（如 1x1 Visibility Buffer 拾取）
 };
 
 struct ReadbackTicket {

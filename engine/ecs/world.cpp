@@ -268,13 +268,18 @@ void World::Clear() {
     for (auto& [_, pool] : pools_) {
         pool->Clear();
     }
+    freeIndices_.clear();
+    freeIndices_.reserve(slots_.size());
     for (uint32_t i = 0; i < slots_.size(); ++i) {
         if (slots_[i].alive) {
             slots_[i].alive = false;
             ++slots_[i].generation;
             if (slots_[i].generation == 0u) slots_[i].generation = 1u;
-            freeIndices_.push_back(i);
         }
+    }
+    // Push in descending order so LIFO CreateEntity allocates indices 0, 1, 2, ... deterministically
+    for (size_t i = slots_.size(); i > 0u; --i) {
+        freeIndices_.push_back(static_cast<uint32_t>(i - 1u));
     }
     aliveCount_ = 0u;
     depthBuckets_.clear();

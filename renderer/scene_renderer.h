@@ -411,6 +411,18 @@ struct DynamicInstanceDesc {
     bool visible = true;
 };
 
+// XTEngine E3：Visibility Buffer 1x1 像素级非阻塞鼠标拾取结果（零额外渲染 Pass）
+struct PixelPickResult {
+    bool valid = false;
+    uint64_t requestId = 0;
+    bool hit = false;
+    uint32_t instanceSlot = 0xFFFFFFFFu;
+    uint32_t primitiveId = 0;
+    uint32_t lodLevel = 0;
+    float normX = 0.0f;
+    float normY = 0.0f;
+};
+
 // 新一代端到端场景渲染器：
 // 串联 RenderGraph（含 R-01 Async Compute 重叠与 AccelerationStructure 依赖调度）、
 // CommandContext、阶段拆分 DescriptorCache、ResourcePool、Bindless 多材质 GGX PBR、
@@ -569,6 +581,11 @@ public:
     bool IsVisBufferActive() const noexcept { return visBufferActive_; }
     bool IsVisBufferSupported() const noexcept { return visBufferPass_.IsSupported(); }
 
+    // XTEngine E3：复用 M21 Visibility Buffer 发起 1x1 像素级异步拾取（归一化视口坐标 [0..1]，零 WaitIdle）
+    bool RequestPixelPick(float normX, float normY, uint64_t requestId = 0) noexcept;
+    bool HasPendingPixelPick() const noexcept;
+    bool ConsumePixelPickResult(PixelPickResult& outResult) noexcept;
+
     // M22：运行期零重建控制物理大气散射、3D 体积云参数与昼夜循环
     bool SetAtmosphereEnabled(bool enabled) noexcept;
     bool SetVolumetricCloudsEnabled(bool enabled) noexcept;
@@ -648,6 +665,7 @@ private:
         rhi::ResourceState targetFinalState, rhi::SubmissionToken* outFinalToken);
 
     [[nodiscard]] rhi::Result EnsureOutputPipelines(rhi::Format outputFormat);
+    void PollPendingPixelPicks() noexcept;
     rhi::Handle<rhi::TextureView> GetOrCreatePooledView(
         std::unordered_map<uint32_t, CachedViewEntry>& cache, rhi::Handle<rhi::Texture> tex,
         rhi::Format format, const char* debugName);
@@ -853,8 +871,24 @@ private:
         rhi::Handle<rhi::Buffer> exposureReadbackBuf{};
         rhi::ReadbackTicket exposureReadbackTicket{};
         bool exposureReadbackPending = false;
+        rhi::Handle<rhi::Buffer> pickReadbackBuf{};
+        rhi::ReadbackTicket pickReadbackTicket{};
+        bool pickReadbackPending = false;
+        uint64_t pickRequestId = 0;
+        float pickNormX = 0.0f;
+        float pickNormY = 0.0f;
     };
     std::vector<FrameSlot> frameSlots_;
+
+    struct PendingPickRequest {
+        bool active = false;
+        float normX = 0.5f;
+        float normY = 0.5f;
+        uint64_t requestId = 0;
+    };
+    PendingPickRequest pendingPickRequest_{};
+    PixelPickResult completedPickResult_{};
+    bool hasCompletedPickResult_ = false;
 
     // 静态常驻场景几何、实例、Meshlet 簇数据与基础纹理
     struct TransparentInstanceRef {

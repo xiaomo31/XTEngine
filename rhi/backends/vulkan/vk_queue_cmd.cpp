@@ -3000,6 +3000,7 @@ Result VulkanReadbackManager::Enqueue(CommandList& list, const ReadbackDesc& des
     cdesc.rowPitch = rowPitch;
     cdesc.texture = desc.texture;
     cdesc.range = {desc.mip, 1, desc.arrayLayer, 1};
+    cdesc.textureOffset = desc.textureOffset;
     cdesc.aspect = desc.aspect;
     cdesc.extent = ext;
     cl->CopyTextureToBuffer(cdesc);

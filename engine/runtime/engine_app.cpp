@@ -226,10 +226,15 @@ int EngineApp::Run(const EngineAppConfig& config) {
               << " | Clouds=" << (sceneRenderer_->IsVolumetricCloudsActive() ? "ON" : "OFF")
               << " | Ocean=" << (sceneRenderer_->IsOceanActive() ? "ON" : "OFF") << "\n";
 
-    // 5. Populate initial ECS world & perform initial bridge sync
+    // 5. Populate initial ECS world, configure Editor & perform initial bridge sync
+    editor_.SetEnabled(config_.enableEditor);
+    editor_.SetWorldRestoredCallback([this](ecs::World& w) { OnWorldRestored(w); });
     OnInit(world_);
     (void)world_.UpdateTransformHierarchy();
     world_.SnapshotPreviousTransforms();
+    if (config_.enableEditor && config_.startInPlayMode) {
+        (void)editor_.EnterPie(world_, nullptr);
+    }
     (void)assets_.PumpMainThreadUploads(sceneRenderer_.get(), config_.assetUploadBudgetMs);
     lastBridgeStats_ =
         bridge_.Sync(world_, 1.0f, *sceneRenderer_, config_.syncEcsPrimaryCamera, &assets_);
@@ -293,7 +298,13 @@ int EngineApp::Run(const EngineAppConfig& config) {
                         } else if (ev.keyCode == kKeyTab) {
                             SetUiVisible(!uiVisible_);
                         } else {
-                            OnKeyDown(ev.keyCode);
+                            const bool ctrlHeld =
+                                (ev.modifiers & rhi::platform::InputMod_Ctrl) != 0u;
+                            if (!editor_.IsEnabled() ||
+                                !editor_.HandleKeyDown(ev.keyCode, ctrlHeld, world_, bridge_,
+                                                       *sceneRenderer_, assets_, &debugUi_)) {
+                                OnKeyDown(ev.keyCode);
+                            }
                         }
                     }
                     break;
@@ -336,7 +347,7 @@ int EngineApp::Run(const EngineAppConfig& config) {
         camInput.moveUp = (inputState.keyE ? 1.0f : 0.0f) - (inputState.keyQ ? 1.0f : 0.0f);
         camInput.sprint = inputState.keyShift;
 
-        // Interactive 2D Inspector UI (rendered into DebugHudPass single DrawCall)
+        // Interactive 2D Inspector / Built-in E3 3D Scene Editor & Gizmo Overlay
         bool uiCapturesMouse = false;
         if (uiVisible_) {
             const float dpi = std::max(0.5f, host_->GetDpiScale());
@@ -351,20 +362,32 @@ int EngineApp::Run(const EngineAppConfig& config) {
             uiIn.fbHeight = curExtent.height;
             uiIn.dtSeconds = dtSeconds;
             debugUi_.BeginFrame(uiIn);
-            OnBuildUi(world_, debugUi_, *sceneRenderer_, lastBridgeStats_);
+            combinedOverlayVerts_.clear();
+            if (editor_.IsEnabled()) {
+                uiCapturesMouse = editor_.UpdateAndBuildOverlay(
+                    world_, bridge_, *sceneRenderer_, assets_, vfs_, debugUi_, uiIn,
+                    lastBridgeStats_, combinedOverlayVerts_);
+            } else {
+                OnBuildUi(world_, debugUi_, *sceneRenderer_, lastBridgeStats_);
+                uiCapturesMouse = debugUi_.WantsCaptureMouse();
+            }
             debugUi_.EndFrame();
-            uiCapturesMouse = debugUi_.WantsCaptureMouse();
-            sceneRenderer_->SetCustomOverlayVertices(debugUi_.GetVertices());
+            const auto& uiVerts = debugUi_.GetVertices();
+            combinedOverlayVerts_.insert(combinedOverlayVerts_.end(), uiVerts.begin(), uiVerts.end());
+            sceneRenderer_->SetCustomOverlayVertices(combinedOverlayVerts_);
         } else {
             sceneRenderer_->SetCustomOverlayVertices({});
         }
 
-        // Fixed-timestep simulation ticks (deterministic, clamped against spiral of death)
+        // Fixed-timestep simulation ticks (paused in Editor Edit mode; live in PIE Play mode!)
         const uint32_t fixedSteps = clock_.Advance(static_cast<double>(dtSeconds));
         const float fixedDt = clock_.GetFixedStepF();
+        const bool runSimTicks = !editor_.IsEnabled() || editor_.IsInPlayMode();
         for (uint32_t s = 0; s < fixedSteps; ++s) {
             world_.SnapshotPreviousTransforms();
-            OnFixedUpdate(world_, fixedDt);
+            if (runSimTicks) {
+                OnFixedUpdate(world_, fixedDt);
+            }
             events_.Flush();
             (void)world_.UpdateTransformHierarchy();
         }

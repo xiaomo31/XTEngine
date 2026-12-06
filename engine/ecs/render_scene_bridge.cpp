@@ -39,6 +39,7 @@ void RenderSceneBridge::Reset(renderer::SceneRenderer* renderer,
         }
     }
     entityToSlot_.clear();
+    slotToEntity_.clear();
     entityAssets_.clear();
     freeSlots_.clear();
     slotCache_.clear();
@@ -50,6 +51,11 @@ uint32_t RenderSceneBridge::FindSlot(EntityId e) const noexcept {
     auto it = entityToSlot_.find(e);
     if (it == entityToSlot_.end()) return std::numeric_limits<uint32_t>::max();
     return it->second;
+}
+
+EntityId RenderSceneBridge::FindEntityBySlot(uint32_t slot) const noexcept {
+    if (slot >= slotToEntity_.size()) return kInvalidEntity;
+    return slotToEntity_[slot];
 }
 
 BridgeSyncStats RenderSceneBridge::Sync(World& world, float interpAlpha,
@@ -69,6 +75,9 @@ BridgeSyncStats RenderSceneBridge::Sync(World& world, float interpAlpha,
         if (slotCache_.size() < poolCap) {
             slotCache_.resize(poolCap);
         }
+        if (slotToEntity_.size() < poolCap) {
+            slotToEntity_.resize(poolCap, kInvalidEntity);
+        }
 
         // 1a. Reclaim slots & release asset references for destroyed/detached entities
         for (auto it = entityToSlot_.begin(); it != entityToSlot_.end();) {
@@ -79,6 +88,9 @@ BridgeSyncStats RenderSceneBridge::Sync(World& world, float interpAlpha,
                 renderer.ClearDynamicInstance(slot);
                 if (slot < slotCache_.size()) {
                     slotCache_[slot].valid = false;
+                }
+                if (slot < slotToEntity_.size()) {
+                    slotToEntity_[slot] = kInvalidEntity;
                 }
                 freeSlots_.push_back(slot);
                 auto ait = entityAssets_.find(eid);
@@ -106,9 +118,11 @@ BridgeSyncStats RenderSceneBridge::Sync(World& world, float interpAlpha,
                     slot = freeSlots_.back();
                     freeSlots_.pop_back();
                     entityToSlot_.emplace(eid, slot);
+                    slotToEntity_[slot] = eid;
                 } else if (nextFreshSlot_ < poolCap) {
                     slot = nextFreshSlot_++;
                     entityToSlot_.emplace(eid, slot);
+                    slotToEntity_[slot] = eid;
                 } else {
                     ++stats.droppedDueToCapacity;
                     return;
