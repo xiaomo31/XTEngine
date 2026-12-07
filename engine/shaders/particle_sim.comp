@@ -1,0 +1,172 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct GpuParticle {
+    vec4 posAge;     // xyz = world position, w = age
+    vec4 velLife;    // xyz = world velocity, w = maxLife (<= 0 means dead)
+    vec4 colorStart; // rgba start (HDR capable)
+    vec4 colorEnd;   // rgba end
+    vec4 sizeFlags;  // x = sizeStart, y = sizeEnd, z = softDepthFade, w = packedFlags
+};
+
+struct ParticleCounters {
+    uint deadCount;
+    uint emitCursor;
+    uint totalAlive;
+    uint reserved;
+    // VkDrawIndirectCommand for Alpha-blended particles (offset 16)
+    uint alphaVertexCount;
+    uint alphaInstanceCount;
+    uint alphaFirstVertex;
+    uint alphaFirstInstance;
+    // VkDrawIndirectCommand for Additive-blended particles (offset 32)
+    uint addVertexCount;
+    uint addInstanceCount;
+    uint addFirstVertex;
+    uint addFirstInstance;
+};
+
+layout(set = 0, binding = 0) uniform ParticleFrameUBO {
+    vec4 simParams;     // x = dtSeconds, y = waterLevel, z = globalWindX, w = globalWindZ
+    vec4 cameraPosTime; // xyz = cameraPos, w = timeSeconds
+    vec4 cameraRight;   // xyz = camRight, w = debugMode (0=normal, 1=heatmap)
+    vec4 cameraUp;      // xyz = camUp, w = maxParticles
+    uvec4 counts;       // x = emitterCount, y = totalRequestedSpawns, z = frameSeed, w = resetFlag
+} uFrame;
+
+layout(std430, set = 0, binding = 1) buffer ParticlePoolBuffer {
+    GpuParticle particles[];
+};
+
+layout(std430, set = 0, binding = 2) buffer DeadListBuffer {
+    uint deadIndices[];
+};
+
+layout(std430, set = 0, binding = 3) buffer AliveAlphaBuffer {
+    uint aliveAlphaIndices[];
+};
+
+layout(std430, set = 0, binding = 4) buffer AliveAddBuffer {
+    uint aliveAddIndices[];
+};
+
+layout(std430, set = 0, binding = 5) buffer CounterBuffer {
+    ParticleCounters counters;
+};
+
+// Workgroup shared-memory batching cuts global atomic traffic by 64x on mobile TBDR GPUs
+shared uint sDeadCount;
+shared uint sAlphaCount;
+shared uint sAddCount;
+shared uint sDeadBase;
+shared uint sAlphaBase;
+shared uint sAddBase;
+shared uint sLocalDead[64];
+shared uint sLocalAlpha[64];
+shared uint sLocalAdd[64];
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint lid = gl_LocalInvocationID.x;
+    uint maxCount = uint(uFrame.cameraUp.w);
+
+    if (lid == 0u) {
+        sDeadCount = 0u;
+        sAlphaCount = 0u;
+        sAddCount = 0u;
+    }
+    if (idx == 0u) {
+        counters.alphaVertexCount = 6u;
+        counters.alphaFirstVertex = 0u;
+        counters.alphaFirstInstance = 0u;
+        counters.addVertexCount = 6u;
+        counters.addFirstVertex = 0u;
+        counters.addFirstInstance = 0u;
+    }
+    barrier();
+
+    if (idx < maxCount) {
+        if (uFrame.counts.w != 0u) {
+            particles[idx].velLife = vec4(0.0);
+            particles[idx].posAge = vec4(0.0);
+            uint ls = atomicAdd(sDeadCount, 1u);
+            sLocalDead[ls] = idx;
+        } else {
+            GpuParticle p = particles[idx];
+            float maxLife = p.velLife.w;
+            if (maxLife <= 0.0) {
+                uint ls = atomicAdd(sDeadCount, 1u);
+                sLocalDead[ls] = idx;
+            } else {
+                float dt = clamp(uFrame.simParams.x, 0.0, 0.1);
+                float age = p.posAge.w + dt;
+                if (age >= maxLife) {
+                    p.velLife.w = 0.0;
+                    p.posAge.w = 0.0;
+                    particles[idx] = p;
+                    uint ls = atomicAdd(sDeadCount, 1u);
+                    sLocalDead[ls] = idx;
+                } else {
+                    uint flags = floatBitsToUint(p.sizeFlags.w);
+                    bool isAdditive = (flags & 1u) != 0u;
+                    bool oceanBounce = (flags & 4u) != 0u;
+                    float gravNorm = float((flags >> 8u) & 255u) / 255.0;
+                    float gravityScale = gravNorm * 8.0 - 4.0;
+                    float drag = float((flags >> 16u) & 255u) / 255.0 * 4.0;
+
+                    vec3 vel = p.velLife.xyz;
+                    vec3 pos = p.posAge.xyz;
+
+                    vel.y -= 9.81 * gravityScale * dt;
+                    vec3 windForce = vec3(uFrame.simParams.z, 0.0, uFrame.simParams.w) * 0.25;
+                    vel += windForce * dt;
+                    vel *= exp(-drag * dt);
+                    pos += vel * dt;
+
+                    float waterLevel = uFrame.simParams.y;
+                    if (oceanBounce && pos.y < waterLevel) {
+                        pos.y = waterLevel + 0.02;
+                        if (vel.y < 0.0) {
+                            vel.y = -vel.y * 0.32;
+                            vel.xz *= 0.68;
+                        }
+                    }
+
+                    p.posAge = vec4(pos, age);
+                    p.velLife = vec4(vel, maxLife);
+                    particles[idx] = p;
+
+                    if (isAdditive) {
+                        uint ls = atomicAdd(sAddCount, 1u);
+                        sLocalAdd[ls] = idx;
+                    } else {
+                        uint ls = atomicAdd(sAlphaCount, 1u);
+                        sLocalAlpha[ls] = idx;
+                    }
+                }
+            }
+        }
+    }
+    barrier();
+
+    if (lid == 0u) {
+        sDeadBase = (sDeadCount > 0u) ? atomicAdd(counters.deadCount, sDeadCount) : 0u;
+        sAlphaBase = (sAlphaCount > 0u) ? atomicAdd(counters.alphaInstanceCount, sAlphaCount) : 0u;
+        sAddBase = (sAddCount > 0u) ? atomicAdd(counters.addInstanceCount, sAddCount) : 0u;
+        uint aliveWg = sAlphaCount + sAddCount;
+        if (aliveWg > 0u) {
+            atomicAdd(counters.totalAlive, aliveWg);
+        }
+    }
+    barrier();
+
+    if (lid < sDeadCount && (sDeadBase + lid) < maxCount) {
+        deadIndices[sDeadBase + lid] = sLocalDead[lid];
+    }
+    if (lid < sAlphaCount && (sAlphaBase + lid) < maxCount) {
+        aliveAlphaIndices[sAlphaBase + lid] = sLocalAlpha[lid];
+    }
+    if (lid < sAddCount && (sAddBase + lid) < maxCount) {
+        aliveAddIndices[sAddBase + lid] = sLocalAdd[lid];
+    }
+}

@@ -12,6 +12,7 @@
 #include "engine/core/reflect.h"
 #include "engine/ecs/components.h"
 #include "engine/renderer/ui/debug_ui.h"
+#include "engine/vfx/particle_system.h"
 
 #if defined(__unix__) || defined(__ANDROID__) || defined(__APPLE__)
 #include <dlfcn.h>
@@ -21,6 +22,7 @@ struct XTEngineHostContext {
     engine::ecs::World* world = nullptr;
     engine::audio::AudioEngine* audio = nullptr;
     renderer::ui::DebugUiContext* ui = nullptr;
+    engine::vfx::ParticleSystem* particles = nullptr;
 };
 
 namespace engine::script {
@@ -261,6 +263,12 @@ void HostLogInfo(XTEngineHostContext*, const char* text) {
     std::cout << "[GameplaySO] " << text << "\n";
 }
 
+void HostSpawnParticleBurst(XTEngineHostContext* ctx, const float pos[3], uint32_t count,
+                            const float rgb[3], float speed, float size, int32_t additive) {
+    if (!ctx || !ctx->particles || !pos || !rgb || count == 0u) return;
+    ctx->particles->SpawnBurst({pos[0], pos[1], pos[2]}, count, rgb, speed, size, additive != 0);
+}
+
 XTEngineGameplayHostApi MakeHostApi(XTEngineHostContext* ctx) noexcept {
     XTEngineGameplayHostApi api{};
     api.abiVersion = XTENGINE_GAMEPLAY_ABI_VERSION;
@@ -290,6 +298,7 @@ XTEngineGameplayHostApi MakeHostApi(XTEngineHostContext* ctx) noexcept {
     api.playOneShot3D = &HostPlayOneShot3D;
     api.showToast = &HostShowToast;
     api.logInfo = &HostLogInfo;
+    api.spawnParticleBurst = &HostSpawnParticleBurst;
     return api;
 }
 
@@ -405,7 +414,7 @@ bool HotReloadManager::LoadModule(const std::string& soPath, ecs::World& world,
 void HotReloadManager::UnloadModule(ecs::World* world, audio::AudioEngine* audio,
                                     renderer::ui::DebugUiContext* ui) {
     if (activeHandle_ && activeVtable_ && activeVtable_->onUnload && world) {
-        XTEngineHostContext ctx{world, audio, ui};
+        XTEngineHostContext ctx{world, audio, ui, particles_};
         const XTEngineGameplayHostApi api = MakeHostApi(&ctx);
         activeVtable_->onUnload(&api, 0);
     }
@@ -472,7 +481,7 @@ bool HotReloadManager::ReloadInternal(ecs::World& world, audio::AudioEngine* aud
     const std::string worldSnapshotJson = isHotReload ? world.SerializeSceneJson() : std::string{};
     const std::string prevShadowPath = activeShadowPath_;
 
-    XTEngineHostContext ctx{&world, audio, ui};
+    XTEngineHostContext ctx{&world, audio, ui, particles_};
     const XTEngineGameplayHostApi api = MakeHostApi(&ctx);
 
     if (activeHandle_ && activeVtable_) {
@@ -549,7 +558,7 @@ bool HotReloadManager::ReloadInternal(ecs::World& world, audio::AudioEngine* aud
 void HotReloadManager::FixedUpdate(ecs::World& world, float fixedDt, audio::AudioEngine* audio,
                                    renderer::ui::DebugUiContext* ui) {
     if (!activeHandle_ || !activeVtable_ || !activeVtable_->onFixedUpdate) return;
-    XTEngineHostContext ctx{&world, audio, ui};
+    XTEngineHostContext ctx{&world, audio, ui, particles_};
     const XTEngineGameplayHostApi api = MakeHostApi(&ctx);
     activeVtable_->onFixedUpdate(&api, fixedDt);
 }
@@ -557,7 +566,7 @@ void HotReloadManager::FixedUpdate(ecs::World& world, float fixedDt, audio::Audi
 void HotReloadManager::Update(ecs::World& world, float dtSeconds, audio::AudioEngine* audio,
                               renderer::ui::DebugUiContext* ui) {
     if (!activeHandle_ || !activeVtable_ || !activeVtable_->onUpdate) return;
-    XTEngineHostContext ctx{&world, audio, ui};
+    XTEngineHostContext ctx{&world, audio, ui, particles_};
     const XTEngineGameplayHostApi api = MakeHostApi(&ctx);
     activeVtable_->onUpdate(&api, dtSeconds);
 }

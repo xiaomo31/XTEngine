@@ -24,6 +24,7 @@
 #include "engine/renderer/passes/ibl_baker.h"
 #include "engine/renderer/passes/meshlet_pass.h"
 #include "engine/renderer/passes/ocean_pass.h"
+#include "engine/renderer/passes/particle_pass.h"
 #include "engine/renderer/passes/post_process_pass.h"
 #include "engine/renderer/passes/skinning_pass.h"
 #include "engine/renderer/passes/skybox_pass.h"
@@ -64,7 +65,8 @@ enum class DebugViewMode : uint32_t {
     VisBuffer = 17,
     Clouds = 18,
     Water = 19,
-    Count = 20,
+    Particles = 20,
+    Count = 21,
 };
 
 inline const char* DebugViewModeName(DebugViewMode mode) noexcept {
@@ -89,6 +91,7 @@ inline const char* DebugViewModeName(DebugViewMode mode) noexcept {
         case DebugViewMode::VisBuffer: return "VIS-BUF";
         case DebugViewMode::Clouds: return "CLOUDS";
         case DebugViewMode::Water: return "WATER";
+        case DebugViewMode::Particles: return "PARTICLES";
         case DebugViewMode::Count: break;
     }
     return "FINAL";
@@ -244,6 +247,9 @@ struct SceneRendererConfig {
     float oceanWaveAmplitude = 1.0f;        // 波高振幅倍率 [0.1..3.0]
     float oceanTurbidity = 1.0f;            // 水体浑浊度（Beer-Lambert 吸收系数倍率 [0.25..4.0]）
 
+    // M24 / E9：GPU Compute 粒子特效与深度软粒子系统（零 CPU 回读 DrawIndirect）
+    bool enableParticles = false;
+
     // XTEngine E1/E2：零重建动态实体池与流式网格 Mega-Buffer（预构建 Cube/Sphere/Cylinder/Plane 4 图元 + 4 BLAS，
     // 支持运行期 RegisterDynamicMesh / UnregisterDynamicMesh 与 SyncDynamicInstance 零 WaitIdle 异步流式注册 glTF 网格）
     bool enableDynamicEntityPool = false;
@@ -393,6 +399,10 @@ struct SceneRendererStats {
     // M23：GPU Compute FFT 物理海洋状态
     bool oceanActive = false;
     float oceanWaterLevel = -0.35f;
+    // M24 / E9：GPU Compute 粒子系统状态
+    bool particlesActive = false;
+    uint32_t particleEmitterCount = 0;
+    uint32_t particleSpawnsThisFrame = 0;
     // XTEngine E1：动态实体池运行态
     bool dynamicEntityPoolActive = false;
     uint32_t dynamicEntityCapacity = 0;
@@ -624,6 +634,14 @@ public:
                         float turbidity) noexcept;
     bool IsOceanActive() const noexcept { return oceanActive_; }
 
+    // M24 / E9：运行期零重建控制 GPU Compute 粒子与深度软粒子系统（零 WaitIdle / 零 CPU 回读）
+    bool SetParticlesEnabled(bool enabled) noexcept;
+    bool IsParticlesActive() const noexcept { return particlesActive_; }
+    bool IsParticlesSupported() const noexcept { return particlePass_.IsSupported(); }
+    void SetParticleEmitters(std::span<const passes::ParticleEmitterInput> emitters);
+    void QueueParticleBurst(const passes::ParticleEmitterInput& burst);
+    void ResetParticles() noexcept;
+
     // XTEngine E4：非阻塞异步回读 M23 FFT 海洋位移场（默认关闭，开启后每 N 帧通过 ReadbackManager 回读）
     void SetOceanHeightReadbackEnabled(bool enabled, uint32_t frameInterval = 2u) noexcept;
     bool IsOceanHeightReadbackEnabled() const noexcept { return oceanHeightReadbackEnabled_; }
@@ -805,6 +823,10 @@ private:
     bool atmosphereActive_ = false;
     bool volumetricCloudsActive_ = false;
     bool oceanActive_ = false;
+    bool particlesActive_ = false;
+    uint32_t particleFrameSeed_ = 1u;
+    std::vector<passes::ParticleEmitterInput> frameParticleEmitters_;
+    std::vector<passes::ParticleEmitterInput> queuedParticleBursts_;
     bool cloudHistoryValid_ = false;
     uint32_t currCloudSlot_ = 0;
     float atmosphereTimeSec_ = 0.0f;
@@ -880,6 +902,7 @@ private:
     passes::SsrPass ssrPass_;
     passes::IblBaker iblBaker_;
     passes::OceanPass oceanPass_;
+    passes::ParticlePass particlePass_;
     passes::SkyboxPass skyboxPass_;
     passes::SkinningPass skinningPass_;
     passes::VelocityPass velocityPass_;

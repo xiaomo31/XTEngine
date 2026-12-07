@@ -118,6 +118,11 @@ void StepScriptBehavior(const XTEngineScriptBehaviorView* v, void* userData) {
                     ++args->collectedCrystals;
                     const float pitch = (pC > 0.3f) ? pC : 1.0f;
                     api->playOneShot3D(api->ctx, "BuoyBell", wpos, 1.0f, pitch);
+                    if (api->structSize >= sizeof(XTEngineGameplayHostApi) &&
+                        api->spawnParticleBurst) {
+                        const float cyanRgb[3] = {0.32f, 0.98f, 0.88f};
+                        api->spawnParticleBurst(api->ctx, wpos, 260u, cyanRgb, 5.2f, 0.14f, 1);
+                    }
                     char toast[96]{};
                     if (args->totalCrystals > 0u &&
                         args->collectedCrystals >= args->totalCrystals) {
@@ -125,6 +130,11 @@ void StepScriptBehavior(const XTEngineScriptBehaviorView* v, void* userData) {
                                       "ALL %u/%u SEA BEACONS COLLECTED! HARBOR MASTER!",
                                       args->collectedCrystals, args->totalCrystals);
                         api->playOneShot3D(api->ctx, "BuoyBell", wpos, 0.95f, pitch * 1.25f);
+                        if (api->structSize >= sizeof(XTEngineGameplayHostApi) &&
+                            api->spawnParticleBurst) {
+                            const float goldRgb[3] = {1.0f, 0.86f, 0.30f};
+                            api->spawnParticleBurst(api->ctx, wpos, 420u, goldRgb, 6.8f, 0.18f, 1);
+                        }
                     } else {
                         std::snprintf(toast, sizeof(toast), "SEA BEACON COLLECTED (%u/%u)!",
                                       args->collectedCrystals,

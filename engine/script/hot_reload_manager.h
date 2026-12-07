@@ -12,6 +12,9 @@
 namespace engine::audio {
 class AudioEngine;
 }
+namespace engine::vfx {
+class ParticleSystem;
+}
 namespace renderer::ui {
 class DebugUiContext;
 }
@@ -45,6 +48,7 @@ public:
     HotReloadManager& operator=(const HotReloadManager&) = delete;
 
     void SetShadowDirectory(std::string dir) { shadowDir_ = std::move(dir); }
+    void SetParticleSystem(vfx::ParticleSystem* particles) noexcept { particles_ = particles; }
     void SetPollInterval(float seconds) noexcept { pollIntervalSec_ = seconds; }
     void SetWorldRestoredCallback(std::function<void(ecs::World&)> cb) {
         onWorldRestored_ = std::move(cb);
@@ -96,6 +100,7 @@ private:
     uint32_t failedReloadCount_ = 0u;
     float lastReloadMs_ = 0.0f;
     std::string lastError_;
+    vfx::ParticleSystem* particles_ = nullptr;
 
     std::function<void(ecs::World&)> onWorldRestored_;
 };

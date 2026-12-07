@@ -258,6 +258,7 @@ int EngineApp::Run(const EngineAppConfig& config) {
     renderCfg.enableAtmosphere = true;
     renderCfg.enableVolumetricClouds = true;
     renderCfg.enableOcean = true;
+    renderCfg.enableParticles = true;
     renderCfg.enableGpuProfiler = true;
     renderCfg.showProfilerHud = true;
     renderCfg.enableHudOverlay = true;
@@ -279,7 +280,8 @@ int EngineApp::Run(const EngineAppConfig& config) {
         " | Meshes=" + std::to_string(sceneRenderer_->GetDynamicMeshCount()) +
         " | VisBuf=" + (sceneRenderer_->IsVisBufferActive() ? "ON" : "OFF") +
         " | Clouds=" + (sceneRenderer_->IsVolumetricCloudsActive() ? "ON" : "OFF") +
-        " | Ocean=" + (sceneRenderer_->IsOceanActive() ? "ON" : "OFF");
+        " | Ocean=" + (sceneRenderer_->IsOceanActive() ? "ON" : "OFF") +
+        " | Particles=" + (sceneRenderer_->IsParticlesActive() ? "ON" : "OFF");
 
     // 4b. E6 3D Spatial Audio Engine (AAudio/ALSA hardware in real window, Null in headless CI)
     if (config_.enableAudio) {
@@ -316,6 +318,8 @@ int EngineApp::Run(const EngineAppConfig& config) {
     physics_.ResetRuntimeState();
     animSystem_.Reset();
     audio_.ResetWorldBindings();
+    particles_.Reset();
+    scripts_.SetParticleSystem(&particles_);
     lastOceanFieldGen_ = 0u;
     if (config_.enablePhysics && config_.enableOceanBuoyancyReadback &&
         sceneRenderer_->IsOceanActive()) {
@@ -326,15 +330,21 @@ int EngineApp::Run(const EngineAppConfig& config) {
         physics_.ResetRuntimeState();
         animSystem_.Reset();
         audio_.ResetWorldBindings();
+        particles_.Reset();
+        if (sceneRenderer_) sceneRenderer_->ResetParticles();
         OnWorldRestored(w);
         if (config_.enablePhysics) physics_.SyncBroadphase(w);
         animSystem_.Update(w, 0.0f, config_.enablePhysics ? &physics_ : nullptr, nullptr);
     });
     scripts_.SetWorldRestoredCallback([this](ecs::World& w) {
-        if (sceneRenderer_) bridge_.Reset(sceneRenderer_.get(), &assets_);
+        if (sceneRenderer_) {
+            bridge_.Reset(sceneRenderer_.get(), &assets_);
+            sceneRenderer_->ResetParticles();
+        }
         physics_.ResetRuntimeState();
         animSystem_.Reset();
         audio_.ResetWorldBindings();
+        particles_.Reset();
         OnWorldRestored(w);
         if (config_.enablePhysics) physics_.SyncBroadphase(w);
         animSystem_.Update(w, 0.0f, config_.enablePhysics ? &physics_ : nullptr, nullptr);
@@ -361,8 +371,8 @@ int EngineApp::Run(const EngineAppConfig& config) {
         (void)editor_.EnterPie(world_, nullptr);
     }
     (void)assets_.PumpMainThreadUploads(sceneRenderer_.get(), config_.assetUploadBudgetMs);
-    lastBridgeStats_ =
-        bridge_.Sync(world_, 1.0f, *sceneRenderer_, config_.syncEcsPrimaryCamera, &assets_);
+    lastBridgeStats_ = bridge_.Sync(world_, 1.0f, *sceneRenderer_, config_.syncEcsPrimaryCamera,
+                                    &assets_, &particles_, static_cast<float>(config_.fixedDeltaSeconds));
 
     // 6. Main Engine Loop: Poll -> FixedClock Steps -> Variable Update -> UI -> Bridge Sync -> Render
     RuntimeInputState inputState{};
@@ -725,7 +735,8 @@ int EngineApp::Run(const EngineAppConfig& config) {
 
         // Zero-WaitIdle incremental ECS World -> SceneRenderer synchronization
         lastBridgeStats_ = bridge_.Sync(world_, static_cast<float>(clock_.GetInterpAlpha()),
-                                        *sceneRenderer_, config_.syncEcsPrimaryCamera, &assets_);
+                                        *sceneRenderer_, config_.syncEcsPrimaryCamera, &assets_,
+                                        &particles_, runSimTicks ? dtSeconds : 0.0f);
 
         // Render frame
         r = sceneRenderer_->RenderFrame(frameIndex_, dtSeconds);

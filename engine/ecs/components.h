@@ -322,4 +322,32 @@ struct ScriptBehaviorComponent {
     float stateValue = 0.0f;
 };
 
+// --- E9 / M24: GPU Compute Particle Emitter & Weather Precipitation Component ---
+
+struct ParticleEmitterComponent {
+    bool active = true;
+    float spawnRatePerSec = 90.0f;
+    uint32_t pendingBurstCount = 0u;
+    float minLife = 0.65f;
+    float maxLife = 1.65f;
+    Vec3 initialVelocity{0.0f, 2.8f, 0.0f};
+    float velocitySpread = 1.35f;
+    Vec3 spawnHalfExtents{0.35f, 0.12f, 0.35f};
+    float gravityScale = 0.85f;
+    float drag = 0.45f;
+    float sizeStart = 0.09f;
+    float sizeEnd = 0.24f;
+    float colorStart[4] = {0.92f, 0.96f, 1.0f, 0.82f};
+    float colorEnd[4] = {0.72f, 0.88f, 1.0f, 0.0f};
+    float softDepthFade = 0.35f;
+    float stretchScale = 1.0f;
+    bool additiveBlend = false;
+    bool velocityStretch = false;
+    bool oceanBounce = false;
+    bool cameraAnchored = false;
+
+    // Runtime fractional spawn accumulator (not serialized)
+    float spawnAccumulator = 0.0f;
+};
+
 }  // namespace engine::ecs

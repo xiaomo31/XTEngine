@@ -847,6 +847,13 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     oceanActive_ = config_.enableOcean && oceanPass_.IsSupported();
     oceanTimeSec_ = 0.0f;
 
+    if (device_.GetCaps().computeShader && device_.GetCaps().indirectDraw) {
+        r = particlePass_.Initialize(device_, hdrFormat_);
+        if (!r.ok()) return r;
+    }
+    particlesActive_ = config_.enableParticles && particlePass_.IsSupported();
+    particleFrameSeed_ = 1u;
+
     r = velocityPass_.Initialize(device_, depthFormat_);
     if (!r.ok()) return r;
 
@@ -3504,6 +3511,33 @@ void SceneRenderer::SetOceanParams(float waterLevel, float windSpeed, float chop
     config_.oceanTurbidity = std::clamp(turbidity, 0.25f, 4.0f);
 }
 
+bool SceneRenderer::SetParticlesEnabled(bool enabled) noexcept {
+    config_.enableParticles = enabled;
+    if (!particlePass_.IsSupported()) {
+        particlesActive_ = false;
+        return !enabled;
+    }
+    particlesActive_ = enabled;
+    return true;
+}
+
+void SceneRenderer::SetParticleEmitters(std::span<const passes::ParticleEmitterInput> emitters) {
+    frameParticleEmitters_.assign(emitters.begin(), emitters.end());
+}
+
+void SceneRenderer::QueueParticleBurst(const passes::ParticleEmitterInput& burst) {
+    if (burst.spawnCount == 0u) return;
+    if (queuedParticleBursts_.size() < passes::ParticlePass::kMaxEmitters) {
+        queuedParticleBursts_.push_back(burst);
+    }
+}
+
+void SceneRenderer::ResetParticles() noexcept {
+    frameParticleEmitters_.clear();
+    queuedParticleBursts_.clear();
+    particlePass_.RequestReset();
+}
+
 void SceneRenderer::ApplyLivePresetConfig(const SceneRendererConfig& preset) noexcept {
     SetSunAngles(preset.sunAzimuthDeg, preset.sunElevationDeg);
     SetIblIntensity(preset.iblIntensity);
@@ -3527,6 +3561,7 @@ void SceneRenderer::ApplyLivePresetConfig(const SceneRendererConfig& preset) noe
     (void)SetOceanEnabled(preset.enableOcean);
     SetOceanParams(preset.oceanWaterLevel, preset.oceanWindSpeed, preset.oceanChoppiness,
                    preset.oceanWaveAmplitude, preset.oceanTurbidity);
+    (void)SetParticlesEnabled(preset.enableParticles);
     (void)SetVolumetricFogEnabled(preset.enableVolumetricFog);
     SetVolumetricFogParams(preset.volumetricFogDensity, preset.volumetricFogAnisotropy,
                            preset.volumetricFogStrength);
@@ -3893,6 +3928,10 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     const bool runCloudsThisFrame =
         volumetricCloudsActive_ && runAtmosphereThisFrame;
     const bool runOceanThisFrame = oceanActive_ && oceanPass_.IsSupported();
+    const bool runParticlesThisFrame =
+        particlesActive_ && particlePass_.IsSupported() &&
+        (currentDebugView_ == DebugViewMode::Final ||
+         currentDebugView_ == DebugViewMode::Particles);
     const bool runSkyboxThisFrame =
         (skyboxActive_ || runAtmosphereThisFrame) && skyboxPass_.IsInitialized();
     const bool runVisBufferThisFrame =
@@ -4181,6 +4220,8 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     rhi::Handle<rhi::Buffer> pooledPostGradingUbo{};
     rhi::Handle<rhi::Buffer> pooledAtmoUbo{};
     rhi::Handle<rhi::Buffer> pooledOceanUbo{};
+    rhi::Handle<rhi::Buffer> pooledParticleUbo{};
+    rhi::Handle<rhi::Buffer> pooledParticleEmitterBuf{};
     rhi::Handle<rhi::Buffer> pooledVisShadeUbo{};
     rhi::Handle<rhi::Texture> pooledVisBufferTex{};
     rhi::Handle<rhi::Texture> pooledHdrTex{};
@@ -4251,6 +4292,10 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         if (pooledVisShadeUbo.IsValid()) resourcePool_->ReleaseBuffer(pooledVisShadeUbo, toks);
         if (pooledAtmoUbo.IsValid()) resourcePool_->ReleaseBuffer(pooledAtmoUbo, toks);
         if (pooledOceanUbo.IsValid()) resourcePool_->ReleaseBuffer(pooledOceanUbo, toks);
+        if (pooledParticleUbo.IsValid()) resourcePool_->ReleaseBuffer(pooledParticleUbo, toks);
+        if (pooledParticleEmitterBuf.IsValid()) {
+            resourcePool_->ReleaseBuffer(pooledParticleEmitterBuf, toks);
+        }
         if (pooledPostGradingUbo.IsValid()) {
             resourcePool_->ReleaseBuffer(pooledPostGradingUbo, toks);
         }
@@ -5475,6 +5520,85 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         device_.UnmapBuffer(pooledOceanUbo);
     }
 
+    uint32_t particleEmitterCountThisFrame = 0u;
+    uint32_t particleSpawnsThisFrame = 0u;
+    if (runParticlesThisFrame) {
+        std::vector<passes::ParticleEmitterInput> combinedEmitters;
+        combinedEmitters.reserve(frameParticleEmitters_.size() + queuedParticleBursts_.size());
+        combinedEmitters.insert(combinedEmitters.end(), frameParticleEmitters_.begin(),
+                                frameParticleEmitters_.end());
+        combinedEmitters.insert(combinedEmitters.end(), queuedParticleBursts_.begin(),
+                                queuedParticleBursts_.end());
+        queuedParticleBursts_.clear();
+
+        std::array<passes::GpuParticleEmitterData, passes::ParticlePass::kMaxEmitters> gpuEms{};
+        particleSpawnsThisFrame = passes::ParticlePass::PackEmitters(
+            combinedEmitters, gpuEms.data(), passes::ParticlePass::kMaxEmitters,
+            particleEmitterCountThisFrame);
+
+        rhi::BufferDesc pfDesc{};
+        pfDesc.size = sizeof(passes::ParticleFrameUniformBlock);
+        pfDesc.usage = rhi::BufferUsage::Uniform;
+        pfDesc.memory = rhi::MemoryType::Upload;
+        pfDesc.debugName = "PooledParticleFrameUBO";
+        r = resourcePool_->AcquireBuffer(pfDesc, pooledParticleUbo);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        const auto camRight = camera_.GetRightDir();
+        const auto camUp = camera_.GetUpDir();
+        passes::ParticleFrameUniformBlock pfu{};
+        pfu.simParams[0] = std::clamp(dtSeconds, 0.0f, 0.1f);
+        pfu.simParams[1] = config_.oceanWaterLevel;
+        pfu.simParams[2] = config_.oceanWindSpeed * 0.14f;
+        pfu.simParams[3] = config_.oceanWindSpeed * 0.10f;
+        pfu.cameraPosTime[0] = camPos.x;
+        pfu.cameraPosTime[1] = camPos.y;
+        pfu.cameraPosTime[2] = camPos.z;
+        pfu.cameraPosTime[3] = oceanTimeSec_;
+        pfu.cameraRight[0] = camRight.x;
+        pfu.cameraRight[1] = camRight.y;
+        pfu.cameraRight[2] = camRight.z;
+        pfu.cameraRight[3] = (currentDebugView_ == DebugViewMode::Particles) ? 1.0f : 0.0f;
+        pfu.cameraUp[0] = camUp.x;
+        pfu.cameraUp[1] = camUp.y;
+        pfu.cameraUp[2] = camUp.z;
+        pfu.cameraUp[3] = static_cast<float>(passes::ParticlePass::kMaxParticles);
+        pfu.counts[0] = particleEmitterCountThisFrame;
+        pfu.counts[1] = particleSpawnsThisFrame;
+        pfu.counts[2] = ++particleFrameSeed_;
+        pfu.counts[3] = 0u;
+        void* mappedPf = nullptr;
+        r = device_.MapBuffer(pooledParticleUbo, &mappedPf);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        std::memcpy(mappedPf, &pfu, sizeof(pfu));
+        device_.UnmapBuffer(pooledParticleUbo);
+
+        rhi::BufferDesc peDesc{};
+        peDesc.size =
+            uint64_t{passes::ParticlePass::kMaxEmitters} * sizeof(passes::GpuParticleEmitterData);
+        peDesc.usage = rhi::BufferUsage::Storage;
+        peDesc.memory = rhi::MemoryType::Upload;
+        peDesc.debugName = "PooledParticleEmittersSSBO";
+        r = resourcePool_->AcquireBuffer(peDesc, pooledParticleEmitterBuf);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        void* mappedPe = nullptr;
+        r = device_.MapBuffer(pooledParticleEmitterBuf, &mappedPe);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        std::memcpy(mappedPe, gpuEms.data(), peDesc.size);
+        device_.UnmapBuffer(pooledParticleEmitterBuf);
+    }
+
     if (config_.enableHudOverlay) {
         passes::HudOverlayData hud{};
         hud.frameIndex = frameIndex;
@@ -5535,6 +5659,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         hud.atmosphereActive = runAtmosphereThisFrame;
         hud.volumetricCloudsActive = runCloudsThisFrame;
         hud.oceanActive = runOceanThisFrame;
+        hud.particlesActive = runParticlesThisFrame;
         hud.meshletActive = meshletActive;
         hud.gtaoActive = gtaoActive_;
         hud.autoExposureActive = autoExposureActive_;
@@ -8235,6 +8360,51 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             });
     }
 
+    // M24 / E9 Pass (可选): GpuParticlesPass —— GPU Compute 粒子仿真/发射 + 无 CPU 回读 DrawIndirect 软粒子绘制
+    rhi::Result particleRecordErr = rhi::Result::Success();
+    if (runParticlesThisFrame) {
+        std::array<graph::PassResourceUsage, 2> ptUsages{{
+            {vSceneDepth, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vLitHdr, graph::ResourceAccess::WriteRenderTarget, {0, 1, 0, 1}},
+        }};
+        const bool particleDebugOnly = (currentDebugView_ == DebugViewMode::Particles);
+        renderGraph_.AddPass(
+            "GpuParticlesPass", rhi::QueueType::Graphics, ptUsages,
+            [this, vSceneDepth, litHdrView, pooledDepthView, pooledCameraUbo, pooledParticleUbo,
+             pooledParticleEmitterBuf, particleSpawnsThisFrame, width, height, particleDebugOnly,
+             &particleRecordErr](rhi::CommandList& cl,
+                                 const graph::RenderGraphPassResources& res) {
+                rhi::Result sr = particlePass_.RecordSimAndEmit(
+                    cl, *descriptorCache_, pooledParticleUbo, pooledParticleEmitterBuf,
+                    particleSpawnsThisFrame);
+                if (!sr.ok() && particleRecordErr.ok()) particleRecordErr = sr;
+
+                rhi::RenderPassAttachment colorAtt{};
+                colorAtt.view = litHdrView;
+                colorAtt.loadOp =
+                    particleDebugOnly ? rhi::LoadOp::Clear : rhi::LoadOp::Load;
+                colorAtt.storeOp = rhi::StoreOp::Store;
+                colorAtt.clear.color = {0.015f, 0.025f, 0.045f, 1.0f};
+                std::array<rhi::RenderPassAttachment, 1> colors{colorAtt};
+
+                rhi::RenderPassDesc rp{};
+                rp.colorAttachments = colors;
+                rp.hasDepthStencil = false;
+                rp.renderArea = {0, 0, width, height};
+                rp.debugName = "GpuParticlesRP";
+
+                const auto depthView = pooledDepthView.IsValid()
+                                           ? pooledDepthView
+                                           : res.GetTextureView(vSceneDepth);
+                cl.BeginRenderPass(rp);
+                rhi::Result dr = particlePass_.RecordDraw(
+                    cl, *descriptorCache_, pooledCameraUbo, pooledParticleUbo, depthView, width,
+                    height);
+                if (!dr.ok() && particleRecordErr.ok()) particleRecordErr = dr;
+                cl.EndRenderPass();
+            });
+    }
+
     // Pass 3B (可选): 非阻塞异步回读真实 GPU 剔除统计计数（零帧内 WaitIdle）
     if (gpuStatsReadbackActive_ && useGpuStats && slot.statsReadbackBuf.IsValid()) {
         std::array<graph::PassResourceUsage, 2> rbUsages{{
@@ -8586,6 +8756,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     if (!hizRecordErr.ok()) return hizRecordErr;
     if (!skyboxRecordErr.ok()) return skyboxRecordErr;
     if (!oceanRecordErr.ok()) return oceanRecordErr;
+    if (!particleRecordErr.ok()) return particleRecordErr;
     if (!postRecordErr.ok()) return postRecordErr;
     if (!statsEnqueueErr.ok()) return statsEnqueueErr;
     if (!exposureEnqueueErr.ok()) return exposureEnqueueErr;
@@ -8837,6 +9008,9 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     lastStats_.sunDayFactor = physDayFactor;
     lastStats_.oceanActive = runOceanThisFrame;
     lastStats_.oceanWaterLevel = config_.oceanWaterLevel;
+    lastStats_.particlesActive = runParticlesThisFrame;
+    lastStats_.particleEmitterCount = particleEmitterCountThisFrame;
+    lastStats_.particleSpawnsThisFrame = particleSpawnsThisFrame;
     lastStats_.dynamicEntityPoolActive = dynamicEntityPoolActive_;
     lastStats_.dynamicEntityCapacity =
         dynamicEntityPoolActive_ ? static_cast<uint32_t>(cpuInstances_.size()) : 0u;
@@ -8899,6 +9073,7 @@ void SceneRenderer::ShutdownResources() {
     visBufferPass_.Shutdown();
     atmospherePass_.Shutdown();
     oceanPass_.Shutdown();
+    particlePass_.Shutdown();
     volumetricFogPass_.Shutdown();
     velocityPass_.Shutdown();
     skinningPass_.Shutdown();

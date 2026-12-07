@@ -51,6 +51,7 @@ protected:
         cfg.enableAtmosphere = true;
         cfg.enableVolumetricClouds = true;
         cfg.enableOcean = true;
+        cfg.enableParticles = true;
         cfg.enableCsmShadows = true;
         cfg.enableRayTracedShadows = true;
         cfg.enableClusteredLighting = true;
@@ -175,6 +176,10 @@ protected:
         if (auto* aud = world.TryGet<AudioSourceComponent>(oceanEntity_)) {
             aud->volume = w.surfVol;
             aud->pitch = w.surfPitch;
+        }
+        if (auto* rain = world.TryGet<ParticleEmitterComponent>(weatherRainEntity_)) {
+            rain->active = (weatherPreset == 1u);  // Dense velocity-stretched rain on STORMY NIGHT
+            rain->initialVelocity = {w.windSpeed * 0.12f, -15.5f, w.windSpeed * 0.08f};
         }
         GetDebugUi().ShowToast(std::string("WEATHER: ") + w.name, 2.2f, false);
     }
@@ -302,6 +307,15 @@ protected:
                     GetDebugUi().ShowToast(next ? "VISBUFFER: ON" : "FORWARD+: ON", 1.8f);
                 }
             }
+        } else if (keyCode == 'K' || keyCode == 'k') {
+            if (auto* r = GetRenderer()) {
+                const bool next = !r->IsParticlesActive();
+                if (r->SetParticlesEnabled(next)) {
+                    GetDebugUi().ShowToast(next ? "GPU PARTICLES (E9): ON"
+                                                : "GPU PARTICLES (E9): OFF",
+                                           1.8f);
+                }
+            }
         }
     }
 
@@ -358,14 +372,21 @@ protected:
                     bRb->linearVelocity -= right * (sideVel * std::min(1.0f, fixedDt * 3.8f));
                     bRb->WakeUp();
 
-                    // Rhythmic bow-wave splash sound when cutting briskly through FFT swells
+                    // Rhythmic bow-wave splash sound & dynamic GPU bow spray scaling with boat speed
                     boatSplashTimer_ += fixedDt;
                     const float hSpeed = std::sqrt(bRb->linearVelocity.x * bRb->linearVelocity.x +
                                                    bRb->linearVelocity.z * bRb->linearVelocity.z);
+                    if (auto* bPe = world.TryGet<ParticleEmitterComponent>(boatEntity_)) {
+                        bPe->spawnRatePerSec = std::clamp(85.0f + hSpeed * 95.0f, 85.0f, 520.0f);
+                    }
                     if (hSpeed > 2.4f && boatSplashTimer_ >= 0.85f) {
                         boatSplashTimer_ = 0.0f;
-                        (void)GetAudio().PlayOneShot3D("WaterSplash", bTr->position + fwd * 1.4f,
-                                                       0.45f, 0.92f, audio::AudioBus::Sfx);
+                        const Vec3 bowPos = bTr->position + fwd * 1.4f;
+                        (void)GetAudio().PlayOneShot3D("WaterSplash", bowPos, 0.45f, 0.92f,
+                                                       audio::AudioBus::Sfx);
+                        const float sprayRgb[3] = {0.90f, 0.96f, 1.0f};
+                        GetParticles().SpawnBurst(bowPos, 48u, sprayRgb, 2.8f, 0.12f, false, 0.95f,
+                                                  0.75f, true);
                     }
                 }
                 // Keep 15-bone captain standing cleanly at the sailboat helm
@@ -922,6 +943,8 @@ private:
         orScr.paramA = 1.6f;
         orScr.paramB = 0.22f;
         orScr.paramC = 0.0f;
+        world.Emplace<ParticleEmitterComponent>(orreryRoot_,
+                                                vfx::ParticleSystem::MakeOrrerySparksPreset());
 
         const EntityId coreSphere = world.CreateEntity("SolarCore");
         auto& csTr = world.Emplace<TransformComponent>(coreSphere);
@@ -1209,6 +1232,8 @@ private:
             bAud.minDistance = 4.2f;
             bAud.maxDistance = 36.0f;
             bAud.dopplerScale = 1.0f;
+            world.Emplace<ParticleEmitterComponent>(boat,
+                                                    vfx::ParticleSystem::MakeOceanSprayPreset());
 
             // 3 uniform-scale mahogany hull sections -> visually pitches & rolls with boat quaternion!
             struct HullPart {
@@ -1411,6 +1436,15 @@ private:
             bu.volumeScale = 1.15f;
             bu.angularWaterDrag = 4.2f;
         }
+
+        // 5h. E9 Camera-Anchored Stormy Night GPU Precipitation Emitter
+        {
+            weatherRainEntity_ = world.CreateEntity("HarborWeatherRain");
+            auto& rTr = world.Emplace<TransformComponent>(weatherRainEntity_);
+            rTr.SetPosition({0.0f, 9.5f, 0.0f});
+            world.Emplace<ParticleEmitterComponent>(weatherRainEntity_,
+                                                    vfx::ParticleSystem::MakeStormRainPreset());
+        }
     }
 
     void RebindNamedHandles(World& world) {
@@ -1419,6 +1453,7 @@ private:
         orreryRoot_ = kInvalidEntity;
         playerEntity_ = kInvalidEntity;
         boatEntity_ = kInvalidEntity;
+        weatherRainEntity_ = kInvalidEntity;
         armRoots_.clear();
         spawnedProps_.clear();
 
@@ -1433,6 +1468,8 @@ private:
                 playerEntity_ = eid;
             } else if (tag.name == "BuoyantBoat") {
                 boatEntity_ = eid;
+            } else if (tag.name == "HarborWeatherRain") {
+                weatherRainEntity_ = eid;
             } else if (tag.name.rfind("OrbitalArm_", 0) == 0) {
                 armRoots_.push_back(eid);
             } else if (tag.name.rfind("DynamicProp_", 0) == 0 ||
@@ -1475,6 +1512,9 @@ private:
         spawnedProps_.push_back(e);
         (void)GetAudio().PlayOneShot3D("CrateThud", {jitterX, 3.85f, jitterZ}, 0.72f, 1.0f,
                                        audio::AudioBus::Sfx);
+        const float dustRgb[3] = {1.0f, 0.84f, 0.56f};
+        GetParticles().SpawnBurst({jitterX, 3.85f, jitterZ}, 64u, dustRgb, 2.4f, 0.14f, false,
+                                  0.65f, 0.85f, true);
         GetEvents().Publish(DemoSpawnedEvent{e, idx});
     }
 
@@ -1570,6 +1610,7 @@ private:
     EntityId orreryRoot_ = kInvalidEntity;
     EntityId playerEntity_ = kInvalidEntity;
     EntityId boatEntity_ = kInvalidEntity;
+    EntityId weatherRainEntity_ = kInvalidEntity;
     assets::AssetHandle<assets::EnvironmentAsset> envHandle_{};
     std::vector<EntityId> armRoots_;
     std::vector<EntityId> spawnedProps_;

@@ -60,7 +60,8 @@ EntityId RenderSceneBridge::FindEntityBySlot(uint32_t slot) const noexcept {
 
 BridgeSyncStats RenderSceneBridge::Sync(World& world, float interpAlpha,
                                         renderer::SceneRenderer& renderer, bool syncPrimaryCamera,
-                                        assets::AssetManager* assetManager) {
+                                        assets::AssetManager* assetManager,
+                                        vfx::ParticleSystem* particleSystem, float dtSeconds) {
     BridgeSyncStats stats{};
     const float alpha = std::clamp(interpAlpha, 0.0f, 1.0f);
 
@@ -270,7 +271,16 @@ BridgeSyncStats RenderSceneBridge::Sync(World& world, float interpAlpha,
         oc.dirty = false;
     });
 
-    // 5. Optional primary ECS camera sync
+    // 5. E9: GPU Compute particle emitters & one-shot bursts sync (zero WaitIdle)
+    if (particleSystem && renderer.IsParticlesSupported()) {
+        particleSystem->BuildFrameEmitters(world, dtSeconds, scratchParticles_);
+        renderer.SetParticleEmitters(scratchParticles_);
+        const auto pStats = particleSystem->GetStats();
+        stats.activeParticleEmitters = pStats.activeEmitters;
+        stats.particleSpawnsThisFrame = pStats.totalSpawnsLastFrame;
+    }
+
+    // 6. Optional primary ECS camera sync
     if (syncPrimaryCamera) {
         bool applied = false;
         world.ForEach<TransformComponent, CameraComponent>(

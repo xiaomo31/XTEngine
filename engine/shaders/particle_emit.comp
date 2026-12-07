@@ -1,0 +1,162 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct GpuParticle {
+    vec4 posAge;     // xyz = world position, w = age
+    vec4 velLife;    // xyz = world velocity, w = maxLife (<= 0 means dead)
+    vec4 colorStart; // rgba start
+    vec4 colorEnd;   // rgba end
+    vec4 sizeFlags;  // x = sizeStart, y = sizeEnd, z = softDepthFade, w = packedFlags
+};
+
+struct GpuParticleEmitter {
+    vec4 posSpawn;     // xyz = world pos, w = uintBitsToFloat(spawnStart)
+    vec4 velSpread;    // xyz = initial velocity, w = velocitySpread
+    vec4 spawnBox;     // xyz = spawn box half-extents, w = gravityScale
+    vec4 lifeSize;     // x = minLife, y = maxLife, z = sizeStart, w = sizeEnd
+    vec4 colorStart;   // rgba
+    vec4 colorEnd;     // rgba
+    vec4 physicsFlags; // x = drag, y = softDepthFade, z = stretchScale, w = uintBitsToFloat(flags)
+    uvec4 countsSeed;  // x = spawnCount, y = emitterSeed, z = reserved, w = reserved
+};
+
+struct ParticleCounters {
+    uint deadCount;
+    uint emitCursor;
+    uint totalAlive;
+    uint reserved;
+    uint alphaVertexCount;
+    uint alphaInstanceCount;
+    uint alphaFirstVertex;
+    uint alphaFirstInstance;
+    uint addVertexCount;
+    uint addInstanceCount;
+    uint addFirstVertex;
+    uint addFirstInstance;
+};
+
+layout(set = 0, binding = 0) uniform ParticleFrameUBO {
+    vec4 simParams;
+    vec4 cameraPosTime;
+    vec4 cameraRight;
+    vec4 cameraUp;
+    uvec4 counts; // x = emitterCount, y = totalRequestedSpawns, z = frameSeed, w = resetFlag
+} uFrame;
+
+layout(std430, set = 0, binding = 1) buffer ParticlePoolBuffer {
+    GpuParticle particles[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer DeadListBuffer {
+    uint deadIndices[];
+};
+
+layout(std430, set = 0, binding = 3) buffer AliveAlphaBuffer {
+    uint aliveAlphaIndices[];
+};
+
+layout(std430, set = 0, binding = 4) buffer AliveAddBuffer {
+    uint aliveAddIndices[];
+};
+
+layout(std430, set = 0, binding = 5) buffer CounterBuffer {
+    ParticleCounters counters;
+};
+
+layout(std430, set = 0, binding = 6) readonly buffer EmitterBuffer {
+    GpuParticleEmitter emitters[];
+};
+
+uint PcgHash(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float Rand01(inout uint rng) {
+    rng = PcgHash(rng);
+    return float(rng & 0x00FFFFFFu) / 16777216.0;
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint totalSpawns = uFrame.counts.y;
+    if (gid >= totalSpawns) return;
+
+    // Locate which emitter owns global spawn index `gid` via prefix-sum range
+    uint emitterCount = uFrame.counts.x;
+    uint emIdx = emitterCount;
+    for (uint i = 0u; i < emitterCount; ++i) {
+        uint startIdx = floatBitsToUint(emitters[i].posSpawn.w);
+        uint cnt = emitters[i].countsSeed.x;
+        if (gid >= startIdx && gid < startIdx + cnt) {
+            emIdx = i;
+            break;
+        }
+    }
+    if (emIdx >= emitterCount) return;
+
+    // Pop a guaranteed-valid dead slot (ENG-C-11: silently cap when pool is full)
+    uint popSlot = atomicAdd(counters.emitCursor, 1u);
+    uint maxCount = uint(uFrame.cameraUp.w);
+    if (popSlot >= counters.deadCount || popSlot >= maxCount) return;
+    uint pIdx = deadIndices[popSlot];
+    if (pIdx >= maxCount) return;
+
+    GpuParticleEmitter em = emitters[emIdx];
+    uint rng = PcgHash(gid * 1973u ^ em.countsSeed.y ^ uFrame.counts.z ^ (emIdx * 9277u + 17u));
+
+    vec3 randBox = vec3(Rand01(rng) * 2.0 - 1.0, Rand01(rng) * 2.0 - 1.0, Rand01(rng) * 2.0 - 1.0);
+    vec3 randDir = vec3(Rand01(rng) * 2.0 - 1.0, Rand01(rng) * 2.0 - 1.0, Rand01(rng) * 2.0 - 1.0);
+    float dirLen = length(randDir);
+    if (dirLen > 1e-4) {
+        randDir /= dirLen;
+        randDir *= pow(Rand01(rng), 0.35);
+    }
+
+    uint emFlags = floatBitsToUint(em.physicsFlags.w);
+    bool isAdditive = (emFlags & 1u) != 0u;
+    bool velStretch = (emFlags & 2u) != 0u;
+    bool oceanBounce = (emFlags & 4u) != 0u;
+    bool cameraAnchored = (emFlags & 8u) != 0u;
+
+    vec3 basePos = cameraAnchored ? (uFrame.cameraPosTime.xyz + em.posSpawn.xyz) : em.posSpawn.xyz;
+    vec3 pos = basePos + randBox * em.spawnBox.xyz;
+    vec3 vel = em.velSpread.xyz + randDir * em.velSpread.w;
+
+    float minLife = max(em.lifeSize.x, 0.05);
+    float maxLife = max(em.lifeSize.y, minLife);
+    float life = mix(minLife, maxLife, Rand01(rng));
+
+    // Pack flags + gravityScale (8b) + drag (8b) + stretchScale (8b) into 32-bit uint
+    uint gravBits = uint(clamp((em.spawnBox.w + 4.0) / 8.0, 0.0, 1.0) * 255.0 + 0.5);
+    uint dragBits = uint(clamp(em.physicsFlags.x / 4.0, 0.0, 1.0) * 255.0 + 0.5);
+    uint stretchBits = uint(clamp(em.physicsFlags.z / 16.0, 0.0, 1.0) * 255.0 + 0.5);
+    uint packed = (isAdditive ? 1u : 0u) |
+                  (velStretch ? 2u : 0u) |
+                  (oceanBounce ? 4u : 0u) |
+                  (gravBits << 8u) |
+                  (dragBits << 16u) |
+                  (stretchBits << 24u);
+
+    GpuParticle p;
+    p.posAge = vec4(pos, 0.0);
+    p.velLife = vec4(vel, life);
+    p.colorStart = em.colorStart;
+    p.colorEnd = em.colorEnd;
+    p.sizeFlags = vec4(em.lifeSize.z, em.lifeSize.w, em.physicsFlags.y, uintBitsToFloat(packed));
+    particles[pIdx] = p;
+
+    atomicAdd(counters.totalAlive, 1u);
+    if (isAdditive) {
+        uint slot = atomicAdd(counters.addInstanceCount, 1u);
+        if (slot < maxCount) {
+            aliveAddIndices[slot] = pIdx;
+        }
+    } else {
+        uint slot = atomicAdd(counters.alphaInstanceCount, 1u);
+        if (slot < maxCount) {
+            aliveAlphaIndices[slot] = pIdx;
+        }
+    }
+}

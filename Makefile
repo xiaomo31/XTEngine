@@ -69,6 +69,7 @@ RENDERER_SRCS := \
 	engine/renderer/passes/ibl_baker.cpp \
 	engine/renderer/passes/atmosphere_pass.cpp \
 	engine/renderer/passes/ocean_pass.cpp \
+	engine/renderer/passes/particle_pass.cpp \
 	engine/renderer/passes/skybox_pass.cpp \
 	engine/renderer/passes/skinning_pass.cpp \
 	engine/renderer/passes/velocity_pass.cpp \
@@ -106,6 +107,7 @@ ENGINE_SRCS := \
 	engine/audio/backends/aaudio_backend.cpp \
 	engine/audio/backends/alsa_backend.cpp \
 	engine/script/hot_reload_manager.cpp \
+	engine/vfx/particle_system.cpp \
 	engine/editor/undo_stack.cpp \
 	engine/editor/gizmo_3d.cpp \
 	engine/editor/editor_context.cpp \
@@ -150,7 +152,8 @@ TEST_BINS := \
 	build/test_e5_animation_fsm_ik \
 	build/test_e6_spatial_audio \
 	build/test_e7_reflect_hotreload \
-	build/test_e8_playable_demo
+	build/test_e8_playable_demo \
+	build/test_e9_gpu_particles
 
 .PHONY: all shaders android-apk test ci clean
 
