@@ -54,6 +54,8 @@ public:
 
     void SetEnabled(bool enabled) noexcept { enabled_ = enabled; }
     bool IsEnabled() const noexcept { return enabled_; }
+    void SetHideEditorPanelsInPlayMode(bool hide) noexcept { hideEditorPanelsInPlayMode_ = hide; }
+    bool GetHideEditorPanelsInPlayMode() const noexcept { return hideEditorPanelsInPlayMode_; }
 
     EditorMode GetMode() const noexcept { return mode_; }
     bool IsInPlayMode() const noexcept { return mode_ == EditorMode::Play; }
@@ -144,6 +146,7 @@ private:
     ecs::EntityId FindEntityByName(const ecs::World& world, const std::string& name) const;
 
     bool enabled_ = true;
+    bool hideEditorPanelsInPlayMode_ = false;
     EditorMode mode_ = EditorMode::Edit;
     ecs::EntityId selectedEntity_ = ecs::kInvalidEntity;
     std::string selectedNameBeforePie_;

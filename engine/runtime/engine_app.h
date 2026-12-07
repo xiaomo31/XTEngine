@@ -134,6 +134,14 @@ protected:
         (void)renderer;
         (void)bridgeStats;
     }
+    virtual void OnBuildPlayHud(ecs::World& world, renderer::ui::DebugUiContext& ui,
+                                renderer::SceneRenderer& renderer,
+                                const ecs::BridgeSyncStats& bridgeStats) {
+        (void)world;
+        (void)ui;
+        (void)renderer;
+        (void)bridgeStats;
+    }
     virtual void OnShutdown(ecs::World& world) { (void)world; }
 
 private:

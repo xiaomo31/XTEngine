@@ -148,7 +148,8 @@ TEST_BINS := \
 	build/test_e4_physics_buoyancy \
 	build/test_e5_animation_fsm_ik \
 	build/test_e6_spatial_audio \
-	build/test_e7_reflect_hotreload
+	build/test_e7_reflect_hotreload \
+	build/test_e8_playable_demo
 
 .PHONY: all shaders test ci clean
 
@@ -176,6 +177,10 @@ build/libharbor_gameplay.so: examples/gameplay_module/harbor_gameplay.cpp engine
 build/test_e7_reflect_hotreload: tests/test_e7_reflect_hotreload.cpp build/libxtengine.a build/librhi.a build/libharbor_gameplay.so
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -DXTENGINE_CXX="\"$(CXX)\"" $< build/libxtengine.a build/librhi.a $(LDFLAGS) -o $@
+
+build/test_e8_playable_demo: tests/test_e8_playable_demo.cpp build/libxtengine.a build/librhi.a build/libharbor_gameplay.so
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $< build/libxtengine.a build/librhi.a $(LDFLAGS) -o $@
 
 build/test_e%: tests/test_e%.cpp build/libxtengine.a build/librhi.a
 	@mkdir -p $(dir $@)

@@ -184,11 +184,13 @@ foreach(eng_test_name
     test_e4_physics_buoyancy
     test_e5_animation_fsm_ik
     test_e6_spatial_audio
-    test_e7_reflect_hotreload)
+    test_e7_reflect_hotreload
+    test_e8_playable_demo)
     add_executable(${eng_test_name} tests/${eng_test_name}.cpp)
     target_link_libraries(${eng_test_name} PRIVATE xtengine)
     add_test(NAME ${eng_test_name} COMMAND ${eng_test_name} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endforeach()
 target_compile_definitions(test_e7_reflect_hotreload PRIVATE XTENGINE_CXX="${CMAKE_CXX_COMPILER}")
 add_dependencies(test_e7_reflect_hotreload harbor_gameplay)
+add_dependencies(test_e8_playable_demo harbor_gameplay)
 add_dependencies(engine_demo harbor_gameplay)
