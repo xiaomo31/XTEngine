@@ -937,9 +937,11 @@ bool EditorContext::UpdateAndBuildOverlay(ecs::World& world, ecs::RenderSceneBri
     }
 
     // 2. Build Hierarchy & Inspector UI panels first so UI hit-testing takes priority over 3D viewport
-    BuildHierarchyPanel(world, bridge, renderer, assets, vfs, ui, bridgeStats, physicsWorld,
-                        audioEngine, scriptMgr);
-    BuildInspectorPanel(world, renderer, ui, physicsWorld, audioEngine, scriptMgr);
+    if (!(mode_ == EditorMode::Play && hideEditorPanelsInPlayMode_)) {
+        BuildHierarchyPanel(world, bridge, renderer, assets, vfs, ui, bridgeStats, physicsWorld,
+                            audioEngine, scriptMgr);
+        BuildInspectorPanel(world, renderer, ui, physicsWorld, audioEngine, scriptMgr);
+    }
     const bool uiCaptured = ui.WantsCaptureMouse();
 
     // 3. 3D Gizmo interaction (only in Edit mode and when mouse is not captured by UI panels)

@@ -506,6 +506,10 @@ int EngineApp::Run(const EngineAppConfig& config) {
                     lastBridgeStats_, combinedOverlayVerts_,
                     config_.enablePhysics ? &physics_ : nullptr,
                     config_.enableAudio ? &audio_ : nullptr, &scripts_);
+                if (editor_.IsInPlayMode()) {
+                    OnBuildPlayHud(world_, debugUi_, *sceneRenderer_, lastBridgeStats_);
+                    uiCapturesMouse = uiCapturesMouse || debugUi_.WantsCaptureMouse();
+                }
             } else {
                 OnBuildUi(world_, debugUi_, *sceneRenderer_, lastBridgeStats_);
                 uiCapturesMouse = debugUi_.WantsCaptureMouse();
