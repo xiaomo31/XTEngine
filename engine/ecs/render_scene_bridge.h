@@ -8,7 +8,7 @@
 #include "engine/assets/asset_manager.h"
 #include "engine/ecs/entity.h"
 #include "engine/ecs/world.h"
-#include "renderer/scene_renderer.h"
+#include "engine/renderer/scene_renderer.h"
 
 namespace engine::ecs {
 

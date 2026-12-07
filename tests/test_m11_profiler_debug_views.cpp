@@ -8,8 +8,8 @@
 #include <string>
 #include <vector>
 
-#include "renderer/scene_renderer.h"
-#include "rhi/core/rhi.h"
+#include "engine/renderer/scene_renderer.h"
+#include "engine/rhi/core/rhi.h"
 
 namespace {
 

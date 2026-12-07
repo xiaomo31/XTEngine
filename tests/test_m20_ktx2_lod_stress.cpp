@@ -8,12 +8,12 @@
 #include <string>
 #include <vector>
 
-#include "renderer/assets/ktx2_loader.h"
-#include "renderer/generated/compiled_shaders.h"
-#include "renderer/passes/cinematic_post_pass.h"
-#include "renderer/passes/post_process_pass.h"
-#include "renderer/scene_renderer.h"
-#include "rhi/core/rhi.h"
+#include "engine/renderer/assets/ktx2_loader.h"
+#include "engine/renderer/generated/compiled_shaders.h"
+#include "engine/renderer/passes/cinematic_post_pass.h"
+#include "engine/renderer/passes/post_process_pass.h"
+#include "engine/renderer/scene_renderer.h"
+#include "engine/rhi/core/rhi.h"
 
 namespace {
 

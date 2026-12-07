@@ -5,11 +5,11 @@
 #include <memory>
 #include <vector>
 
-#include "renderer/graph/render_graph.h"
-#include "renderer/scene/fps_camera.h"
-#include "renderer/scene_renderer.h"
-#include "rhi/backends/null/null_backend.h"
-#include "rhi/core/rhi.h"
+#include "engine/renderer/graph/render_graph.h"
+#include "engine/renderer/scene/fps_camera.h"
+#include "engine/renderer/scene_renderer.h"
+#include "engine/rhi/backends/null/null_backend.h"
+#include "engine/rhi/core/rhi.h"
 #include "test_framework.h"
 
 using namespace rhi;

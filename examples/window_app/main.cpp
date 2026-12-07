@@ -8,11 +8,11 @@
 #include <memory>
 #include <string>
 
-#include "renderer/scene_preset.h"
-#include "renderer/scene_renderer.h"
-#include "renderer/ui/debug_ui.h"
-#include "rhi/core/rhi.h"
-#include "rhi/platform/platform.h"
+#include "engine/renderer/scene_preset.h"
+#include "engine/renderer/scene_renderer.h"
+#include "engine/renderer/ui/debug_ui.h"
+#include "engine/rhi/core/rhi.h"
+#include "engine/rhi/platform/platform.h"
 
 namespace {
 

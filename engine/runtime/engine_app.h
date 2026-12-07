@@ -17,10 +17,10 @@
 #include "engine/editor/editor_context.h"
 #include "engine/physics/physics_world.h"
 #include "engine/script/hot_reload_manager.h"
-#include "renderer/scene_renderer.h"
-#include "renderer/ui/debug_ui.h"
-#include "rhi/core/rhi.h"
-#include "rhi/platform/platform.h"
+#include "engine/renderer/scene_renderer.h"
+#include "engine/renderer/ui/debug_ui.h"
+#include "engine/rhi/core/rhi.h"
+#include "engine/rhi/platform/platform.h"
 
 namespace engine::runtime {
 

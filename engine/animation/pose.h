@@ -6,8 +6,8 @@
 #include <vector>
 
 #include "engine/core/math.h"
-#include "renderer/assets/gltf_loader.h"
-#include "renderer/scene/fps_camera.h"
+#include "engine/renderer/assets/gltf_loader.h"
+#include "engine/renderer/scene/fps_camera.h"
 
 namespace engine::animation {
 

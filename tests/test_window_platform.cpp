@@ -5,8 +5,8 @@
 #include <string>
 #include <vector>
 
-#include "rhi/core/rhi.h"
-#include "rhi/platform/platform.h"
+#include "engine/rhi/core/rhi.h"
+#include "engine/rhi/platform/platform.h"
 #include "test_framework.h"
 
 using namespace rhi;

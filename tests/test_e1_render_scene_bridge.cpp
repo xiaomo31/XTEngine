@@ -11,8 +11,8 @@
 #include "engine/ecs/components.h"
 #include "engine/ecs/render_scene_bridge.h"
 #include "engine/ecs/world.h"
-#include "renderer/scene_renderer.h"
-#include "rhi/core/rhi.h"
+#include "engine/renderer/scene_renderer.h"
+#include "engine/rhi/core/rhi.h"
 
 namespace {
 

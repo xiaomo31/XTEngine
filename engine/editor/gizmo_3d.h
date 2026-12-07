@@ -7,8 +7,8 @@
 #include "engine/ecs/entity.h"
 #include "engine/ecs/world.h"
 #include "engine/editor/undo_stack.h"
-#include "renderer/passes/debug_hud_pass.h"
-#include "renderer/scene/fps_camera.h"
+#include "engine/renderer/passes/debug_hud_pass.h"
+#include "engine/renderer/scene/fps_camera.h"
 
 namespace engine::editor {
 

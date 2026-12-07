@@ -6,7 +6,7 @@
 #include <fstream>
 #include <thread>
 
-#include "renderer/assets/gltf_loader.h"
+#include "engine/renderer/assets/gltf_loader.h"
 
 namespace engine::assets {
 

@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """
 T-01 / C-01 / C-02 / C-19 / ENG-C-01 CI 契约扫描脚本：
-检查 rhi/、renderer/ 与 engine/ 中的四层单向依赖约束、零原生图形/窗口类型泄漏、
-零受控泄漏接口滥用以及零帧内 WaitIdle。
+检查统一收口至 engine/ 后的四层单向依赖约束、零原生图形/窗口类型泄漏、
+零受控泄漏接口滥用以及零帧内 WaitIdle：
+  Layer 1: engine/rhi/ (core, backends, platform)
+  Layer 2: engine/renderer/
+  Layer 3: engine/{core,ecs,assets,physics,animation,audio,script,editor,runtime}/
 """
 import os
 import re
@@ -23,19 +26,47 @@ CONTROLLED_LEAK_PATTERNS = [
     (r"\bWrapNativeTexture\b", "Controlled leak WrapNativeTexture"),
 ]
 
-RENDERER_EXTRA_BANNED = [
+WAITIDLE_BANNED_PATTERNS = [
     (r"\bWaitIdle\b", "WaitIdle forbidden in renderer/engine general code (C-19 / ENG-C-01)"),
 ]
 
 WINDOW_BANNED_PATTERNS = [
-    (r"\bGLFW\w*", "GLFW native window type forbidden in engine/ (ENG-C-01)"),
-    (r"\bSDL_\w*", "SDL native window type forbidden in engine/ (ENG-C-01)"),
-    (r"#include\s*<GLFW/", "GLFW header include forbidden in engine/ (ENG-C-01)"),
-    (r"#include\s*<SDL", "SDL header include forbidden in engine/ (ENG-C-01)"),
+    (r"\bGLFW\w*", "GLFW native window type forbidden in engine runtime (ENG-C-01)"),
+    (r"\bSDL_\w*", "SDL native window type forbidden in engine runtime (ENG-C-01)"),
+    (r"#include\s*<GLFW/", "GLFW header include forbidden in engine runtime (ENG-C-01)"),
+    (r"#include\s*<SDL", "SDL header include forbidden in engine runtime (ENG-C-01)"),
 ]
 
-ENGINE_REVERSE_DEP_PATTERNS = [
-    (r'#include\s*["<]engine/', "Reverse dependency from rhi/renderer to engine/ forbidden (ENG-C-01)"),
+UPPER_ENGINE_SUBDIRS = (
+    "core",
+    "ecs",
+    "assets",
+    "physics",
+    "animation",
+    "audio",
+    "script",
+    "editor",
+    "runtime",
+)
+
+UPPER_ENGINE_INCLUDE_RE = (
+    r'#include\s*["<]engine/(?:' + "|".join(UPPER_ENGINE_SUBDIRS) + r")/"
+)
+
+RHI_REVERSE_DEP_PATTERNS = [
+    (r'#include\s*["<]engine/renderer/', "Reverse dependency from engine/rhi to engine/renderer forbidden"),
+    (UPPER_ENGINE_INCLUDE_RE, "Reverse dependency from engine/rhi to upper engine runtime forbidden (ENG-C-01)"),
+]
+
+RENDERER_REVERSE_DEP_PATTERNS = [
+    (r'#include\s*["<]engine/rhi/(?:backends|platform)/',
+     "engine/renderer must depend only on engine/rhi/core, not backends/platform"),
+    (UPPER_ENGINE_INCLUDE_RE, "Reverse dependency from engine/renderer to upper engine runtime forbidden (ENG-C-01)"),
+]
+
+UPPER_ENGINE_BACKEND_LEAK_PATTERNS = [
+    (r'#include\s*["<]engine/rhi/backends/',
+     "Upper engine runtime must depend only on engine/rhi/core & platform, not concrete RHI backends"),
 ]
 
 
@@ -52,7 +83,6 @@ def scan_dir(root_dir, patterns, exclude_for_patterns=None):
             rel_path = os.path.relpath(fpath, root_dir).replace(os.sep, "/")
             with open(fpath, "r", encoding="utf-8") as f:
                 for lineno, line in enumerate(f, start=1):
-                    # 忽略纯注释行
                     stripped = line.strip()
                     if stripped.startswith("//") or stripped.startswith("*"):
                         continue
@@ -66,38 +96,50 @@ def scan_dir(root_dir, patterns, exclude_for_patterns=None):
 
 def main():
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    engine_root = os.path.join(repo_root, "engine")
     violations = []
-    # rhi/core/device.h 声明受控泄漏虚接口本身，其余 rhi/core 文件禁止出现受控泄漏声明或调用
+
+    # 1. engine/rhi/core: 零原生图形类型、禁止受控泄漏滥用（除 device.h 虚接口声明）
     core_excludes = {pat: {"device.h"} for pat, _ in CONTROLLED_LEAK_PATTERNS}
     violations.extend(
         scan_dir(
-            os.path.join(repo_root, "rhi", "core"),
+            os.path.join(engine_root, "rhi", "core"),
             NATIVE_BANNED_PATTERNS + CONTROLLED_LEAK_PATTERNS,
             exclude_for_patterns=core_excludes,
         )
     )
-    # rhi/ 禁止反向依赖 engine/ (ENG-C-01)
+
+    # 2. engine/rhi: 严禁反向依赖 engine/renderer 或上层 engine 运行时模块 (ENG-C-01)
     violations.extend(
         scan_dir(
-            os.path.join(repo_root, "rhi"),
-            ENGINE_REVERSE_DEP_PATTERNS,
+            os.path.join(engine_root, "rhi"),
+            RHI_REVERSE_DEP_PATTERNS,
         )
     )
+
+    # 3. engine/renderer: 零原生类型、零受控泄漏、零 WaitIdle、仅依赖 engine/rhi/core
     violations.extend(
         scan_dir(
-            os.path.join(repo_root, "renderer"),
-            NATIVE_BANNED_PATTERNS + CONTROLLED_LEAK_PATTERNS + RENDERER_EXTRA_BANNED +
-            ENGINE_REVERSE_DEP_PATTERNS,
+            os.path.join(engine_root, "renderer"),
+            NATIVE_BANNED_PATTERNS
+            + CONTROLLED_LEAK_PATTERNS
+            + WAITIDLE_BANNED_PATTERNS
+            + RENDERER_REVERSE_DEP_PATTERNS,
         )
     )
-    # engine/ 禁止出现原生图形/窗口类型、受控泄漏或 WaitIdle (ENG-C-01)
-    violations.extend(
-        scan_dir(
-            os.path.join(repo_root, "engine"),
-            NATIVE_BANNED_PATTERNS + WINDOW_BANNED_PATTERNS + CONTROLLED_LEAK_PATTERNS +
-            RENDERER_EXTRA_BANNED,
+
+    # 4. 上层 engine 运行时子模块: 零原生图形/窗口类型、零受控泄漏、零 WaitIdle、禁止直连 RHI 后端
+    for sub in UPPER_ENGINE_SUBDIRS:
+        violations.extend(
+            scan_dir(
+                os.path.join(engine_root, sub),
+                NATIVE_BANNED_PATTERNS
+                + WINDOW_BANNED_PATTERNS
+                + CONTROLLED_LEAK_PATTERNS
+                + WAITIDLE_BANNED_PATTERNS
+                + UPPER_ENGINE_BACKEND_LEAK_PATTERNS,
+            )
         )
-    )
 
     if violations:
         print("CI CONTRACT CHECK FAILED (T-01 / ENG-C-01):")

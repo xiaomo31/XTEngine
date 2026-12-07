@@ -11,7 +11,7 @@
 #include "engine/audio/audio_engine.h"
 #include "engine/core/reflect.h"
 #include "engine/ecs/components.h"
-#include "renderer/ui/debug_ui.h"
+#include "engine/renderer/ui/debug_ui.h"
 
 #if defined(__unix__) || defined(__ANDROID__) || defined(__APPLE__)
 #include <dlfcn.h>
