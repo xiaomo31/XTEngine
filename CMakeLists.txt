@@ -113,6 +113,12 @@ add_library(xtengine STATIC
     engine/animation/ik_solver.cpp
     engine/animation/procedural_humanoid.cpp
     engine/animation/animation_system.cpp
+    engine/audio/wav_codec.cpp
+    engine/audio/audio_mixer.cpp
+    engine/audio/audio_engine.cpp
+    engine/audio/backends/null_audio_backend.cpp
+    engine/audio/backends/aaudio_backend.cpp
+    engine/audio/backends/alsa_backend.cpp
     engine/editor/undo_stack.cpp
     engine/editor/gizmo_3d.cpp
     engine/editor/editor_context.cpp
@@ -170,7 +176,8 @@ foreach(eng_test_name
     test_e2_async_asset_streaming
     test_e3_editor_gizmo_pie
     test_e4_physics_buoyancy
-    test_e5_animation_fsm_ik)
+    test_e5_animation_fsm_ik
+    test_e6_spatial_audio)
     add_executable(${eng_test_name} tests/${eng_test_name}.cpp)
     target_link_libraries(${eng_test_name} PRIVATE xtengine)
     add_test(NAME ${eng_test_name} COMMAND ${eng_test_name} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

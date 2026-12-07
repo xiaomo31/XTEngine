@@ -387,8 +387,9 @@ void EditorContext::BuildHierarchyPanel(ecs::World& world, ecs::RenderSceneBridg
                                         assets::AssetManager& assets, const Vfs& vfs,
                                         renderer::ui::DebugUiContext& ui,
                                         const ecs::BridgeSyncStats& bridgeStats,
-                                        const physics::PhysicsWorld* physicsWorld) {
-    const char* title = (mode_ == EditorMode::Play) ? "EDITOR [PLAYING PIE]" : "XTENGINE E5 EDITOR";
+                                        const physics::PhysicsWorld* physicsWorld,
+                                        audio::AudioEngine* audioEngine) {
+    const char* title = (mode_ == EditorMode::Play) ? "EDITOR [PLAYING PIE]" : "XTENGINE E6 EDITOR";
     if (ui.BeginPanel("e3_hierarchy", title, 12.0f, 266.0f, 318.0f, 444.0f)) {
         const auto aStats = assets.GetStats();
         char line[128];
@@ -408,6 +409,14 @@ void EditorContext::BuildHierarchyPanel(ecs::World& world, ecs::RenderSceneBridg
                           pStats.totalBodies, pStats.activeContacts, pStats.lastStepMs,
                           static_cast<unsigned long long>(pStats.oceanFieldGeneration));
             ui.Label(line, {0.72f, 0.92f, 0.98f, 1.0f});
+        }
+        if (audioEngine && audioEngine->IsInitialized()) {
+            const auto au = audioEngine->GetStats();
+            std::snprintf(line, sizeof(line), "AUD:%s %uV L:%.2f R:%.2f%s",
+                          au.backendName.c_str(), au.activeVoices, au.rmsLeft, au.rmsRight,
+                          au.masterMuted ? " [MUTE]" : "");
+            ui.Label(line, au.masterMuted ? renderer::ui::UiColor{0.92f, 0.55f, 0.45f, 1.0f}
+                                          : renderer::ui::UiColor{0.62f, 0.96f, 0.72f, 1.0f});
         }
 
         // PIE Play / Stop + Undo/Redo controls
@@ -493,7 +502,8 @@ void EditorContext::BuildHierarchyPanel(ecs::World& world, ecs::RenderSceneBridg
 
 void EditorContext::BuildInspectorPanel(ecs::World& world, renderer::SceneRenderer& renderer,
                                         renderer::ui::DebugUiContext& ui,
-                                        physics::PhysicsWorld* /*physicsWorld*/) {
+                                        physics::PhysicsWorld* /*physicsWorld*/,
+                                        audio::AudioEngine* audioEngine) {
     if (ui.BeginPanel("e3_inspector", "INSPECTOR & GIZMO", 932.0f, 286.0f, 336.0f, 424.0f)) {
         // Gizmo mode bar
         const int gRow1 = ui.ButtonRow2("g_trans", "MOVE (1)",
@@ -560,7 +570,8 @@ void EditorContext::BuildInspectorPanel(ecs::World& world, renderer::SceneRender
                 world.Has<ecs::RigidBodyComponent>(selectedEntity_) ||
                 world.Has<ecs::BuoyancyComponent>(selectedEntity_) ||
                 world.Has<ecs::CharacterControllerComponent>(selectedEntity_) ||
-                world.Has<ecs::AnimatorComponent>(selectedEntity_);
+                world.Has<ecs::AnimatorComponent>(selectedEntity_) ||
+                world.Has<ecs::AudioSourceComponent>(selectedEntity_);
             if (ui.Section("ins_mr", "MESH RENDERER", !hasPhysInspector)) {
                 const ecs::MeshRendererComponent before = *mr;
                 bool changed = false;
@@ -735,6 +746,50 @@ void EditorContext::BuildInspectorPanel(ecs::World& world, renderer::SceneRender
                 ui.Label(kl, {0.96f, 0.86f, 0.42f, 1.0f});
             }
         }
+        // 7. E6 3D Spatial Audio Source Inspector
+        if (auto* as = world.TryGet<ecs::AudioSourceComponent>(selectedEntity_)) {
+            if (ui.Section("ins_aud", "3D AUDIO SOURCE", true)) {
+                static const char* kAudioClips[6] = {
+                    "OceanSurf", "BuoyBell", "OrreryHum", "FootstepWood", "WaterSplash", "CrateThud",
+                };
+                int cIdx = 0;
+                for (int k = 0; k < 6; ++k) {
+                    if (as->clipName == kAudioClips[k]) {
+                        cIdx = k;
+                        break;
+                    }
+                }
+                const int cStep = ui.CycleSelector("au_clip", "CLIP", kAudioClips[cIdx]);
+                if (cStep != 0) {
+                    cIdx = (cIdx + cStep + 6) % 6;
+                    as->clipName = kAudioClips[cIdx];
+                }
+                (void)ui.SliderFloat("au_vol", "VOLUME", &as->volume, 0.0f, 1.5f, "%.2f");
+                (void)ui.SliderFloat("au_pit", "PITCH", &as->pitch, 0.4f, 2.0f, "%.2f");
+                (void)ui.Checkbox("au_sp", "3D SPATIAL", &as->spatialize);
+                (void)ui.Checkbox("au_mut", "MUTE SOURCE", &as->muted);
+                char sl[72];
+                std::snprintf(sl, sizeof(sl), "DIST:%.1fM  PAN:%+.2f  %s", as->lastDistance,
+                              as->lastPan, as->isPlaying ? "PLAYING" : "STOPPED");
+                ui.Label(sl, {0.58f, 0.96f, 0.78f, 1.0f});
+                if (audioEngine && audioEngine->IsInitialized()) {
+                    const int act = ui.ButtonRow2(
+                        "au_ping", "TEST 3D PING", false, "au_mmute",
+                        audioEngine->IsBusMuted(audio::AudioBus::Master) ? "UNMUTE ALL"
+                                                                         : "MUTE ALL (M)",
+                        audioEngine->IsBusMuted(audio::AudioBus::Master));
+                    if (act == 1) {
+                        Vec3 pos{};
+                        if (const auto* tr = world.TryGet<ecs::TransformComponent>(selectedEntity_)) {
+                            pos = tr->worldMatrix.ExtractTranslation();
+                        }
+                        (void)audioEngine->PlayOneShot3D(as->clipName, pos, as->volume, as->pitch);
+                    } else if (act == 2) {
+                        (void)audioEngine->ToggleMasterMute();
+                    }
+                }
+            }
+        }
     }
     ui.EndPanel();
 }
@@ -746,7 +801,8 @@ bool EditorContext::UpdateAndBuildOverlay(ecs::World& world, ecs::RenderSceneBri
                                           const renderer::ui::UiInputState& uiInput,
                                           const ecs::BridgeSyncStats& bridgeStats,
                                           std::vector<renderer::passes::HudVertex>& outOverlayVertices,
-                                          physics::PhysicsWorld* physicsWorld) {
+                                          physics::PhysicsWorld* physicsWorld,
+                                          audio::AudioEngine* audioEngine) {
     outOverlayVertices.clear();
     if (!enabled_) return false;
 
@@ -758,8 +814,9 @@ bool EditorContext::UpdateAndBuildOverlay(ecs::World& world, ecs::RenderSceneBri
     }
 
     // 2. Build Hierarchy & Inspector UI panels first so UI hit-testing takes priority over 3D viewport
-    BuildHierarchyPanel(world, bridge, renderer, assets, vfs, ui, bridgeStats, physicsWorld);
-    BuildInspectorPanel(world, renderer, ui, physicsWorld);
+    BuildHierarchyPanel(world, bridge, renderer, assets, vfs, ui, bridgeStats, physicsWorld,
+                        audioEngine);
+    BuildInspectorPanel(world, renderer, ui, physicsWorld, audioEngine);
     const bool uiCaptured = ui.WantsCaptureMouse();
 
     // 3. 3D Gizmo interaction (only in Edit mode and when mouse is not captured by UI panels)

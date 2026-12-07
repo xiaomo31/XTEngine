@@ -690,6 +690,28 @@ std::string World::SerializeSceneJson() const {
                << FmtFloat(ba->localOffset.y) << ", " << FmtFloat(ba->localOffset.z) << "]\n";
             os << "      }";
         }
+        if (const auto* as = TryGet<AudioSourceComponent>(e)) {
+            os << ",\n      \"audioSource\": {\n";
+            os << "        \"clipName\": \"" << EscapeJson(as->clipName) << "\",\n";
+            os << "        \"bus\": " << static_cast<uint32_t>(as->bus) << ",\n";
+            os << "        \"volume\": " << FmtFloat(as->volume) << ",\n";
+            os << "        \"pitch\": " << FmtFloat(as->pitch) << ",\n";
+            os << "        \"looping\": " << bstr(as->looping) << ",\n";
+            os << "        \"playOnStart\": " << bstr(as->playOnStart) << ",\n";
+            os << "        \"spatialize\": " << bstr(as->spatialize) << ",\n";
+            os << "        \"minDistance\": " << FmtFloat(as->minDistance) << ",\n";
+            os << "        \"maxDistance\": " << FmtFloat(as->maxDistance) << ",\n";
+            os << "        \"rolloff\": " << FmtFloat(as->rolloff) << ",\n";
+            os << "        \"dopplerScale\": " << FmtFloat(as->dopplerScale) << ",\n";
+            os << "        \"muted\": " << bstr(as->muted) << "\n";
+            os << "      }";
+        }
+        if (const auto* al = TryGet<AudioListenerComponent>(e)) {
+            os << ",\n      \"audioListener\": {\n";
+            os << "        \"active\": " << bstr(al->active) << ",\n";
+            os << "        \"masterGain\": " << FmtFloat(al->masterGain) << "\n";
+            os << "      }";
+        }
         os << "\n    }" << ((i + 1 < alive.size()) ? "," : "") << "\n";
     }
     os << "  ]\n}\n";
@@ -732,6 +754,10 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
         AnimatorComponent animator{};
         bool hasBoneAttachment = false;
         BoneAttachmentComponent boneAttachment{};
+        bool hasAudioSource = false;
+        AudioSourceComponent audioSource{};
+        bool hasAudioListener = false;
+        AudioListenerComponent audioListener{};
     };
 
     std::vector<ParsedEntity> parsed;
@@ -1163,6 +1189,70 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
                                             break;
                                         }
                                     }
+                                } else if (ek == "audioSource") {
+                                    pe.hasAudioSource = true;
+                                    if (!r.Consume('{')) return fail("Expected audioSource");
+                                    if (!r.Consume('}')) {
+                                        while (true) {
+                                            std::string sk;
+                                            if (!r.ReadString(sk) || !r.Consume(':')) {
+                                                return fail("Bad audioSource key");
+                                            }
+                                            if (sk == "clipName") {
+                                                if (!r.ReadString(pe.audioSource.clipName)) return fail("Bad cn");
+                                            } else if (sk == "bus") {
+                                                uint32_t b = 2u;
+                                                if (!r.ReadUint(b)) return fail("Bad bus");
+                                                pe.audioSource.bus = static_cast<uint8_t>(std::min(b, 3u));
+                                            } else if (sk == "volume") {
+                                                if (!r.ReadFloat(pe.audioSource.volume)) return fail("Bad vol");
+                                            } else if (sk == "pitch") {
+                                                if (!r.ReadFloat(pe.audioSource.pitch)) return fail("Bad pit");
+                                            } else if (sk == "looping") {
+                                                if (!r.ReadBool(pe.audioSource.looping)) return fail("Bad loop");
+                                            } else if (sk == "playOnStart") {
+                                                if (!r.ReadBool(pe.audioSource.playOnStart)) return fail("Bad pos");
+                                            } else if (sk == "spatialize") {
+                                                if (!r.ReadBool(pe.audioSource.spatialize)) return fail("Bad sp");
+                                            } else if (sk == "minDistance") {
+                                                if (!r.ReadFloat(pe.audioSource.minDistance)) return fail("Bad mind");
+                                            } else if (sk == "maxDistance") {
+                                                if (!r.ReadFloat(pe.audioSource.maxDistance)) return fail("Bad maxd");
+                                            } else if (sk == "rolloff") {
+                                                if (!r.ReadFloat(pe.audioSource.rolloff)) return fail("Bad roll");
+                                            } else if (sk == "dopplerScale") {
+                                                if (!r.ReadFloat(pe.audioSource.dopplerScale)) return fail("Bad dop");
+                                            } else if (sk == "muted") {
+                                                if (!r.ReadBool(pe.audioSource.muted)) return fail("Bad mut");
+                                            } else if (!r.SkipValue()) {
+                                                return fail("Bad audioSource field");
+                                            }
+                                            if (r.Consume(',')) continue;
+                                            if (!r.Consume('}')) return fail("Unclosed audioSource");
+                                            break;
+                                        }
+                                    }
+                                } else if (ek == "audioListener") {
+                                    pe.hasAudioListener = true;
+                                    if (!r.Consume('{')) return fail("Expected audioListener");
+                                    if (!r.Consume('}')) {
+                                        while (true) {
+                                            std::string lk;
+                                            if (!r.ReadString(lk) || !r.Consume(':')) {
+                                                return fail("Bad audioListener key");
+                                            }
+                                            if (lk == "active") {
+                                                if (!r.ReadBool(pe.audioListener.active)) return fail("Bad alact");
+                                            } else if (lk == "masterGain") {
+                                                if (!r.ReadFloat(pe.audioListener.masterGain)) return fail("Bad alg");
+                                            } else if (!r.SkipValue()) {
+                                                return fail("Bad audioListener field");
+                                            }
+                                            if (r.Consume(',')) continue;
+                                            if (!r.Consume('}')) return fail("Unclosed audioListener");
+                                            break;
+                                        }
+                                    }
                                 } else if (!r.SkipValue()) {
                                     return fail("Bad entity field");
                                 }
@@ -1222,6 +1312,8 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
         if (pe.hasKcc) Emplace<CharacterControllerComponent>(e, pe.kcc);
         if (pe.hasAnimator) Emplace<AnimatorComponent>(e, pe.animator);
         if (pe.hasBoneAttachment) Emplace<BoneAttachmentComponent>(e, pe.boneAttachment);
+        if (pe.hasAudioSource) Emplace<AudioSourceComponent>(e, pe.audioSource);
+        if (pe.hasAudioListener) Emplace<AudioListenerComponent>(e, pe.audioListener);
     }
     for (size_t i = 0; i < parsed.size(); ++i) {
         const int pIdx = parsed[i].parent;

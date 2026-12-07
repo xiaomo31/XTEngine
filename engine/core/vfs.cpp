@@ -77,4 +77,21 @@ bool Vfs::ReadBinary(std::string_view virtualPath, std::vector<uint8_t>& outByte
     return ifs.good() || ifs.eof();
 }
 
+bool Vfs::WriteBinary(std::string_view virtualPath, std::span<const uint8_t> bytes) const {
+    const std::string p = ResolvePath(virtualPath);
+    if (p.empty()) return false;
+    std::error_code ec;
+    const auto parent = std::filesystem::path(p).parent_path();
+    if (!parent.empty()) {
+        std::filesystem::create_directories(parent, ec);
+    }
+    std::ofstream ofs(p, std::ios::out | std::ios::trunc | std::ios::binary);
+    if (!ofs.is_open()) return false;
+    if (!bytes.empty()) {
+        ofs.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+    }
+    return ofs.good();
+}
+
 }  // namespace engine
