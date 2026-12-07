@@ -3,7 +3,7 @@
 构建期 GLSL -> SPIR-V 着色器编译与校验管线：
 1. 编译 shaders/ 目录下的全部 .vert/.frag/.comp/.task/.mesh 源码为 SPIR-V；
 2. 使用 spirv-val 逐个校验生成的 SPIR-V 字节码合法性；
-3. 生成零原生类型依赖的 C++20 头文件 renderer/generated/compiled_shaders.h；
+3. 生成零原生类型依赖的 C++20 头文件 engine/renderer/generated/compiled_shaders.h；
 4. 支持 --check 模式供 CI 验证生成头文件与 shaders/ 源码是否同步。
 """
 import argparse
@@ -206,7 +206,7 @@ def main():
     args = parser.parse_args()
 
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    out_path = os.path.join(repo_root, "renderer", "generated", "compiled_shaders.h")
+    out_path = os.path.join(repo_root, "engine", "renderer", "generated", "compiled_shaders.h")
 
     content, entries = generate_header(repo_root)
 

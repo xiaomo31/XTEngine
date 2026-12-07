@@ -15,8 +15,8 @@
 #include "engine/editor/undo_stack.h"
 #include "engine/physics/physics_world.h"
 #include "engine/script/hot_reload_manager.h"
-#include "renderer/scene_renderer.h"
-#include "renderer/ui/debug_ui.h"
+#include "engine/renderer/scene_renderer.h"
+#include "engine/renderer/ui/debug_ui.h"
 
 namespace engine::editor {
 

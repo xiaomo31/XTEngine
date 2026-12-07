@@ -1,6 +1,6 @@
-#include "rhi/core/rhi.h"
-#include "rhi/backends/null/null_backend.h"
-#include "../renderer/minimal_renderer.h"
+#include "engine/rhi/core/rhi.h"
+#include "engine/rhi/backends/null/null_backend.h"
+#include "engine/renderer/minimal_renderer.h"
 #include "test_framework.h"
 
 #include <array>

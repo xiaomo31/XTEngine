@@ -5,9 +5,9 @@
 适用范围：渲染器与图形后端（Vulkan / D3D12 / Metal / 其他）之间的抽象层
 核心约束：渲染器仅依赖 RHI 契约；RHI 集中管控后端差异；允许受控泄漏，不允许原生类型随意渗透。
 
-> 版本说明：v1.2 在保持 v1.0/v1.1 全部公共接口与核心契约（C-01～C-55、T-01～T-40）完全兼容的基础上，补齐了 `rhi/backends/vulkan/` 的全部 M8/M9 与高阶扩展落地（`VulkanBindlessHeap` + `VK_EXT_robustness2` `nullDescriptor`、`VK_KHR_acceleration_structure` 构建/更新/压缩、`VK_KHR_ray_tracing_pipeline` + SBT + `VK_KHR_ray_query`、`VK_EXT_mesh_shader`、SPIR-V 二进制反射、真异步 PSO 编译、自定义边界色、顶点属性除数、MSAA 深度解析、多计数器管线统计与 Khronos 验证层集成）。v1.3 将 `rhi/core` 的主/次级命令列表、`CommandContext`、`DescriptorCache`、`ResourcePool` 与跨 API 屏障映射的规范正文统一收口到本文（5.3、5.19、4.2）。v1.4 新增 `Caps.multiDrawIndirectCount`、`CommandList::DrawIndexedIndirectCount`（闭合 `RA-R-02`）与 `ReadbackDesc` 异步 Buffer-to-Buffer 回读。v1.5 将 `Caps.rayQuery` 与 `AccelerationStructure` 从 `Caps.rayTracing`（`VK_KHR_ray_tracing_pipeline` / SBT / `DispatchRays`）解耦（Q-165），使仅具备硬件 AS + `VK_KHR_ray_query` 的移动 GPU（如 Adreno 840 / Turnip）可直接启用硬件 RayQuery。历史演进与逐项决策见第 10 章与附录 C。
+> 版本说明：v1.2 在保持 v1.0/v1.1 全部公共接口与核心契约（C-01～C-55、T-01～T-40）完全兼容的基础上，补齐了 `engine/rhi/backends/vulkan/` 的全部 M8/M9 与高阶扩展落地（`VulkanBindlessHeap` + `VK_EXT_robustness2` `nullDescriptor`、`VK_KHR_acceleration_structure` 构建/更新/压缩、`VK_KHR_ray_tracing_pipeline` + SBT + `VK_KHR_ray_query`、`VK_EXT_mesh_shader`、SPIR-V 二进制反射、真异步 PSO 编译、自定义边界色、顶点属性除数、MSAA 深度解析、多计数器管线统计与 Khronos 验证层集成）。v1.3 将 `engine/rhi/core` 的主/次级命令列表、`CommandContext`、`DescriptorCache`、`ResourcePool` 与跨 API 屏障映射的规范正文统一收口到本文（5.3、5.19、4.2）。v1.4 新增 `Caps.multiDrawIndirectCount`、`CommandList::DrawIndexedIndirectCount`（闭合 `RA-R-02`）与 `ReadbackDesc` 异步 Buffer-to-Buffer 回读。v1.5 将 `Caps.rayQuery` 与 `AccelerationStructure` 从 `Caps.rayTracing`（`VK_KHR_ray_tracing_pipeline` / SBT / `DispatchRays`）解耦（Q-165），使仅具备硬件 AS + `VK_KHR_ray_query` 的移动 GPU（如 Adreno 840 / Turnip）可直接启用硬件 RayQuery。历史演进与逐项决策见第 10 章与附录 C。
 > 阅读方式：第 2、3 章定义边界与不变量；第 4 章为关键机制实现约束；第 5 章为接口契约与数据结构；第 6、7 章是评审与验收依据。伪代码不约束具体编码风格，但其中的语义、校验顺序与错误码具备约束力。
-> 文档体系：总览与边界规则见 [docs/README.md](./README.md)。本文（编号前缀 `RHI-`）是 `rhi/core` + `rhi/backends` 的唯一权威规范；其上层的 Render Graph、GPU-Driven 与 `SceneRenderer` 见 [渲染架构设计文档.md](./渲染架构设计文档.md)（`RA-`），平台窗口/输入/显示见 [平台与窗口设计文档.md](./平台与窗口设计文档.md)（`WIN-`）。跨文档编号引用规则见文末“文档维护约定”。
+> 文档体系：总览与边界规则见 [docs/README.md](./README.md)。本文（编号前缀 `RHI-`）是 `engine/rhi/core` + `engine/rhi/backends` 的唯一权威规范；其上层的 Render Graph、GPU-Driven 与 `SceneRenderer` 见 [渲染架构设计文档.md](./渲染架构设计文档.md)（`RA-`），平台窗口/输入/显示见 [平台与窗口设计文档.md](./平台与窗口设计文档.md)（`WIN-`）。跨文档编号引用规则见文末“文档维护约定”。
 
 ## 目录
 
@@ -135,35 +135,35 @@ RHI 是渲染器与具体图形 API 之间的唯一屏障。渲染器通过 RHI 
 
 | 模块 | 内容 | 允许依赖 |
 | --- | --- | --- |
-| `rhi/core` | 句柄、`Result`、描述结构、状态枚举、契约校验以及 Device/资源抽象接口声明；后端无关工具层 `CommandContext` / `DescriptorCache` / `ResourcePool`（5.19） | 标准库 |
-| `rhi/backends/vulkan` | Vulkan 实现（含 `VulkanSwapChain`） | `rhi/core`、Vulkan SDK |
-| `rhi/backends/d3d12` | D3D12 实现（含 DXGI SwapChain） | `rhi/core`、D3D12 SDK |
-| `rhi/backends/metal` | Metal 实现（含 `CAMetalLayer` SwapChain） | `rhi/core`、Metal SDK |
-| `rhi/backends/null` | 契约验证用空后端（含 `NullSwapChain`） | `rhi/core` |
-| `rhi/platform` | WSI 表面桥接与原生窗口宿主（GLFW/SDL2/Headless）（除工具层外唯一允许原生类型的目录） | `rhi/core` + 平台 SDK |
-| `rhi/tools` | 调试/分析工具（受控泄漏白名单） | `rhi/core`、`rhi/platform` |
-| `renderer` | 通用渲染逻辑（Render Graph / GPU-Driven / `SceneRenderer`，详见 [渲染架构设计文档.md](./渲染架构设计文档.md)） | `rhi/core` |
+| `engine/rhi/core` | 句柄、`Result`、描述结构、状态枚举、契约校验以及 Device/资源抽象接口声明；后端无关工具层 `CommandContext` / `DescriptorCache` / `ResourcePool`（5.19） | 标准库 |
+| `engine/rhi/backends/vulkan` | Vulkan 实现（含 `VulkanSwapChain`） | `engine/rhi/core`、Vulkan SDK |
+| `engine/rhi/backends/d3d12` | D3D12 实现（含 DXGI SwapChain） | `engine/rhi/core`、D3D12 SDK |
+| `engine/rhi/backends/metal` | Metal 实现（含 `CAMetalLayer` SwapChain） | `engine/rhi/core`、Metal SDK |
+| `engine/rhi/backends/null` | 契约验证用空后端（含 `NullSwapChain`） | `engine/rhi/core` |
+| `engine/rhi/platform` | WSI 表面桥接与原生窗口宿主（GLFW/SDL2/Headless）（除工具层外唯一允许原生类型的目录） | `engine/rhi/core` + 平台 SDK |
+| `engine/rhi/tools` | 调试/分析工具（受控泄漏白名单） | `engine/rhi/core`、`engine/rhi/platform` |
+| `renderer` | 通用渲染逻辑（Render Graph / GPU-Driven / `SceneRenderer`，详见 [渲染架构设计文档.md](./渲染架构设计文档.md)） | `engine/rhi/core` |
 
-> 目录组织约定（v1.1，Q-156）：推荐采用按模块就近放置（头文件 `.h` 与源文件 `.cpp` 同目录共存，如 `rhi/core/`、`rhi/platform/`、`rhi/backends/vulkan/`），以仓库根为统一包含路径（`-I.`），避免 `include/` 与 `src/` 物理割裂，同时由 CI 静态扫描继续严格守卫模块边界。
+> 目录组织约定（v1.1，Q-156）：推荐采用按模块就近放置（头文件 `.h` 与源文件 `.cpp` 同目录共存，如 `engine/rhi/core/`、`engine/rhi/platform/`、`engine/rhi/backends/vulkan/`），以仓库根为统一包含路径（`-I.`），避免 `include/` 与 `src/` 物理割裂，同时由 CI 静态扫描继续严格守卫模块边界。
 
 ### 2.2 禁止事项
 
 - 渲染器头文件中不得包含后端原生头文件。
 - RHI 通用接口不得返回原生对象指针，除非通过显式 `GetNativeHandle()` 受控接口。
 - 后端实现不得回调渲染器逻辑。
-- `rhi/core` 不得包含任何后端 SDK 头文件。
+- `engine/rhi/core` 不得包含任何后端 SDK 头文件。
 - 渲染器不得持有 `Queue*`、`Fence*` 等 Raw 指针跨帧保存；需要持久引用时使用句柄或由 Device 查询。
 
 ### 2.3 受控泄漏的四种形式
 
 | 形式 | 用途 | 约束 |
 | --- | --- | --- |
-| `GetNativeHandle(NativeTypeTag)` | 调试工具、性能分析器、平台集成 | 仅 `rhi/platform` 与工具层调用；CI 禁止出现在 renderer |
+| `GetNativeHandle(NativeTypeTag)` | 调试工具、性能分析器、平台集成 | 仅 `engine/rhi/platform` 与工具层调用；CI 禁止出现在 renderer |
 | `NativeTypeTag` 枚举 | 明确可暴露的原生对象种类 | 新增种类需评审，禁止 `void*` 泛化滥用 |
 | 互操作导入接口（`Device::WrapNativeTexture`，见 5.2/5.11） | 与外部引擎/视频解码共享纹理 | 仅平台适配层；导入对象的所有权与同步需显式声明 |
 | 后端专属扩展接口（`Device::QueryExtension(name, version, out)`，见 5.2/5.11） | 某后端独有能力 | 必须有非原生回退路径，否则只能通过 Caps 关闭 |
 
-CI 规则：对 `renderer/` 与 `rhi/core` 做正则扫描，命中 `Vk`、`ID3D12`、`MTL`、`#include <vulkan` 等原生模式即失败，且除 `rhi/core/device.h` 声明受控泄漏虚接口外禁止出现 `GetNativeHandle`、`QueryExtension`、`WrapNativeTexture`；`rhi/platform` 与 `rhi/tools` 使用白名单放行，且白名单文件需评审签字。
+CI 规则：对 `engine/renderer/` 与 `engine/rhi/core` 做正则扫描，命中 `Vk`、`ID3D12`、`MTL`、`#include <vulkan` 等原生模式即失败，且除 `engine/rhi/core/device.h` 声明受控泄漏虚接口外禁止出现 `GetNativeHandle`、`QueryExtension`、`WrapNativeTexture`；`engine/rhi/platform` 与 `engine/rhi/tools` 使用白名单放行，且白名单文件需评审签字。
 
 ---
 
@@ -200,9 +200,9 @@ CI 规则：对 `renderer/` 与 `rhi/core` 做正则扫描，命中 `Vk`、`ID3D
 | RayTracingPipeline | 光追管线（着色器组 + 递归/负载上限） | 独立光追管线对象，经 `Destroy` 延迟回收 |
 | Caps | 后端能力查询 | 渲染器据此选择路径 |
 | DebugLayer | 命名、标记、验证与诊断输出 | 可在 Release 降级为 no-op |
-| CommandContext | 每线程/每帧槽独占的持久化命令缓冲池与水位追踪（5.19） | 后端无关 `rhi/core` 工具层；线程独占不加锁 |
-| DescriptorCache | 基于 64 位内容哈希（含代际）的 `BindingSet` 缓存与阶段拆分（5.19） | 后端无关 `rhi/core` 工具层；Vulkan 单池耗尽自动轮转 |
-| ResourcePool | 按描述签名与逐队列 `SubmissionToken` 水位复用的跨帧资源池（5.19） | 后端无关 `rhi/core` 工具层；不做内存别名 |
+| CommandContext | 每线程/每帧槽独占的持久化命令缓冲池与水位追踪（5.19） | 后端无关 `engine/rhi/core` 工具层；线程独占不加锁 |
+| DescriptorCache | 基于 64 位内容哈希（含代际）的 `BindingSet` 缓存与阶段拆分（5.19） | 后端无关 `engine/rhi/core` 工具层；Vulkan 单池耗尽自动轮转 |
+| ResourcePool | 按描述签名与逐队列 `SubmissionToken` 水位复用的跨帧资源池（5.19） | 后端无关 `engine/rhi/core` 工具层；不做内存别名 |
 
 光追与网格着色的对象遵循同一套句柄、销毁与线程安全模型：`AccelerationStructure`、`ShaderBindingTable`、`RayTracingPipeline` 均由 Device 创建、经 `Destroy` 延迟回收；网格着色复用 `Pipeline`（`ShaderStage::Mesh/Task`），不引入第四种管线对象。
 
@@ -2920,7 +2920,7 @@ struct DispatchRaysIndirectDesc {
 
 ### 5.19 命令上下文与池化工具（CommandContext / DescriptorCache / ResourcePool）
 
-本节三类对象位于 `rhi/core/`（[command_context.h](../rhi/core/command_context.h)、[descriptor_cache.h](../rhi/core/descriptor_cache.h)、[resource_pool.h](../rhi/core/resource_pool.h)），是构建在 `Device` / `CommandList` 公共接口之上的**后端无关工具层**：只调用本章已定义的 RHI 接口，不新增后端虚函数，不感知场景、材质或帧图。上层（如 `renderer/graph::RenderGraph`）按需组合使用；不使用时 RHI 核心契约不受影响。
+本节三类对象位于 `engine/rhi/core/`（[command_context.h](../engine/rhi/core/command_context.h)、[descriptor_cache.h](../engine/rhi/core/descriptor_cache.h)、[resource_pool.h](../engine/rhi/core/resource_pool.h)），是构建在 `Device` / `CommandList` 公共接口之上的**后端无关工具层**：只调用本章已定义的 RHI 接口，不新增后端虚函数，不感知场景、材质或帧图。上层（如 `engine/renderer/graph::RenderGraph`）按需组合使用；不使用时 RHI 核心契约不受影响。
 
 **命令上下文（每线程 / 每帧槽独占）：**
 
@@ -3478,7 +3478,7 @@ public:
 | Q-153 | 5.3 `BeginRenderPass` 隐含允许同一 Pass 内附件尺寸不一致，与 D3D12 `OMSetRenderTargets` 硬性约束冲突 | 要求同一 `RenderPassDesc` 全部有效附件在对应 mip 层具有完全相同的 `(width, height)`（不一致返回 `InvalidArgument`） | v0.9-r43（5.3） |
 | Q-154 | 5.1 允许 Vulkan/Metal `minBufferCopyOffsetAlignment` 为 1，导致 `StencilOnly`/`D16Unorm` 传入非 4 字节对齐 `bufferOffset`，违反 Vulkan `VkBufferImageCopy` 4 字节硬约束 | 明确 Vulkan/Metal 下 `minBufferCopyOffsetAlignment >= 4`，并在 5.3/5.5/5.6 补充深度/模板拷贝与回读 `bufferOffset` 须满足 4 字节对齐 | v0.9-r43（5.1、5.3、5.5、5.6） |
 | Q-155 | 5.8 遗漏 `PipelineType::Compute` 对 `Caps.computeShader == true` 及 `workgroupSize` 超限返回 `Unsupported` 的显式校验 | 补齐 5.8 `PipelineType::Compute` 能力位与上限返回 `Unsupported` 校验（对齐 Q-59） | v0.9-r43（5.8） |
-| Q-156 | 物理分离 `include/` 与 `src/` 增加跨模块维护与跳转成本 | 约定按模块就近放置（`.h`/`.cpp` 同目录共存，`rhi/{core,platform,backends}/`）+ 统一 `-I.` 包含路径，由 CI 正则扫描守卫分层边界 | v1.1（2.1） |
+| Q-156 | 物理分离 `include/` 与 `src/` 增加跨模块维护与跳转成本 | 约定按模块就近放置（`.h`/`.cpp` 同目录共存，`engine/rhi/{core,platform,backends}/`）+ 统一 `-I.` 包含路径，由 CI 正则扫描守卫分层边界 | v1.1（2.1） |
 | Q-157 | Vulkan 窗口呈现缺少 WSI 扩展注入、表面所有权顺序与非阻塞呈现信号量约定 | 平台层引入 `WindowHost` / `vulkan_wsi` 并将所需扩展经 `DeviceDesc` 注入；各后端经 `Device::CreateSwapChain` 创建交换链，`SwapChain` 托管 `VkSurfaceKHR` 时保证先销交换链再销表面；`Submit` 关联 GPU 二元 `renderFinished` 信号量供 `vkQueuePresentKHR` 等待 | v1.1（2.1、5.9） |
 | Q-158 | 桌面端 `BGRA8Unorm` + `IDENTITY` + `OPAQUE` 硬编码在 Android/Adreno 移动端可能不被表面支持或触发 `SUBOPTIMAL` | 交换链创建前强制查询 `SurfaceFormats` 与 `SurfaceCapabilities`，不支持请求格式时回退至表面实际支持格式（如 `RGBA8Unorm`），并按 `currentTransform` 与 `supportedCompositeAlpha` 协商参数 | v1.1（5.9、附录 A） |
 | Q-159 | Adreno 840 + GLFW FIFO 实机运行第 4 帧时，非阻塞 `AcquireNextImage(acq, 0)` 返回 `VK_NOT_READY`（`VkResult=1`）导致渲染循环误中止 | 4.4 推荐帧循环改为有限阻塞超时（如 `1s`）；Vulkan 平台层将 `VK_NOT_READY`/`VK_TIMEOUT` 统一映射为 `Timeout` 且仅在 `VK_SUCCESS` 推进信号量游标；主循环对 `Timeout`/`NotReady` 跳过重试 | v1.1（5.9、4.4） |
@@ -3578,8 +3578,8 @@ public:
 | v0.9-r1～r43 | 逐项跨后端可实施性勘误（Q-35～Q-155）：闭合 Vulkan/D3D12/Metal 规范边界与校验细节，涵盖 `PrepareForPresent`、只读深度/模板附件（C-53）、深度/模板 `aspect` 分离传输（C-54）、`MapBuffer`/`UnmapBuffer`（C-55）、`DeclarePasses` 与手动模式纯别名屏障时机、三类队列命令与查询权限矩阵、直接拷贝/回读硬性对齐下限、子资源粒度自动屏障、Bindless 跨堆校验与手动屏障边界、AS `Clone`/`Compact`/`Update` 水位与回滚、D3D12 隐式解析与 `DispatchRaysIndirect` 映射等；契约至 C-55、验收至 T-40、决策至 Q-155 |
 | v1.0 | 正式冻结发布：基于 v0.9-r43 实施基线完成文档整理与规范化，移除开发期增量勘误堆叠与内联版本号噪声，保持全部接口签名、契约（C-01～C-55）、验收项（T-01～T-40）与决策记录（Q-01～Q-155）完整不变 |
 | v1.1 | Vulkan 实机验证修订（Q-156～Q-162、新增 R-09）：基于 Null 契约测试与 Vulkan（Mesa Lavapipe + Adreno 840 Vulkan 1.4.363 + GLFW/X11）彩色三角形端到端跑通经验，补充扁平目录布局约定（2.1）、WSI 扩展/表面所有权与移动端 `SurfaceFormats`/`preTransform`/`compositeAlpha` 协商（5.9）、FIFO 有限阻塞超时与 `VK_NOT_READY`→`Timeout` 映射（5.9/4.4）、两阶段 IR 上传暂存回收时机（4.4）、Vulkan 1.3/1.4 Core 与 1.1/1.2 `*KHR` 扩展回退及管线失败诊断（4.7/附录 A）、异步管线 `weak_ptr` 防泄漏（4.13），并在 10.2 登记纯 Vulkan 1.1 老机型降级项 R-09 |
-| v1.2 | Vulkan M1～M9 高阶特性全量落地：在 `rhi/backends/vulkan/`（新增 `vk_bindless_rt.cpp`）补齐 `VulkanBindlessHeap`（`VK_EXT_descriptor_indexing` 四子表动态索引 + `VK_EXT_robustness2` `nullDescriptor`）、`VK_KHR_acceleration_structure`（BLAS/TLAS 构建/在线更新/压缩查询与 `Compact` 拷贝 + `C-47` 提交期原子回滚）、`VK_KHR_ray_tracing_pipeline` + `ShaderBindingTable`（含 `shaderRecordEXT` 局部数据写入与 `UpdateLocalData`）+ `VK_KHR_ray_query`、`VK_EXT_mesh_shader`（Task/Mesh 管线与直接/间接分发）、轻量 SPIR-V 二进制反射、后台线程真异步管线编译 `CreatePipelineAsync`、`VK_EXT_custom_border_color`、`VK_EXT_vertex_attribute_divisor`、`VK_KHR_depth_stencil_resolve`、多计数器 `PipelineStatistics` 解包，以及 `VK_LAYER_KHRONOS_validation` + `VK_EXT_debug_utils` 调试层桥接，在 `test_vulkan_backend` 开启官方验证层实现 393 项断言零报错通过 |
-| v1.3 | 文档体系重整（方案 A）：将原《图形API 设计文档》中属于 `rhi/core` 的规范正文收口至本文——5.3 `CommandListState` 对齐代码基线（`ReadyForBegin` 别名、`InsideRenderPass`）并补齐 `CommandListLevel` / `ExecuteSecondary` 主次级命令列表规则；新增 5.19 `CommandContext` / `DescriptorCache` / `ResourcePool`；4.2 新增 `ResourceState` 跨 API（D3D12 / Vulkan Sync2 / Metal）映射表；4.3/4.9/4.10 补齐相应多线程、生命周期与线程安全条目。原文档更名为《渲染架构设计文档》并只保留 `renderer/` 层内容；新增跨文档编号命名空间约定（`RHI-` / `RA-` / `WIN-`）。接口签名与既有契约编号不变 |
+| v1.2 | Vulkan M1～M9 高阶特性全量落地：在 `engine/rhi/backends/vulkan/`（新增 `vk_bindless_rt.cpp`）补齐 `VulkanBindlessHeap`（`VK_EXT_descriptor_indexing` 四子表动态索引 + `VK_EXT_robustness2` `nullDescriptor`）、`VK_KHR_acceleration_structure`（BLAS/TLAS 构建/在线更新/压缩查询与 `Compact` 拷贝 + `C-47` 提交期原子回滚）、`VK_KHR_ray_tracing_pipeline` + `ShaderBindingTable`（含 `shaderRecordEXT` 局部数据写入与 `UpdateLocalData`）+ `VK_KHR_ray_query`、`VK_EXT_mesh_shader`（Task/Mesh 管线与直接/间接分发）、轻量 SPIR-V 二进制反射、后台线程真异步管线编译 `CreatePipelineAsync`、`VK_EXT_custom_border_color`、`VK_EXT_vertex_attribute_divisor`、`VK_KHR_depth_stencil_resolve`、多计数器 `PipelineStatistics` 解包，以及 `VK_LAYER_KHRONOS_validation` + `VK_EXT_debug_utils` 调试层桥接，在 `test_vulkan_backend` 开启官方验证层实现 393 项断言零报错通过 |
+| v1.3 | 文档体系重整（方案 A）：将原《图形API 设计文档》中属于 `engine/rhi/core` 的规范正文收口至本文——5.3 `CommandListState` 对齐代码基线（`ReadyForBegin` 别名、`InsideRenderPass`）并补齐 `CommandListLevel` / `ExecuteSecondary` 主次级命令列表规则；新增 5.19 `CommandContext` / `DescriptorCache` / `ResourcePool`；4.2 新增 `ResourceState` 跨 API（D3D12 / Vulkan Sync2 / Metal）映射表；4.3/4.9/4.10 补齐相应多线程、生命周期与线程安全条目。原文档更名为《渲染架构设计文档》并只保留 `engine/renderer/` 层内容；新增跨文档编号命名空间约定（`RHI-` / `RA-` / `WIN-`）。接口签名与既有契约编号不变 |
 | v1.4 | 新增 `Caps.multiDrawIndirectCount` 与 `CommandList::DrawIndexedIndirectCount`（对应 Vulkan 1.2 `vkCmdDrawIndexedIndirectCount` + `*KHR` 回退与 Null 后端校验，闭合 `RA-R-02`）；扩展 `ReadbackDesc` 支持 `srcBuffer` / `srcOffset` / `srcSize` 异步 Buffer-to-Buffer 回读，支撑高层非阻塞 GPU 统计计数回读 |
 | v1.5 | 实机 Adreno 840（Turnip Mesa 26.3.1）+ Lavapipe + GLFW/Termux:X11 双端验证修订（Q-165）：将 `Caps.rayQuery` 与加速结构操作从 `Caps.rayTracing`（`VK_KHR_ray_tracing_pipeline`）解耦（更新 `C-45`、5.0/5.1/5.2/5.7 与 Null/Vulkan 双后端），使 Adreno 840 真机原生跑通 BLAS 压缩、TLAS 动态更新与 Compute RayQuery 软阴影；修复 `vk_convert.cpp` `ToVkBlendFactor` 枚举强转错位（`SrcAlpha`/`OneMinusSrcAlpha` 误映射为 `DST_COLOR`/`ONE_MINUS_DST_COLOR` 导致 HUD 与半透明 `BLEND` 混合失真）；修复 `vk_device.cpp` `InternAdapterName` 在多 ICD 枚举时的 `std::vector` 重分配悬垂指针（改用 `std::deque`）；修正 `test_vulkan_backend` 中 `PipelineStatistics` 查询范围使其仅包裹 RenderPass 内 `Draw`（消除 Lavapipe `EndRenderPass` 内部 MSAA Resolve 三角形污染 `clipperPrimitivesOut`） |
 
@@ -3610,6 +3610,6 @@ public:
 - 接口语义变更必须同步更新第 5 章与第 6 章契约矩阵；只改伪代码不改契约视为未完成。
 - 新增机制必须给出：不变量、失败模式、可验证方式（单测/CI/验证层）。
 - 每次版本升级在附录 C 记录变更；已评审的强制契约不得在未评审的情况下放宽。
-- **文档体系与职责边界**：本文是 `rhi/`（`rhi/core` + `rhi/backends`）接口与契约的**唯一权威来源**（含 5.19 `CommandContext` / `DescriptorCache` / `ResourcePool` 与 4.2 跨 API 屏障映射）；`renderer/` 帧图与渲染器架构见 [渲染架构设计文档.md](./渲染架构设计文档.md)，`rhi/platform/` 窗口/输入/显示见 [平台与窗口设计文档.md](./平台与窗口设计文档.md)。其他文档不得复制本文的接口签名、状态机或映射表，只允许以相对链接引用对应章节。
-- **编号命名空间**：三篇文档的 `C-*`/`T-*`/`Q-*`/`R-*`/`M*` 各自独立编号、互不冲突。文档内部引用本文编号时使用裸编号；跨文档引用必须加前缀——`RHI-`（本文）、`RA-`（渲染架构设计文档）、`WIN-`（窗口系统设计文档），如 `RHI-C-48`、`RA-R-03`、`WIN-C-05`。代码注释中的裸编号默认指向所在模块对应文档（`rhi/core`、`rhi/backends` 与 `tests/test_m*` → RHI；`renderer/`、`tests/test_graphics_architecture.cpp`、`tests/test_scene_renderer.cpp` → RA；`rhi/platform/`、`tests/test_window_platform.cpp` → WIN），跨模块引用时同样须加前缀。
+- **文档体系与职责边界**：本文是 `engine/rhi/`（`engine/rhi/core` + `engine/rhi/backends`）接口与契约的**唯一权威来源**（含 5.19 `CommandContext` / `DescriptorCache` / `ResourcePool` 与 4.2 跨 API 屏障映射）；`engine/renderer/` 帧图与渲染器架构见 [渲染架构设计文档.md](./渲染架构设计文档.md)，`engine/rhi/platform/` 窗口/输入/显示见 [平台与窗口设计文档.md](./平台与窗口设计文档.md)。其他文档不得复制本文的接口签名、状态机或映射表，只允许以相对链接引用对应章节。
+- **编号命名空间**：三篇文档的 `C-*`/`T-*`/`Q-*`/`R-*`/`M*` 各自独立编号、互不冲突。文档内部引用本文编号时使用裸编号；跨文档引用必须加前缀——`RHI-`（本文）、`RA-`（渲染架构设计文档）、`WIN-`（窗口系统设计文档），如 `RHI-C-48`、`RA-R-03`、`WIN-C-05`。代码注释中的裸编号默认指向所在模块对应文档（`engine/rhi/core`、`engine/rhi/backends` 与 `tests/test_m*` → RHI；`engine/renderer/`、`tests/test_graphics_architecture.cpp`、`tests/test_scene_renderer.cpp` → RA；`engine/rhi/platform/`、`tests/test_window_platform.cpp` → WIN），跨模块引用时同样须加前缀。
 

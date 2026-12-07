@@ -17,9 +17,9 @@
 #include "engine/editor/editor_context.h"
 #include "engine/editor/gizmo_3d.h"
 #include "engine/editor/undo_stack.h"
-#include "renderer/scene_renderer.h"
-#include "renderer/ui/debug_ui.h"
-#include "rhi/core/rhi.h"
+#include "engine/renderer/scene_renderer.h"
+#include "engine/renderer/ui/debug_ui.h"
+#include "engine/rhi/core/rhi.h"
 
 namespace {
 

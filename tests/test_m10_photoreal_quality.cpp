@@ -5,9 +5,9 @@
 #include <string>
 #include <vector>
 
-#include "renderer/assets/hdr_loader.h"
-#include "renderer/scene_renderer.h"
-#include "rhi/core/rhi.h"
+#include "engine/renderer/assets/hdr_loader.h"
+#include "engine/renderer/scene_renderer.h"
+#include "engine/rhi/core/rhi.h"
 #include "tests/test_framework.h"
 
 namespace {

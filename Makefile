@@ -13,73 +13,73 @@ CXXFLAGS += -DRHI_FORCE_HEADLESS=1
 endif
 
 CORE_SRCS := \
-	rhi/core/format_info.cpp \
-	rhi/core/caps_validator.cpp \
-	rhi/core/command_context.cpp \
-	rhi/core/descriptor_cache.cpp \
-	rhi/core/resource_pool.cpp \
-	rhi/backends/device_factory.cpp
+	engine/rhi/core/format_info.cpp \
+	engine/rhi/core/caps_validator.cpp \
+	engine/rhi/core/command_context.cpp \
+	engine/rhi/core/descriptor_cache.cpp \
+	engine/rhi/core/resource_pool.cpp \
+	engine/rhi/backends/device_factory.cpp
 
 NULL_SRCS := \
-	rhi/backends/null/null_device.cpp \
-	rhi/backends/null/null_queue.cpp \
-	rhi/backends/null/null_command_list.cpp \
-	rhi/backends/null/null_transfer.cpp \
-	rhi/backends/null/null_pipeline.cpp \
-	rhi/backends/null/null_bindless_transient.cpp \
-	rhi/backends/null/null_raytracing.cpp \
-	rhi/backends/null/null_swapchain.cpp
+	engine/rhi/backends/null/null_device.cpp \
+	engine/rhi/backends/null/null_queue.cpp \
+	engine/rhi/backends/null/null_command_list.cpp \
+	engine/rhi/backends/null/null_transfer.cpp \
+	engine/rhi/backends/null/null_pipeline.cpp \
+	engine/rhi/backends/null/null_bindless_transient.cpp \
+	engine/rhi/backends/null/null_raytracing.cpp \
+	engine/rhi/backends/null/null_swapchain.cpp
 
 VULKAN_SRCS := \
-	rhi/backends/vulkan/vk_loader.cpp \
-	rhi/backends/vulkan/vk_convert.cpp \
-	rhi/backends/vulkan/vk_device.cpp \
-	rhi/backends/vulkan/vk_pipeline.cpp \
-	rhi/backends/vulkan/vk_bindless_rt.cpp \
-	rhi/backends/vulkan/vk_queue_cmd.cpp \
-	rhi/backends/vulkan/vk_swapchain.cpp
+	engine/rhi/backends/vulkan/vk_loader.cpp \
+	engine/rhi/backends/vulkan/vk_convert.cpp \
+	engine/rhi/backends/vulkan/vk_device.cpp \
+	engine/rhi/backends/vulkan/vk_pipeline.cpp \
+	engine/rhi/backends/vulkan/vk_bindless_rt.cpp \
+	engine/rhi/backends/vulkan/vk_queue_cmd.cpp \
+	engine/rhi/backends/vulkan/vk_swapchain.cpp
 
 PLATFORM_SRCS := \
-	rhi/platform/vulkan_wsi.cpp \
-	rhi/platform/window_host.cpp \
-	rhi/platform/display_manager.cpp \
-	rhi/platform/input_system.cpp \
-	rhi/platform/text_clipboard.cpp \
-	rhi/platform/power_present.cpp
+	engine/rhi/platform/vulkan_wsi.cpp \
+	engine/rhi/platform/window_host.cpp \
+	engine/rhi/platform/display_manager.cpp \
+	engine/rhi/platform/input_system.cpp \
+	engine/rhi/platform/text_clipboard.cpp \
+	engine/rhi/platform/power_present.cpp
 
 RENDERER_SRCS := \
-	renderer/minimal_renderer.cpp \
-	renderer/scene_renderer.cpp \
-	renderer/scene_preset.cpp \
-	renderer/ui/debug_ui.cpp \
-	renderer/assets/meshlet_builder.cpp \
-	renderer/assets/gltf_loader.cpp \
-	renderer/assets/hdr_loader.cpp \
-	renderer/assets/ktx2_loader.cpp \
-	renderer/graph/gpu_profiler.cpp \
-	renderer/graph/render_graph.cpp \
-	renderer/passes/gpu_driven_culler.cpp \
-	renderer/passes/hiz_pyramid_pass.cpp \
-	renderer/passes/gtao_pass.cpp \
-	renderer/passes/csm_shadow_pass.cpp \
-	renderer/passes/local_shadow_pass.cpp \
-	renderer/passes/clustered_light_pass.cpp \
-	renderer/passes/ssr_pass.cpp \
-	renderer/passes/ibl_baker.cpp \
-	renderer/passes/atmosphere_pass.cpp \
-	renderer/passes/ocean_pass.cpp \
-	renderer/passes/skybox_pass.cpp \
-	renderer/passes/skinning_pass.cpp \
-	renderer/passes/velocity_pass.cpp \
-	renderer/passes/visbuffer_pass.cpp \
-	renderer/passes/volumetric_fog_pass.cpp \
-	renderer/passes/gi_pass.cpp \
-	renderer/passes/cinematic_post_pass.cpp \
-	renderer/passes/post_process_pass.cpp \
-	renderer/passes/meshlet_pass.cpp \
-	renderer/passes/debug_hud_pass.cpp \
-	renderer/scene/fps_camera.cpp \
-	renderer/scene/gltf_animator.cpp
+	engine/renderer/minimal_renderer.cpp \
+	engine/renderer/scene_renderer.cpp \
+	engine/renderer/scene_preset.cpp \
+	engine/renderer/ui/debug_ui.cpp \
+	engine/renderer/assets/meshlet_builder.cpp \
+	engine/renderer/assets/gltf_loader.cpp \
+	engine/renderer/assets/hdr_loader.cpp \
+	engine/renderer/assets/ktx2_loader.cpp \
+	engine/renderer/graph/gpu_profiler.cpp \
+	engine/renderer/graph/render_graph.cpp \
+	engine/renderer/passes/gpu_driven_culler.cpp \
+	engine/renderer/passes/hiz_pyramid_pass.cpp \
+	engine/renderer/passes/gtao_pass.cpp \
+	engine/renderer/passes/csm_shadow_pass.cpp \
+	engine/renderer/passes/local_shadow_pass.cpp \
+	engine/renderer/passes/clustered_light_pass.cpp \
+	engine/renderer/passes/ssr_pass.cpp \
+	engine/renderer/passes/ibl_baker.cpp \
+	engine/renderer/passes/atmosphere_pass.cpp \
+	engine/renderer/passes/ocean_pass.cpp \
+	engine/renderer/passes/skybox_pass.cpp \
+	engine/renderer/passes/skinning_pass.cpp \
+	engine/renderer/passes/velocity_pass.cpp \
+	engine/renderer/passes/visbuffer_pass.cpp \
+	engine/renderer/passes/volumetric_fog_pass.cpp \
+	engine/renderer/passes/gi_pass.cpp \
+	engine/renderer/passes/cinematic_post_pass.cpp \
+	engine/renderer/passes/post_process_pass.cpp \
+	engine/renderer/passes/meshlet_pass.cpp \
+	engine/renderer/passes/debug_hud_pass.cpp \
+	engine/renderer/scene/fps_camera.cpp \
+	engine/renderer/scene/gltf_animator.cpp
 
 ENGINE_SRCS := \
 	engine/core/job_system.cpp \

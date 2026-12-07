@@ -14,7 +14,7 @@
 #include "engine/assets/file_watcher.h"
 #include "engine/core/job_system.h"
 #include "engine/core/vfs.h"
-#include "renderer/scene_renderer.h"
+#include "engine/renderer/scene_renderer.h"
 
 namespace engine::assets {
 

@@ -9,9 +9,9 @@
 #include <string>
 #include <vector>
 
-#include "renderer/assets/gltf_loader.h"
-#include "renderer/scene_renderer.h"
-#include "rhi/core/rhi.h"
+#include "engine/renderer/assets/gltf_loader.h"
+#include "engine/renderer/scene_renderer.h"
+#include "engine/rhi/core/rhi.h"
 
 namespace {
 

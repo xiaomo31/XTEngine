@@ -1,5 +1,5 @@
-#include "rhi/core/rhi.h"
-#include "rhi/platform/vulkan_wsi.h"
+#include "engine/rhi/core/rhi.h"
+#include "engine/rhi/platform/vulkan_wsi.h"
 #include "test_framework.h"
 #include "vk_test_shaders.h"
 

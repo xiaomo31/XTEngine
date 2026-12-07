@@ -8,11 +8,11 @@
 #include <tuple>
 #include <vector>
 
-#include "renderer/assets/gltf_loader.h"
-#include "renderer/assets/meshlet_builder.h"
-#include "renderer/generated/compiled_shaders.h"
-#include "renderer/scene_renderer.h"
-#include "rhi/core/rhi.h"
+#include "engine/renderer/assets/gltf_loader.h"
+#include "engine/renderer/assets/meshlet_builder.h"
+#include "engine/renderer/generated/compiled_shaders.h"
+#include "engine/renderer/scene_renderer.h"
+#include "engine/rhi/core/rhi.h"
 #include "test_framework.h"
 
 using namespace rhi;

@@ -7,9 +7,9 @@
 #include <string_view>
 #include <vector>
 
-#include "renderer/assets/hdr_loader.h"
-#include "renderer/assets/ktx2_loader.h"
-#include "renderer/assets/meshlet_builder.h"
+#include "engine/renderer/assets/hdr_loader.h"
+#include "engine/renderer/assets/ktx2_loader.h"
+#include "engine/renderer/assets/meshlet_builder.h"
 
 namespace engine::assets {
 
