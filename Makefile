@@ -84,6 +84,7 @@ RENDERER_SRCS := \
 ENGINE_SRCS := \
 	engine/core/job_system.cpp \
 	engine/core/vfs.cpp \
+	engine/core/reflect.cpp \
 	engine/assets/file_watcher.cpp \
 	engine/assets/asset_manager.cpp \
 	engine/ecs/world.cpp \
@@ -103,6 +104,7 @@ ENGINE_SRCS := \
 	engine/audio/backends/null_audio_backend.cpp \
 	engine/audio/backends/aaudio_backend.cpp \
 	engine/audio/backends/alsa_backend.cpp \
+	engine/script/hot_reload_manager.cpp \
 	engine/editor/undo_stack.cpp \
 	engine/editor/gizmo_3d.cpp \
 	engine/editor/editor_context.cpp \
@@ -145,11 +147,12 @@ TEST_BINS := \
 	build/test_e3_editor_gizmo_pie \
 	build/test_e4_physics_buoyancy \
 	build/test_e5_animation_fsm_ik \
-	build/test_e6_spatial_audio
+	build/test_e6_spatial_audio \
+	build/test_e7_reflect_hotreload
 
 .PHONY: all shaders test ci clean
 
-all: $(TEST_BINS) build/window_app build/engine_demo
+all: $(TEST_BINS) build/libharbor_gameplay.so build/window_app build/engine_demo
 
 shaders:
 	python3 scripts/compile_shaders.py
@@ -166,6 +169,14 @@ build/libxtengine.a: $(ENGINE_OBJS)
 	@mkdir -p $(dir $@)
 	ar rcs $@ $^
 
+build/libharbor_gameplay.so: examples/gameplay_module/harbor_gameplay.cpp engine/script/gameplay_abi.h
+	@mkdir -p $(dir $@)
+	$(CXX) -std=c++20 -shared -fPIC -Wall -Wextra -O2 -I. $< -o $@
+
+build/test_e7_reflect_hotreload: tests/test_e7_reflect_hotreload.cpp build/libxtengine.a build/librhi.a build/libharbor_gameplay.so
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -DXTENGINE_CXX="\"$(CXX)\"" $< build/libxtengine.a build/librhi.a $(LDFLAGS) -o $@
+
 build/test_e%: tests/test_e%.cpp build/libxtengine.a build/librhi.a
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $< build/libxtengine.a build/librhi.a $(LDFLAGS) -o $@
@@ -178,7 +189,7 @@ build/window_app: examples/window_app/main.cpp build/librhi.a
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $< build/librhi.a $(LDFLAGS) -o $@
 
-build/engine_demo: examples/engine_demo/main.cpp build/libxtengine.a build/librhi.a
+build/engine_demo: examples/engine_demo/main.cpp build/libxtengine.a build/librhi.a build/libharbor_gameplay.so
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $< build/libxtengine.a build/librhi.a $(LDFLAGS) -o $@
 

@@ -100,6 +100,7 @@ target_link_libraries(minimal_renderer PUBLIC rhi_core Threads::Threads)
 add_library(xtengine STATIC
     engine/core/job_system.cpp
     engine/core/vfs.cpp
+    engine/core/reflect.cpp
     engine/assets/file_watcher.cpp
     engine/assets/asset_manager.cpp
     engine/ecs/world.cpp
@@ -119,12 +120,17 @@ add_library(xtengine STATIC
     engine/audio/backends/null_audio_backend.cpp
     engine/audio/backends/aaudio_backend.cpp
     engine/audio/backends/alsa_backend.cpp
+    engine/script/hot_reload_manager.cpp
     engine/editor/undo_stack.cpp
     engine/editor/gizmo_3d.cpp
     engine/editor/editor_context.cpp
     engine/runtime/engine_app.cpp
 )
 target_link_libraries(xtengine PUBLIC minimal_renderer rhi_platform rhi_backends Threads::Threads)
+
+add_library(harbor_gameplay SHARED examples/gameplay_module/harbor_gameplay.cpp)
+target_include_directories(harbor_gameplay PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+set_target_properties(harbor_gameplay PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 
 add_executable(window_app examples/window_app/main.cpp)
 target_link_libraries(window_app PRIVATE rhi_backends rhi_platform minimal_renderer)
@@ -177,8 +183,12 @@ foreach(eng_test_name
     test_e3_editor_gizmo_pie
     test_e4_physics_buoyancy
     test_e5_animation_fsm_ik
-    test_e6_spatial_audio)
+    test_e6_spatial_audio
+    test_e7_reflect_hotreload)
     add_executable(${eng_test_name} tests/${eng_test_name}.cpp)
     target_link_libraries(${eng_test_name} PRIVATE xtengine)
     add_test(NAME ${eng_test_name} COMMAND ${eng_test_name} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endforeach()
+target_compile_definitions(test_e7_reflect_hotreload PRIVATE XTENGINE_CXX="${CMAKE_CXX_COMPILER}")
+add_dependencies(test_e7_reflect_hotreload harbor_gameplay)
+add_dependencies(engine_demo harbor_gameplay)

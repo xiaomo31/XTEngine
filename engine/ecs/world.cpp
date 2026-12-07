@@ -712,6 +712,20 @@ std::string World::SerializeSceneJson() const {
             os << "        \"masterGain\": " << FmtFloat(al->masterGain) << "\n";
             os << "      }";
         }
+        if (const auto* sb = TryGet<ScriptBehaviorComponent>(e)) {
+            os << ",\n      \"scriptBehavior\": {\n";
+            os << "        \"scriptClass\": \"" << EscapeJson(sb->scriptClass) << "\",\n";
+            os << "        \"enabled\": " << bstr(sb->enabled) << ",\n";
+            os << "        \"paramA\": " << FmtFloat(sb->paramA) << ",\n";
+            os << "        \"paramB\": " << FmtFloat(sb->paramB) << ",\n";
+            os << "        \"paramC\": " << FmtFloat(sb->paramC) << ",\n";
+            os << "        \"customData\": \"" << EscapeJson(sb->customData) << "\",\n";
+            os << "        \"elapsedTime\": " << FmtFloat(sb->elapsedTime) << ",\n";
+            os << "        \"tickCount\": " << sb->tickCount << ",\n";
+            os << "        \"stateTag\": " << sb->stateTag << ",\n";
+            os << "        \"stateValue\": " << FmtFloat(sb->stateValue) << "\n";
+            os << "      }";
+        }
         os << "\n    }" << ((i + 1 < alive.size()) ? "," : "") << "\n";
     }
     os << "  ]\n}\n";
@@ -758,6 +772,8 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
         AudioSourceComponent audioSource{};
         bool hasAudioListener = false;
         AudioListenerComponent audioListener{};
+        bool hasScriptBehavior = false;
+        ScriptBehaviorComponent scriptBehavior{};
     };
 
     std::vector<ParsedEntity> parsed;
@@ -1253,6 +1269,47 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
                                             break;
                                         }
                                     }
+                                } else if (ek == "scriptBehavior") {
+                                    pe.hasScriptBehavior = true;
+                                    if (!r.Consume('{')) return fail("Expected scriptBehavior");
+                                    if (!r.Consume('}')) {
+                                        while (true) {
+                                            std::string sk;
+                                            if (!r.ReadString(sk) || !r.Consume(':')) {
+                                                return fail("Bad scriptBehavior key");
+                                            }
+                                            if (sk == "scriptClass") {
+                                                if (!r.ReadString(pe.scriptBehavior.scriptClass)) return fail("Bad sbcls");
+                                            } else if (sk == "enabled") {
+                                                if (!r.ReadBool(pe.scriptBehavior.enabled)) return fail("Bad sben");
+                                            } else if (sk == "paramA") {
+                                                if (!r.ReadFloat(pe.scriptBehavior.paramA)) return fail("Bad sbpa");
+                                            } else if (sk == "paramB") {
+                                                if (!r.ReadFloat(pe.scriptBehavior.paramB)) return fail("Bad sbpb");
+                                            } else if (sk == "paramC") {
+                                                if (!r.ReadFloat(pe.scriptBehavior.paramC)) return fail("Bad sbpc");
+                                            } else if (sk == "customData") {
+                                                if (!r.ReadString(pe.scriptBehavior.customData)) return fail("Bad sbcd");
+                                            } else if (sk == "elapsedTime") {
+                                                if (!r.ReadFloat(pe.scriptBehavior.elapsedTime)) return fail("Bad sbet");
+                                            } else if (sk == "tickCount") {
+                                                uint32_t tc = 0u;
+                                                if (!r.ReadUint(tc)) return fail("Bad sbtc");
+                                                pe.scriptBehavior.tickCount = tc;
+                                            } else if (sk == "stateTag") {
+                                                int st = 0;
+                                                if (!r.ReadInt(st)) return fail("Bad sbst");
+                                                pe.scriptBehavior.stateTag = static_cast<int32_t>(st);
+                                            } else if (sk == "stateValue") {
+                                                if (!r.ReadFloat(pe.scriptBehavior.stateValue)) return fail("Bad sbsv");
+                                            } else if (!r.SkipValue()) {
+                                                return fail("Bad scriptBehavior field");
+                                            }
+                                            if (r.Consume(',')) continue;
+                                            if (!r.Consume('}')) return fail("Unclosed scriptBehavior");
+                                            break;
+                                        }
+                                    }
                                 } else if (!r.SkipValue()) {
                                     return fail("Bad entity field");
                                 }
@@ -1314,6 +1371,7 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
         if (pe.hasBoneAttachment) Emplace<BoneAttachmentComponent>(e, pe.boneAttachment);
         if (pe.hasAudioSource) Emplace<AudioSourceComponent>(e, pe.audioSource);
         if (pe.hasAudioListener) Emplace<AudioListenerComponent>(e, pe.audioListener);
+        if (pe.hasScriptBehavior) Emplace<ScriptBehaviorComponent>(e, pe.scriptBehavior);
     }
     for (size_t i = 0; i < parsed.size(); ++i) {
         const int pIdx = parsed[i].parent;

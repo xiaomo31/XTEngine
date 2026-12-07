@@ -16,6 +16,7 @@
 #include "engine/ecs/world.h"
 #include "engine/editor/editor_context.h"
 #include "engine/physics/physics_world.h"
+#include "engine/script/hot_reload_manager.h"
 #include "renderer/scene_renderer.h"
 #include "renderer/ui/debug_ui.h"
 #include "rhi/core/rhi.h"
@@ -42,6 +43,8 @@ struct EngineAppConfig {
     bool syncEcsPrimaryCamera = false;
     float assetUploadBudgetMs = 2.0f;
     bool enableAssetHotReload = true;
+    std::string gameplayModulePath;
+    bool enableGameplayHotReload = true;
     std::string assetsMountRoot = ".";
     std::string userMountRoot = "build";
 };
@@ -97,6 +100,8 @@ public:
     const animation::AnimationSystem& GetAnimation() const noexcept { return animSystem_; }
     audio::AudioEngine& GetAudio() noexcept { return audio_; }
     const audio::AudioEngine& GetAudio() const noexcept { return audio_; }
+    script::HotReloadManager& GetScripts() noexcept { return scripts_; }
+    const script::HotReloadManager& GetScripts() const noexcept { return scripts_; }
     renderer::SceneRenderer* GetRenderer() noexcept { return sceneRenderer_.get(); }
     renderer::ui::DebugUiContext& GetDebugUi() noexcept { return debugUi_; }
     const ecs::BridgeSyncStats& GetLastBridgeStats() const noexcept { return lastBridgeStats_; }
@@ -147,6 +152,7 @@ private:
     physics::PhysicsWorld physics_;
     animation::AnimationSystem animSystem_;
     audio::AudioEngine audio_;
+    script::HotReloadManager scripts_;
     uint64_t lastOceanFieldGen_ = 0u;
     GameplayInput gameplayInput_{};
     bool freeCamKeyboardEnabled_ = true;

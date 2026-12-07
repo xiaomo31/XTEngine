@@ -305,4 +305,21 @@ struct AudioListenerComponent {
     float masterGain = 1.0f;
 };
 
+// --- E7: Data-Driven Gameplay Script Behavior Component (Hot-Reload Persistent State) ---
+
+struct ScriptBehaviorComponent {
+    std::string scriptClass = "HarborBeaconPulse";
+    bool enabled = true;
+    float paramA = 1.8f;      // Primary gameplay knob (speed / frequency)
+    float paramB = 0.35f;     // Secondary gameplay knob (amplitude / intensity)
+    float paramC = 0.0f;      // Tertiary gameplay knob (phase / threshold)
+    std::string customData;   // Arbitrary user payload preserved across .so reloads
+
+    // Persistent gameplay runtime state (serialized to JSON across C++ .so hot-reloads & PIE)
+    float elapsedTime = 0.0f;
+    uint32_t tickCount = 0u;
+    int32_t stateTag = 0;
+    float stateValue = 0.0f;
+};
+
 }  // namespace engine::ecs

@@ -3,7 +3,10 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <filesystem>
 #include <iostream>
+
+#include "engine/core/reflect.h"
 
 namespace engine::runtime {
 
@@ -66,6 +69,7 @@ void EngineApp::SetUiVisible(bool visible) noexcept {
 }
 
 void EngineApp::ShutdownAll() {
+    scripts_.UnloadModule(&world_, &audio_, &debugUi_);
     audio_.Shutdown();
     if (sceneRenderer_) {
         OnShutdown(world_);
@@ -97,7 +101,8 @@ int EngineApp::Run(const EngineAppConfig& config) {
     quitRequested_ = false;
     frameIndex_ = 0u;
 
-    // 1. Core services: JobSystem, VFS, FixedClock, AssetManager
+    // 1. Core services: Reflection, JobSystem, VFS, FixedClock, AssetManager
+    reflect::ReflectionRegistry::Instance().RegisterBuiltinComponents();
     jobs_.Initialize(config_.jobWorkerThreads);
     vfs_.Mount("assets://", config_.assetsMountRoot);
     vfs_.Mount("res://", config_.assetsMountRoot);
@@ -293,9 +298,29 @@ int EngineApp::Run(const EngineAppConfig& config) {
         if (config_.enablePhysics) physics_.SyncBroadphase(w);
         animSystem_.Update(w, 0.0f, config_.enablePhysics ? &physics_ : nullptr, nullptr);
     });
+    scripts_.SetWorldRestoredCallback([this](ecs::World& w) {
+        if (sceneRenderer_) bridge_.Reset(sceneRenderer_.get(), &assets_);
+        physics_.ResetRuntimeState();
+        animSystem_.Reset();
+        audio_.ResetWorldBindings();
+        OnWorldRestored(w);
+        if (config_.enablePhysics) physics_.SyncBroadphase(w);
+        animSystem_.Update(w, 0.0f, config_.enablePhysics ? &physics_ : nullptr, nullptr);
+    });
     OnInit(world_);
     (void)world_.UpdateTransformHierarchy();
     world_.SnapshotPreviousTransforms();
+    if (!config_.gameplayModulePath.empty()) {
+        std::error_code ec;
+        if (std::filesystem::exists(config_.gameplayModulePath, ec)) {
+            if (scripts_.LoadModule(config_.gameplayModulePath, world_, &audio_, &debugUi_)) {
+                const auto sc = scripts_.GetStats(&world_);
+                std::cout << "[XTEngine] Loaded Gameplay Module: " << sc.moduleName << " v"
+                          << sc.moduleVersion << " (" << sc.activeScriptEntities
+                          << " active script entities)\n";
+            }
+        }
+    }
     if (config_.enablePhysics) {
         physics_.SyncBroadphase(world_);
     }
@@ -480,7 +505,7 @@ int EngineApp::Run(const EngineAppConfig& config) {
                     world_, bridge_, *sceneRenderer_, assets_, vfs_, debugUi_, uiIn,
                     lastBridgeStats_, combinedOverlayVerts_,
                     config_.enablePhysics ? &physics_ : nullptr,
-                    config_.enableAudio ? &audio_ : nullptr);
+                    config_.enableAudio ? &audio_ : nullptr, &scripts_);
             } else {
                 OnBuildUi(world_, debugUi_, *sceneRenderer_, lastBridgeStats_);
                 uiCapturesMouse = debugUi_.WantsCaptureMouse();
@@ -493,6 +518,11 @@ int EngineApp::Run(const EngineAppConfig& config) {
             sceneRenderer_->SetCustomOverlayVertices({});
         }
 
+        // E7: Sub-second C++ .so gameplay hot-reload check (transactional JSON world snapshot)
+        if (config_.enableGameplayHotReload && !config_.gameplayModulePath.empty()) {
+            (void)scripts_.PollAndReload(dtSeconds, world_, &audio_, &debugUi_);
+        }
+
         // Fixed-timestep simulation ticks (paused in Editor Edit mode; live in PIE Play mode!)
         const uint32_t fixedSteps = clock_.Advance(static_cast<double>(dtSeconds));
         const float fixedDt = clock_.GetFixedStepF();
@@ -501,6 +531,7 @@ int EngineApp::Run(const EngineAppConfig& config) {
             for (uint32_t s = 0; s < fixedSteps; ++s) {
                 world_.SnapshotPreviousTransforms();
                 OnFixedUpdate(world_, fixedDt);
+                scripts_.FixedUpdate(world_, fixedDt, &audio_, &debugUi_);
                 if (config_.enablePhysics) {
                     physics_.Step(world_, fixedDt);
                 }
@@ -534,6 +565,9 @@ int EngineApp::Run(const EngineAppConfig& config) {
             sceneRenderer_->UpdateCamera(applied, dtSeconds);
         }
         OnUpdate(world_, dtSeconds, camInput, uiCapturesMouse);
+        if (runSimTicks) {
+            scripts_.Update(world_, dtSeconds, &audio_, &debugUi_);
+        }
 
         // E6: Sync 3D Audio Listener (camera/ECS) and all AudioSourceComponent entities
         // (Keep live 3D audio audible in both Editor viewport & PIE Play mode; user can toggle M to mute)

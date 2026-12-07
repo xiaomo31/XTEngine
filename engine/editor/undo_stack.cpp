@@ -1,5 +1,7 @@
 #include "engine/editor/undo_stack.h"
 
+#include "engine/core/reflect.h"
+
 #include <utility>
 
 namespace engine::editor {
@@ -108,6 +110,33 @@ bool WorldSnapshotCommand::Undo(ecs::World& world) {
     (void)world.UpdateTransformHierarchy();
     return true;
 }
+
+ReflectedComponentCommand::ReflectedComponentCommand(ecs::EntityId entity,
+                                                     std::string componentName,
+                                                     std::string beforeJson,
+                                                     std::string afterJson, std::string label)
+    : entity_(entity),
+      componentName_(std::move(componentName)),
+      beforeJson_(std::move(beforeJson)),
+      afterJson_(std::move(afterJson)),
+      label_(std::move(label)) {}
+
+bool ReflectedComponentCommand::Apply(ecs::World& world, const std::string& json) {
+    if (!world.IsAlive(entity_)) return false;
+    const auto* ci = reflect::ReflectionRegistry::Instance().FindComponent(componentName_);
+    if (!ci || !ci->tryGetOnEntity) return false;
+    void* ptr = ci->tryGetOnEntity(world, entity_);
+    if (!ptr) return false;
+    const bool ok = reflect::ReflectionRegistry::DeserializeComponentJson(*ci, ptr, json);
+    if (ok && componentName_ == "TransformComponent") {
+        (void)world.UpdateTransformHierarchy();
+    }
+    return ok;
+}
+
+bool ReflectedComponentCommand::Execute(ecs::World& world) { return Apply(world, afterJson_); }
+
+bool ReflectedComponentCommand::Undo(ecs::World& world) { return Apply(world, beforeJson_); }
 
 bool UndoStack::PushAndExecute(ecs::World& world, std::unique_ptr<IEditorCommand> cmd) {
     if (!cmd) return false;
