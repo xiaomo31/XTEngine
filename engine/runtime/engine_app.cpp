@@ -244,8 +244,9 @@ int EngineApp::Run(const EngineAppConfig& config) {
               << " | Clouds=" << (sceneRenderer_->IsVolumetricCloudsActive() ? "ON" : "OFF")
               << " | Ocean=" << (sceneRenderer_->IsOceanActive() ? "ON" : "OFF") << "\n";
 
-    // 5. Populate initial ECS world, configure Editor/Physics & perform initial bridge sync
+    // 5. Populate initial ECS world, configure Editor/Physics/Animation & perform initial bridge sync
     physics_.ResetRuntimeState();
+    animSystem_.Reset();
     lastOceanFieldGen_ = 0u;
     if (config_.enablePhysics && config_.enableOceanBuoyancyReadback &&
         sceneRenderer_->IsOceanActive()) {
@@ -254,8 +255,10 @@ int EngineApp::Run(const EngineAppConfig& config) {
     editor_.SetEnabled(config_.enableEditor);
     editor_.SetWorldRestoredCallback([this](ecs::World& w) {
         physics_.ResetRuntimeState();
+        animSystem_.Reset();
         OnWorldRestored(w);
         if (config_.enablePhysics) physics_.SyncBroadphase(w);
+        animSystem_.Update(w, 0.0f, config_.enablePhysics ? &physics_ : nullptr, nullptr);
     });
     OnInit(world_);
     (void)world_.UpdateTransformHierarchy();
@@ -263,6 +266,7 @@ int EngineApp::Run(const EngineAppConfig& config) {
     if (config_.enablePhysics) {
         physics_.SyncBroadphase(world_);
     }
+    animSystem_.Update(world_, 0.0f, config_.enablePhysics ? &physics_ : nullptr, nullptr);
     if (config_.enableEditor && config_.startInPlayMode) {
         (void)editor_.EnterPie(world_, nullptr);
     }
@@ -466,6 +470,8 @@ int EngineApp::Run(const EngineAppConfig& config) {
                 if (config_.enablePhysics) {
                     physics_.Step(world_, fixedDt);
                 }
+                animSystem_.Update(world_, fixedDt, config_.enablePhysics ? &physics_ : nullptr,
+                                   &events_);
                 events_.Flush();
                 (void)world_.UpdateTransformHierarchy();
             }

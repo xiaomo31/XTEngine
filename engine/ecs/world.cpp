@@ -666,6 +666,30 @@ std::string World::SerializeSceneJson() const {
             os << "        \"swimBuoyancyAccel\": " << FmtFloat(kcc->swimBuoyancyAccel) << "\n";
             os << "      }";
         }
+        if (const auto* anim = TryGet<AnimatorComponent>(e)) {
+            os << ",\n      \"animator\": {\n";
+            os << "        \"enabled\": " << bstr(anim->enabled) << ",\n";
+            os << "        \"driveFromKcc\": " << bstr(anim->driveFromKcc) << ",\n";
+            os << "        \"speedParam\": " << FmtFloat(anim->speedParam) << ",\n";
+            os << "        \"strafeParam\": " << FmtFloat(anim->strafeParam) << ",\n";
+            os << "        \"playbackSpeed\": " << FmtFloat(anim->playbackSpeed) << ",\n";
+            os << "        \"upperBodyWaveWeight\": " << FmtFloat(anim->upperBodyWaveWeight)
+               << ",\n";
+            os << "        \"enableFootIk\": " << bstr(anim->enableFootIk) << ",\n";
+            os << "        \"footIkWeight\": " << FmtFloat(anim->footIkWeight) << ",\n";
+            os << "        \"enableLookAtIk\": " << bstr(anim->enableLookAtIk) << ",\n";
+            os << "        \"lookAtWeight\": " << FmtFloat(anim->lookAtWeight) << ",\n";
+            os << "        \"lookAtTarget\": [" << FmtFloat(anim->lookAtTarget.x) << ", "
+               << FmtFloat(anim->lookAtTarget.y) << ", " << FmtFloat(anim->lookAtTarget.z) << "]\n";
+            os << "      }";
+        }
+        if (const auto* ba = TryGet<BoneAttachmentComponent>(e)) {
+            os << ",\n      \"boneAttachment\": {\n";
+            os << "        \"boneName\": \"" << EscapeJson(ba->boneName) << "\",\n";
+            os << "        \"localOffset\": [" << FmtFloat(ba->localOffset.x) << ", "
+               << FmtFloat(ba->localOffset.y) << ", " << FmtFloat(ba->localOffset.z) << "]\n";
+            os << "      }";
+        }
         os << "\n    }" << ((i + 1 < alive.size()) ? "," : "") << "\n";
     }
     os << "  ]\n}\n";
@@ -704,6 +728,10 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
         BuoyancyComponent buoyancy{};
         bool hasKcc = false;
         CharacterControllerComponent kcc{};
+        bool hasAnimator = false;
+        AnimatorComponent animator{};
+        bool hasBoneAttachment = false;
+        BoneAttachmentComponent boneAttachment{};
     };
 
     std::vector<ParsedEntity> parsed;
@@ -1069,6 +1097,72 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
                                             break;
                                         }
                                     }
+                                } else if (ek == "animator") {
+                                    pe.hasAnimator = true;
+                                    if (!r.Consume('{')) return fail("Expected animator");
+                                    if (!r.Consume('}')) {
+                                        while (true) {
+                                            std::string ak;
+                                            if (!r.ReadString(ak) || !r.Consume(':')) {
+                                                return fail("Bad animator key");
+                                            }
+                                            if (ak == "enabled") {
+                                                if (!r.ReadBool(pe.animator.enabled)) return fail("Bad aen");
+                                            } else if (ak == "driveFromKcc") {
+                                                if (!r.ReadBool(pe.animator.driveFromKcc)) return fail("Bad akcc");
+                                            } else if (ak == "speedParam") {
+                                                if (!r.ReadFloat(pe.animator.speedParam)) return fail("Bad aspd");
+                                            } else if (ak == "strafeParam") {
+                                                if (!r.ReadFloat(pe.animator.strafeParam)) return fail("Bad astr");
+                                            } else if (ak == "playbackSpeed") {
+                                                if (!r.ReadFloat(pe.animator.playbackSpeed)) return fail("Bad apbs");
+                                            } else if (ak == "upperBodyWaveWeight") {
+                                                if (!r.ReadFloat(pe.animator.upperBodyWaveWeight)) return fail("Bad awav");
+                                            } else if (ak == "enableFootIk") {
+                                                if (!r.ReadBool(pe.animator.enableFootIk)) return fail("Bad afik");
+                                            } else if (ak == "footIkWeight") {
+                                                if (!r.ReadFloat(pe.animator.footIkWeight)) return fail("Bad afw");
+                                            } else if (ak == "enableLookAtIk") {
+                                                if (!r.ReadBool(pe.animator.enableLookAtIk)) return fail("Bad alik");
+                                            } else if (ak == "lookAtWeight") {
+                                                if (!r.ReadFloat(pe.animator.lookAtWeight)) return fail("Bad alw");
+                                            } else if (ak == "lookAtTarget") {
+                                                float lt[3]{};
+                                                if (!r.ReadFloatArray(lt, 3)) return fail("Bad alt");
+                                                pe.animator.lookAtTarget = {lt[0], lt[1], lt[2]};
+                                            } else if (!r.SkipValue()) {
+                                                return fail("Bad animator field");
+                                            }
+                                            if (r.Consume(',')) continue;
+                                            if (!r.Consume('}')) return fail("Unclosed animator");
+                                            break;
+                                        }
+                                    }
+                                } else if (ek == "boneAttachment") {
+                                    pe.hasBoneAttachment = true;
+                                    if (!r.Consume('{')) return fail("Expected boneAttachment");
+                                    if (!r.Consume('}')) {
+                                        while (true) {
+                                            std::string bk;
+                                            if (!r.ReadString(bk) || !r.Consume(':')) {
+                                                return fail("Bad boneAttachment key");
+                                            }
+                                            if (bk == "boneName") {
+                                                if (!r.ReadString(pe.boneAttachment.boneName)) {
+                                                    return fail("Bad boneName");
+                                                }
+                                            } else if (bk == "localOffset") {
+                                                float lo[3]{};
+                                                if (!r.ReadFloatArray(lo, 3)) return fail("Bad loff");
+                                                pe.boneAttachment.localOffset = {lo[0], lo[1], lo[2]};
+                                            } else if (!r.SkipValue()) {
+                                                return fail("Bad boneAttachment field");
+                                            }
+                                            if (r.Consume(',')) continue;
+                                            if (!r.Consume('}')) return fail("Unclosed boneAttachment");
+                                            break;
+                                        }
+                                    }
                                 } else if (!r.SkipValue()) {
                                     return fail("Bad entity field");
                                 }
@@ -1126,6 +1220,8 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
         if (pe.hasCollider) Emplace<ColliderComponent>(e, pe.collider);
         if (pe.hasBuoyancy) Emplace<BuoyancyComponent>(e, pe.buoyancy);
         if (pe.hasKcc) Emplace<CharacterControllerComponent>(e, pe.kcc);
+        if (pe.hasAnimator) Emplace<AnimatorComponent>(e, pe.animator);
+        if (pe.hasBoneAttachment) Emplace<BoneAttachmentComponent>(e, pe.boneAttachment);
     }
     for (size_t i = 0; i < parsed.size(); ++i) {
         const int pIdx = parsed[i].parent;

@@ -388,7 +388,7 @@ void EditorContext::BuildHierarchyPanel(ecs::World& world, ecs::RenderSceneBridg
                                         renderer::ui::DebugUiContext& ui,
                                         const ecs::BridgeSyncStats& bridgeStats,
                                         const physics::PhysicsWorld* physicsWorld) {
-    const char* title = (mode_ == EditorMode::Play) ? "EDITOR [PLAYING PIE]" : "XTENGINE E4 EDITOR";
+    const char* title = (mode_ == EditorMode::Play) ? "EDITOR [PLAYING PIE]" : "XTENGINE E5 EDITOR";
     if (ui.BeginPanel("e3_hierarchy", title, 12.0f, 266.0f, 318.0f, 444.0f)) {
         const auto aStats = assets.GetStats();
         char line[128];
@@ -559,7 +559,8 @@ void EditorContext::BuildInspectorPanel(ecs::World& world, renderer::SceneRender
             const bool hasPhysInspector =
                 world.Has<ecs::RigidBodyComponent>(selectedEntity_) ||
                 world.Has<ecs::BuoyancyComponent>(selectedEntity_) ||
-                world.Has<ecs::CharacterControllerComponent>(selectedEntity_);
+                world.Has<ecs::CharacterControllerComponent>(selectedEntity_) ||
+                world.Has<ecs::AnimatorComponent>(selectedEntity_);
             if (ui.Section("ins_mr", "MESH RENDERER", !hasPhysInspector)) {
                 const ecs::MeshRendererComponent before = *mr;
                 bool changed = false;
@@ -688,8 +689,42 @@ void EditorContext::BuildInspectorPanel(ecs::World& world, renderer::SceneRender
                 ui.Label(bl, {0.42f, 0.90f, 1.0f, 1.0f});
             }
         }
+        // 6. E5 Animation State Machine, BlendTree & Post-Process IK Inspector (placed above KCC so live FSM & Foot IK telemetry shine above the fold)
+        if (auto* anim = world.TryGet<ecs::AnimatorComponent>(selectedEntity_)) {
+            if (ui.Section("ins_anim", "ANIMATION FSM & IK", true)) {
+                char al[96];
+                std::snprintf(al, sizeof(al), "STATE:%s%s  SPD:%.2f",
+                              anim->activeStateName.c_str(),
+                              anim->isTransitioning ? " (XFADE)" : "", anim->speedParam);
+                ui.Label(al, {0.52f, 0.96f, 0.82f, 1.0f});
+
+                std::snprintf(al, sizeof(al), "FOOT IK L:%+.2f R:%+.2f EV:%u",
+                              anim->leftFootIkOffsetY, anim->rightFootIkOffsetY,
+                              anim->totalEventsFired);
+                ui.Label(al, {0.80f, 0.90f, 1.0f, 1.0f});
+
+                (void)ui.Checkbox("an_fik", "2-BONE FOOT IK", &anim->enableFootIk);
+                (void)ui.Checkbox("an_lik", "HEAD LOOKAT IK", &anim->enableLookAtIk);
+                (void)ui.SliderFloat("an_wav", "WAVE MASK", &anim->upperBodyWaveWeight, 0.0f, 1.0f,
+                                     "%.2f");
+                const int wAct = ui.ButtonRow2(
+                    "an_bt_w", anim->upperBodyWaveWeight > 0.5f ? "STOP WAVE" : "WAVE MASK (R)",
+                    anim->upperBodyWaveWeight > 0.5f, "an_bt_kcc",
+                    anim->driveFromKcc ? "MANUAL SPD" : "KCC AUTO", !anim->driveFromKcc);
+                if (wAct == 1) {
+                    anim->upperBodyWaveWeight = (anim->upperBodyWaveWeight > 0.5f) ? 0.0f : 1.0f;
+                } else if (wAct == 2) {
+                    anim->driveFromKcc = !anim->driveFromKcc;
+                }
+                if (!anim->driveFromKcc) {
+                    (void)ui.SliderFloat("an_spd", "BLEND SPD", &anim->speedParam, 0.0f, 7.5f,
+                                         "%.2f");
+                }
+            }
+        }
         if (auto* kcc = world.TryGet<ecs::CharacterControllerComponent>(selectedEntity_)) {
-            if (ui.Section("ins_kcc", "CHARACTER (KCC)", true)) {
+            const bool expandKcc = !world.Has<ecs::AnimatorComponent>(selectedEntity_);
+            if (ui.Section("ins_kcc", "CHARACTER (KCC)", expandKcc)) {
                 (void)ui.SliderFloat("kcc_spd", "SPEED", &kcc->moveSpeed, 1.5f, 10.0f, "%.1f");
                 (void)ui.SliderFloat("kcc_jmp", "JUMP", &kcc->jumpSpeed, 2.0f, 12.0f, "%.1f");
                 (void)ui.SliderFloat("kcc_stp", "STEP H", &kcc->stepHeight, 0.05f, 0.75f, "%.2f");

@@ -3194,6 +3194,16 @@ void SceneRenderer::SetAnimationTime(float seconds) noexcept {
     taaHistoryValid_ = false;
 }
 
+void SceneRenderer::SetExternalBonePalette(std::span<const scene::Mat4> palette) {
+    externalBonePalette_.assign(palette.begin(), palette.end());
+    useExternalBonePalette_ = !externalBonePalette_.empty();
+}
+
+void SceneRenderer::ClearExternalBonePalette() noexcept {
+    externalBonePalette_.clear();
+    useExternalBonePalette_ = false;
+}
+
 bool SceneRenderer::SetGiEnabled(bool enabled) noexcept {
     if (!initialized_) return false;
     if (enabled == giActive_) return true;
@@ -4637,15 +4647,20 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         }
     }
 
-    // M13：推进 glTF 关键帧动画并上传本帧骨骼/节点矩阵调色板（池化 Upload 缓冲，零 WaitIdle）
+    // M13 / E5：推进 glTF 关键帧动画（或采用 E5 动画状态机/混合树/IK 外部骨骼调色板）并上传（池化 Upload 缓冲，零 WaitIdle）
     uint32_t animBoneCount = 0u;
     if (gpuSkinningActive_) {
-        if (manualAnimTimePending_) {
-            manualAnimTimePending_ = false;
+        std::span<const scene::Mat4> palette{};
+        if (useExternalBonePalette_ && !externalBonePalette_.empty()) {
+            palette = externalBonePalette_;
         } else {
-            animator_.Advance(dtSeconds);
+            if (manualAnimTimePending_) {
+                manualAnimTimePending_ = false;
+            } else {
+                animator_.Advance(dtSeconds);
+            }
+            palette = animator_.GetBonePalette();
         }
-        const auto& palette = animator_.GetBonePalette();
         animBoneCount = static_cast<uint32_t>(palette.size());
         rhi::BufferDesc bpDesc{};
         bpDesc.size = std::max<size_t>(1u, palette.size()) * sizeof(scene::Mat4);
@@ -9101,6 +9116,8 @@ void SceneRenderer::ShutdownResources() {
     volFogHistoryValid_ = false;
     currVolFogSlot_ = 0;
     animator_.Reset();
+    externalBonePalette_.clear();
+    useExternalBonePalette_ = false;
     bindlessClusterLightSlot_ = 0;
     bindlessClusterGridSlot_ = 0;
     bindlessClusterIndexSlot_ = 0;
