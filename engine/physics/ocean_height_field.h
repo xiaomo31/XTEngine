@@ -37,7 +37,7 @@ public:
     float GetPatchSizeL1() const noexcept { return patchSizeL1_; }
     float GetOceanTimeSec() const noexcept { return oceanTimeSec_; }
 
-    // Dual-octave periodic bilinear sample matching shaders/ocean_water.vert
+    // Dual-octave periodic bilinear sample matching engine/shaders/ocean_water.vert
     OceanSample Sample(float worldX, float worldZ) const noexcept;
 
 private:

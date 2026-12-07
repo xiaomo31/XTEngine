@@ -6,7 +6,7 @@
 
 namespace renderer::passes {
 
-// M13：GPU Compute 骨骼蒙皮与层级变形通道（shaders/skinning.comp）
+// M13：GPU Compute 骨骼蒙皮与层级变形通道（engine/shaders/skinning.comp）
 // 将静态绑定姿态顶点按骨骼矩阵调色板线性混合蒙皮（LBS），直接输出至 sceneVertexBuffer
 // 与 blasPositionBuffer，驱动 DepthPrepass / Opaque / CSM / Meshlet / 动态 BLAS 实时跟随变形。
 class SkinningPass {

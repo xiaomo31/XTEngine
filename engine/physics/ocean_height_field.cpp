@@ -90,7 +90,7 @@ Vec3 OceanHeightField::EvaluateDisplacement(float worldX, float worldZ) const no
     const Vec3 d1 = SampleGridBilinear(worldX * invL1, worldZ * invL1);
     if (!dualOctave_) return d1;
 
-    // Exact 37-degree rotation + offset matching shaders/ocean_water.vert Rotate37()
+    // Exact 37-degree rotation + offset matching engine/shaders/ocean_water.vert Rotate37()
     const float rx = worldX * 0.7986355f - worldZ * 0.6018150f;
     const float rz = worldX * 0.6018150f + worldZ * 0.7986355f;
     const float invL2 = 1.0f / patchSizeL2_;
