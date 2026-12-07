@@ -245,4 +245,36 @@ struct CharacterControllerComponent {
     Vec3 groundNormal{0.0f, 1.0f, 0.0f};
 };
 
+// --- E5: Animation State Machine, Blend Trees, Layered Bone Masks & Post-Process IK ---
+
+struct AnimatorComponent {
+    bool enabled = true;
+    bool driveFromKcc = true;         // Automatically sync speed/grounded/swimming from KCC
+    float speedParam = 0.0f;          // 1D BlendTree locomotion speed [0..8 m/s]
+    float strafeParam = 0.0f;         // Optional 2D BlendTree lateral parameter [-1..1]
+    float playbackSpeed = 1.0f;
+    float upperBodyWaveWeight = 0.0f; // Masked upper-body overlay target weight [0..1]
+
+    bool enableFootIk = true;         // Physics Raycast 2-Bone Foot Placement IK
+    float footIkWeight = 1.0f;
+    bool enableLookAtIk = true;       // Head LookAt IK toward lookAtTarget
+    float lookAtWeight = 0.72f;
+    Vec3 lookAtTarget{0.0f, 2.5f, 10.0f};
+
+    // Runtime read-only telemetry updated by AnimationSystem
+    std::string activeStateName = "Locomotion";
+    bool isTransitioning = false;
+    float leftFootIkOffsetY = 0.0f;
+    float rightFootIkOffsetY = 0.0f;
+    float pelvisIkDropY = 0.0f;
+    uint32_t totalEventsFired = 0u;
+    std::string lastEventName;
+};
+
+// Binds an ECS child entity's local transform to a skeleton bone evaluated by its parent Animator
+struct BoneAttachmentComponent {
+    std::string boneName;
+    Vec3 localOffset{0.0f, 0.0f, 0.0f};  // Optional offset in bone-local space (e.g. limb midpoint)
+};
+
 }  // namespace engine::ecs

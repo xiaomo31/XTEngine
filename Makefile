@@ -92,6 +92,11 @@ ENGINE_SRCS := \
 	engine/physics/ocean_height_field.cpp \
 	engine/physics/narrow_phase.cpp \
 	engine/physics/physics_world.cpp \
+	engine/animation/pose.cpp \
+	engine/animation/blend_tree.cpp \
+	engine/animation/ik_solver.cpp \
+	engine/animation/procedural_humanoid.cpp \
+	engine/animation/animation_system.cpp \
 	engine/editor/undo_stack.cpp \
 	engine/editor/gizmo_3d.cpp \
 	engine/editor/editor_context.cpp \
@@ -132,7 +137,8 @@ TEST_BINS := \
 	build/test_e1_render_scene_bridge \
 	build/test_e2_async_asset_streaming \
 	build/test_e3_editor_gizmo_pie \
-	build/test_e4_physics_buoyancy
+	build/test_e4_physics_buoyancy \
+	build/test_e5_animation_fsm_ik
 
 .PHONY: all shaders test ci clean
 

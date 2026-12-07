@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "engine/animation/animation_system.h"
 #include "engine/assets/asset_manager.h"
 #include "engine/core/event_bus.h"
 #include "engine/core/fixed_clock.h"
@@ -90,6 +91,8 @@ public:
     editor::EditorContext& GetEditor() noexcept { return editor_; }
     physics::PhysicsWorld& GetPhysics() noexcept { return physics_; }
     const physics::PhysicsWorld& GetPhysics() const noexcept { return physics_; }
+    animation::AnimationSystem& GetAnimation() noexcept { return animSystem_; }
+    const animation::AnimationSystem& GetAnimation() const noexcept { return animSystem_; }
     renderer::SceneRenderer* GetRenderer() noexcept { return sceneRenderer_.get(); }
     renderer::ui::DebugUiContext& GetDebugUi() noexcept { return debugUi_; }
     const ecs::BridgeSyncStats& GetLastBridgeStats() const noexcept { return lastBridgeStats_; }
@@ -138,6 +141,7 @@ private:
     ecs::BridgeSyncStats lastBridgeStats_{};
     editor::EditorContext editor_;
     physics::PhysicsWorld physics_;
+    animation::AnimationSystem animSystem_;
     uint64_t lastOceanFieldGen_ = 0u;
     GameplayInput gameplayInput_{};
     bool freeCamKeyboardEnabled_ = true;

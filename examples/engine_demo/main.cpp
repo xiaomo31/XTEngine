@@ -90,10 +90,10 @@ protected:
         // Preload HDR environment asynchronously via E2 AssetManager (non-blocking worker job)
         envHandle_ = GetAssets().LoadEnvironmentAsync("assets://assets/env/studio_sunset.hdr");
 
-        // In Editor Edit mode, pre-select BuoyantBoat so the 3D Gizmo + E4 Buoyancy Inspector shine
+        // In Editor mode, pre-select PlayerCharacter so E5 Animation FSM & 2-Bone IK Inspector shine
         if (GetEditor().IsEnabled()) {
             world.ForEach<TagComponent>([&](EntityId eid, const TagComponent& tag) {
-                if (tag.name == "BuoyantBoat") {
+                if (tag.name == "PlayerCharacter") {
                     GetEditor().SelectEntity(eid, editor::PickMethod::HierarchyPanel);
                 }
             });
@@ -131,6 +131,14 @@ protected:
             GetDebugUi().ShowToast(buf, 2.0f, false);
         } else if (keyCode == 'B' || keyCode == 'b') {
             SpawnPhysicsCrate(GetWorld());
+        } else if (keyCode == 'R' || keyCode == 'r') {
+            if (auto* anim = GetWorld().TryGet<AnimatorComponent>(playerEntity_)) {
+                const bool on = anim->upperBodyWaveWeight <= 0.5f;
+                anim->upperBodyWaveWeight = on ? 1.0f : 0.0f;
+                GetDebugUi().ShowToast(on ? "UPPER-BODY WAVE MASK: ON"
+                                          : "UPPER-BODY WAVE MASK: OFF",
+                                       1.8f);
+            }
         } else if (keyCode == 'C' || keyCode == 'c') {
             playerControlCam = !playerControlCam;
             if (playerControlCam) {
@@ -220,6 +228,13 @@ protected:
             kcc->sprint = gp.sprint;
             if (ConsumeJumpPressed()) {
                 kcc->jumpRequested = true;
+            }
+        }
+        // Keep PlayerCharacter Head LookAt IK tracking the live camera position!
+        if (auto* anim = world.TryGet<AnimatorComponent>(playerEntity_)) {
+            if (auto* r = GetRenderer()) {
+                const auto cp = r->GetCamera().GetPosition();
+                anim->lookAtTarget = {cp.x, cp.y, cp.z};
             }
         }
 
@@ -641,18 +656,12 @@ private:
             sCol.halfExtents = {0.70f, 0.08f, 0.70f};
         }
 
-        // 5c. Playable KCC Character standing on the Wooden Jetty (press P then C or IJKL+Space!)
+        // 5c. E5 Articulated 15-Bone Bipedal KCC Character (FSM + 1D BlendTree + 2-Bone Foot IK + LookAt IK + Wave Mask)
         {
             playerEntity_ = world.CreateEntity("PlayerCharacter");
             auto& pTr = world.Emplace<TransformComponent>(playerEntity_);
             pTr.SetPosition({-0.42f, 1.54f, 5.25f});
-            pTr.SetUniformScale(0.62f);
-            auto& pMr = world.Emplace<MeshRendererComponent>(playerEntity_);
-            pMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Cylinder);
-            pMr.materialSlot = 2u;
-            pMr.color[0] = 0.20f;
-            pMr.color[1] = 0.76f;
-            pMr.color[2] = 0.98f;
+            pTr.SetUniformScale(1.0f);  // Unit scale so bone offsets match world meters 1:1
             auto& kcc = world.Emplace<CharacterControllerComponent>(playerEntity_);
             kcc.radius = 0.34f;
             kcc.halfHeight = 0.44f;
@@ -661,17 +670,69 @@ private:
             kcc.moveSpeed = 4.8f;
             kcc.jumpSpeed = 6.4f;
 
-            const EntityId head = world.CreateEntity("PlayerHead");
-            auto& hTr = world.Emplace<TransformComponent>(head);
-            hTr.SetPosition({0.0f, 1.25f, 0.0f});
-            hTr.SetUniformScale(0.56f);
-            auto& hMr = world.Emplace<MeshRendererComponent>(head);
-            hMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Sphere);
-            hMr.materialSlot = 3u;
-            hMr.color[0] = 0.98f;
-            hMr.color[1] = 0.84f;
-            hMr.color[2] = 0.44f;
-            world.SetParent(head, playerEntity_);
+            auto& anim = world.Emplace<AnimatorComponent>(playerEntity_);
+            anim.enabled = true;
+            anim.driveFromKcc = true;
+            anim.enableFootIk = true;
+            anim.footIkWeight = 1.0f;
+            anim.enableLookAtIk = true;
+            anim.lookAtWeight = 0.78f;
+            anim.lookAtTarget = {6.6f, 5.5f, 13.6f};
+
+            struct LimbPart {
+                const char* name;
+                const char* bone;
+                Vec3 localOff;
+                PrimitiveMesh prim;
+                float scale;
+                uint32_t mat;
+                float r, g, b;
+            };
+            const LimbPart parts[] = {
+                {"PlayerPelvis", "Pelvis", {0.0f, 0.0f, 0.0f}, PrimitiveMesh::Cube, 0.32f, 2u,
+                 0.16f, 0.28f, 0.46f},
+                {"PlayerChest", "Chest", {0.0f, 0.0f, 0.0f}, PrimitiveMesh::Cube, 0.44f, 2u,
+                 0.18f, 0.70f, 0.96f},
+                {"PlayerHead", "Head", {0.0f, 0.02f, 0.0f}, PrimitiveMesh::Sphere, 0.24f, 3u,
+                 0.96f, 0.84f, 0.48f},
+                {"PlayerVisor", "Head", {0.0f, 0.04f, 0.19f}, PrimitiveMesh::Sphere, 0.12f, 3u,
+                 0.32f, 0.96f, 1.0f},
+                {"PlayerArmL", "UpperArmL", {0.0f, -0.15f, 0.0f}, PrimitiveMesh::Cylinder, 0.20f,
+                 0u, 0.76f, 0.84f, 0.94f},
+                {"PlayerHandL", "ForeArmL", {0.0f, -0.24f, 0.0f}, PrimitiveMesh::Sphere, 0.12f, 1u,
+                 0.96f, 0.74f, 0.32f},
+                {"PlayerArmR", "UpperArmR", {0.0f, -0.15f, 0.0f}, PrimitiveMesh::Cylinder, 0.20f,
+                 0u, 0.76f, 0.84f, 0.94f},
+                {"PlayerHandR", "ForeArmR", {0.0f, -0.24f, 0.0f}, PrimitiveMesh::Sphere, 0.13f, 3u,
+                 1.0f, 0.68f, 0.24f},
+                {"PlayerThighL", "ThighL", {0.0f, -0.19f, 0.0f}, PrimitiveMesh::Cylinder, 0.22f,
+                 2u, 0.22f, 0.42f, 0.72f},
+                {"PlayerShinL", "ShinL", {0.0f, -0.19f, 0.0f}, PrimitiveMesh::Cylinder, 0.19f, 0u,
+                 0.70f, 0.78f, 0.88f},
+                {"PlayerFootL", "FootL", {0.0f, 0.03f, 0.06f}, PrimitiveMesh::Cube, 0.21f, 1u,
+                 0.96f, 0.52f, 0.18f},
+                {"PlayerThighR", "ThighR", {0.0f, -0.19f, 0.0f}, PrimitiveMesh::Cylinder, 0.22f,
+                 2u, 0.22f, 0.42f, 0.72f},
+                {"PlayerShinR", "ShinR", {0.0f, -0.19f, 0.0f}, PrimitiveMesh::Cylinder, 0.19f, 0u,
+                 0.70f, 0.78f, 0.88f},
+                {"PlayerFootR", "FootR", {0.0f, 0.03f, 0.06f}, PrimitiveMesh::Cube, 0.21f, 1u,
+                 0.96f, 0.52f, 0.18f},
+            };
+            for (const auto& lp : parts) {
+                const EntityId limb = world.CreateEntity(lp.name);
+                auto& lTr = world.Emplace<TransformComponent>(limb);
+                lTr.SetUniformScale(lp.scale);
+                auto& lMr = world.Emplace<MeshRendererComponent>(limb);
+                lMr.meshId = static_cast<uint32_t>(lp.prim);
+                lMr.materialSlot = lp.mat;
+                lMr.color[0] = lp.r;
+                lMr.color[1] = lp.g;
+                lMr.color[2] = lp.b;
+                auto& ba = world.Emplace<BoneAttachmentComponent>(limb);
+                ba.boneName = lp.bone;
+                ba.localOffset = lp.localOff;
+                world.SetParent(limb, playerEntity_);
+            }
         }
 
         // 5d. 3 Pushable Dynamic Buoyant Crates stacked cleanly on the Jetty end
@@ -1030,7 +1091,7 @@ private:
 
 int main(int argc, char** argv) {
     EngineAppConfig cfg{};
-    cfg.title = "XTEngine E4 — Physics, KCC & M23 FFT Ocean Buoyancy + 3D Editor";
+    cfg.title = "XTEngine E5 — Animation FSM, BlendTree, 2-Bone Foot IK & Ocean Buoyancy";
     cfg.width = 1280u;
     cfg.height = 720u;
     cfg.headlessMaxFrames = 10u;
@@ -1064,10 +1125,11 @@ int main(int argc, char** argv) {
         } else if (arg == "--help" || arg == "-h") {
             std::cout << "Usage: engine_demo [--width W] [--height H] [--frames N] [--play] "
                          "[--no-editor] [--no-ui] [--no-orbit] [--load-scene <path>] [--save-scene <path>]\n"
-                         "Controls: P=Play/Stop PIE (runs Physics+Buoyancy+KCC), C=3rd-Person KCC Cam "
-                         "(WASD+Shift+Space), IJKL/Arrows+Space=Move/Jump KCC, B=Drop Buoyant Crate, "
-                         "Click=1x1 VisBuf Pick, Drag RGB=3D Gizmo, 1/2/3=Move/Rotate/Scale, "
-                         "Z/X=Undo/Redo, F=Focus, Del=Delete, G=Stream glTF, O=Orbit, Tab=UI, Esc=Quit\n";
+                         "Controls: P=Play/Stop PIE, C=3rd-Person KCC Cam (WASD+Shift+Space), "
+                         "IJKL/Arrows+Space=Move/Jump KCC, R=Toggle Upper-Body Wave Mask, "
+                         "B=Drop Buoyant Crate, Click=1x1 VisBuf Pick, Drag RGB=3D Gizmo, "
+                         "1/2/3=Move/Rotate/Scale, Z/X=Undo/Redo, F=Focus, Del=Delete, "
+                         "G=Stream glTF, O=Orbit, Tab=UI, Esc=Quit\n";
             return 0;
         }
     }

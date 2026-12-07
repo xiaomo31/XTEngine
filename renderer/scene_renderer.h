@@ -534,7 +534,14 @@ public:
     float GetAnimationDuration() const noexcept { return animator_.GetDuration(); }
     bool IsAnimationActive() const noexcept { return animationActive_; }
     bool IsGpuSkinningActive() const noexcept { return gpuSkinningActive_; }
-    uint32_t GetAnimationBoneCount() const noexcept { return animator_.GetBoneCount(); }
+    uint32_t GetAnimationBoneCount() const noexcept {
+        return useExternalBonePalette_ ? static_cast<uint32_t>(externalBonePalette_.size())
+                                       : animator_.GetBoneCount();
+    }
+    // XTEngine E5：允许上层动画状态机/混合树/IK 直接推送最终骨骼矩阵调色板驱动 M13 GPU Compute 蒙皮（零 WaitIdle）
+    void SetExternalBonePalette(std::span<const scene::Mat4> palette);
+    void ClearExternalBonePalette() noexcept;
+    bool HasExternalBonePalette() const noexcept { return useExternalBonePalette_; }
     bool IsMotionVectorsActive() const noexcept { return motionVectorsActive_; }
     bool IsVolumetricFogActive() const noexcept { return volumetricFogActive_; }
     bool IsVolumetricRayQueryActive() const noexcept {
@@ -881,6 +888,8 @@ private:
     passes::PostProcessPass postPass_;
     passes::DebugHudPass hudPass_;
     scene::GltfAnimator animator_;
+    std::vector<scene::Mat4> externalBonePalette_;
+    bool useExternalBonePalette_ = false;
 
     struct FrameSlot {
         std::vector<std::unique_ptr<rhi::CommandContext>> workerContexts;
