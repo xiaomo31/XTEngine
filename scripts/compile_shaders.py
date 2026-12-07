@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
 构建期 GLSL -> SPIR-V 着色器编译与校验管线：
-1. 编译 shaders/ 目录下的全部 .vert/.frag/.comp/.task/.mesh 源码为 SPIR-V；
+1. 编译 engine/shaders/ 目录下的全部 .vert/.frag/.comp/.task/.mesh 源码为 SPIR-V；
 2. 使用 spirv-val 逐个校验生成的 SPIR-V 字节码合法性；
 3. 生成零原生类型依赖的 C++20 头文件 engine/renderer/generated/compiled_shaders.h；
-4. 支持 --check 模式供 CI 验证生成头文件与 shaders/ 源码是否同步。
+4. 支持 --check 模式供 CI 验证生成头文件与 engine/shaders/ 源码是否同步。
 """
 import argparse
 import hashlib
@@ -132,7 +132,7 @@ def generate_header(repo_root):
         raise RuntimeError("glslangValidator not found in PATH")
     spirv_val = shutil.which("spirv-val")
 
-    shaders_dir = os.path.join(repo_root, "shaders")
+    shaders_dir = os.path.join(repo_root, "engine", "shaders")
     entries = []
     with tempfile.TemporaryDirectory(prefix="rhi_spv_") as tmpdir:
         for spec in SHADER_SPECS:
@@ -180,7 +180,7 @@ def generate_header(repo_root):
     ]
 
     for fname, sym, stage, env, sha256, words in entries:
-        out_lines.append(f"// Source: shaders/{fname} ({stage}, {env}, sha256={sha256[:16]})")
+        out_lines.append(f"// Source: engine/shaders/{fname} ({stage}, {env}, sha256={sha256[:16]})")
         out_lines.append(f"static constexpr uint32_t {sym}[] = {{")
         out_lines.append(format_words(words))
         out_lines.append("};")
@@ -190,7 +190,7 @@ def generate_header(repo_root):
     out_lines.append("    return {{")
     for fname, sym, stage, env, sha256, _ in entries:
         out_lines.append(
-            f'        {{"shaders/{fname}", "{sym}", "{stage}", "{env}", "{sha256}", SpvBytes({sym})}},'
+            f'        {{"engine/shaders/{fname}", "{sym}", "{stage}", "{env}", "{sha256}", SpvBytes({sym})}},'
         )
     out_lines.append("    }};")
     out_lines.append("}")
@@ -201,8 +201,8 @@ def generate_header(repo_root):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Compile shaders/*.glsl to C++ SPIR-V header")
-    parser.add_argument("--check", action="store_true", help="Verify generated header matches shaders/")
+    parser = argparse.ArgumentParser(description="Compile engine/shaders/*.glsl to C++ SPIR-V header")
+    parser.add_argument("--check", action="store_true", help="Verify generated header matches engine/shaders/")
     args = parser.parse_args()
 
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -217,7 +217,7 @@ def main():
         existing = open(out_path, "r", encoding="utf-8").read()
         if existing != content:
             print(
-                f"SHADER CHECK FAILED: {out_path} is out of sync with shaders/. "
+                f"SHADER CHECK FAILED: {out_path} is out of sync with engine/shaders/. "
                 "Run: python3 scripts/compile_shaders.py",
                 file=sys.stderr,
             )

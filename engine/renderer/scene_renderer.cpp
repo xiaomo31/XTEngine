@@ -1557,7 +1557,7 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     r = device_.GetUploadManager()->UploadTexture(upTex);
     if (!r.ok()) return r;
 
-    // 4. 创建基础阶段拆分 BindingLayout 与经典多通道着色器/PSO（源自 shaders/ 构建期编译产物）
+    // 4. 创建基础阶段拆分 BindingLayout 与经典多通道着色器/PSO（源自 engine/shaders/ 构建期编译产物）
     const auto lang = caps.shaderLanguage;
     r = device_.CreateShader(
         {rhi::ShaderStage::Vertex, lang,

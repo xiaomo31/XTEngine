@@ -24,7 +24,7 @@ struct CompiledShaderMeta {
     std::span<const std::byte> spirvBytes;
 };
 
-// Source: shaders/scene_depth_prepass.vert (Vertex, vulkan1.2, sha256=f5cefd0c1189482d)
+// Source: engine/shaders/scene_depth_prepass.vert (Vertex, vulkan1.2, sha256=f5cefd0c1189482d)
 static constexpr uint32_t kSceneDepthPrepassVertSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000043u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0006000Bu, 0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu,
@@ -138,7 +138,7 @@ static constexpr uint32_t kSceneDepthPrepassVertSpv[] = {
     0x00000012u, 0x0003003Eu, 0x0000003Eu, 0x0000003Cu, 0x000100FDu, 0x00010038u,
 };
 
-// Source: shaders/scene_lit.vert (Vertex, vulkan1.2, sha256=82a7a6192c3ddf5b)
+// Source: engine/shaders/scene_lit.vert (Vertex, vulkan1.2, sha256=82a7a6192c3ddf5b)
 static constexpr uint32_t kSceneLitVertSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000058u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0006000Bu, 0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu,
@@ -278,7 +278,7 @@ static constexpr uint32_t kSceneLitVertSpv[] = {
     0x00000056u, 0x0003003Eu, 0x00000054u, 0x00000057u, 0x000100FDu, 0x00010038u,
 };
 
-// Source: shaders/scene_lit.frag (Fragment, vulkan1.2, sha256=a002d1ad28f312ce)
+// Source: engine/shaders/scene_lit.frag (Fragment, vulkan1.2, sha256=a002d1ad28f312ce)
 static constexpr uint32_t kSceneLitFragSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000043u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0006000Bu, 0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu,
@@ -355,7 +355,7 @@ static constexpr uint32_t kSceneLitFragSpv[] = {
     0x0003003Eu, 0x0000003Cu, 0x00000042u, 0x000100FDu, 0x00010038u,
 };
 
-// Source: shaders/post_tonemap.vert (Vertex, vulkan1.2, sha256=735c59b50da593ac)
+// Source: engine/shaders/post_tonemap.vert (Vertex, vulkan1.2, sha256=735c59b50da593ac)
 static constexpr uint32_t kPostTonemapVertSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000032u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0006000Bu, 0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu,
@@ -414,7 +414,7 @@ static constexpr uint32_t kPostTonemapVertSpv[] = {
     0x00010038u,
 };
 
-// Source: shaders/post_tonemap.frag (Fragment, vulkan1.2, sha256=02ed409c35b84685)
+// Source: engine/shaders/post_tonemap.frag (Fragment, vulkan1.2, sha256=02ed409c35b84685)
 static constexpr uint32_t kPostTonemapFragSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x0000024Eu, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0006000Bu, 0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu,
@@ -990,7 +990,7 @@ static constexpr uint32_t kPostTonemapFragSpv[] = {
     0x000200FEu, 0x000000D6u, 0x00010038u,
 };
 
-// Source: shaders/high_end_lit.vert (Vertex, vulkan1.2, sha256=c6c883185965057b)
+// Source: engine/shaders/high_end_lit.vert (Vertex, vulkan1.2, sha256=c6c883185965057b)
 static constexpr uint32_t kHighEndLitVertSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x000000BBu, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0006000Bu, 0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu,
@@ -1231,7 +1231,7 @@ static constexpr uint32_t kHighEndLitVertSpv[] = {
     0x000000A2u, 0x000000BAu, 0x000100FDu, 0x00010038u,
 };
 
-// Source: shaders/high_end_pbr_bindless.frag (Fragment, vulkan1.2, sha256=6a498ffae681d4c8)
+// Source: engine/shaders/high_end_pbr_bindless.frag (Fragment, vulkan1.2, sha256=6a498ffae681d4c8)
 static constexpr uint32_t kHighEndBindlessPbrFragSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000CC4u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000002u, 0x00020011u, 0x000014B5u, 0x00020011u,
@@ -4592,7 +4592,7 @@ static constexpr uint32_t kHighEndBindlessPbrFragSpv[] = {
     0x000100FDu, 0x00010038u,
 };
 
-// Source: shaders/high_end_pbr_fallback.frag (Fragment, vulkan1.2, sha256=23d04163f1885abb)
+// Source: engine/shaders/high_end_pbr_fallback.frag (Fragment, vulkan1.2, sha256=23d04163f1885abb)
 static constexpr uint32_t kHighEndFallbackPbrFragSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x000001C6u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0006000Bu, 0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu,
@@ -5053,7 +5053,7 @@ static constexpr uint32_t kHighEndFallbackPbrFragSpv[] = {
     0x00000048u, 0x00000049u, 0x000200FEu, 0x0000004Au, 0x00010038u,
 };
 
-// Source: shaders/ray_query_shadow.comp (Compute, vulkan1.2, sha256=b7506426bbe98e53)
+// Source: engine/shaders/ray_query_shadow.comp (Compute, vulkan1.2, sha256=b7506426bbe98e53)
 static constexpr uint32_t kRayQueryShadowCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x000001EBu, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000032u, 0x00020011u, 0x00001178u, 0x0006000Au,
@@ -5554,7 +5554,7 @@ static constexpr uint32_t kRayQueryShadowCompSpv[] = {
     0x00000047u, 0x000200FEu, 0x00000048u, 0x00010038u,
 };
 
-// Source: shaders/meshlet_prepare_indirect.comp (Compute, vulkan1.2, sha256=54aa5ce934556ebe)
+// Source: engine/shaders/meshlet_prepare_indirect.comp (Compute, vulkan1.2, sha256=54aa5ce934556ebe)
 static constexpr uint32_t kMeshletPrepareIndirectCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x000000E9u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0006000Bu, 0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu,
@@ -5823,7 +5823,7 @@ static constexpr uint32_t kMeshletPrepareIndirectCompSpv[] = {
     0x00000069u, 0x00000043u, 0x000200FEu, 0x00000069u, 0x00010038u,
 };
 
-// Source: shaders/meshlet_cull.task (Task, vulkan1.3, sha256=45c9e3ccb86a410b)
+// Source: engine/shaders/meshlet_cull.task (Task, vulkan1.3, sha256=45c9e3ccb86a410b)
 static constexpr uint32_t kMeshletTaskSpv[] = {
     0x07230203u, 0x00010600u, 0x0008000Bu, 0x00000332u, 0x00000000u, 0x00020011u,
     0x000014A3u, 0x0006000Au, 0x5F565053u, 0x5F545845u, 0x6873656Du, 0x6168735Fu,
@@ -6735,7 +6735,7 @@ static constexpr uint32_t kMeshletTaskSpv[] = {
     0x000200FEu, 0x000001BAu, 0x00010038u,
 };
 
-// Source: shaders/meshlet_depth.mesh (Mesh, vulkan1.3, sha256=b7153c085ba39f63)
+// Source: engine/shaders/meshlet_depth.mesh (Mesh, vulkan1.3, sha256=b7153c085ba39f63)
 static constexpr uint32_t kMeshletDepthMeshSpv[] = {
     0x07230203u, 0x00010600u, 0x0008000Bu, 0x000000BBu, 0x00000000u, 0x00020011u,
     0x000014A3u, 0x0006000Au, 0x5F565053u, 0x5F545845u, 0x6873656Du, 0x6168735Fu,
@@ -7050,7 +7050,7 @@ static constexpr uint32_t kMeshletDepthMeshSpv[] = {
     0x000200F8u, 0x00000096u, 0x000100FDu, 0x00010038u,
 };
 
-// Source: shaders/meshlet_lit.mesh (Mesh, vulkan1.3, sha256=7f5929d5bbcba24d)
+// Source: engine/shaders/meshlet_lit.mesh (Mesh, vulkan1.3, sha256=7f5929d5bbcba24d)
 static constexpr uint32_t kMeshletLitMeshSpv[] = {
     0x07230203u, 0x00010600u, 0x0008000Bu, 0x00000140u, 0x00000000u, 0x00020011u,
     0x000014A3u, 0x0006000Au, 0x5F565053u, 0x5F545845u, 0x6873656Du, 0x6168735Fu,
@@ -7489,7 +7489,7 @@ static constexpr uint32_t kMeshletLitMeshSpv[] = {
     0x000100FDu, 0x00010038u,
 };
 
-// Source: shaders/hiz_downsample.comp (Compute, vulkan1.2, sha256=4eca6f60283a970f)
+// Source: engine/shaders/hiz_downsample.comp (Compute, vulkan1.2, sha256=4eca6f60283a970f)
 static constexpr uint32_t kHiZDownsampleCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000101u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0006000Bu, 0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu,
@@ -7751,7 +7751,7 @@ static constexpr uint32_t kHiZDownsampleCompSpv[] = {
     0x000000FCu, 0x000000FEu, 0x000100FDu, 0x00010038u,
 };
 
-// Source: shaders/gpu_cull_hiz.comp (Compute, vulkan1.2, sha256=8724a37053f773e5)
+// Source: engine/shaders/gpu_cull_hiz.comp (Compute, vulkan1.2, sha256=8724a37053f773e5)
 static constexpr uint32_t kGpuCullHiZCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000291u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0006000Bu, 0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu,
@@ -8499,7 +8499,7 @@ static constexpr uint32_t kGpuCullHiZCompSpv[] = {
     0x000100FDu, 0x00010038u,
 };
 
-// Source: shaders/ibl_sky_env.comp (Compute, vulkan1.2, sha256=82a660686640c590)
+// Source: engine/shaders/ibl_sky_env.comp (Compute, vulkan1.2, sha256=82a660686640c590)
 static constexpr uint32_t kIblSkyEnvCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x000000CEu, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000032u, 0x0006000Bu, 0x00000001u, 0x4C534C47u,
@@ -8703,7 +8703,7 @@ static constexpr uint32_t kIblSkyEnvCompSpv[] = {
     0x0000002Bu, 0x00010038u,
 };
 
-// Source: shaders/ibl_irradiance.comp (Compute, vulkan1.2, sha256=e0e679f7c77340c0)
+// Source: engine/shaders/ibl_irradiance.comp (Compute, vulkan1.2, sha256=e0e679f7c77340c0)
 static constexpr uint32_t kIblIrradianceCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000111u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000032u, 0x0006000Bu, 0x00000001u, 0x4C534C47u,
@@ -8969,7 +8969,7 @@ static constexpr uint32_t kIblIrradianceCompSpv[] = {
     0x000200FEu, 0x00000046u, 0x00010038u,
 };
 
-// Source: shaders/ibl_prefilter.comp (Compute, vulkan1.2, sha256=cc410cc3915a8eb6)
+// Source: engine/shaders/ibl_prefilter.comp (Compute, vulkan1.2, sha256=cc410cc3915a8eb6)
 static constexpr uint32_t kIblPrefilterCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000183u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000032u, 0x0006000Bu, 0x00000001u, 0x4C534C47u,
@@ -9343,7 +9343,7 @@ static constexpr uint32_t kIblPrefilterCompSpv[] = {
     0x000000E2u, 0x00010038u,
 };
 
-// Source: shaders/ibl_brdf_lut.comp (Compute, vulkan1.2, sha256=7546242426b15110)
+// Source: engine/shaders/ibl_brdf_lut.comp (Compute, vulkan1.2, sha256=7546242426b15110)
 static constexpr uint32_t kIblBrdfLutCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x0000018Au, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000032u, 0x0006000Bu, 0x00000001u, 0x4C534C47u,
@@ -9720,7 +9720,7 @@ static constexpr uint32_t kIblBrdfLutCompSpv[] = {
     0x000000D9u, 0x000000DEu, 0x000200FEu, 0x000000DFu, 0x00010038u,
 };
 
-// Source: shaders/shadow_denoise.comp (Compute, vulkan1.2, sha256=06350bc4c1b6720d)
+// Source: engine/shaders/shadow_denoise.comp (Compute, vulkan1.2, sha256=06350bc4c1b6720d)
 static constexpr uint32_t kShadowDenoiseCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x000000D3u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000032u, 0x0006000Bu, 0x00000001u, 0x4C534C47u,
@@ -9930,7 +9930,7 @@ static constexpr uint32_t kShadowDenoiseCompSpv[] = {
     0x00010038u,
 };
 
-// Source: shaders/bloom_downsample.comp (Compute, vulkan1.2, sha256=0ed8b26d87eb48a2)
+// Source: engine/shaders/bloom_downsample.comp (Compute, vulkan1.2, sha256=0ed8b26d87eb48a2)
 static constexpr uint32_t kBloomDownsampleCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000177u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0006000Bu, 0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu,
@@ -10298,7 +10298,7 @@ static constexpr uint32_t kBloomDownsampleCompSpv[] = {
     0x00010038u,
 };
 
-// Source: shaders/bloom_upsample.comp (Compute, vulkan1.2, sha256=ff485a4d40df5a61)
+// Source: engine/shaders/bloom_upsample.comp (Compute, vulkan1.2, sha256=ff485a4d40df5a61)
 static constexpr uint32_t kBloomUpsampleCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x000000E5u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0006000Bu, 0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu,
@@ -10527,7 +10527,7 @@ static constexpr uint32_t kBloomUpsampleCompSpv[] = {
     0x000100FDu, 0x00010038u,
 };
 
-// Source: shaders/taa_resolve.comp (Compute, vulkan1.2, sha256=4a835f965c05001e)
+// Source: engine/shaders/taa_resolve.comp (Compute, vulkan1.2, sha256=4a835f965c05001e)
 static constexpr uint32_t kTaaResolveCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x000003D0u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000032u, 0x0006000Bu, 0x00000001u, 0x4C534C47u,
@@ -11481,7 +11481,7 @@ static constexpr uint32_t kTaaResolveCompSpv[] = {
     0x00000028u, 0x0000018Au, 0x0000010Bu, 0x000200FEu, 0x0000018Bu, 0x00010038u,
 };
 
-// Source: shaders/skybox.vert (Vertex, vulkan1.2, sha256=03e90a9f841ab23e)
+// Source: engine/shaders/skybox.vert (Vertex, vulkan1.2, sha256=03e90a9f841ab23e)
 static constexpr uint32_t kSkyboxVertSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000031u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0006000Bu, 0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu,
@@ -11539,7 +11539,7 @@ static constexpr uint32_t kSkyboxVertSpv[] = {
     0x0000002Eu, 0x000100FDu, 0x00010038u,
 };
 
-// Source: shaders/skybox.frag (Fragment, vulkan1.2, sha256=4e92214251bbb890)
+// Source: engine/shaders/skybox.frag (Fragment, vulkan1.2, sha256=4e92214251bbb890)
 static constexpr uint32_t kSkyboxFragSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000227u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0006000Bu, 0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu,
@@ -12107,7 +12107,7 @@ static constexpr uint32_t kSkyboxFragSpv[] = {
     0x000000F1u, 0x000000EFu, 0x000000F0u, 0x000200FEu, 0x000000F1u, 0x00010038u,
 };
 
-// Source: shaders/high_end_alpha_mask_depth.frag (Fragment, vulkan1.2, sha256=f9c1cbd5b0240690)
+// Source: engine/shaders/high_end_alpha_mask_depth.frag (Fragment, vulkan1.2, sha256=f9c1cbd5b0240690)
 static constexpr uint32_t kHighEndAlphaMaskDepthFragSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x0000006Du, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x000014B5u, 0x00020011u, 0x000014B6u, 0x00020011u,
@@ -12285,7 +12285,7 @@ static constexpr uint32_t kHighEndAlphaMaskDepthFragSpv[] = {
     0x00000043u, 0x000100FDu, 0x00010038u,
 };
 
-// Source: shaders/gtao.comp (Compute, vulkan1.2, sha256=23ef009841f16326)
+// Source: engine/shaders/gtao.comp (Compute, vulkan1.2, sha256=23ef009841f16326)
 static constexpr uint32_t kGtaoCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x0000026Bu, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000032u, 0x0006000Bu, 0x00000001u, 0x4C534C47u,
@@ -12926,7 +12926,7 @@ static constexpr uint32_t kGtaoCompSpv[] = {
     0x000200FEu, 0x00000051u, 0x00010038u,
 };
 
-// Source: shaders/gtao_blur.comp (Compute, vulkan1.2, sha256=bfafb57438029a69)
+// Source: engine/shaders/gtao_blur.comp (Compute, vulkan1.2, sha256=bfafb57438029a69)
 static constexpr uint32_t kGtaoBlurCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x000000EEu, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000032u, 0x0006000Bu, 0x00000001u, 0x4C534C47u,
@@ -13173,7 +13173,7 @@ static constexpr uint32_t kGtaoBlurCompSpv[] = {
     0x000000EBu, 0x000100FDu, 0x00010038u,
 };
 
-// Source: shaders/auto_exposure_histogram.comp (Compute, vulkan1.2, sha256=30c65ef97ccae99d)
+// Source: engine/shaders/auto_exposure_histogram.comp (Compute, vulkan1.2, sha256=30c65ef97ccae99d)
 static constexpr uint32_t kAutoExposureHistogramCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x000000A4u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0006000Bu, 0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu,
@@ -13345,7 +13345,7 @@ static constexpr uint32_t kAutoExposureHistogramCompSpv[] = {
     0x00000008u, 0x00000027u, 0x00000026u, 0x000200FEu, 0x00000027u, 0x00010038u,
 };
 
-// Source: shaders/auto_exposure_adapt.comp (Compute, vulkan1.2, sha256=f392b63a93ef09fa)
+// Source: engine/shaders/auto_exposure_adapt.comp (Compute, vulkan1.2, sha256=f392b63a93ef09fa)
 static constexpr uint32_t kAutoExposureAdaptCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x000000EEu, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0006000Bu, 0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu,
@@ -13601,7 +13601,7 @@ static constexpr uint32_t kAutoExposureAdaptCompSpv[] = {
     0x00000028u, 0x000200F8u, 0x00000028u, 0x000100FDu, 0x00010038u,
 };
 
-// Source: shaders/high_end_pbr_bindless.frag (Fragment, vulkan1.2, sha256=0813a5ef55e4a61c)
+// Source: engine/shaders/high_end_pbr_bindless.frag (Fragment, vulkan1.2, sha256=0813a5ef55e4a61c)
 static constexpr uint32_t kHighEndBindlessPbrMrtFragSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000CFDu, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000002u, 0x00020011u, 0x000014B5u, 0x00020011u,
@@ -17015,7 +17015,7 @@ static constexpr uint32_t kHighEndBindlessPbrMrtFragSpv[] = {
     0x0003003Eu, 0x00000424u, 0x0000042Cu, 0x000100FDu, 0x00010038u,
 };
 
-// Source: shaders/csm_depth.vert (Vertex, vulkan1.2, sha256=6a2c519dcb3cdfac)
+// Source: engine/shaders/csm_depth.vert (Vertex, vulkan1.2, sha256=6a2c519dcb3cdfac)
 static constexpr uint32_t kCsmDepthVertSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000051u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0006000Bu, 0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu,
@@ -17152,7 +17152,7 @@ static constexpr uint32_t kCsmDepthVertSpv[] = {
     0x00000048u, 0x000100FDu, 0x00010038u,
 };
 
-// Source: shaders/csm_resolve.comp (Compute, vulkan1.2, sha256=55feac3b5aa7e786)
+// Source: engine/shaders/csm_resolve.comp (Compute, vulkan1.2, sha256=55feac3b5aa7e786)
 static constexpr uint32_t kCsmResolveCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000308u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000032u, 0x0006000Bu, 0x00000001u, 0x4C534C47u,
@@ -17941,7 +17941,7 @@ static constexpr uint32_t kCsmResolveCompSpv[] = {
     0x000200FEu, 0x00000176u, 0x00010038u,
 };
 
-// Source: shaders/cluster_light_cull.comp (Compute, vulkan1.2, sha256=72fcb31da31670cc)
+// Source: engine/shaders/cluster_light_cull.comp (Compute, vulkan1.2, sha256=72fcb31da31670cc)
 static constexpr uint32_t kClusterLightCullCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x000001BEu, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0006000Bu, 0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu,
@@ -18425,7 +18425,7 @@ static constexpr uint32_t kClusterLightCullCompSpv[] = {
     0x00000065u, 0x00000066u, 0x000200FEu, 0x00000067u, 0x00010038u,
 };
 
-// Source: shaders/ssr_trace.comp (Compute, vulkan1.2, sha256=5451390e0a81d3d0)
+// Source: engine/shaders/ssr_trace.comp (Compute, vulkan1.2, sha256=5451390e0a81d3d0)
 static constexpr uint32_t kSsrTraceCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x0000031Au, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000032u, 0x0006000Bu, 0x00000001u, 0x4C534C47u,
@@ -19236,7 +19236,7 @@ static constexpr uint32_t kSsrTraceCompSpv[] = {
     0x00000022u, 0x000000C4u, 0x000200FEu, 0x000000C5u, 0x00010038u,
 };
 
-// Source: shaders/ssr_trace.comp (Compute, vulkan1.2, sha256=0728e6f2c5492177)
+// Source: engine/shaders/ssr_trace.comp (Compute, vulkan1.2, sha256=0728e6f2c5492177)
 static constexpr uint32_t kSsrTraceRtCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x000005B4u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000032u, 0x00020011u, 0x00001178u, 0x0006000Au,
@@ -20762,7 +20762,7 @@ static constexpr uint32_t kSsrTraceRtCompSpv[] = {
     0x0000003Fu, 0x000002F5u, 0x000200FEu, 0x000000E2u, 0x00010038u,
 };
 
-// Source: shaders/ssr_svgf.comp (Compute, vulkan1.2, sha256=00d8f102bb17827b)
+// Source: engine/shaders/ssr_svgf.comp (Compute, vulkan1.2, sha256=00d8f102bb17827b)
 static constexpr uint32_t kSsrSvgfCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000346u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000032u, 0x0006000Bu, 0x00000001u, 0x4C534C47u,
@@ -21619,7 +21619,7 @@ static constexpr uint32_t kSsrSvgfCompSpv[] = {
     0x00000076u, 0x00010038u,
 };
 
-// Source: shaders/ssr_composite.comp (Compute, vulkan1.2, sha256=096e6a01ac1cd2a5)
+// Source: engine/shaders/ssr_composite.comp (Compute, vulkan1.2, sha256=096e6a01ac1cd2a5)
 static constexpr uint32_t kSsrCompositeCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x000001CEu, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000032u, 0x0006000Bu, 0x00000001u, 0x4C534C47u,
@@ -22106,7 +22106,7 @@ static constexpr uint32_t kSsrCompositeCompSpv[] = {
     0x00000073u, 0x0000006Eu, 0x00000072u, 0x000200FEu, 0x00000073u, 0x00010038u,
 };
 
-// Source: shaders/skinning.comp (Compute, vulkan1.2, sha256=600643da6fc1feba)
+// Source: engine/shaders/skinning.comp (Compute, vulkan1.2, sha256=600643da6fc1feba)
 static constexpr uint32_t kSkinningCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x0000016Eu, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0006000Bu, 0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu,
@@ -22531,7 +22531,7 @@ static constexpr uint32_t kSkinningCompSpv[] = {
     0x00000154u, 0x000200F8u, 0x00000154u, 0x000100FDu, 0x00010038u,
 };
 
-// Source: shaders/velocity.vert (Vertex, vulkan1.2, sha256=f99401ffcbfdbb73)
+// Source: engine/shaders/velocity.vert (Vertex, vulkan1.2, sha256=f99401ffcbfdbb73)
 static constexpr uint32_t kVelocityVertSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000069u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0006000Bu, 0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu,
@@ -22686,7 +22686,7 @@ static constexpr uint32_t kVelocityVertSpv[] = {
     0x0003003Eu, 0x0000005Fu, 0x00000068u, 0x000100FDu, 0x00010038u,
 };
 
-// Source: shaders/velocity.frag (Fragment, vulkan1.2, sha256=f7fc18110ac30cb3)
+// Source: engine/shaders/velocity.frag (Fragment, vulkan1.2, sha256=f7fc18110ac30cb3)
 static constexpr uint32_t kVelocityFragSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000055u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0006000Bu, 0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu,
@@ -22770,7 +22770,7 @@ static constexpr uint32_t kVelocityFragSpv[] = {
     0x0000004Eu, 0x00000054u, 0x000100FDu, 0x00010038u,
 };
 
-// Source: shaders/volumetric_inject.comp (Compute, vulkan1.2, sha256=5a34b1ba27fb0b94)
+// Source: engine/shaders/volumetric_inject.comp (Compute, vulkan1.2, sha256=5a34b1ba27fb0b94)
 static constexpr uint32_t kVolumetricInjectCsmCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x000003F4u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0006000Bu, 0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu,
@@ -23827,7 +23827,7 @@ static constexpr uint32_t kVolumetricInjectCsmCompSpv[] = {
     0x00000051u, 0x000000DEu, 0x000200FEu, 0x000001BEu, 0x00010038u,
 };
 
-// Source: shaders/volumetric_inject.comp (Compute, vulkan1.2, sha256=a0f5d88ef10035c9)
+// Source: engine/shaders/volumetric_inject.comp (Compute, vulkan1.2, sha256=a0f5d88ef10035c9)
 static constexpr uint32_t kVolumetricInjectRtCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000317u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00001178u, 0x0006000Au, 0x5F565053u, 0x5F52484Bu,
@@ -24670,7 +24670,7 @@ static constexpr uint32_t kVolumetricInjectRtCompSpv[] = {
     0x000000CDu, 0x0000004Cu, 0x00000097u, 0x000200FEu, 0x000000CEu, 0x00010038u,
 };
 
-// Source: shaders/volumetric_integrate.comp (Compute, vulkan1.2, sha256=01498643e5fdeeb6)
+// Source: engine/shaders/volumetric_integrate.comp (Compute, vulkan1.2, sha256=01498643e5fdeeb6)
 static constexpr uint32_t kVolumetricIntegrateCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000125u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0006000Bu, 0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu,
@@ -25003,7 +25003,7 @@ static constexpr uint32_t kVolumetricIntegrateCompSpv[] = {
     0x0000001Eu, 0x00000017u, 0x0000001Du, 0x000200FEu, 0x0000001Eu, 0x00010038u,
 };
 
-// Source: shaders/volumetric_apply.comp (Compute, vulkan1.2, sha256=95876df56924efc0)
+// Source: engine/shaders/volumetric_apply.comp (Compute, vulkan1.2, sha256=95876df56924efc0)
 static constexpr uint32_t kVolumetricApplyCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x000000E1u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000032u, 0x0006000Bu, 0x00000001u, 0x4C534C47u,
@@ -25287,7 +25287,7 @@ static constexpr uint32_t kVolumetricApplyCompSpv[] = {
     0x00040063u, 0x000000D7u, 0x000000D8u, 0x000000DEu, 0x000100FDu, 0x00010038u,
 };
 
-// Source: shaders/gi_trace.comp (Compute, vulkan1.2, sha256=e6d0ada9e0b16f5a)
+// Source: engine/shaders/gi_trace.comp (Compute, vulkan1.2, sha256=e6d0ada9e0b16f5a)
 static constexpr uint32_t kGiTraceSsgiCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x000002A1u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000032u, 0x0006000Bu, 0x00000001u, 0x4C534C47u,
@@ -25974,7 +25974,7 @@ static constexpr uint32_t kGiTraceSsgiCompSpv[] = {
     0x000200FEu, 0x000000E4u, 0x00010038u,
 };
 
-// Source: shaders/gi_trace.comp (Compute, vulkan1.2, sha256=a34b983cdd4452cc)
+// Source: engine/shaders/gi_trace.comp (Compute, vulkan1.2, sha256=a34b983cdd4452cc)
 static constexpr uint32_t kGiTraceRtCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x000002BAu, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000032u, 0x00020011u, 0x00001178u, 0x0006000Au,
@@ -26687,7 +26687,7 @@ static constexpr uint32_t kGiTraceRtCompSpv[] = {
     0x000000E3u, 0x000200FEu, 0x000000E4u, 0x00010038u,
 };
 
-// Source: shaders/gi_denoise.comp (Compute, vulkan1.2, sha256=e531d9becbf71647)
+// Source: engine/shaders/gi_denoise.comp (Compute, vulkan1.2, sha256=e531d9becbf71647)
 static constexpr uint32_t kGiDenoiseCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000321u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000032u, 0x0006000Bu, 0x00000001u, 0x4C534C47u,
@@ -27503,7 +27503,7 @@ static constexpr uint32_t kGiDenoiseCompSpv[] = {
     0x00000071u, 0x00000075u, 0x000200FEu, 0x00000076u, 0x00010038u,
 };
 
-// Source: shaders/gi_svgf_atrous.comp (Compute, vulkan1.2, sha256=3bca50482c0791ca)
+// Source: engine/shaders/gi_svgf_atrous.comp (Compute, vulkan1.2, sha256=3bca50482c0791ca)
 static constexpr uint32_t kGiSvgfAtrousCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x000001E9u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000032u, 0x0006000Bu, 0x00000001u, 0x4C534C47u,
@@ -28010,7 +28010,7 @@ static constexpr uint32_t kGiSvgfAtrousCompSpv[] = {
     0x00000076u, 0x00000071u, 0x00000075u, 0x000200FEu, 0x00000076u, 0x00010038u,
 };
 
-// Source: shaders/gi_composite.comp (Compute, vulkan1.2, sha256=513384689c388fe6)
+// Source: engine/shaders/gi_composite.comp (Compute, vulkan1.2, sha256=513384689c388fe6)
 static constexpr uint32_t kGiCompositeCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000119u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000032u, 0x0006000Bu, 0x00000001u, 0x4C534C47u,
@@ -28320,7 +28320,7 @@ static constexpr uint32_t kGiCompositeCompSpv[] = {
     0x00010038u,
 };
 
-// Source: shaders/motion_blur_tile.comp (Compute, vulkan1.2, sha256=806928b7cb08a4d4)
+// Source: engine/shaders/motion_blur_tile.comp (Compute, vulkan1.2, sha256=806928b7cb08a4d4)
 static constexpr uint32_t kMotionBlurTileCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000151u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000031u, 0x00020011u, 0x00000032u, 0x0006000Bu,
@@ -28679,7 +28679,7 @@ static constexpr uint32_t kMotionBlurTileCompSpv[] = {
     0x0000008Cu, 0x0000008Du, 0x000200FEu, 0x0000008Eu, 0x00010038u,
 };
 
-// Source: shaders/motion_blur.comp (Compute, vulkan1.2, sha256=246a49c720028a07)
+// Source: engine/shaders/motion_blur.comp (Compute, vulkan1.2, sha256=246a49c720028a07)
 static constexpr uint32_t kMotionBlurCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x0000020Cu, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000032u, 0x0006000Bu, 0x00000001u, 0x4C534C47u,
@@ -29227,7 +29227,7 @@ static constexpr uint32_t kMotionBlurCompSpv[] = {
     0x000000EBu, 0x00010038u,
 };
 
-// Source: shaders/dof_coc.comp (Compute, vulkan1.2, sha256=e4eefcb33f7c2fb7)
+// Source: engine/shaders/dof_coc.comp (Compute, vulkan1.2, sha256=e4eefcb33f7c2fb7)
 static constexpr uint32_t kDofCocCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x000000C0u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000031u, 0x00020011u, 0x00000032u, 0x0006000Bu,
@@ -29456,7 +29456,7 @@ static constexpr uint32_t kDofCocCompSpv[] = {
     0x000200FEu, 0x00000031u, 0x00010038u,
 };
 
-// Source: shaders/dof_bokeh.comp (Compute, vulkan1.2, sha256=8ebe35271a6ca643)
+// Source: engine/shaders/dof_bokeh.comp (Compute, vulkan1.2, sha256=8ebe35271a6ca643)
 static constexpr uint32_t kDofBokehCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x0000016Au, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000032u, 0x0006000Bu, 0x00000001u, 0x4C534C47u,
@@ -29818,7 +29818,7 @@ static constexpr uint32_t kDofBokehCompSpv[] = {
     0x00010038u,
 };
 
-// Source: shaders/dof_composite.comp (Compute, vulkan1.2, sha256=9caf1130b8845fce)
+// Source: engine/shaders/dof_composite.comp (Compute, vulkan1.2, sha256=9caf1130b8845fce)
 static constexpr uint32_t kDofCompositeCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x000000B2u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000032u, 0x0006000Bu, 0x00000001u, 0x4C534C47u,
@@ -30004,7 +30004,7 @@ static constexpr uint32_t kDofCompositeCompSpv[] = {
     0x00010038u,
 };
 
-// Source: shaders/local_light_shadow_depth.vert (Vertex, vulkan1.2, sha256=337475447cfa5f57)
+// Source: engine/shaders/local_light_shadow_depth.vert (Vertex, vulkan1.2, sha256=337475447cfa5f57)
 static constexpr uint32_t kLocalLightShadowDepthVertSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x0000004Du, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0006000Bu, 0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu,
@@ -30132,7 +30132,7 @@ static constexpr uint32_t kLocalLightShadowDepthVertSpv[] = {
     0x00010038u,
 };
 
-// Source: shaders/local_light_shadow.comp (Compute, vulkan1.2, sha256=eb366dd022fb9b0f)
+// Source: engine/shaders/local_light_shadow.comp (Compute, vulkan1.2, sha256=eb366dd022fb9b0f)
 static constexpr uint32_t kLocalLightShadowAtlasCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000282u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000032u, 0x0006000Bu, 0x00000001u, 0x4C534C47u,
@@ -30814,7 +30814,7 @@ static constexpr uint32_t kLocalLightShadowAtlasCompSpv[] = {
     0x000001B7u, 0x00010038u,
 };
 
-// Source: shaders/local_light_shadow.comp (Compute, vulkan1.2, sha256=cd6f1ed87c5f15aa)
+// Source: engine/shaders/local_light_shadow.comp (Compute, vulkan1.2, sha256=cd6f1ed87c5f15aa)
 static constexpr uint32_t kLocalLightShadowRtCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000218u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000032u, 0x00020011u, 0x00001178u, 0x0006000Au,
@@ -31406,7 +31406,7 @@ static constexpr uint32_t kLocalLightShadowRtCompSpv[] = {
     0x00000143u, 0x00000142u, 0x000000A9u, 0x000200FEu, 0x00000143u, 0x00010038u,
 };
 
-// Source: shaders/visbuffer_write.vert (Vertex, vulkan1.2, sha256=22012af7463f3453)
+// Source: engine/shaders/visbuffer_write.vert (Vertex, vulkan1.2, sha256=22012af7463f3453)
 static constexpr uint32_t kVisBufferWriteVertSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x0000008Au, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0006000Bu, 0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu,
@@ -31597,7 +31597,7 @@ static constexpr uint32_t kVisBufferWriteVertSpv[] = {
     0x00000087u, 0x0003003Eu, 0x00000080u, 0x00000088u, 0x000100FDu, 0x00010038u,
 };
 
-// Source: shaders/visbuffer_write.frag (Fragment, vulkan1.2, sha256=1a099a04f5eed2e2)
+// Source: engine/shaders/visbuffer_write.frag (Fragment, vulkan1.2, sha256=1a099a04f5eed2e2)
 static constexpr uint32_t kVisBufferWriteFragSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000026u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000002u, 0x0006000Bu, 0x00000001u, 0x4C534C47u,
@@ -31644,7 +31644,7 @@ static constexpr uint32_t kVisBufferWriteFragSpv[] = {
     0x00000020u, 0x0003003Eu, 0x0000001Du, 0x00000021u, 0x000100FDu, 0x00010038u,
 };
 
-// Source: shaders/visbuffer_write_alphamask.frag (Fragment, vulkan1.2, sha256=b4228a06f2eb1124)
+// Source: engine/shaders/visbuffer_write_alphamask.frag (Fragment, vulkan1.2, sha256=b4228a06f2eb1124)
 static constexpr uint32_t kVisBufferWriteAlphaMaskFragSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000085u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000002u, 0x00020011u, 0x000014B5u, 0x00020011u,
@@ -31849,7 +31849,7 @@ static constexpr uint32_t kVisBufferWriteAlphaMaskFragSpv[] = {
     0x00010038u,
 };
 
-// Source: shaders/visbuffer_shade.comp (Compute, vulkan1.2, sha256=b884d2ec38c1b6d5)
+// Source: engine/shaders/visbuffer_shade.comp (Compute, vulkan1.2, sha256=b884d2ec38c1b6d5)
 static constexpr uint32_t kVisBufferShadeCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000EE7u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x000014B5u, 0x00020011u, 0x000014B6u, 0x00020011u,
@@ -35777,7 +35777,7 @@ static constexpr uint32_t kVisBufferShadeCompSpv[] = {
     0x00000461u, 0x000100FDu, 0x00010038u,
 };
 
-// Source: shaders/atmosphere_transmittance.comp (Compute, vulkan1.2, sha256=c107dc16b46ed58c)
+// Source: engine/shaders/atmosphere_transmittance.comp (Compute, vulkan1.2, sha256=c107dc16b46ed58c)
 static constexpr uint32_t kAtmosphereTransmittanceCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000132u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000032u, 0x0006000Bu, 0x00000001u, 0x4C534C47u,
@@ -36065,7 +36065,7 @@ static constexpr uint32_t kAtmosphereTransmittanceCompSpv[] = {
     0x0000006Cu, 0x00000065u, 0x0000006Bu, 0x000200FEu, 0x0000006Cu, 0x00010038u,
 };
 
-// Source: shaders/atmosphere_multiscatter.comp (Compute, vulkan1.2, sha256=2ee17b29dbd62bc2)
+// Source: engine/shaders/atmosphere_multiscatter.comp (Compute, vulkan1.2, sha256=2ee17b29dbd62bc2)
 static constexpr uint32_t kAtmosphereMultiScatterCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000212u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000032u, 0x0006000Bu, 0x00000001u, 0x4C534C47u,
@@ -36578,7 +36578,7 @@ static constexpr uint32_t kAtmosphereMultiScatterCompSpv[] = {
     0x00000095u, 0x00000096u, 0x00000097u, 0x000200FEu, 0x00000098u, 0x00010038u,
 };
 
-// Source: shaders/atmosphere_skyview.comp (Compute, vulkan1.2, sha256=31caf40fffdeddc3)
+// Source: engine/shaders/atmosphere_skyview.comp (Compute, vulkan1.2, sha256=31caf40fffdeddc3)
 static constexpr uint32_t kAtmosphereSkyViewCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000340u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000032u, 0x0006000Bu, 0x00000001u, 0x4C534C47u,
@@ -37386,7 +37386,7 @@ static constexpr uint32_t kAtmosphereSkyViewCompSpv[] = {
     0x000001AEu, 0x00010038u,
 };
 
-// Source: shaders/cloud_noise_bake.comp (Compute, vulkan1.2, sha256=6c92cee5227b407b)
+// Source: engine/shaders/cloud_noise_bake.comp (Compute, vulkan1.2, sha256=6c92cee5227b407b)
 static constexpr uint32_t kCloudNoiseBakeCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x000001DBu, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000032u, 0x0006000Bu, 0x00000001u, 0x4C534C47u,
@@ -37849,7 +37849,7 @@ static constexpr uint32_t kCloudNoiseBakeCompSpv[] = {
     0x00010038u,
 };
 
-// Source: shaders/volumetric_clouds.comp (Compute, vulkan1.2, sha256=8c3e4df6e4a58e8a)
+// Source: engine/shaders/volumetric_clouds.comp (Compute, vulkan1.2, sha256=8c3e4df6e4a58e8a)
 static constexpr uint32_t kVolumetricCloudsCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x000003DAu, 0x00000000u, 0x00020011u,
     0x00000001u, 0x00020011u, 0x00000032u, 0x0006000Bu, 0x00000001u, 0x4C534C47u,
@@ -38844,7 +38844,7 @@ static constexpr uint32_t kVolumetricCloudsCompSpv[] = {
     0x0000017Bu, 0x0000017Cu, 0x000200FEu, 0x0000017Du, 0x00010038u,
 };
 
-// Source: shaders/ocean_spectrum_init.comp (Compute, vulkan1.2, sha256=c977adcb10ee9076)
+// Source: engine/shaders/ocean_spectrum_init.comp (Compute, vulkan1.2, sha256=c977adcb10ee9076)
 static constexpr uint32_t kOceanSpectrumInitCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000145u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0006000Bu, 0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu,
@@ -39168,7 +39168,7 @@ static constexpr uint32_t kOceanSpectrumInitCompSpv[] = {
     0x000000D8u, 0x000200FEu, 0x000000D9u, 0x00010038u,
 };
 
-// Source: shaders/ocean_spectrum_evolve.comp (Compute, vulkan1.2, sha256=26072d6beb2af732)
+// Source: engine/shaders/ocean_spectrum_evolve.comp (Compute, vulkan1.2, sha256=26072d6beb2af732)
 static constexpr uint32_t kOceanSpectrumEvolveCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x000000C9u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0006000Bu, 0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu,
@@ -39381,7 +39381,7 @@ static constexpr uint32_t kOceanSpectrumEvolveCompSpv[] = {
     0x0000001Cu, 0x00000027u, 0x000200FEu, 0x00000028u, 0x00010038u,
 };
 
-// Source: shaders/ocean_fft_ifft.comp (Compute, vulkan1.2, sha256=303e7098aee8c9c3)
+// Source: engine/shaders/ocean_fft_ifft.comp (Compute, vulkan1.2, sha256=303e7098aee8c9c3)
 static constexpr uint32_t kOceanFftIfftCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x0000018Du, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0006000Bu, 0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu,
@@ -39770,7 +39770,7 @@ static constexpr uint32_t kOceanFftIfftCompSpv[] = {
     0x00000046u, 0x00010038u,
 };
 
-// Source: shaders/ocean_normal_foam.comp (Compute, vulkan1.2, sha256=f22d01b418f1560d)
+// Source: engine/shaders/ocean_normal_foam.comp (Compute, vulkan1.2, sha256=f22d01b418f1560d)
 static constexpr uint32_t kOceanNormalFoamCompSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x000000CCu, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0006000Bu, 0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu,
@@ -39984,7 +39984,7 @@ static constexpr uint32_t kOceanNormalFoamCompSpv[] = {
     0x00000017u, 0x000200FEu, 0x00000018u, 0x00010038u,
 };
 
-// Source: shaders/ocean_water.vert (Vertex, vulkan1.2, sha256=8d68fe87c5dbde5e)
+// Source: engine/shaders/ocean_water.vert (Vertex, vulkan1.2, sha256=8d68fe87c5dbde5e)
 static constexpr uint32_t kOceanWaterVertSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000102u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0006000Bu, 0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu,
@@ -40280,7 +40280,7 @@ static constexpr uint32_t kOceanWaterVertSpv[] = {
     0x00000020u, 0x000200FEu, 0x00000021u, 0x00010038u,
 };
 
-// Source: shaders/ocean_water.frag (Fragment, vulkan1.2, sha256=84d073fce8edc65e)
+// Source: engine/shaders/ocean_water.frag (Fragment, vulkan1.2, sha256=84d073fce8edc65e)
 static constexpr uint32_t kOceanWaterFragSpv[] = {
     0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000601u, 0x00000000u, 0x00020011u,
     0x00000001u, 0x0006000Bu, 0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu,
@@ -41780,79 +41780,79 @@ static constexpr uint32_t kOceanWaterFragSpv[] = {
 
 inline std::array<CompiledShaderMeta, 73> GetAllCompiledShaders() noexcept {
     return {{
-        {"shaders/scene_depth_prepass.vert", "kSceneDepthPrepassVertSpv", "Vertex", "vulkan1.2", "f5cefd0c1189482d10d05a0d80cef66d4464113db0731f3a636dcccf8493afa4", SpvBytes(kSceneDepthPrepassVertSpv)},
-        {"shaders/scene_lit.vert", "kSceneLitVertSpv", "Vertex", "vulkan1.2", "82a7a6192c3ddf5b1e2a0d4ce584d361afcf041f077c3f6f9f54a6ed02268515", SpvBytes(kSceneLitVertSpv)},
-        {"shaders/scene_lit.frag", "kSceneLitFragSpv", "Fragment", "vulkan1.2", "a002d1ad28f312ce116f3a7d47dd269585ac45ff5d37f5c6e3b99fb42baa52b8", SpvBytes(kSceneLitFragSpv)},
-        {"shaders/post_tonemap.vert", "kPostTonemapVertSpv", "Vertex", "vulkan1.2", "735c59b50da593ac94a7670ab8b151e7c34604bbf94ba512a2f5cd0db780b75f", SpvBytes(kPostTonemapVertSpv)},
-        {"shaders/post_tonemap.frag", "kPostTonemapFragSpv", "Fragment", "vulkan1.2", "02ed409c35b84685a00e0aaf6cabc67b18bf8bdca361d91e623ce588c95bddf7", SpvBytes(kPostTonemapFragSpv)},
-        {"shaders/high_end_lit.vert", "kHighEndLitVertSpv", "Vertex", "vulkan1.2", "c6c883185965057b0cc60d90b152918b77c144f9476b0c580249a9c34715b5be", SpvBytes(kHighEndLitVertSpv)},
-        {"shaders/high_end_pbr_bindless.frag", "kHighEndBindlessPbrFragSpv", "Fragment", "vulkan1.2", "6a498ffae681d4c8db4e54d510657052c0155380675e78cd248ae86f5ed5f781", SpvBytes(kHighEndBindlessPbrFragSpv)},
-        {"shaders/high_end_pbr_fallback.frag", "kHighEndFallbackPbrFragSpv", "Fragment", "vulkan1.2", "23d04163f1885abbb09317ea193cb5bddb8b300dd78df7535260b2d642da17a2", SpvBytes(kHighEndFallbackPbrFragSpv)},
-        {"shaders/ray_query_shadow.comp", "kRayQueryShadowCompSpv", "Compute", "vulkan1.2", "b7506426bbe98e53ee345f1189bf62d7914aad41f805446a5d511274279e49ba", SpvBytes(kRayQueryShadowCompSpv)},
-        {"shaders/meshlet_prepare_indirect.comp", "kMeshletPrepareIndirectCompSpv", "Compute", "vulkan1.2", "54aa5ce934556ebe92bfe5b34a406b7163fdff6d8a4c02fed94bbcec1662233d", SpvBytes(kMeshletPrepareIndirectCompSpv)},
-        {"shaders/meshlet_cull.task", "kMeshletTaskSpv", "Task", "vulkan1.3", "45c9e3ccb86a410bf4884393310975caa675301265fdea4a44c0e04187629c23", SpvBytes(kMeshletTaskSpv)},
-        {"shaders/meshlet_depth.mesh", "kMeshletDepthMeshSpv", "Mesh", "vulkan1.3", "b7153c085ba39f634662139172cd9e5a2d927bd91ea67bf605148f3b7e427f19", SpvBytes(kMeshletDepthMeshSpv)},
-        {"shaders/meshlet_lit.mesh", "kMeshletLitMeshSpv", "Mesh", "vulkan1.3", "7f5929d5bbcba24d12c4c4aa51c5b7cc61fe734f777d1ceeff429d2cc846c904", SpvBytes(kMeshletLitMeshSpv)},
-        {"shaders/hiz_downsample.comp", "kHiZDownsampleCompSpv", "Compute", "vulkan1.2", "4eca6f60283a970ff936eab0837cc31d8fe760da7ef203a5677a4a28cfeabc48", SpvBytes(kHiZDownsampleCompSpv)},
-        {"shaders/gpu_cull_hiz.comp", "kGpuCullHiZCompSpv", "Compute", "vulkan1.2", "8724a37053f773e518cf3407d18b7fdb4e9394af22086755ec697608ea3c3545", SpvBytes(kGpuCullHiZCompSpv)},
-        {"shaders/ibl_sky_env.comp", "kIblSkyEnvCompSpv", "Compute", "vulkan1.2", "82a660686640c590c5e5baddfcacfe919e7c53a55a9095bd4082781dd92a6a0e", SpvBytes(kIblSkyEnvCompSpv)},
-        {"shaders/ibl_irradiance.comp", "kIblIrradianceCompSpv", "Compute", "vulkan1.2", "e0e679f7c77340c0b419023c0d61aaade871242691c6421a8997591ab448511a", SpvBytes(kIblIrradianceCompSpv)},
-        {"shaders/ibl_prefilter.comp", "kIblPrefilterCompSpv", "Compute", "vulkan1.2", "cc410cc3915a8eb68ffad5b512a9b6f7262b3e131c7cd95970339650e84ee9b4", SpvBytes(kIblPrefilterCompSpv)},
-        {"shaders/ibl_brdf_lut.comp", "kIblBrdfLutCompSpv", "Compute", "vulkan1.2", "7546242426b15110a77aeb1daa11f5099c3267a1a593c9d677b9e539e27185be", SpvBytes(kIblBrdfLutCompSpv)},
-        {"shaders/shadow_denoise.comp", "kShadowDenoiseCompSpv", "Compute", "vulkan1.2", "06350bc4c1b6720ddeb676828541f14a3f5e4397a76d7e3531e3bc5c239ecd59", SpvBytes(kShadowDenoiseCompSpv)},
-        {"shaders/bloom_downsample.comp", "kBloomDownsampleCompSpv", "Compute", "vulkan1.2", "0ed8b26d87eb48a226acd6bbc112842cbf15c2f3d97432ded67063255b6bfb8e", SpvBytes(kBloomDownsampleCompSpv)},
-        {"shaders/bloom_upsample.comp", "kBloomUpsampleCompSpv", "Compute", "vulkan1.2", "ff485a4d40df5a61268d7994163f64d3ae582ccd1a95f9ca2ecff0b4f3a6cab3", SpvBytes(kBloomUpsampleCompSpv)},
-        {"shaders/taa_resolve.comp", "kTaaResolveCompSpv", "Compute", "vulkan1.2", "4a835f965c05001e0e832e4fc8ca11f1af86e8bc1f4cc38e62193a732c767917", SpvBytes(kTaaResolveCompSpv)},
-        {"shaders/skybox.vert", "kSkyboxVertSpv", "Vertex", "vulkan1.2", "03e90a9f841ab23ed4285fbe4cf8828a899707a0a47a08811c923e411fb5086f", SpvBytes(kSkyboxVertSpv)},
-        {"shaders/skybox.frag", "kSkyboxFragSpv", "Fragment", "vulkan1.2", "4e92214251bbb890814fb3ab485b3e1b2d820e86d40aca78649625bd9fe9c491", SpvBytes(kSkyboxFragSpv)},
-        {"shaders/high_end_alpha_mask_depth.frag", "kHighEndAlphaMaskDepthFragSpv", "Fragment", "vulkan1.2", "f9c1cbd5b024069039ec2565d0a9752e0f0cad6ff21ab9cc0a110d29ce3b2a26", SpvBytes(kHighEndAlphaMaskDepthFragSpv)},
-        {"shaders/gtao.comp", "kGtaoCompSpv", "Compute", "vulkan1.2", "23ef009841f16326f83461c33a50e66f9dca1d94aaae99621b48fa10f41a5ee1", SpvBytes(kGtaoCompSpv)},
-        {"shaders/gtao_blur.comp", "kGtaoBlurCompSpv", "Compute", "vulkan1.2", "bfafb57438029a695dbf7b7572456cbc4377d2430dc0147184b9bb51f4aeff4e", SpvBytes(kGtaoBlurCompSpv)},
-        {"shaders/auto_exposure_histogram.comp", "kAutoExposureHistogramCompSpv", "Compute", "vulkan1.2", "30c65ef97ccae99d67763458f9aca7feeae326283d5134b40b6ad60809a7d634", SpvBytes(kAutoExposureHistogramCompSpv)},
-        {"shaders/auto_exposure_adapt.comp", "kAutoExposureAdaptCompSpv", "Compute", "vulkan1.2", "f392b63a93ef09fac24f0cf429b71e8c433fb41c1028c989ee8876ef1e6e48df", SpvBytes(kAutoExposureAdaptCompSpv)},
-        {"shaders/high_end_pbr_bindless.frag", "kHighEndBindlessPbrMrtFragSpv", "Fragment", "vulkan1.2", "0813a5ef55e4a61caba0a6d8c4a66f36c6e520c8d994b340e45af7e9c8648ae2", SpvBytes(kHighEndBindlessPbrMrtFragSpv)},
-        {"shaders/csm_depth.vert", "kCsmDepthVertSpv", "Vertex", "vulkan1.2", "6a2c519dcb3cdfac617d28827bb8349636acfed6d761d6758c2e6e37b84f14c0", SpvBytes(kCsmDepthVertSpv)},
-        {"shaders/csm_resolve.comp", "kCsmResolveCompSpv", "Compute", "vulkan1.2", "55feac3b5aa7e7861c38c307a0e605c0e9697d181097ad326cbeb81668d650c3", SpvBytes(kCsmResolveCompSpv)},
-        {"shaders/cluster_light_cull.comp", "kClusterLightCullCompSpv", "Compute", "vulkan1.2", "72fcb31da31670cc751f9858738fc387e34c8652d202f4902abed54381693cd1", SpvBytes(kClusterLightCullCompSpv)},
-        {"shaders/ssr_trace.comp", "kSsrTraceCompSpv", "Compute", "vulkan1.2", "5451390e0a81d3d05cd5af759e231cd6fce8af50479d6fd28903e0a3bc376ac6", SpvBytes(kSsrTraceCompSpv)},
-        {"shaders/ssr_trace.comp", "kSsrTraceRtCompSpv", "Compute", "vulkan1.2", "0728e6f2c5492177fc7f5d41dee467c9475363b989e5946b9e11f77df1f3c66e", SpvBytes(kSsrTraceRtCompSpv)},
-        {"shaders/ssr_svgf.comp", "kSsrSvgfCompSpv", "Compute", "vulkan1.2", "00d8f102bb17827bf686dcfd4de3058368964e25bdbe49352b7c61891757adaa", SpvBytes(kSsrSvgfCompSpv)},
-        {"shaders/ssr_composite.comp", "kSsrCompositeCompSpv", "Compute", "vulkan1.2", "096e6a01ac1cd2a51ac8955db5ae2867e9446914d001f9e97e9dc5a3daf6f003", SpvBytes(kSsrCompositeCompSpv)},
-        {"shaders/skinning.comp", "kSkinningCompSpv", "Compute", "vulkan1.2", "600643da6fc1febaed631ffa6a9c2926c1b91230e0ae73ff8b7428f99073f7e7", SpvBytes(kSkinningCompSpv)},
-        {"shaders/velocity.vert", "kVelocityVertSpv", "Vertex", "vulkan1.2", "f99401ffcbfdbb73e005c5b3820605fcc650c4f1a0de83be856267da8fc9d222", SpvBytes(kVelocityVertSpv)},
-        {"shaders/velocity.frag", "kVelocityFragSpv", "Fragment", "vulkan1.2", "f7fc18110ac30cb310bd852f3d92c175b865337e26e475b6a975d99021f23583", SpvBytes(kVelocityFragSpv)},
-        {"shaders/volumetric_inject.comp", "kVolumetricInjectCsmCompSpv", "Compute", "vulkan1.2", "5a34b1ba27fb0b9485c889317ab863baa389f2330284a24a993dc41e150cf790", SpvBytes(kVolumetricInjectCsmCompSpv)},
-        {"shaders/volumetric_inject.comp", "kVolumetricInjectRtCompSpv", "Compute", "vulkan1.2", "a0f5d88ef10035c9694b8e2e61d5e614854155a5c6bdfc74307ac0f3fcdfbc58", SpvBytes(kVolumetricInjectRtCompSpv)},
-        {"shaders/volumetric_integrate.comp", "kVolumetricIntegrateCompSpv", "Compute", "vulkan1.2", "01498643e5fdeeb6d908cac30f365e1a946704457ccd7f57cf8c45bb5aa13c66", SpvBytes(kVolumetricIntegrateCompSpv)},
-        {"shaders/volumetric_apply.comp", "kVolumetricApplyCompSpv", "Compute", "vulkan1.2", "95876df56924efc04ed8199c222ea86f077e532e756c7b49e60ad8847115eca9", SpvBytes(kVolumetricApplyCompSpv)},
-        {"shaders/gi_trace.comp", "kGiTraceSsgiCompSpv", "Compute", "vulkan1.2", "e6d0ada9e0b16f5a9e6ce93d9e599853c9adfb0df64acdf217f7ccb2e9f9fe2a", SpvBytes(kGiTraceSsgiCompSpv)},
-        {"shaders/gi_trace.comp", "kGiTraceRtCompSpv", "Compute", "vulkan1.2", "a34b983cdd4452ccf0b14d9d7061c1b133d87d350ab24f74ba44d9a4cb9a5d0b", SpvBytes(kGiTraceRtCompSpv)},
-        {"shaders/gi_denoise.comp", "kGiDenoiseCompSpv", "Compute", "vulkan1.2", "e531d9becbf71647ac98ef47b15a64f68ee1cc7ec40c60a0e07efa24512ad63a", SpvBytes(kGiDenoiseCompSpv)},
-        {"shaders/gi_svgf_atrous.comp", "kGiSvgfAtrousCompSpv", "Compute", "vulkan1.2", "3bca50482c0791cac04e1dadb4d839364e6a9fbfc50bc474d4890c75494590ea", SpvBytes(kGiSvgfAtrousCompSpv)},
-        {"shaders/gi_composite.comp", "kGiCompositeCompSpv", "Compute", "vulkan1.2", "513384689c388fe6551525605934bc4e5c09b1dfb8444a1c84049c95568a07dd", SpvBytes(kGiCompositeCompSpv)},
-        {"shaders/motion_blur_tile.comp", "kMotionBlurTileCompSpv", "Compute", "vulkan1.2", "806928b7cb08a4d4f1fea449fbd44c2e50eb939bb974a0e7d99f91262321486b", SpvBytes(kMotionBlurTileCompSpv)},
-        {"shaders/motion_blur.comp", "kMotionBlurCompSpv", "Compute", "vulkan1.2", "246a49c720028a077b5567c6ce609ad1fcd6f6edf27a50b2a9c246dae7a63eeb", SpvBytes(kMotionBlurCompSpv)},
-        {"shaders/dof_coc.comp", "kDofCocCompSpv", "Compute", "vulkan1.2", "e4eefcb33f7c2fb736e76c49fb60f0257135a2d1ac8738f13e39feff0accc544", SpvBytes(kDofCocCompSpv)},
-        {"shaders/dof_bokeh.comp", "kDofBokehCompSpv", "Compute", "vulkan1.2", "8ebe35271a6ca643ecfe7e71f5598ee4edfed26243adce241ec27da508e7abf8", SpvBytes(kDofBokehCompSpv)},
-        {"shaders/dof_composite.comp", "kDofCompositeCompSpv", "Compute", "vulkan1.2", "9caf1130b8845fcecd9ce6674d16c3d2b250b64c104cc33bdea6e7ab56b7cdbe", SpvBytes(kDofCompositeCompSpv)},
-        {"shaders/local_light_shadow_depth.vert", "kLocalLightShadowDepthVertSpv", "Vertex", "vulkan1.2", "337475447cfa5f577ed3102836e9df2700d8425506fe52d0b3de94931a305e25", SpvBytes(kLocalLightShadowDepthVertSpv)},
-        {"shaders/local_light_shadow.comp", "kLocalLightShadowAtlasCompSpv", "Compute", "vulkan1.2", "eb366dd022fb9b0ff5144b6c09d4e2695d0530f84c87d97421b56330e9af2270", SpvBytes(kLocalLightShadowAtlasCompSpv)},
-        {"shaders/local_light_shadow.comp", "kLocalLightShadowRtCompSpv", "Compute", "vulkan1.2", "cd6f1ed87c5f15aa6c1f62c24b220d0be076c7a5acdde0a95c5087572f9c1caa", SpvBytes(kLocalLightShadowRtCompSpv)},
-        {"shaders/visbuffer_write.vert", "kVisBufferWriteVertSpv", "Vertex", "vulkan1.2", "22012af7463f3453da358b3cde3c4b649d19a00a3a14e9d8b454bd97c9917001", SpvBytes(kVisBufferWriteVertSpv)},
-        {"shaders/visbuffer_write.frag", "kVisBufferWriteFragSpv", "Fragment", "vulkan1.2", "1a099a04f5eed2e2af29e3f8795949fc76674bd1b76fe7e1c558de9fcc2b3b27", SpvBytes(kVisBufferWriteFragSpv)},
-        {"shaders/visbuffer_write_alphamask.frag", "kVisBufferWriteAlphaMaskFragSpv", "Fragment", "vulkan1.2", "b4228a06f2eb1124193d539c08a6049fbbaa4a6d71668cae6f0041a9afc181bd", SpvBytes(kVisBufferWriteAlphaMaskFragSpv)},
-        {"shaders/visbuffer_shade.comp", "kVisBufferShadeCompSpv", "Compute", "vulkan1.2", "b884d2ec38c1b6d5a270e950247a34499bc8ab16f2a2be636120108929671169", SpvBytes(kVisBufferShadeCompSpv)},
-        {"shaders/atmosphere_transmittance.comp", "kAtmosphereTransmittanceCompSpv", "Compute", "vulkan1.2", "c107dc16b46ed58c0e5d7c8819ed0e6f5eb01b7b3d7009fcddf7e38dc157c7a4", SpvBytes(kAtmosphereTransmittanceCompSpv)},
-        {"shaders/atmosphere_multiscatter.comp", "kAtmosphereMultiScatterCompSpv", "Compute", "vulkan1.2", "2ee17b29dbd62bc29c1174b3124c3b3f2aa0fa7d5a8946a059d8eef7416ac5ca", SpvBytes(kAtmosphereMultiScatterCompSpv)},
-        {"shaders/atmosphere_skyview.comp", "kAtmosphereSkyViewCompSpv", "Compute", "vulkan1.2", "31caf40fffdeddc3eead7fd628ae753c0b640d7223eb325d06d87d9a9311f2e5", SpvBytes(kAtmosphereSkyViewCompSpv)},
-        {"shaders/cloud_noise_bake.comp", "kCloudNoiseBakeCompSpv", "Compute", "vulkan1.2", "6c92cee5227b407bad00c4db6f011ddb8def727d90f2cd591689c0018b98231a", SpvBytes(kCloudNoiseBakeCompSpv)},
-        {"shaders/volumetric_clouds.comp", "kVolumetricCloudsCompSpv", "Compute", "vulkan1.2", "8c3e4df6e4a58e8abae02bb035e4880c8e8b2e104641a6ac4b2404584e662ee3", SpvBytes(kVolumetricCloudsCompSpv)},
-        {"shaders/ocean_spectrum_init.comp", "kOceanSpectrumInitCompSpv", "Compute", "vulkan1.2", "c977adcb10ee9076009733020dfbe12601464bb7cc2fb68aca1551f336828f64", SpvBytes(kOceanSpectrumInitCompSpv)},
-        {"shaders/ocean_spectrum_evolve.comp", "kOceanSpectrumEvolveCompSpv", "Compute", "vulkan1.2", "26072d6beb2af7322773f6c7f7169a114b91e2c9b02d229f3b450433a1cce334", SpvBytes(kOceanSpectrumEvolveCompSpv)},
-        {"shaders/ocean_fft_ifft.comp", "kOceanFftIfftCompSpv", "Compute", "vulkan1.2", "303e7098aee8c9c3ee33c2c10efdb2e52c1fc5b2185c55f2920f9c9f32a40df7", SpvBytes(kOceanFftIfftCompSpv)},
-        {"shaders/ocean_normal_foam.comp", "kOceanNormalFoamCompSpv", "Compute", "vulkan1.2", "f22d01b418f1560d141f03dbf56ed6e11f19c6001e8172d3f734b2159967ff04", SpvBytes(kOceanNormalFoamCompSpv)},
-        {"shaders/ocean_water.vert", "kOceanWaterVertSpv", "Vertex", "vulkan1.2", "8d68fe87c5dbde5ee8fb55cc2a484ac0753b7d9271c06732340326df489f8650", SpvBytes(kOceanWaterVertSpv)},
-        {"shaders/ocean_water.frag", "kOceanWaterFragSpv", "Fragment", "vulkan1.2", "84d073fce8edc65ec021ad00801fe223d422191e85e61ef68e7e16fdf77ac763", SpvBytes(kOceanWaterFragSpv)},
+        {"engine/shaders/scene_depth_prepass.vert", "kSceneDepthPrepassVertSpv", "Vertex", "vulkan1.2", "f5cefd0c1189482d10d05a0d80cef66d4464113db0731f3a636dcccf8493afa4", SpvBytes(kSceneDepthPrepassVertSpv)},
+        {"engine/shaders/scene_lit.vert", "kSceneLitVertSpv", "Vertex", "vulkan1.2", "82a7a6192c3ddf5b1e2a0d4ce584d361afcf041f077c3f6f9f54a6ed02268515", SpvBytes(kSceneLitVertSpv)},
+        {"engine/shaders/scene_lit.frag", "kSceneLitFragSpv", "Fragment", "vulkan1.2", "a002d1ad28f312ce116f3a7d47dd269585ac45ff5d37f5c6e3b99fb42baa52b8", SpvBytes(kSceneLitFragSpv)},
+        {"engine/shaders/post_tonemap.vert", "kPostTonemapVertSpv", "Vertex", "vulkan1.2", "735c59b50da593ac94a7670ab8b151e7c34604bbf94ba512a2f5cd0db780b75f", SpvBytes(kPostTonemapVertSpv)},
+        {"engine/shaders/post_tonemap.frag", "kPostTonemapFragSpv", "Fragment", "vulkan1.2", "02ed409c35b84685a00e0aaf6cabc67b18bf8bdca361d91e623ce588c95bddf7", SpvBytes(kPostTonemapFragSpv)},
+        {"engine/shaders/high_end_lit.vert", "kHighEndLitVertSpv", "Vertex", "vulkan1.2", "c6c883185965057b0cc60d90b152918b77c144f9476b0c580249a9c34715b5be", SpvBytes(kHighEndLitVertSpv)},
+        {"engine/shaders/high_end_pbr_bindless.frag", "kHighEndBindlessPbrFragSpv", "Fragment", "vulkan1.2", "6a498ffae681d4c8db4e54d510657052c0155380675e78cd248ae86f5ed5f781", SpvBytes(kHighEndBindlessPbrFragSpv)},
+        {"engine/shaders/high_end_pbr_fallback.frag", "kHighEndFallbackPbrFragSpv", "Fragment", "vulkan1.2", "23d04163f1885abbb09317ea193cb5bddb8b300dd78df7535260b2d642da17a2", SpvBytes(kHighEndFallbackPbrFragSpv)},
+        {"engine/shaders/ray_query_shadow.comp", "kRayQueryShadowCompSpv", "Compute", "vulkan1.2", "b7506426bbe98e53ee345f1189bf62d7914aad41f805446a5d511274279e49ba", SpvBytes(kRayQueryShadowCompSpv)},
+        {"engine/shaders/meshlet_prepare_indirect.comp", "kMeshletPrepareIndirectCompSpv", "Compute", "vulkan1.2", "54aa5ce934556ebe92bfe5b34a406b7163fdff6d8a4c02fed94bbcec1662233d", SpvBytes(kMeshletPrepareIndirectCompSpv)},
+        {"engine/shaders/meshlet_cull.task", "kMeshletTaskSpv", "Task", "vulkan1.3", "45c9e3ccb86a410bf4884393310975caa675301265fdea4a44c0e04187629c23", SpvBytes(kMeshletTaskSpv)},
+        {"engine/shaders/meshlet_depth.mesh", "kMeshletDepthMeshSpv", "Mesh", "vulkan1.3", "b7153c085ba39f634662139172cd9e5a2d927bd91ea67bf605148f3b7e427f19", SpvBytes(kMeshletDepthMeshSpv)},
+        {"engine/shaders/meshlet_lit.mesh", "kMeshletLitMeshSpv", "Mesh", "vulkan1.3", "7f5929d5bbcba24d12c4c4aa51c5b7cc61fe734f777d1ceeff429d2cc846c904", SpvBytes(kMeshletLitMeshSpv)},
+        {"engine/shaders/hiz_downsample.comp", "kHiZDownsampleCompSpv", "Compute", "vulkan1.2", "4eca6f60283a970ff936eab0837cc31d8fe760da7ef203a5677a4a28cfeabc48", SpvBytes(kHiZDownsampleCompSpv)},
+        {"engine/shaders/gpu_cull_hiz.comp", "kGpuCullHiZCompSpv", "Compute", "vulkan1.2", "8724a37053f773e518cf3407d18b7fdb4e9394af22086755ec697608ea3c3545", SpvBytes(kGpuCullHiZCompSpv)},
+        {"engine/shaders/ibl_sky_env.comp", "kIblSkyEnvCompSpv", "Compute", "vulkan1.2", "82a660686640c590c5e5baddfcacfe919e7c53a55a9095bd4082781dd92a6a0e", SpvBytes(kIblSkyEnvCompSpv)},
+        {"engine/shaders/ibl_irradiance.comp", "kIblIrradianceCompSpv", "Compute", "vulkan1.2", "e0e679f7c77340c0b419023c0d61aaade871242691c6421a8997591ab448511a", SpvBytes(kIblIrradianceCompSpv)},
+        {"engine/shaders/ibl_prefilter.comp", "kIblPrefilterCompSpv", "Compute", "vulkan1.2", "cc410cc3915a8eb68ffad5b512a9b6f7262b3e131c7cd95970339650e84ee9b4", SpvBytes(kIblPrefilterCompSpv)},
+        {"engine/shaders/ibl_brdf_lut.comp", "kIblBrdfLutCompSpv", "Compute", "vulkan1.2", "7546242426b15110a77aeb1daa11f5099c3267a1a593c9d677b9e539e27185be", SpvBytes(kIblBrdfLutCompSpv)},
+        {"engine/shaders/shadow_denoise.comp", "kShadowDenoiseCompSpv", "Compute", "vulkan1.2", "06350bc4c1b6720ddeb676828541f14a3f5e4397a76d7e3531e3bc5c239ecd59", SpvBytes(kShadowDenoiseCompSpv)},
+        {"engine/shaders/bloom_downsample.comp", "kBloomDownsampleCompSpv", "Compute", "vulkan1.2", "0ed8b26d87eb48a226acd6bbc112842cbf15c2f3d97432ded67063255b6bfb8e", SpvBytes(kBloomDownsampleCompSpv)},
+        {"engine/shaders/bloom_upsample.comp", "kBloomUpsampleCompSpv", "Compute", "vulkan1.2", "ff485a4d40df5a61268d7994163f64d3ae582ccd1a95f9ca2ecff0b4f3a6cab3", SpvBytes(kBloomUpsampleCompSpv)},
+        {"engine/shaders/taa_resolve.comp", "kTaaResolveCompSpv", "Compute", "vulkan1.2", "4a835f965c05001e0e832e4fc8ca11f1af86e8bc1f4cc38e62193a732c767917", SpvBytes(kTaaResolveCompSpv)},
+        {"engine/shaders/skybox.vert", "kSkyboxVertSpv", "Vertex", "vulkan1.2", "03e90a9f841ab23ed4285fbe4cf8828a899707a0a47a08811c923e411fb5086f", SpvBytes(kSkyboxVertSpv)},
+        {"engine/shaders/skybox.frag", "kSkyboxFragSpv", "Fragment", "vulkan1.2", "4e92214251bbb890814fb3ab485b3e1b2d820e86d40aca78649625bd9fe9c491", SpvBytes(kSkyboxFragSpv)},
+        {"engine/shaders/high_end_alpha_mask_depth.frag", "kHighEndAlphaMaskDepthFragSpv", "Fragment", "vulkan1.2", "f9c1cbd5b024069039ec2565d0a9752e0f0cad6ff21ab9cc0a110d29ce3b2a26", SpvBytes(kHighEndAlphaMaskDepthFragSpv)},
+        {"engine/shaders/gtao.comp", "kGtaoCompSpv", "Compute", "vulkan1.2", "23ef009841f16326f83461c33a50e66f9dca1d94aaae99621b48fa10f41a5ee1", SpvBytes(kGtaoCompSpv)},
+        {"engine/shaders/gtao_blur.comp", "kGtaoBlurCompSpv", "Compute", "vulkan1.2", "bfafb57438029a695dbf7b7572456cbc4377d2430dc0147184b9bb51f4aeff4e", SpvBytes(kGtaoBlurCompSpv)},
+        {"engine/shaders/auto_exposure_histogram.comp", "kAutoExposureHistogramCompSpv", "Compute", "vulkan1.2", "30c65ef97ccae99d67763458f9aca7feeae326283d5134b40b6ad60809a7d634", SpvBytes(kAutoExposureHistogramCompSpv)},
+        {"engine/shaders/auto_exposure_adapt.comp", "kAutoExposureAdaptCompSpv", "Compute", "vulkan1.2", "f392b63a93ef09fac24f0cf429b71e8c433fb41c1028c989ee8876ef1e6e48df", SpvBytes(kAutoExposureAdaptCompSpv)},
+        {"engine/shaders/high_end_pbr_bindless.frag", "kHighEndBindlessPbrMrtFragSpv", "Fragment", "vulkan1.2", "0813a5ef55e4a61caba0a6d8c4a66f36c6e520c8d994b340e45af7e9c8648ae2", SpvBytes(kHighEndBindlessPbrMrtFragSpv)},
+        {"engine/shaders/csm_depth.vert", "kCsmDepthVertSpv", "Vertex", "vulkan1.2", "6a2c519dcb3cdfac617d28827bb8349636acfed6d761d6758c2e6e37b84f14c0", SpvBytes(kCsmDepthVertSpv)},
+        {"engine/shaders/csm_resolve.comp", "kCsmResolveCompSpv", "Compute", "vulkan1.2", "55feac3b5aa7e7861c38c307a0e605c0e9697d181097ad326cbeb81668d650c3", SpvBytes(kCsmResolveCompSpv)},
+        {"engine/shaders/cluster_light_cull.comp", "kClusterLightCullCompSpv", "Compute", "vulkan1.2", "72fcb31da31670cc751f9858738fc387e34c8652d202f4902abed54381693cd1", SpvBytes(kClusterLightCullCompSpv)},
+        {"engine/shaders/ssr_trace.comp", "kSsrTraceCompSpv", "Compute", "vulkan1.2", "5451390e0a81d3d05cd5af759e231cd6fce8af50479d6fd28903e0a3bc376ac6", SpvBytes(kSsrTraceCompSpv)},
+        {"engine/shaders/ssr_trace.comp", "kSsrTraceRtCompSpv", "Compute", "vulkan1.2", "0728e6f2c5492177fc7f5d41dee467c9475363b989e5946b9e11f77df1f3c66e", SpvBytes(kSsrTraceRtCompSpv)},
+        {"engine/shaders/ssr_svgf.comp", "kSsrSvgfCompSpv", "Compute", "vulkan1.2", "00d8f102bb17827bf686dcfd4de3058368964e25bdbe49352b7c61891757adaa", SpvBytes(kSsrSvgfCompSpv)},
+        {"engine/shaders/ssr_composite.comp", "kSsrCompositeCompSpv", "Compute", "vulkan1.2", "096e6a01ac1cd2a51ac8955db5ae2867e9446914d001f9e97e9dc5a3daf6f003", SpvBytes(kSsrCompositeCompSpv)},
+        {"engine/shaders/skinning.comp", "kSkinningCompSpv", "Compute", "vulkan1.2", "600643da6fc1febaed631ffa6a9c2926c1b91230e0ae73ff8b7428f99073f7e7", SpvBytes(kSkinningCompSpv)},
+        {"engine/shaders/velocity.vert", "kVelocityVertSpv", "Vertex", "vulkan1.2", "f99401ffcbfdbb73e005c5b3820605fcc650c4f1a0de83be856267da8fc9d222", SpvBytes(kVelocityVertSpv)},
+        {"engine/shaders/velocity.frag", "kVelocityFragSpv", "Fragment", "vulkan1.2", "f7fc18110ac30cb310bd852f3d92c175b865337e26e475b6a975d99021f23583", SpvBytes(kVelocityFragSpv)},
+        {"engine/shaders/volumetric_inject.comp", "kVolumetricInjectCsmCompSpv", "Compute", "vulkan1.2", "5a34b1ba27fb0b9485c889317ab863baa389f2330284a24a993dc41e150cf790", SpvBytes(kVolumetricInjectCsmCompSpv)},
+        {"engine/shaders/volumetric_inject.comp", "kVolumetricInjectRtCompSpv", "Compute", "vulkan1.2", "a0f5d88ef10035c9694b8e2e61d5e614854155a5c6bdfc74307ac0f3fcdfbc58", SpvBytes(kVolumetricInjectRtCompSpv)},
+        {"engine/shaders/volumetric_integrate.comp", "kVolumetricIntegrateCompSpv", "Compute", "vulkan1.2", "01498643e5fdeeb6d908cac30f365e1a946704457ccd7f57cf8c45bb5aa13c66", SpvBytes(kVolumetricIntegrateCompSpv)},
+        {"engine/shaders/volumetric_apply.comp", "kVolumetricApplyCompSpv", "Compute", "vulkan1.2", "95876df56924efc04ed8199c222ea86f077e532e756c7b49e60ad8847115eca9", SpvBytes(kVolumetricApplyCompSpv)},
+        {"engine/shaders/gi_trace.comp", "kGiTraceSsgiCompSpv", "Compute", "vulkan1.2", "e6d0ada9e0b16f5a9e6ce93d9e599853c9adfb0df64acdf217f7ccb2e9f9fe2a", SpvBytes(kGiTraceSsgiCompSpv)},
+        {"engine/shaders/gi_trace.comp", "kGiTraceRtCompSpv", "Compute", "vulkan1.2", "a34b983cdd4452ccf0b14d9d7061c1b133d87d350ab24f74ba44d9a4cb9a5d0b", SpvBytes(kGiTraceRtCompSpv)},
+        {"engine/shaders/gi_denoise.comp", "kGiDenoiseCompSpv", "Compute", "vulkan1.2", "e531d9becbf71647ac98ef47b15a64f68ee1cc7ec40c60a0e07efa24512ad63a", SpvBytes(kGiDenoiseCompSpv)},
+        {"engine/shaders/gi_svgf_atrous.comp", "kGiSvgfAtrousCompSpv", "Compute", "vulkan1.2", "3bca50482c0791cac04e1dadb4d839364e6a9fbfc50bc474d4890c75494590ea", SpvBytes(kGiSvgfAtrousCompSpv)},
+        {"engine/shaders/gi_composite.comp", "kGiCompositeCompSpv", "Compute", "vulkan1.2", "513384689c388fe6551525605934bc4e5c09b1dfb8444a1c84049c95568a07dd", SpvBytes(kGiCompositeCompSpv)},
+        {"engine/shaders/motion_blur_tile.comp", "kMotionBlurTileCompSpv", "Compute", "vulkan1.2", "806928b7cb08a4d4f1fea449fbd44c2e50eb939bb974a0e7d99f91262321486b", SpvBytes(kMotionBlurTileCompSpv)},
+        {"engine/shaders/motion_blur.comp", "kMotionBlurCompSpv", "Compute", "vulkan1.2", "246a49c720028a077b5567c6ce609ad1fcd6f6edf27a50b2a9c246dae7a63eeb", SpvBytes(kMotionBlurCompSpv)},
+        {"engine/shaders/dof_coc.comp", "kDofCocCompSpv", "Compute", "vulkan1.2", "e4eefcb33f7c2fb736e76c49fb60f0257135a2d1ac8738f13e39feff0accc544", SpvBytes(kDofCocCompSpv)},
+        {"engine/shaders/dof_bokeh.comp", "kDofBokehCompSpv", "Compute", "vulkan1.2", "8ebe35271a6ca643ecfe7e71f5598ee4edfed26243adce241ec27da508e7abf8", SpvBytes(kDofBokehCompSpv)},
+        {"engine/shaders/dof_composite.comp", "kDofCompositeCompSpv", "Compute", "vulkan1.2", "9caf1130b8845fcecd9ce6674d16c3d2b250b64c104cc33bdea6e7ab56b7cdbe", SpvBytes(kDofCompositeCompSpv)},
+        {"engine/shaders/local_light_shadow_depth.vert", "kLocalLightShadowDepthVertSpv", "Vertex", "vulkan1.2", "337475447cfa5f577ed3102836e9df2700d8425506fe52d0b3de94931a305e25", SpvBytes(kLocalLightShadowDepthVertSpv)},
+        {"engine/shaders/local_light_shadow.comp", "kLocalLightShadowAtlasCompSpv", "Compute", "vulkan1.2", "eb366dd022fb9b0ff5144b6c09d4e2695d0530f84c87d97421b56330e9af2270", SpvBytes(kLocalLightShadowAtlasCompSpv)},
+        {"engine/shaders/local_light_shadow.comp", "kLocalLightShadowRtCompSpv", "Compute", "vulkan1.2", "cd6f1ed87c5f15aa6c1f62c24b220d0be076c7a5acdde0a95c5087572f9c1caa", SpvBytes(kLocalLightShadowRtCompSpv)},
+        {"engine/shaders/visbuffer_write.vert", "kVisBufferWriteVertSpv", "Vertex", "vulkan1.2", "22012af7463f3453da358b3cde3c4b649d19a00a3a14e9d8b454bd97c9917001", SpvBytes(kVisBufferWriteVertSpv)},
+        {"engine/shaders/visbuffer_write.frag", "kVisBufferWriteFragSpv", "Fragment", "vulkan1.2", "1a099a04f5eed2e2af29e3f8795949fc76674bd1b76fe7e1c558de9fcc2b3b27", SpvBytes(kVisBufferWriteFragSpv)},
+        {"engine/shaders/visbuffer_write_alphamask.frag", "kVisBufferWriteAlphaMaskFragSpv", "Fragment", "vulkan1.2", "b4228a06f2eb1124193d539c08a6049fbbaa4a6d71668cae6f0041a9afc181bd", SpvBytes(kVisBufferWriteAlphaMaskFragSpv)},
+        {"engine/shaders/visbuffer_shade.comp", "kVisBufferShadeCompSpv", "Compute", "vulkan1.2", "b884d2ec38c1b6d5a270e950247a34499bc8ab16f2a2be636120108929671169", SpvBytes(kVisBufferShadeCompSpv)},
+        {"engine/shaders/atmosphere_transmittance.comp", "kAtmosphereTransmittanceCompSpv", "Compute", "vulkan1.2", "c107dc16b46ed58c0e5d7c8819ed0e6f5eb01b7b3d7009fcddf7e38dc157c7a4", SpvBytes(kAtmosphereTransmittanceCompSpv)},
+        {"engine/shaders/atmosphere_multiscatter.comp", "kAtmosphereMultiScatterCompSpv", "Compute", "vulkan1.2", "2ee17b29dbd62bc29c1174b3124c3b3f2aa0fa7d5a8946a059d8eef7416ac5ca", SpvBytes(kAtmosphereMultiScatterCompSpv)},
+        {"engine/shaders/atmosphere_skyview.comp", "kAtmosphereSkyViewCompSpv", "Compute", "vulkan1.2", "31caf40fffdeddc3eead7fd628ae753c0b640d7223eb325d06d87d9a9311f2e5", SpvBytes(kAtmosphereSkyViewCompSpv)},
+        {"engine/shaders/cloud_noise_bake.comp", "kCloudNoiseBakeCompSpv", "Compute", "vulkan1.2", "6c92cee5227b407bad00c4db6f011ddb8def727d90f2cd591689c0018b98231a", SpvBytes(kCloudNoiseBakeCompSpv)},
+        {"engine/shaders/volumetric_clouds.comp", "kVolumetricCloudsCompSpv", "Compute", "vulkan1.2", "8c3e4df6e4a58e8abae02bb035e4880c8e8b2e104641a6ac4b2404584e662ee3", SpvBytes(kVolumetricCloudsCompSpv)},
+        {"engine/shaders/ocean_spectrum_init.comp", "kOceanSpectrumInitCompSpv", "Compute", "vulkan1.2", "c977adcb10ee9076009733020dfbe12601464bb7cc2fb68aca1551f336828f64", SpvBytes(kOceanSpectrumInitCompSpv)},
+        {"engine/shaders/ocean_spectrum_evolve.comp", "kOceanSpectrumEvolveCompSpv", "Compute", "vulkan1.2", "26072d6beb2af7322773f6c7f7169a114b91e2c9b02d229f3b450433a1cce334", SpvBytes(kOceanSpectrumEvolveCompSpv)},
+        {"engine/shaders/ocean_fft_ifft.comp", "kOceanFftIfftCompSpv", "Compute", "vulkan1.2", "303e7098aee8c9c3ee33c2c10efdb2e52c1fc5b2185c55f2920f9c9f32a40df7", SpvBytes(kOceanFftIfftCompSpv)},
+        {"engine/shaders/ocean_normal_foam.comp", "kOceanNormalFoamCompSpv", "Compute", "vulkan1.2", "f22d01b418f1560d141f03dbf56ed6e11f19c6001e8172d3f734b2159967ff04", SpvBytes(kOceanNormalFoamCompSpv)},
+        {"engine/shaders/ocean_water.vert", "kOceanWaterVertSpv", "Vertex", "vulkan1.2", "8d68fe87c5dbde5ee8fb55cc2a484ac0753b7d9271c06732340326df489f8650", SpvBytes(kOceanWaterVertSpv)},
+        {"engine/shaders/ocean_water.frag", "kOceanWaterFragSpv", "Fragment", "vulkan1.2", "84d073fce8edc65ec021ad00801fe223d422191e85e61ef68e7e16fdf77ac763", SpvBytes(kOceanWaterFragSpv)},
     }};
 }
 

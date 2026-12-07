@@ -17,7 +17,7 @@ public:
     static constexpr uint32_t kTaskGroupSize = 32;
     static constexpr uint64_t kIndirectArgsBufferBytes = 48;  // 3 * uvec4 (slice0, slice1, full)
 
-    // 对应 shaders/meshlet_cull.task push_constant.flags
+    // 对应 engine/shaders/meshlet_cull.task push_constant.flags
     static constexpr uint32_t kFlagDisableFrustum = 1u << 0u;
     static constexpr uint32_t kFlagDisableCone = 1u << 1u;
     static constexpr uint32_t kFlagHiZPhase1 = 1u << 2u;
