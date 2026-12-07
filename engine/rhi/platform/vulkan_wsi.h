@@ -13,12 +13,13 @@ enum class NativeWindowSystem : uint32_t {
     Wayland,
     Win32,
     MetalLayer,
+    Android,
 };
 
 struct NativeWindowDesc {
     NativeWindowSystem system = NativeWindowSystem::None;
     void* display = nullptr;  // Xlib Display* / XCB xcb_connection_t* / Wayland wl_display* / Win32 HINSTANCE
-    void* window = nullptr;   // Xlib Window / XCB xcb_window_t / Wayland wl_surface* / Win32 HWND / CAMetalLayer*
+    void* window = nullptr;   // Xlib Window / XCB xcb_window_t / Wayland wl_surface* / Win32 HWND / CAMetalLayer* / ANativeWindow*
 };
 
 // 平台层创建 VkSurfaceKHR（供未接入 GLFW/SDL 时从原生窗口句柄直接创建）；

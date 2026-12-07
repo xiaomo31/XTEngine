@@ -508,6 +508,7 @@ public:
                                               rhi::SubmissionToken* outToken = nullptr);
 
     void OnResize(uint32_t width, uint32_t height);
+    void SetSwapChain(rhi::Handle<rhi::SwapChain> sc) noexcept { swapChain_ = sc; }
     void ShutdownResources();
 
     // M11：运行期零卡顿切换可视化视图、GPU 剖析面板与导出拓扑/Chrome Trace

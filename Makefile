@@ -42,6 +42,7 @@ VULKAN_SRCS := \
 PLATFORM_SRCS := \
 	engine/rhi/platform/vulkan_wsi.cpp \
 	engine/rhi/platform/window_host.cpp \
+	engine/rhi/platform/android_window_host.cpp \
 	engine/rhi/platform/display_manager.cpp \
 	engine/rhi/platform/input_system.cpp \
 	engine/rhi/platform/text_clipboard.cpp \
@@ -151,12 +152,15 @@ TEST_BINS := \
 	build/test_e7_reflect_hotreload \
 	build/test_e8_playable_demo
 
-.PHONY: all shaders test ci clean
+.PHONY: all shaders android-apk test ci clean
 
 all: $(TEST_BINS) build/libharbor_gameplay.so build/window_app build/engine_demo
 
 shaders:
 	python3 scripts/compile_shaders.py
+
+android-apk:
+	bash scripts/build_android_apk.sh
 
 build/%.o: %.cpp
 	@mkdir -p $(dir $@)
