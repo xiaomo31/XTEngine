@@ -19,6 +19,9 @@ public:
           scQueueId_(device->AllocateSwapChainQueueId()) {}
 
     ~VulkanSwapChainImpl() override {
+        if (device_ && device_->GetVkDevice() && device_->Dp().vkDeviceWaitIdle) {
+            device_->Dp().vkDeviceWaitIdle(device_->GetVkDevice());
+        }
         DestroySwapChainObjects();
         if (ownsSurface_ && surface_ && device_ && device_->GetVkInstance() &&
             device_->Ip().vkDestroySurfaceKHR) {
@@ -97,7 +100,9 @@ public:
             if (caps.maxImageCount > 0) {
                 requestedImageCount_ = std::min(requestedImageCount_, caps.maxImageCount);
             }
-            if (caps.currentTransform != 0) {
+            if (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) {
+                preTransform_ = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+            } else if (caps.currentTransform != 0) {
                 preTransform_ = caps.currentTransform;
             }
             if (caps.supportedCompositeAlpha != 0) {
@@ -201,7 +206,9 @@ public:
             return Result::Failure(ErrorCode::Timeout,
                                    "vkAcquireNextImageKHR timed out / not ready");
         }
-        if (vr != VK_SUCCESS) return VkResultToRhi(vr, "vkAcquireNextImageKHR");
+        if (vr != VK_SUCCESS && vr != VK_SUBOPTIMAL_KHR) {
+            return VkResultToRhi(vr, "vkAcquireNextImageKHR");
+        }
         ++semCursor_;
         out.imageIndex = idx;
         out.imageReady = device_->IssueSwapChainToken(scQueueId_, sem);
@@ -238,6 +245,7 @@ public:
         pi.pSwapchains = &swapchain_;
         pi.pImageIndices = &imageIndex;
         VkResult vr = device_->Dp().vkQueuePresentKHR(vkq->GetVkQueue(), &pi);
+        if (vr == VK_SUBOPTIMAL_KHR) return Result::Success();
         return VkResultToRhi(vr, "vkQueuePresentKHR");
     }
 

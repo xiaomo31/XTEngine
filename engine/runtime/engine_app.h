@@ -65,6 +65,13 @@ public:
 
     void RequestQuit() noexcept { quitRequested_ = true; }
     bool IsRealWindow() const noexcept { return hasRealWindow_; }
+    bool IsAndroidNativeWindow() const noexcept {
+        return host_ && host_->GetBackend() == rhi::platform::WindowBackend::NativeAndroid;
+    }
+    rhi::Extent2D GetFramebufferExtent() const noexcept {
+        return host_ ? host_->GetFramebufferSize() : rhi::Extent2D{config_.width, config_.height};
+    }
+    void TriggerJump() noexcept { gameplayInput_.jumpPressed = true; }
     bool IsUiVisible() const noexcept { return uiVisible_; }
     void SetUiVisible(bool visible) noexcept;
     void SetFreeCameraKeyboardEnabled(bool enabled) noexcept { freeCamKeyboardEnabled_ = enabled; }

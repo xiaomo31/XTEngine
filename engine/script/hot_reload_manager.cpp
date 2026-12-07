@@ -437,24 +437,30 @@ bool HotReloadManager::ReloadInternal(ecs::World& world, audio::AudioEngine* aud
                                       renderer::ui::DebugUiContext* ui, bool isHotReload) {
     const auto t0 = std::chrono::steady_clock::now();
 
-    // Phase 1: Shadow-copy & validate candidate .so BEFORE disrupting live module or World!
-    const std::string stem = std::filesystem::path(sourcePath_).stem().string();
-    const uint32_t gen = ++shadowGen_;
-    const std::string candidateShadow =
-        shadowDir_ + "/" + (stem.empty() ? "gameplay" : stem) + "_g" + std::to_string(gen) + ".so";
-
+    // Phase 1: Shadow-copy (when shadowDir_ is set) & validate candidate .so BEFORE disrupting World!
+    // When shadowDir_ is empty (e.g. Android nativeLibraryDir under W^X SELinux policy), dlopen
+    // sourcePath_ directly without copying or unlinking the installed shared library.
+    std::string candidateShadow;
+    std::string loadPath = sourcePath_;
     std::string err;
-    if (!CopyBinaryFile(sourcePath_, candidateShadow, err)) {
-        CleanupShadowFile(candidateShadow);
-        ++failedReloadCount_;
-        lastError_ = err;
-        if (ui) ui->ShowToast("HOT-RELOAD FAILED (KEPT LIVE): " + err, 3.0f, true);
-        return false;
+    if (!shadowDir_.empty()) {
+        const std::string stem = std::filesystem::path(sourcePath_).stem().string();
+        const uint32_t gen = ++shadowGen_;
+        candidateShadow = shadowDir_ + "/" + (stem.empty() ? "gameplay" : stem) + "_g" +
+                          std::to_string(gen) + ".so";
+        if (!CopyBinaryFile(sourcePath_, candidateShadow, err)) {
+            CleanupShadowFile(candidateShadow);
+            ++failedReloadCount_;
+            lastError_ = err;
+            if (ui) ui->ShowToast("HOT-RELOAD FAILED (KEPT LIVE): " + err, 3.0f, true);
+            return false;
+        }
+        loadPath = candidateShadow;
     }
 
     void* candHandle = nullptr;
     const XTEngineGameplayModuleVTable* candVtable = nullptr;
-    if (!OpenAndValidateSharedLib(candidateShadow, candHandle, candVtable, err)) {
+    if (!OpenAndValidateSharedLib(loadPath, candHandle, candVtable, err)) {
         CleanupShadowFile(candidateShadow);
         ++failedReloadCount_;
         lastError_ = err;

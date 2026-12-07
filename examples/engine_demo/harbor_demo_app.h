@@ -1,0 +1,1586 @@
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "engine/core/math.h"
+#include "engine/ecs/components.h"
+#include "engine/ecs/world.h"
+#include "engine/runtime/engine_app.h"
+
+namespace xtengine_demo {
+
+using namespace engine;
+using namespace engine::ecs;
+using namespace engine::runtime;
+
+struct DemoSpawnedEvent {
+    EntityId entity = kInvalidEntity;
+    uint32_t totalSpawned = 0;
+};
+
+class XTEngineE1Demo final : public EngineApp {
+public:
+    bool orbitCamera = false;
+    bool startOrbitRequested = false;
+    bool playerControlCam = true;
+    bool sailingBoat = false;
+    uint32_t weatherPreset = 0u;
+    std::string initialLoadScenePath;
+    std::string dumpScenePath;
+
+protected:
+    void OnConfigureRenderer(renderer::SceneRendererConfig& cfg) override {
+        cfg.sunAzimuthDeg = 180.0f;
+        cfg.sunElevationDeg = 7.5f;
+        cfg.cloudCoverage = 0.56f;
+        cfg.cloudDensity = 1.25f;
+        cfg.cloudWindSpeed = 0.75f;
+        cfg.oceanWaterLevel = -0.35f;
+        cfg.oceanWindSpeed = 14.5f;
+        cfg.oceanChoppiness = 1.35f;
+        cfg.oceanWaveAmplitude = 1.15f;
+        cfg.oceanTurbidity = 1.0f;
+        cfg.enableVisBuffer = true;
+        cfg.enableAtmosphere = true;
+        cfg.enableVolumetricClouds = true;
+        cfg.enableOcean = true;
+        cfg.enableCsmShadows = true;
+        cfg.enableRayTracedShadows = true;
+        cfg.enableClusteredLighting = true;
+        cfg.enablePointLights = true;
+        cfg.enableGtao = true;
+        cfg.enableSsr = true;
+        cfg.enableBloom = true;
+        cfg.enableTaa = true;
+        cfg.enableAutoExposure = true;
+    }
+
+    void OnInit(World& world) override {
+        GetEvents().Subscribe<DemoSpawnedEvent>([this](const DemoSpawnedEvent& ev) {
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "SPAWNED ENTITY #%u (GEN %u)", ev.entity.index,
+                          ev.entity.generation);
+            GetDebugUi().ShowToast(buf, 2.0f, false);
+        });
+
+        bool loadedFromFile = false;
+        if (!initialLoadScenePath.empty()) {
+            std::string json;
+            if (GetVfs().ReadText(initialLoadScenePath, json)) {
+                std::string err;
+                if (world.DeserializeSceneJson(json, &err)) {
+                    RebindNamedHandles(world);
+                    loadedFromFile = true;
+                    std::cout << "[EngineDemo] Loaded ECS scene from " << initialLoadScenePath
+                              << " (" << world.GetAliveEntityCount() << " entities)\n";
+                } else {
+                    std::cerr << "[EngineDemo] Failed to parse " << initialLoadScenePath << ": "
+                              << err << "\n";
+                }
+            }
+        }
+
+        if (!loadedFromFile) {
+            BuildDefaultShowcaseWorld(world);
+        }
+
+        // Preload HDR environment asynchronously via E2 AssetManager (non-blocking worker job)
+        envHandle_ = GetAssets().LoadEnvironmentAsync("assets://assets/env/studio_sunset.hdr");
+
+        // Configure seamless Play-Mode HUD vs full Edit-Mode 3D Scene Editor (E8)
+        if (GetEditor().IsEnabled()) {
+            GetEditor().SetHideEditorPanelsInPlayMode(true);
+            world.ForEach<TagComponent>([&](EntityId eid, const TagComponent& tag) {
+                if (tag.name == "PlayerCharacter") {
+                    GetEditor().SelectEntity(eid, editor::PickMethod::HierarchyPanel);
+                }
+            });
+            if (startOrbitRequested) {
+                orbitCamera = true;
+                playerControlCam = false;
+                SetFreeCameraKeyboardEnabled(true);
+            } else {
+                SetFreeCameraKeyboardEnabled(!playerControlCam && !sailingBoat);
+            }
+        }
+
+        if (!dumpScenePath.empty()) {
+            const std::string json = world.SerializeSceneJson();
+            if (GetVfs().WriteText(dumpScenePath, json)) {
+                std::cout << "[EngineDemo] Saved ECS scene JSON to " << dumpScenePath << "\n";
+            }
+        }
+
+        if (auto* r = GetRenderer()) {
+            r->GetCamera().SetPosition(6.6f, 5.5f, 13.6f);
+            r->GetCamera().SetAngles(-0.36f, -0.31f);
+        }
+    }
+
+    void OnWorldRestored(World& world) override {
+        RebindNamedHandles(world);
+        if (sailingBoat && !GetEditor().IsInPlayMode()) {
+            sailingBoat = false;
+            if (auto* kcc = world.TryGet<CharacterControllerComponent>(playerEntity_)) {
+                kcc->gravity = 18.0f;
+            }
+        }
+        SetFreeCameraKeyboardEnabled(!GetEditor().IsInPlayMode() ||
+                                     (!playerControlCam && !sailingBoat));
+    }
+
+    void ApplyWeatherPreset(World& world, uint32_t idx) {
+        struct WeatherDef {
+            const char* name;
+            float sunElev;
+            float sunAzim;
+            float cloudCov;
+            float cloudDens;
+            float cloudWind;
+            float windSpeed;
+            float choppiness;
+            float waveAmp;
+            float surfVol;
+            float surfPitch;
+        };
+        static const WeatherDef kPresets[4] = {
+            {"SUNSET SWELL", 7.5f, 180.0f, 0.56f, 1.25f, 0.75f, 14.5f, 1.35f, 1.15f, 0.62f, 1.00f},
+            {"STORMY NIGHT", -7.5f, 205.0f, 0.86f, 1.95f, 1.85f, 23.5f, 1.82f, 1.62f, 0.92f, 0.84f},
+            {"GOLDEN DAWN", 14.5f, 118.0f, 0.42f, 1.00f, 0.55f, 8.8f, 0.88f, 0.76f, 0.48f, 1.06f},
+            {"TROPICAL NOON", 54.0f, 162.0f, 0.34f, 0.92f, 0.65f, 11.2f, 1.08f, 0.96f, 0.56f, 1.02f},
+        };
+        weatherPreset = idx % 4u;
+        const auto& w = kPresets[weatherPreset];
+        if (auto* at = world.TryGet<AtmosphereComponent>(atmosphereEntity_)) {
+            at->sunElevationDeg = w.sunElev;
+            at->sunAzimuthDeg = w.sunAzim;
+            at->cloudCoverage = w.cloudCov;
+            at->cloudDensity = w.cloudDens;
+            at->cloudWindSpeed = w.cloudWind;
+            at->dirty = true;
+        }
+        if (auto* oc = world.TryGet<OceanComponent>(oceanEntity_)) {
+            oc->windSpeed = w.windSpeed;
+            oc->choppiness = w.choppiness;
+            oc->waveAmplitude = w.waveAmp;
+            oc->dirty = true;
+        }
+        if (auto* aud = world.TryGet<AudioSourceComponent>(oceanEntity_)) {
+            aud->volume = w.surfVol;
+            aud->pitch = w.surfPitch;
+        }
+        GetDebugUi().ShowToast(std::string("WEATHER: ") + w.name, 2.2f, false);
+    }
+
+    void ToggleBoardBoat(World& world) {
+        if (!world.IsAlive(boatEntity_) || !world.IsAlive(playerEntity_)) return;
+        sailingBoat = !sailingBoat;
+        if (sailingBoat) {
+            orbitCamera = false;
+            playerControlCam = false;
+            SetFreeCameraKeyboardEnabled(false);
+            if (auto* kcc = world.TryGet<CharacterControllerComponent>(playerEntity_)) {
+                kcc->gravity = 0.0f;
+                kcc->velocity = {};
+                kcc->desiredMoveDir = {};
+                kcc->isSwimming = false;
+                kcc->isGrounded = true;
+            }
+            if (auto* bTr = world.TryGet<TransformComponent>(boatEntity_)) {
+                const Vec3 wp = bTr->worldMatrix.ExtractTranslation();
+                (void)GetAudio().PlayOneShot3D("BuoyBell", wp, 0.85f, 1.15f, audio::AudioBus::Sfx);
+            }
+            GetDebugUi().ShowToast("BOARDED SAILBOAT! WASD=SAIL  SHIFT=BOOST  E=DISEMBARK", 2.8f);
+        } else {
+            playerControlCam = true;
+            SetFreeCameraKeyboardEnabled(false);
+            if (auto* kcc = world.TryGet<CharacterControllerComponent>(playerEntity_)) {
+                kcc->gravity = 18.0f;
+                kcc->velocity = {0.0f, 1.8f, 0.0f};
+            }
+            if (auto* pTr = world.TryGet<TransformComponent>(playerEntity_)) {
+                const Vec3 bPos = world.TryGet<TransformComponent>(boatEntity_)
+                                      ? world.TryGet<TransformComponent>(boatEntity_)->position
+                                      : pTr->position;
+                // Step back onto jetty if close, otherwise hop safely into the water beside boat
+                if (Length(bPos - Vec3{0.0f, 0.6f, 6.2f}) < 4.5f) {
+                    pTr->SetPosition({0.0f, 1.65f, 6.4f});
+                } else {
+                    pTr->SetPosition(bPos + Vec3{-1.45f, 0.95f, 0.0f});
+                }
+            }
+            GetDebugUi().ShowToast("DISEMBARKED SAILBOAT (ON FOOT / SWIM)", 2.2f);
+        }
+    }
+
+    void OnKeyDown(uint32_t keyCode) override {
+        if (keyCode == '=' || keyCode == '+') {
+            SpawnDynamicProp(GetWorld());
+        } else if (keyCode == '-') {
+            DespawnLastProp(GetWorld());
+        } else if (keyCode == 'G' || keyCode == 'g') {
+            SpawnStreamedGltfProp(GetWorld());
+        } else if (keyCode == 'U' || keyCode == 'u') {
+            const uint32_t freed = GetAssets().CollectUnused(GetRenderer());
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "ASSET GC RECLAIMED: %u", freed);
+            GetDebugUi().ShowToast(buf, 2.0f, false);
+        } else if (keyCode == 'M' || keyCode == 'm') {
+            const bool muted = GetAudio().ToggleMasterMute();
+            GetDebugUi().ShowToast(muted ? "AUDIO: MUTED" : "AUDIO: UNMUTED", 1.8f);
+        } else if (keyCode == 'H' || keyCode == 'h') {
+            if (!GetScripts().ForceReload(GetWorld(), &GetAudio(), &GetDebugUi())) {
+                GetDebugUi().ShowToast("NO GAMEPLAY .SO TO RELOAD", 2.0f, true);
+            }
+        } else if ((keyCode == 'E' || keyCode == 'e') &&
+                   (!GetEditor().IsEnabled() || GetEditor().IsInPlayMode())) {
+            ToggleBoardBoat(GetWorld());
+        } else if (keyCode == 'T' || keyCode == 't') {
+            if (auto* at = GetWorld().TryGet<AtmosphereComponent>(atmosphereEntity_)) {
+                at->timeOfDayCycle = !at->timeOfDayCycle;
+                at->timeOfDaySpeed = 8.0f;
+                at->dirty = true;
+                GetDebugUi().ShowToast(
+                    at->timeOfDayCycle ? "DYNAMIC DAY-NIGHT CYCLE: ON"
+                                       : "DYNAMIC DAY-NIGHT CYCLE: PAUSED",
+                    2.0f);
+            }
+        } else if (keyCode == 'N' || keyCode == 'n') {
+            ApplyWeatherPreset(GetWorld(), weatherPreset + 1u);
+        } else if (keyCode == 'B' || keyCode == 'b') {
+            SpawnPhysicsCrate(GetWorld());
+        } else if (keyCode == 'R' || keyCode == 'r') {
+            if (auto* anim = GetWorld().TryGet<AnimatorComponent>(playerEntity_)) {
+                const bool on = anim->upperBodyWaveWeight <= 0.5f;
+                anim->upperBodyWaveWeight = on ? 1.0f : 0.0f;
+                GetDebugUi().ShowToast(on ? "UPPER-BODY WAVE MASK: ON"
+                                          : "UPPER-BODY WAVE MASK: OFF",
+                                       1.8f);
+            }
+        } else if (keyCode == 'C' || keyCode == 'c') {
+            playerControlCam = !playerControlCam;
+            if (playerControlCam) {
+                orbitCamera = false;
+            }
+            SetFreeCameraKeyboardEnabled(!playerControlCam);
+            GetDebugUi().ShowToast(playerControlCam ? "KCC PLAYER CAM: ON (WASD+SPACE)"
+                                                    : "FREE CAMERA: ON (IJKL+SPACE FOR KCC)",
+                                   2.2f);
+        } else if (keyCode == 'O' || keyCode == 'o') {
+            orbitCamera = !orbitCamera;
+            if (orbitCamera) {
+                playerControlCam = false;
+                SetFreeCameraKeyboardEnabled(true);
+            }
+            GetDebugUi().ShowToast(orbitCamera ? "CAMERA ORBIT: ON" : "CAMERA ORBIT: OFF", 1.8f);
+        } else if (keyCode == 'V' || keyCode == 'v') {
+            if (auto* r = GetRenderer()) {
+                r->CycleDebugViewMode();
+                GetDebugUi().ShowToast(std::string("VIEW: ") +
+                                           renderer::DebugViewModeName(r->GetDebugViewMode()),
+                                       1.8f);
+            }
+        } else if (keyCode == '0') {
+            if (auto* r = GetRenderer()) {
+                r->SetDebugViewMode(renderer::DebugViewMode::Final);
+            }
+        } else if (keyCode == 'S' || keyCode == 's') {
+            SaveSceneToVfs(GetWorld());
+        } else if (keyCode == 'L' || keyCode == 'l') {
+            LoadSceneFromVfs(GetWorld());
+        } else if (keyCode == 'Y' || keyCode == 'y') {
+            if (auto* r = GetRenderer()) {
+                const bool next = !r->IsVisBufferActive();
+                if (r->SetVisBufferEnabled(next)) {
+                    GetDebugUi().ShowToast(next ? "VISBUFFER: ON" : "FORWARD+: ON", 1.8f);
+                }
+            }
+        }
+    }
+
+    void OnFilesDropped(const std::vector<std::string>& paths) override {
+        for (const auto& p : paths) {
+            if (p.size() >= 4u &&
+                (p.substr(p.size() - 4u) == ".glb" ||
+                 (p.size() >= 5u && p.substr(p.size() - 5u) == ".gltf"))) {
+                SpawnStreamedGltfProp(GetWorld(), p);
+                GetDebugUi().ShowToast("STREAMED DROPPED GLTF", 2.2f, false);
+            }
+        }
+    }
+
+    void OnFixedUpdate(World& world, float fixedDt) override {
+        simTime_ += fixedDt;
+
+        // 1. Animate 3-level hierarchy: OrreryRoot -> OrbitalArm[i] -> MoonSatellite[i][j]
+        if (auto* rootTr = world.TryGet<TransformComponent>(orreryRoot_)) {
+            const float bobY = 2.55f + 0.22f * std::sin(simTime_ * 1.4f);
+            rootTr->SetPosition({0.0f, bobY, 0.0f});
+            rootTr->SetRotation(Quat::FromAxisAngle({0.0f, 1.0f, 0.0f}, simTime_ * 0.55f));
+        }
+        for (size_t i = 0; i < armRoots_.size(); ++i) {
+            if (auto* armTr = world.TryGet<TransformComponent>(armRoots_[i])) {
+                const float spin = simTime_ * (1.35f + 0.35f * static_cast<float>(i));
+                armTr->SetRotation(Quat::FromAxisAngle({0.0f, 1.0f, 0.0f}, spin));
+            }
+        }
+
+        // 2. Drive E8 Sailboat Helm OR E4 Playable Character Controller (KCC)
+        const auto& gp = GetGameplayInput();
+        if (sailingBoat) {
+            if (auto* bTr = world.TryGet<TransformComponent>(boatEntity_)) {
+                if (auto* bRb = world.TryGet<RigidBodyComponent>(boatEntity_)) {
+                    float throttle = (std::fabs(gp.wasdForward) > 0.01f) ? gp.wasdForward
+                                                                         : gp.altForward;
+                    float steer = (std::fabs(gp.wasdRight) > 0.01f) ? gp.wasdRight : gp.altRight;
+                    const Vec3 fwd = Normalize(Quat::RotateVec(bTr->rotation, {0.0f, 0.0f, 1.0f}),
+                                               {0.0f, 0.0f, 1.0f});
+                    const float thrustMult = gp.sprint ? 12.8f : 8.4f;
+                    if (std::fabs(throttle) > 0.01f) {
+                        bRb->AddForce({fwd.x * throttle * bRb->mass * thrustMult, 0.0f,
+                                       fwd.z * throttle * bRb->mass * thrustMult});
+                    }
+                    // Smooth nautical rudder yaw steering while FFT waves pitch & roll naturally
+                    const float targetYawVel = -steer * 1.45f;
+                    bRb->angularVelocity.y += (targetYawVel - bRb->angularVelocity.y) *
+                                              std::min(1.0f, fixedDt * 4.5f);
+                    // Lateral keel damping prevents sideways sliding during turns
+                    const Vec3 right = Normalize(Quat::RotateVec(bTr->rotation, {1.0f, 0.0f, 0.0f}),
+                                                 {1.0f, 0.0f, 0.0f});
+                    const float sideVel = Dot(bRb->linearVelocity, right);
+                    bRb->linearVelocity -= right * (sideVel * std::min(1.0f, fixedDt * 3.8f));
+                    bRb->WakeUp();
+
+                    // Rhythmic bow-wave splash sound when cutting briskly through FFT swells
+                    boatSplashTimer_ += fixedDt;
+                    const float hSpeed = std::sqrt(bRb->linearVelocity.x * bRb->linearVelocity.x +
+                                                   bRb->linearVelocity.z * bRb->linearVelocity.z);
+                    if (hSpeed > 2.4f && boatSplashTimer_ >= 0.85f) {
+                        boatSplashTimer_ = 0.0f;
+                        (void)GetAudio().PlayOneShot3D("WaterSplash", bTr->position + fwd * 1.4f,
+                                                       0.45f, 0.92f, audio::AudioBus::Sfx);
+                    }
+                }
+                // Keep 15-bone captain standing cleanly at the sailboat helm
+                if (auto* pTr = world.TryGet<TransformComponent>(playerEntity_)) {
+                    const Vec3 helmPos =
+                        bTr->position + Quat::RotateVec(bTr->rotation, {0.0f, 0.88f, -0.10f});
+                    pTr->SetPosition(helmPos);
+                    pTr->SetRotation(bTr->rotation);
+                }
+            }
+            if (auto* kcc = world.TryGet<CharacterControllerComponent>(playerEntity_)) {
+                kcc->gravity = 0.0f;
+                kcc->velocity = {};
+                kcc->desiredMoveDir = {};
+                kcc->isGrounded = true;
+                kcc->isSwimming = false;
+            }
+        } else if (auto* kcc = world.TryGet<CharacterControllerComponent>(playerEntity_)) {
+            float fwdIn = gp.altForward;
+            float rightIn = gp.altRight;
+            if (playerControlCam) {
+                fwdIn = (std::fabs(gp.wasdForward) > 0.01f) ? gp.wasdForward : gp.altForward;
+                rightIn = (std::fabs(gp.wasdRight) > 0.01f) ? gp.wasdRight : gp.altRight;
+            }
+            if (auto* r = GetRenderer()) {
+                const auto f = r->GetCamera().GetForwardDir();
+                Vec3 camFwd{f.x, 0.0f, f.z};
+                camFwd = Normalize(camFwd, {0.0f, 0.0f, -1.0f});
+                Vec3 camRight = Normalize(Cross(camFwd, {0.0f, 1.0f, 0.0f}), {1.0f, 0.0f, 0.0f});
+                kcc->desiredMoveDir = camFwd * fwdIn + camRight * rightIn;
+            } else {
+                kcc->desiredMoveDir = {rightIn, 0.0f, -fwdIn};
+            }
+            kcc->sprint = gp.sprint;
+            if (ConsumeJumpPressed()) {
+                kcc->jumpRequested = true;
+            }
+        }
+        // Keep PlayerCharacter Head LookAt IK tracking the live camera position!
+        if (auto* anim = world.TryGet<AnimatorComponent>(playerEntity_)) {
+            if (auto* r = GetRenderer()) {
+                const auto cp = r->GetCamera().GetPosition();
+                anim->lookAtTarget = {cp.x, cp.y, cp.z};
+            }
+        }
+
+        // 3. Gently bob non-physics spawned props above the harbor deck
+        for (size_t i = 0; i < spawnedProps_.size(); ++i) {
+            if (world.Has<RigidBodyComponent>(spawnedProps_[i])) continue;
+            if (auto* tr = world.TryGet<TransformComponent>(spawnedProps_[i])) {
+                const float phase = simTime_ * 1.9f + static_cast<float>(i) * 0.9f;
+                Vec3 p = tr->position;
+                p.y = 1.45f + 0.28f * std::sin(phase);
+                tr->SetPosition(p);
+            }
+        }
+    }
+
+    void OnUpdate(World& world, float dtSeconds, const renderer::scene::CameraInputState& camInput,
+                  bool uiCapturesMouse) override {
+        const bool playMode = !GetEditor().IsEnabled() || GetEditor().IsInPlayMode();
+        if (!playMode) {
+            // In Editor Edit mode, yield camera freely to mouse/WASD editing unless user toggles orbit
+            SetFreeCameraKeyboardEnabled(true);
+            return;
+        }
+        SetFreeCameraKeyboardEnabled(!playerControlCam && !sailingBoat);
+        if (!uiCapturesMouse && !playerControlCam && !sailingBoat &&
+            (camInput.moveForward != 0.0f || camInput.moveRight != 0.0f ||
+             camInput.moveUp != 0.0f)) {
+            orbitCamera = false;
+        }
+        if (sailingBoat) {
+            if (const auto* bTr = world.TryGet<TransformComponent>(boatEntity_)) {
+                if (auto* r = GetRenderer()) {
+                    const Vec3 bp = bTr->worldMatrix.ExtractTranslation();
+                    Vec3 fwd = Quat::RotateVec(bTr->rotation, {0.0f, 0.0f, 1.0f});
+                    fwd.y = 0.0f;
+                    fwd = Normalize(fwd, {0.0f, 0.0f, 1.0f});
+                    const Vec3 desiredEye = bp - fwd * 8.4f + Vec3{0.0f, 4.1f, 0.0f};
+                    if (!hasChaseCam_) {
+                        chaseCamPos_ = desiredEye;
+                        hasChaseCam_ = true;
+                    } else {
+                        const float alpha = 1.0f - std::exp(-dtSeconds * 5.2f);
+                        chaseCamPos_ = Lerp(chaseCamPos_, desiredEye, alpha);
+                    }
+                    const Vec3 target = bp + fwd * 1.8f + Vec3{0.0f, 1.15f, 0.0f};
+                    const Vec3 d = target - chaseCamPos_;
+                    const float horiz = std::sqrt(d.x * d.x + d.z * d.z);
+                    r->GetCamera().SetPosition(chaseCamPos_.x, chaseCamPos_.y, chaseCamPos_.z);
+                    r->GetCamera().SetAngles(std::atan2(d.x, -d.z),
+                                             std::atan2(d.y, std::max(horiz, 1e-4f)));
+                }
+            }
+        } else if (playerControlCam) {
+            hasChaseCam_ = false;
+            if (!uiCapturesMouse && (camInput.rawMouseDx != 0.0f || camInput.rawMouseDy != 0.0f)) {
+                playerCamYaw_ -= camInput.rawMouseDx * 0.0045f;
+                playerCamPitchOff_ =
+                    std::clamp(playerCamPitchOff_ + camInput.rawMouseDy * 0.006f, -1.2f, 2.2f);
+            }
+            if (const auto* pTr = world.TryGet<TransformComponent>(playerEntity_)) {
+                if (auto* r = GetRenderer()) {
+                    const Vec3 p = pTr->worldMatrix.ExtractTranslation();
+                    const Vec3 target = p + Vec3{0.0f, 0.55f, 0.0f};
+                    const Vec3 eye =
+                        p + Vec3{std::sin(playerCamYaw_) * 5.6f, 3.1f + playerCamPitchOff_,
+                                 std::cos(playerCamYaw_) * 5.6f};
+                    const Vec3 d = target - eye;
+                    const float horiz = std::sqrt(d.x * d.x + d.z * d.z);
+                    r->GetCamera().SetPosition(eye.x, eye.y, eye.z);
+                    r->GetCamera().SetAngles(std::atan2(d.x, -d.z),
+                                             std::atan2(d.y, std::max(horiz, 1e-4f)));
+                }
+            }
+        } else if (orbitCamera) {
+            hasChaseCam_ = false;
+            orbitAngle_ += dtSeconds * 0.22f;
+            if (auto* r = GetRenderer()) {
+                constexpr float kRadius = 12.6f;
+                const float cx = std::sin(orbitAngle_) * kRadius;
+                const float cz = std::cos(orbitAngle_) * kRadius + 2.2f;
+                const float cy = 5.45f + 0.30f * std::sin(orbitAngle_ * 0.7f);
+                const float dx = -cx;
+                const float dy = 1.35f - cy;
+                const float dz = 2.2f - cz;
+                const float horiz = std::sqrt(dx * dx + dz * dz);
+                const float yaw = std::atan2(dx, -dz);
+                const float pitch = std::atan2(dy, std::max(horiz, 1e-4f));
+                r->GetCamera().SetPosition(cx, cy, cz);
+                r->GetCamera().SetAngles(yaw, pitch);
+            }
+        }
+    }
+
+    void OnBuildPlayHud(World& world, renderer::ui::DebugUiContext& ui,
+                        renderer::SceneRenderer& renderer,
+                        const BridgeSyncStats& stats) override {
+        // Count collectible Sea-Beacons & locate nearest uncollected beacon
+        uint32_t collected = 0u;
+        uint32_t total = 0u;
+        float nearestDist = 1e9f;
+        Vec3 playerPos{};
+        if (const auto* pTr = world.TryGet<TransformComponent>(playerEntity_)) {
+            playerPos = pTr->worldMatrix.ExtractTranslation();
+        }
+        world.ForEach<ScriptBehaviorComponent>(
+            [&](EntityId eid, const ScriptBehaviorComponent& sb) {
+                if (sb.scriptClass != "SeaCrystalCollectible") return;
+                ++total;
+                if (sb.stateTag != 0) {
+                    ++collected;
+                } else if (const auto* tr = world.TryGet<TransformComponent>(eid)) {
+                    const float d = Length(tr->worldMatrix.ExtractTranslation() - playerPos);
+                    if (d < nearestDist) nearestDist = d;
+                }
+            });
+
+        const auto rStats = renderer.GetLastFrameStats();
+        const auto au = GetAudio().GetStats();
+        const auto sc = GetScripts().GetStats(&world);
+        static const char* kWeatherNames[4] = {
+            "SUNSET SWELL", "STORMY NIGHT", "GOLDEN DAWN", "TROPICAL NOON",
+        };
+        const bool inspShown = !GetEditor().GetHideEditorPanelsInPlayMode();
+        const float panelY = inspShown ? 10.0f : 14.0f;
+        const float panelX = inspShown ? 372.0f : 14.0f;
+
+        if (ui.BeginPanel("e8_play_hud", "XTENGINE E8 — SUNSET HARBOR", panelX, panelY, 342.0f,
+                          296.0f)) {
+            char line[128];
+            if (total > 0u && collected >= total) {
+                std::snprintf(line, sizeof(line), "SEA BEACONS: %u/%u [HARBOR COMPLETE!]",
+                              collected, total);
+                ui.Label(line, {1.0f, 0.88f, 0.34f, 1.0f});
+            } else {
+                std::snprintf(line, sizeof(line), "SEA BEACONS: %u/%u  (NEAREST: %.1fM)",
+                              collected, total, nearestDist < 1e6f ? nearestDist : 0.0f);
+                ui.Label(line, {0.36f, 0.96f, 0.88f, 1.0f});
+            }
+
+            const char* modeStr = "ON FOOT (WASD+SPACE)";
+            float spd = 0.0f;
+            if (sailingBoat) {
+                modeStr = "SAILING BOAT (WASD+SHIFT)";
+                if (const auto* rb = world.TryGet<RigidBodyComponent>(boatEntity_)) {
+                    spd = std::sqrt(rb->linearVelocity.x * rb->linearVelocity.x +
+                                    rb->linearVelocity.z * rb->linearVelocity.z);
+                }
+            } else if (const auto* kcc = world.TryGet<CharacterControllerComponent>(playerEntity_)) {
+                if (kcc->isSwimming) modeStr = "SWIMMING IN FFT OCEAN";
+                spd = std::sqrt(kcc->velocity.x * kcc->velocity.x +
+                                kcc->velocity.z * kcc->velocity.z);
+            }
+            std::snprintf(line, sizeof(line), "MODE: %s | %.1f M/S", modeStr, spd);
+            ui.Label(line, {0.96f, 0.86f, 0.52f, 1.0f});
+
+            float sunElev = 7.5f;
+            bool dayCycle = false;
+            if (const auto* at = world.TryGet<AtmosphereComponent>(atmosphereEntity_)) {
+                sunElev = at->sunElevationDeg;
+                dayCycle = at->timeOfDayCycle;
+            }
+            std::snprintf(line, sizeof(line), "%s | SUN:%.0fDEG | CYCLE:%s",
+                          kWeatherNames[weatherPreset % 4u], sunElev, dayCycle ? "ON" : "OFF");
+            ui.Label(line, {0.76f, 0.88f, 0.98f, 1.0f});
+
+            std::snprintf(line, sizeof(line), "GPU:%.2fMS | SLOTS:%u | AUD:%s %uV | SO:v%u",
+                          rStats.gpuTotalMs, stats.activeMeshInstances, au.backendName.c_str(),
+                          au.activeVoices, sc.moduleVersion);
+            ui.Label(line, {0.66f, 0.94f, 0.72f, 1.0f});
+
+            ui.Separator();
+
+            const int r1 = ui.ButtonRow2(
+                "hud_boat", sailingBoat ? "DISEMBARK (E)" : "BOARD BOAT (E)", sailingBoat,
+                "hud_cam", playerControlCam ? "FREE CAM (C)" : "3RD CAM (C)", playerControlCam);
+            if (r1 == 1) {
+                ToggleBoardBoat(world);
+            } else if (r1 == 2) {
+                if (sailingBoat) ToggleBoardBoat(world);
+                playerControlCam = !playerControlCam;
+                orbitCamera = false;
+                SetFreeCameraKeyboardEnabled(!playerControlCam);
+            }
+
+            const int r2 = ui.ButtonRow2("hud_day", dayCycle ? "PAUSE DAY (T)" : "DAY CYCLE (T)",
+                                         dayCycle, "hud_wx", "WEATHER (N)", false);
+            if (r2 == 1) {
+                if (auto* at = world.TryGet<AtmosphereComponent>(atmosphereEntity_)) {
+                    at->timeOfDayCycle = !at->timeOfDayCycle;
+                    at->timeOfDaySpeed = 8.0f;
+                    at->dirty = true;
+                }
+            } else if (r2 == 2) {
+                ApplyWeatherPreset(world, weatherPreset + 1u);
+            }
+
+            const int r3 = ui.ButtonRow2("hud_ed", "3D EDITOR (P)", false, "hud_insp",
+                                         inspShown ? "HIDE INSPECTOR" : "INSPECTOR", inspShown);
+            if (r3 == 1) {
+                if (auto* r = GetRenderer()) {
+                    (void)GetEditor().ExitPie(world, GetBridge(), *r, &GetAssets(), &ui);
+                }
+            } else if (r3 == 2) {
+                GetEditor().SetHideEditorPanelsInPlayMode(inspShown);
+            }
+
+            const int r4 = ui.ButtonRow2("hud_crate", "DROP CRATE (B)", false, "hud_mute",
+                                         au.masterMuted ? "UNMUTE (M)" : "MUTE (M)",
+                                         au.masterMuted);
+            if (r4 == 1) SpawnPhysicsCrate(world);
+            if (r4 == 2) (void)GetAudio().ToggleMasterMute();
+        }
+        ui.EndPanel();
+
+        // Android touchscreen ergonomic bottom-right action pad (right thumb: JUMP / WAVE / BOAT)
+        if (IsAndroidNativeWindow()) {
+            const rhi::Extent2D fb = GetFramebufferExtent();
+            const float fbW = static_cast<float>(fb.width);
+            const float fbH = static_cast<float>(fb.height);
+            const float padW = 198.0f;
+            const float padH = 148.0f;
+            const float padX = std::max(370.0f, fbW - padW - 18.0f);
+            const float padY = std::max(14.0f, fbH - padH - 18.0f);
+            if (ui.BeginPanel("e8_touch_pad", "TOUCH CONTROLS", padX, padY, padW, padH)) {
+                ui.Label("L-STICK:MOVE | DRAG:LOOK", {0.72f, 0.88f, 0.96f, 1.0f});
+                const int ta1 = ui.ButtonRow2(
+                    "touch_jump", sailingBoat ? "BOOST" : "JUMP", true,
+                    "touch_boat", sailingBoat ? "DISEMBARK" : "SAIL BOAT", sailingBoat);
+                if (ta1 == 1) {
+                    TriggerJump();
+                } else if (ta1 == 2) {
+                    ToggleBoardBoat(world);
+                }
+                const int ta2 = ui.ButtonRow2("touch_wave", "WAVE", false, "touch_crate",
+                                              "+CRATE", false);
+                if (ta2 == 1) {
+                    if (auto* anim = world.TryGet<AnimatorComponent>(playerEntity_)) {
+                        const bool on = anim->upperBodyWaveWeight <= 0.5f;
+                        anim->upperBodyWaveWeight = on ? 1.0f : 0.0f;
+                        ui.ShowToast(on ? "WAVE MASK: ON" : "WAVE MASK: OFF", 1.5f);
+                    }
+                } else if (ta2 == 2) {
+                    SpawnPhysicsCrate(world);
+                }
+            }
+            ui.EndPanel();
+        }
+    }
+
+    void OnBuildUi(World& world, renderer::ui::DebugUiContext& ui,
+                   renderer::SceneRenderer& renderer,
+                   const BridgeSyncStats& stats) override {
+        const auto rStats = renderer.GetLastFrameStats();
+        const auto aStats = GetAssets().GetStats();
+        if (ui.BeginPanel("e1_world", "XTENGINE E2 WORLD", 14.0f, 266.0f, 344.0f, 444.0f)) {
+            char line[128];
+            std::snprintf(line, sizeof(line), "ECS ENTITIES: %u  (SLOTS %u/%u)",
+                          world.GetAliveEntityCount(), stats.activeMeshInstances,
+                          stats.poolCapacity);
+            ui.Label(line, {0.55f, 0.95f, 0.88f, 1.0f});
+
+            std::snprintf(line, sizeof(line), "ASSETS: %u/%u RDY | %.0fKB GPU | HR:%llu",
+                          aStats.readyCount, aStats.totalRegistered,
+                          static_cast<double>(aStats.totalGpuMeshBytes) / 1024.0,
+                          static_cast<unsigned long long>(aStats.hotReloadCount));
+            ui.Label(line, {0.72f, 0.96f, 0.68f, 1.0f});
+
+            std::snprintf(line, sizeof(line), "LIGHTS: %u  WORKERS: %u  GPU: %.2fms",
+                          stats.activeLights, GetJobs().GetWorkerCount(), rStats.gpuTotalMs);
+            ui.Label(line, {0.82f, 0.88f, 0.96f, 1.0f});
+
+            ui.Separator();
+
+            if (ui.Section("sec_ecs", "ECS & ASYNC GLTF STREAMING", true)) {
+                const int spawnAct = ui.ButtonRow2("btn_spawn", "+ SPAWN PROP", true,
+                                                   "btn_despawn", "- DESPAWN", false);
+                if (spawnAct == 1) SpawnDynamicProp(world);
+                if (spawnAct == 2) DespawnLastProp(world);
+
+                const int streamAct = ui.ButtonRow2("btn_glb", "+ STREAM GLB", true,
+                                                    "btn_gc", "GC UNUSED", false);
+                if (streamAct == 1) SpawnStreamedGltfProp(world);
+                if (streamAct == 2) {
+                    const uint32_t freed = GetAssets().CollectUnused(&renderer);
+                    char buf[64];
+                    std::snprintf(buf, sizeof(buf), "ASSET GC FREED %u ENTRY", freed);
+                    ui.ShowToast(buf, 2.0f, false);
+                }
+
+                const int ioAct = ui.ButtonRow2("btn_save", "SAVE SCENE.JSON", false,
+                                                "btn_load", "RELOAD JSON", false);
+                if (ioAct == 1) SaveSceneToVfs(world);
+                if (ioAct == 2) LoadSceneFromVfs(world);
+            }
+
+            if (ui.Section("sec_env", "ENVIRONMENT & LIGHTING", true)) {
+                if (auto* atmo = world.TryGet<AtmosphereComponent>(atmosphereEntity_)) {
+                    const int mood = ui.ButtonRow2("btn_sunset", "GOLDEN SUNSET",
+                                                   atmo->sunElevationDeg < 15.0f,
+                                                   "btn_noon", "BRIGHT NOON",
+                                                   atmo->sunElevationDeg >= 15.0f);
+                    if (mood == 1) {
+                        atmo->sunAzimuthDeg = 180.0f;
+                        atmo->sunElevationDeg = 7.5f;
+                        atmo->cloudCoverage = 0.56f;
+                        atmo->dirty = true;
+                        ui.ShowToast("MOOD: GOLDEN SUNSET", 1.8f);
+                    } else if (mood == 2) {
+                        atmo->sunAzimuthDeg = 140.0f;
+                        atmo->sunElevationDeg = 46.0f;
+                        atmo->cloudCoverage = 0.44f;
+                        atmo->dirty = true;
+                        ui.ShowToast("MOOD: BRIGHT NOON", 1.8f);
+                    }
+                    if (ui.SliderFloat("s_sun_el", "SUN ELEV", &atmo->sunElevationDeg, -4.0f,
+                                       65.0f, "%.1f")) {
+                        atmo->dirty = true;
+                    }
+                    if (ui.SliderFloat("s_clouds", "CLOUDS", &atmo->cloudCoverage, 0.15f, 0.85f,
+                                       "%.2f")) {
+                        atmo->dirty = true;
+                    }
+                }
+                if (auto* oc = world.TryGet<OceanComponent>(oceanEntity_)) {
+                    if (ui.SliderFloat("s_wind", "OCEAN WIND", &oc->windSpeed, 3.0f, 26.0f,
+                                       "%.1f")) {
+                        oc->dirty = true;
+                    }
+                    if (ui.SliderFloat("s_chop", "CHOPPINESS", &oc->choppiness, 0.2f, 2.2f,
+                                       "%.2f")) {
+                        oc->dirty = true;
+                    }
+                }
+            }
+
+            if (ui.Section("sec_view", "PIPELINE & CAMERA", true)) {
+                ui.Checkbox("chk_orbit", "AUTO-ORBIT CAMERA", &orbitCamera);
+                bool visOn = renderer.IsVisBufferActive();
+                if (ui.Checkbox("chk_visbuf", "VISIBILITY BUFFER", &visOn)) {
+                    (void)renderer.SetVisBufferEnabled(visOn);
+                }
+                const int viewStep = ui.CycleSelector(
+                    "cyc_view", "DEBUG VIEW",
+                    renderer::DebugViewModeName(renderer.GetDebugViewMode()));
+                if (viewStep > 0) {
+                    renderer.CycleDebugViewMode();
+                } else if (viewStep < 0) {
+                    const uint32_t cur = static_cast<uint32_t>(renderer.GetDebugViewMode());
+                    const uint32_t cnt = static_cast<uint32_t>(renderer::DebugViewMode::Count);
+                    renderer.SetDebugViewMode(
+                        static_cast<renderer::DebugViewMode>((cur + cnt - 1u) % cnt));
+                }
+            }
+        }
+        ui.EndPanel();
+    }
+
+private:
+    void BuildDefaultShowcaseWorld(World& world) {
+        world.Clear();
+        armRoots_.clear();
+        spawnedProps_.clear();
+
+        // 1. Environment singletons (Atmosphere + Ocean)
+        atmosphereEntity_ = world.CreateEntity("SkyAtmosphere");
+        auto& atmo = world.Emplace<AtmosphereComponent>(atmosphereEntity_);
+        atmo.enabled = true;
+        atmo.cloudsEnabled = true;
+        atmo.sunAzimuthDeg = 180.0f;
+        atmo.sunElevationDeg = 7.5f;
+        atmo.cloudCoverage = 0.56f;
+        atmo.cloudDensity = 1.25f;
+        atmo.cloudWindSpeed = 0.75f;
+        atmo.dirty = true;
+
+        oceanEntity_ = world.CreateEntity("PacificOcean");
+        world.Emplace<TransformComponent>(oceanEntity_).SetPosition({0.0f, -0.35f, 0.0f});
+        auto& oc = world.Emplace<OceanComponent>(oceanEntity_);
+        oc.enabled = true;
+        oc.waterLevel = -0.35f;
+        oc.windSpeed = 14.5f;
+        oc.choppiness = 1.35f;
+        oc.waveAmplitude = 1.15f;
+        oc.turbidity = 1.0f;
+        oc.dirty = true;
+        auto& ocAud = world.Emplace<AudioSourceComponent>(oceanEntity_);
+        ocAud.clipName = "OceanSurf";
+        ocAud.bus = static_cast<uint8_t>(audio::AudioBus::Ambient);
+        ocAud.volume = 0.62f;
+        ocAud.looping = true;
+        ocAud.playOnStart = true;
+        ocAud.spatialize = false;
+
+        // 2. Architectural Harbor Platform above FFT Ocean
+        const EntityId harborRoot = world.CreateEntity("HarborRoot");
+        auto& hrTr = world.Emplace<TransformComponent>(harborRoot);
+        hrTr.SetPosition({0.0f, 0.35f, 0.0f});
+
+        // Main tiled marble/stone deck slab (exact static collider matching Plane half-extents 0.70x0.08x0.70)
+        const EntityId deck = world.CreateEntity("HarborDeck");
+        auto& deckTr = world.Emplace<TransformComponent>(deck);
+        deckTr.SetPosition({0.0f, 0.0f, 0.0f});
+        deckTr.SetUniformScale(5.2f);
+        auto& deckMr = world.Emplace<MeshRendererComponent>(deck);
+        deckMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Plane);
+        deckMr.materialSlot = 0u;
+        deckMr.color[0] = 0.88f;
+        deckMr.color[1] = 0.83f;
+        deckMr.color[2] = 0.76f;
+        auto& deckCol = world.Emplace<ColliderComponent>(deck);
+        deckCol.shape = ColliderShape::Box;
+        deckCol.halfExtents = {0.70f, 0.08f, 0.70f};
+        world.SetParent(deck, harborRoot);
+
+        // Stepped inner plinth (0.144m step above deck -> smoothly climbable by KCC!)
+        const EntityId plinth = world.CreateEntity("HarborPlinth");
+        auto& plTr = world.Emplace<TransformComponent>(plinth);
+        plTr.SetPosition({0.0f, 0.36f, 0.0f});
+        plTr.SetUniformScale(2.5f);
+        auto& plMr = world.Emplace<MeshRendererComponent>(plinth);
+        plMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Plane);
+        plMr.materialSlot = 2u;
+        plMr.color[0] = 0.78f;
+        plMr.color[1] = 0.82f;
+        plMr.color[2] = 0.88f;
+        auto& plCol = world.Emplace<ColliderComponent>(plinth);
+        plCol.shape = ColliderShape::Box;
+        plCol.halfExtents = {0.70f, 0.08f, 0.70f};
+        world.SetParent(plinth, harborRoot);
+
+        // Central pedestal anchoring the floating Orrery cleanly to the harbor deck
+        const EntityId pedestal = world.CreateEntity("OrreryPedestal");
+        auto& pedTr = world.Emplace<TransformComponent>(pedestal);
+        pedTr.SetPosition({0.0f, 1.02f, 0.0f});
+        pedTr.SetUniformScale(0.88f);
+        auto& pedMr = world.Emplace<MeshRendererComponent>(pedestal);
+        pedMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Cylinder);
+        pedMr.materialSlot = 2u;
+        pedMr.color[0] = 0.76f;
+        pedMr.color[1] = 0.82f;
+        pedMr.color[2] = 0.90f;
+        auto& pedCol = world.Emplace<ColliderComponent>(pedestal);
+        pedCol.shape = ColliderShape::Capsule;
+        pedCol.radius = 0.56f;
+        pedCol.halfHeight = 0.55f;
+        world.SetParent(pedestal, harborRoot);
+
+        // 4 corner mooring pillars piercing into the FFT ocean + glowing beacon spheres & lights
+        const float cornerCoords[4][2] = {
+            {-3.15f, -3.15f}, {3.15f, -3.15f}, {3.15f, 3.15f}, {-3.15f, 3.15f},
+        };
+        const float beaconColors[4][3] = {
+            {1.0f, 0.65f, 0.25f}, {0.32f, 0.88f, 1.0f}, {1.0f, 0.58f, 0.32f}, {0.42f, 0.92f, 0.82f},
+        };
+        for (int i = 0; i < 4; ++i) {
+            const EntityId pillar = world.CreateEntity("PierPillar_" + std::to_string(i));
+            auto& pTr = world.Emplace<TransformComponent>(pillar);
+            pTr.SetPosition({cornerCoords[i][0], 0.10f, cornerCoords[i][1]});
+            pTr.SetUniformScale(1.45f);
+            auto& pMr = world.Emplace<MeshRendererComponent>(pillar);
+            pMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Cylinder);
+            pMr.materialSlot = 1u;
+            pMr.color[0] = 0.86f;
+            pMr.color[1] = 0.74f;
+            pMr.color[2] = 0.52f;
+            auto& pCol = world.Emplace<ColliderComponent>(pillar);
+            pCol.shape = ColliderShape::Box;
+            pCol.halfExtents = {0.56f, 0.82f, 0.56f};
+            world.SetParent(pillar, harborRoot);
+
+            const EntityId beacon = world.CreateEntity("PierBeacon_" + std::to_string(i));
+            auto& bTr = world.Emplace<TransformComponent>(beacon);
+            bTr.SetPosition({0.0f, 1.05f, 0.0f});
+            bTr.SetUniformScale(0.30f);
+            auto& bMr = world.Emplace<MeshRendererComponent>(beacon);
+            bMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Sphere);
+            bMr.materialSlot = 3u;
+            bMr.color[0] = beaconColors[i][0];
+            bMr.color[1] = beaconColors[i][1];
+            bMr.color[2] = beaconColors[i][2];
+            auto& bLt = world.Emplace<LightComponent>(beacon);
+            bLt.kind = LightComponent::Kind::Point;
+            bLt.color[0] = beaconColors[i][0];
+            bLt.color[1] = beaconColors[i][1];
+            bLt.color[2] = beaconColors[i][2];
+            bLt.intensity = 16.0f;
+            bLt.range = 14.0f;
+            auto& bScr = world.Emplace<ScriptBehaviorComponent>(beacon);
+            bScr.scriptClass = "HarborBeaconPulse";
+            bScr.paramA = 2.2f;
+            bScr.paramB = 0.14f;
+            bScr.paramC = static_cast<float>(i) * 1.5707963f;
+            world.SetParent(beacon, pillar);
+        }
+
+        // 3. Multi-level animated hierarchical Orbital Orrery (Root -> Arm -> Satellites + Lights)
+        orreryRoot_ = world.CreateEntity("OrreryRoot");
+        auto& orTr = world.Emplace<TransformComponent>(orreryRoot_);
+        orTr.SetPosition({0.0f, 2.55f, 0.0f});
+        auto& orAud = world.Emplace<AudioSourceComponent>(orreryRoot_);
+        orAud.clipName = "OrreryHum";
+        orAud.bus = static_cast<uint8_t>(audio::AudioBus::Ambient);
+        orAud.volume = 0.55f;
+        orAud.looping = true;
+        orAud.playOnStart = true;
+        orAud.spatialize = true;
+        orAud.minDistance = 4.5f;
+        orAud.maxDistance = 32.0f;
+        auto& orScr = world.Emplace<ScriptBehaviorComponent>(orreryRoot_);
+        orScr.scriptClass = "OrreryHarmonicDriver";
+        orScr.paramA = 1.6f;
+        orScr.paramB = 0.22f;
+        orScr.paramC = 0.0f;
+
+        const EntityId coreSphere = world.CreateEntity("SolarCore");
+        auto& csTr = world.Emplace<TransformComponent>(coreSphere);
+        csTr.SetUniformScale(1.05f);
+        auto& csMr = world.Emplace<MeshRendererComponent>(coreSphere);
+        csMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Sphere);
+        csMr.materialSlot = 1u;
+        csMr.color[0] = 1.0f;
+        csMr.color[1] = 0.80f;
+        csMr.color[2] = 0.36f;
+        world.SetParent(coreSphere, orreryRoot_);
+
+        const float armColors[3][3] = {
+            {0.96f, 0.42f, 0.30f},
+            {0.28f, 0.84f, 0.96f},
+            {0.96f, 0.82f, 0.34f},
+        };
+        for (int a = 0; a < 3; ++a) {
+            const float ang = static_cast<float>(a) * 2.0943951f;  // 120 deg
+            const EntityId arm = world.CreateEntity("OrbitalArm_" + std::to_string(a));
+            auto& aTr = world.Emplace<TransformComponent>(arm);
+            aTr.SetPosition({std::cos(ang) * 2.75f, 0.15f * std::sin(ang * 2.0f),
+                             std::sin(ang) * 2.75f});
+            aTr.SetUniformScale(0.58f);
+            auto& aMr = world.Emplace<MeshRendererComponent>(arm);
+            aMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Cube);
+            aMr.materialSlot = static_cast<uint32_t>((a + 2) % 4);
+            aMr.color[0] = armColors[a][0];
+            aMr.color[1] = armColors[a][1];
+            aMr.color[2] = armColors[a][2];
+            auto& aLt = world.Emplace<LightComponent>(arm);
+            aLt.kind = LightComponent::Kind::Point;
+            aLt.color[0] = armColors[a][0];
+            aLt.color[1] = armColors[a][1];
+            aLt.color[2] = armColors[a][2];
+            aLt.intensity = 14.0f;
+            aLt.range = 12.0f;
+            world.SetParent(arm, orreryRoot_);
+            armRoots_.push_back(arm);
+
+            // Grandchildren orbiting each arm (depth = 2!)
+            for (int m = 0; m < 2; ++m) {
+                const float sign = (m == 0) ? 1.0f : -1.0f;
+                const EntityId moon =
+                    world.CreateEntity("Moon_" + std::to_string(a) + "_" + std::to_string(m));
+                auto& mTr = world.Emplace<TransformComponent>(moon);
+                mTr.SetPosition({sign * 1.65f, sign * 0.55f, 0.0f});
+                mTr.SetUniformScale(0.46f);
+                auto& mMr = world.Emplace<MeshRendererComponent>(moon);
+                mMr.meshId = static_cast<uint32_t>(m == 0 ? PrimitiveMesh::Sphere
+                                                          : PrimitiveMesh::Cylinder);
+                mMr.materialSlot = static_cast<uint32_t>((a + m) % 4);
+                mMr.color[0] = 0.88f;
+                mMr.color[1] = 0.92f;
+                mMr.color[2] = 0.98f;
+                world.SetParent(moon, arm);
+            }
+        }
+
+        // 4. E2: Async Multi-glTF Streamed Showcase Models on the harbor deck edges
+        // (start with placeholder Cube, seamlessly swap to real glTF geometry + BLAS at 0 WaitIdle!)
+        struct StreamedExhibit {
+            const char* name;
+            const char* vfsPath;
+            float x, y, z;
+            float scale;
+            uint32_t matSlot;
+            float r, g, b;
+        };
+        const StreamedExhibit exhibits[3] = {
+            {"StreamedGltf_Robot", "assets://assets/models/animated_robot_showcase.glb",
+             0.0f, 1.25f, 2.35f, 0.88f, 1u, 0.96f, 0.86f, 0.72f},
+            {"StreamedGltf_Pbr", "assets://assets/models/pbr_showcase.glb",
+             -2.35f, 1.15f, 0.0f, 0.82f, 2u, 0.78f, 0.92f, 1.0f},
+            {"StreamedGltf_Glass", "assets://assets/models/gi_clearcoat_glass_showcase.glb",
+             2.35f, 1.15f, 0.0f, 0.82f, 3u, 1.0f, 0.82f, 0.68f},
+        };
+        for (const auto& ex : exhibits) {
+            const EntityId gEnt = world.CreateEntity(ex.name);
+            auto& gTr = world.Emplace<TransformComponent>(gEnt);
+            gTr.SetPosition({ex.x, ex.y, ex.z});
+            gTr.SetUniformScale(ex.scale);
+            auto& gMr = world.Emplace<MeshRendererComponent>(gEnt);
+            gMr.meshAssetPath = ex.vfsPath;
+            gMr.placeholderMeshId = static_cast<uint32_t>(PrimitiveMesh::Cube);
+            gMr.materialSlot = ex.matSlot;
+            gMr.color[0] = ex.r;
+            gMr.color[1] = ex.g;
+            gMr.color[2] = ex.b;
+            world.SetParent(gEnt, harborRoot);
+        }
+
+        // 5. E4 Physics, KCC Staircase/Jetty, Stackable Crates & M23 FFT Ocean Buoyancy Fleet
+        // (All rendered meshes use uniform scale so visual geometry matches physics colliders 1:1!)
+        // 5a. Two-segment Wooden Jetty extending straight out over the live FFT waves (top y = 0.74m)
+        for (int j = 0; j < 2; ++j) {
+            const EntityId jetty = world.CreateEntity("OceanJetty_" + std::to_string(j));
+            auto& jTr = world.Emplace<TransformComponent>(jetty);
+            jTr.SetPosition({0.0f, 0.56f, 4.85f + static_cast<float>(j) * 2.85f});
+            jTr.SetUniformScale(2.25f);
+            auto& jMr = world.Emplace<MeshRendererComponent>(jetty);
+            jMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Plane);
+            jMr.materialSlot = 1u;
+            jMr.color[0] = 0.72f;
+            jMr.color[1] = 0.54f;
+            jMr.color[2] = 0.36f;
+            auto& jCol = world.Emplace<ColliderComponent>(jetty);
+            jCol.shape = ColliderShape::Box;
+            jCol.halfExtents = {0.70f, 0.08f, 0.70f};
+        }
+
+        // 5b. 3-Step Uniform Staircase inside East deck edge for KCC automatic step-up testing
+        for (int s = 0; s < 3; ++s) {
+            const EntityId step = world.CreateEntity("DeckStep_" + std::to_string(s));
+            auto& sTr = world.Emplace<TransformComponent>(step);
+            // Each Plane slab at uniform scale 1.25 has half-height 0.10m; step rises 0.22m/step
+            sTr.SetPosition({2.35f, 0.88f + static_cast<float>(s) * 0.22f,
+                             1.55f - static_cast<float>(s) * 1.05f});
+            sTr.SetUniformScale(1.25f);
+            auto& sMr = world.Emplace<MeshRendererComponent>(step);
+            sMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Plane);
+            sMr.materialSlot = 2u;
+            sMr.color[0] = 0.76f + 0.05f * static_cast<float>(s);
+            sMr.color[1] = 0.80f + 0.04f * static_cast<float>(s);
+            sMr.color[2] = 0.88f;
+            auto& sCol = world.Emplace<ColliderComponent>(step);
+            sCol.shape = ColliderShape::Box;
+            sCol.halfExtents = {0.70f, 0.08f, 0.70f};
+        }
+
+        // 5c. E5 Articulated 15-Bone Bipedal KCC Character (FSM + 1D BlendTree + 2-Bone Foot IK + LookAt IK + Wave Mask)
+        {
+            playerEntity_ = world.CreateEntity("PlayerCharacter");
+            auto& pTr = world.Emplace<TransformComponent>(playerEntity_);
+            pTr.SetPosition({-0.42f, 1.54f, 5.25f});
+            pTr.SetUniformScale(1.0f);  // Unit scale so bone offsets match world meters 1:1
+            auto& kcc = world.Emplace<CharacterControllerComponent>(playerEntity_);
+            kcc.radius = 0.34f;
+            kcc.halfHeight = 0.44f;
+            kcc.maxSlopeAngleDeg = 46.0f;
+            kcc.stepHeight = 0.38f;
+            kcc.moveSpeed = 4.8f;
+            kcc.jumpSpeed = 6.4f;
+
+            auto& anim = world.Emplace<AnimatorComponent>(playerEntity_);
+            anim.enabled = true;
+            anim.driveFromKcc = true;
+            anim.enableFootIk = true;
+            anim.footIkWeight = 1.0f;
+            anim.enableLookAtIk = true;
+            anim.lookAtWeight = 0.78f;
+            anim.lookAtTarget = {6.6f, 5.5f, 13.6f};
+
+            struct LimbPart {
+                const char* name;
+                const char* bone;
+                Vec3 localOff;
+                PrimitiveMesh prim;
+                float scale;
+                uint32_t mat;
+                float r, g, b;
+            };
+            const LimbPart parts[] = {
+                {"PlayerPelvis", "Pelvis", {0.0f, 0.0f, 0.0f}, PrimitiveMesh::Cube, 0.32f, 2u,
+                 0.16f, 0.28f, 0.46f},
+                {"PlayerChest", "Chest", {0.0f, 0.0f, 0.0f}, PrimitiveMesh::Cube, 0.44f, 2u,
+                 0.18f, 0.70f, 0.96f},
+                {"PlayerHead", "Head", {0.0f, 0.02f, 0.0f}, PrimitiveMesh::Sphere, 0.24f, 3u,
+                 0.96f, 0.84f, 0.48f},
+                {"PlayerVisor", "Head", {0.0f, 0.04f, 0.19f}, PrimitiveMesh::Sphere, 0.12f, 3u,
+                 0.32f, 0.96f, 1.0f},
+                {"PlayerArmL", "UpperArmL", {0.0f, -0.15f, 0.0f}, PrimitiveMesh::Cylinder, 0.20f,
+                 0u, 0.76f, 0.84f, 0.94f},
+                {"PlayerHandL", "ForeArmL", {0.0f, -0.24f, 0.0f}, PrimitiveMesh::Sphere, 0.12f, 1u,
+                 0.96f, 0.74f, 0.32f},
+                {"PlayerArmR", "UpperArmR", {0.0f, -0.15f, 0.0f}, PrimitiveMesh::Cylinder, 0.20f,
+                 0u, 0.76f, 0.84f, 0.94f},
+                {"PlayerHandR", "ForeArmR", {0.0f, -0.24f, 0.0f}, PrimitiveMesh::Sphere, 0.13f, 3u,
+                 1.0f, 0.68f, 0.24f},
+                {"PlayerThighL", "ThighL", {0.0f, -0.19f, 0.0f}, PrimitiveMesh::Cylinder, 0.22f,
+                 2u, 0.22f, 0.42f, 0.72f},
+                {"PlayerShinL", "ShinL", {0.0f, -0.19f, 0.0f}, PrimitiveMesh::Cylinder, 0.19f, 0u,
+                 0.70f, 0.78f, 0.88f},
+                {"PlayerFootL", "FootL", {0.0f, 0.03f, 0.06f}, PrimitiveMesh::Cube, 0.21f, 1u,
+                 0.96f, 0.52f, 0.18f},
+                {"PlayerThighR", "ThighR", {0.0f, -0.19f, 0.0f}, PrimitiveMesh::Cylinder, 0.22f,
+                 2u, 0.22f, 0.42f, 0.72f},
+                {"PlayerShinR", "ShinR", {0.0f, -0.19f, 0.0f}, PrimitiveMesh::Cylinder, 0.19f, 0u,
+                 0.70f, 0.78f, 0.88f},
+                {"PlayerFootR", "FootR", {0.0f, 0.03f, 0.06f}, PrimitiveMesh::Cube, 0.21f, 1u,
+                 0.96f, 0.52f, 0.18f},
+            };
+            for (const auto& lp : parts) {
+                const EntityId limb = world.CreateEntity(lp.name);
+                auto& lTr = world.Emplace<TransformComponent>(limb);
+                lTr.SetUniformScale(lp.scale);
+                auto& lMr = world.Emplace<MeshRendererComponent>(limb);
+                lMr.meshId = static_cast<uint32_t>(lp.prim);
+                lMr.materialSlot = lp.mat;
+                lMr.color[0] = lp.r;
+                lMr.color[1] = lp.g;
+                lMr.color[2] = lp.b;
+                auto& ba = world.Emplace<BoneAttachmentComponent>(limb);
+                ba.boneName = lp.bone;
+                ba.localOffset = lp.localOff;
+                world.SetParent(limb, playerEntity_);
+            }
+        }
+
+        // 5d. 3 Pushable Dynamic Buoyant Crates stacked cleanly on the Jetty end
+        const float crateColors[3][3] = {
+            {0.86f, 0.58f, 0.28f},
+            {0.76f, 0.48f, 0.26f},
+            {0.92f, 0.70f, 0.36f},
+        };
+        const float crateYaws[3] = {0.0f, 0.16f, -0.12f};
+        for (int c = 0; c < 3; ++c) {
+            const EntityId crate = world.CreateEntity("StackCrate_" + std::to_string(c));
+            auto& cTr = world.Emplace<TransformComponent>(crate);
+            constexpr float kScale = 0.58f;
+            constexpr float kHalfY = 0.57735f * kScale;
+            cTr.SetPosition({0.55f,
+                             0.74f + kHalfY + static_cast<float>(c) * (2.0f * kHalfY + 0.004f),
+                             7.65f});
+            cTr.SetRotation(Quat::FromAxisAngle({0.0f, 1.0f, 0.0f}, crateYaws[c]));
+            cTr.SetUniformScale(kScale);
+            auto& cMr = world.Emplace<MeshRendererComponent>(crate);
+            cMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Cube);
+            cMr.materialSlot = static_cast<uint32_t>((c + 1) % 4);
+            cMr.color[0] = crateColors[c][0];
+            cMr.color[1] = crateColors[c][1];
+            cMr.color[2] = crateColors[c][2];
+            auto& rb = world.Emplace<RigidBodyComponent>(crate);
+            rb.motionType = BodyMotionType::Dynamic;
+            rb.mass = 155.0f;
+            rb.restitution = 0.08f;
+            rb.friction = 0.65f;
+            auto& col = world.Emplace<ColliderComponent>(crate);
+            col.shape = ColliderShape::Box;
+            col.halfExtents = {0.57735f, 0.57735f, 0.57735f};
+            auto& bu = world.Emplace<BuoyancyComponent>(crate);
+            bu.waterDensity = 1025.0f;
+            bu.volumeScale = 1.0f;
+            bu.linearWaterDrag = 2.8f;
+            bu.angularWaterDrag = 3.2f;
+        }
+
+        // 5e. Multi-Part Floating Wooden Harbor Sailboat with 6-point Archimedes buoyancy + Sail + Lantern
+        // Placed in clear sunlit center-right foreground water so pitch/roll/heave shine on camera!
+        {
+            const EntityId boat = world.CreateEntity("BuoyantBoat");
+            boatEntity_ = boat;
+            auto& bTr = world.Emplace<TransformComponent>(boat);
+            bTr.SetPosition({3.65f, -0.22f, 6.75f});
+            bTr.SetUniformScale(1.0f);
+            auto& rb = world.Emplace<RigidBodyComponent>(boat);
+            rb.motionType = BodyMotionType::Dynamic;
+            rb.mass = 760.0f;
+            rb.linearDamping = 0.14f;
+            rb.angularDamping = 0.25f;
+            rb.allowSleep = false;
+            auto& col = world.Emplace<ColliderComponent>(boat);
+            col.shape = ColliderShape::Box;
+            col.halfExtents = {0.85f, 0.28f, 1.75f};
+            auto& bu = world.Emplace<BuoyancyComponent>(boat);
+            bu.waterDensity = 1025.0f;
+            bu.volumeScale = 1.18f;
+            bu.linearWaterDrag = 2.4f;
+            bu.angularWaterDrag = 3.2f;
+            bu.waveHorizontalPush = 0.28f;
+            bu.pointCount = 6u;
+            bu.points[0] = {{-0.72f, -0.22f, -1.35f}, 0.44f};
+            bu.points[1] = {{0.72f, -0.22f, -1.35f}, 0.44f};
+            bu.points[2] = {{-0.78f, -0.24f, 0.0f}, 0.46f};
+            bu.points[3] = {{0.78f, -0.24f, 0.0f}, 0.46f};
+            bu.points[4] = {{-0.62f, -0.22f, 1.35f}, 0.44f};
+            bu.points[5] = {{0.62f, -0.22f, 1.35f}, 0.44f};
+            auto& bAud = world.Emplace<AudioSourceComponent>(boat);
+            bAud.clipName = "BuoyBell";
+            bAud.bus = static_cast<uint8_t>(audio::AudioBus::Sfx);
+            bAud.volume = 0.85f;
+            bAud.looping = true;
+            bAud.playOnStart = true;
+            bAud.spatialize = true;
+            bAud.minDistance = 4.2f;
+            bAud.maxDistance = 36.0f;
+            bAud.dopplerScale = 1.0f;
+
+            // 3 uniform-scale mahogany hull sections -> visually pitches & rolls with boat quaternion!
+            struct HullPart {
+                const char* name;
+                float y, z, scale;
+                float r, g, b;
+            };
+            const HullPart hullParts[3] = {
+                {"BoatHull_Stern", 0.02f, -1.05f, 1.25f, 0.64f, 0.36f, 0.18f},
+                {"BoatHull_Mid", 0.00f, 0.00f, 1.42f, 0.72f, 0.42f, 0.22f},
+                {"BoatHull_Bow", 0.06f, 1.05f, 1.12f, 0.68f, 0.38f, 0.20f},
+            };
+            for (const auto& hp : hullParts) {
+                const EntityId seg = world.CreateEntity(hp.name);
+                auto& sTr = world.Emplace<TransformComponent>(seg);
+                sTr.SetPosition({0.0f, hp.y, hp.z});
+                sTr.SetUniformScale(hp.scale);
+                auto& sMr = world.Emplace<MeshRendererComponent>(seg);
+                sMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Plane);
+                sMr.materialSlot = 1u;
+                sMr.color[0] = hp.r;
+                sMr.color[1] = hp.g;
+                sMr.color[2] = hp.b;
+                world.SetParent(seg, boat);
+            }
+
+            // Wheelhouse cabin riding with the boat's pitch & roll
+            const EntityId cabin = world.CreateEntity("BoatCabin");
+            auto& cTr = world.Emplace<TransformComponent>(cabin);
+            cTr.SetPosition({0.0f, 0.46f, -0.45f});
+            cTr.SetUniformScale(0.68f);
+            auto& cMr = world.Emplace<MeshRendererComponent>(cabin);
+            cMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Cube);
+            cMr.materialSlot = 0u;
+            cMr.color[0] = 0.94f;
+            cMr.color[1] = 0.90f;
+            cMr.color[2] = 0.82f;
+            world.SetParent(cabin, boat);
+
+            // Tall Sailboat Mast, Billowing Cream-White Sail & Masthead Pennant (E8)
+            const EntityId mast = world.CreateEntity("BoatMast");
+            auto& mTr = world.Emplace<TransformComponent>(mast);
+            mTr.SetPosition({0.0f, 1.05f, 0.35f});
+            mTr.SetUniformScale(0.76f);
+            auto& mMr = world.Emplace<MeshRendererComponent>(mast);
+            mMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Cylinder);
+            mMr.materialSlot = 2u;
+            mMr.color[0] = 0.88f;
+            mMr.color[1] = 0.72f;
+            mMr.color[2] = 0.42f;
+            world.SetParent(mast, boat);
+
+            const EntityId sailLo = world.CreateEntity("BoatSail_Lower");
+            auto& slTr = world.Emplace<TransformComponent>(sailLo);
+            slTr.SetPosition({0.0f, 1.25f, 0.48f});
+            slTr.SetRotation(Quat::FromAxisAngle({1.0f, 0.0f, 0.0f}, 1.48f));
+            slTr.SetUniformScale(1.38f);
+            auto& slMr = world.Emplace<MeshRendererComponent>(sailLo);
+            slMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Plane);
+            slMr.materialSlot = 0u;
+            slMr.color[0] = 0.98f;
+            slMr.color[1] = 0.94f;
+            slMr.color[2] = 0.86f;
+            world.SetParent(sailLo, boat);
+
+            const EntityId sailHi = world.CreateEntity("BoatSail_Upper");
+            auto& shTr = world.Emplace<TransformComponent>(sailHi);
+            shTr.SetPosition({0.0f, 2.25f, 0.42f});
+            shTr.SetRotation(Quat::FromAxisAngle({1.0f, 0.0f, 0.0f}, 1.54f));
+            shTr.SetUniformScale(0.96f);
+            auto& shMr = world.Emplace<MeshRendererComponent>(sailHi);
+            shMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Plane);
+            shMr.materialSlot = 0u;
+            shMr.color[0] = 0.99f;
+            shMr.color[1] = 0.96f;
+            shMr.color[2] = 0.90f;
+            world.SetParent(sailHi, boat);
+
+            const EntityId pennant = world.CreateEntity("BoatPennant");
+            auto& pnTr = world.Emplace<TransformComponent>(pennant);
+            pnTr.SetPosition({0.0f, 2.88f, 0.25f});
+            pnTr.SetUniformScale(0.24f);
+            auto& pnMr = world.Emplace<MeshRendererComponent>(pennant);
+            pnMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Sphere);
+            pnMr.materialSlot = 3u;
+            pnMr.color[0] = 0.98f;
+            pnMr.color[1] = 0.34f;
+            pnMr.color[2] = 0.22f;
+            world.SetParent(pennant, boat);
+
+            const EntityId lantern = world.CreateEntity("BoatLantern");
+            auto& lTr = world.Emplace<TransformComponent>(lantern);
+            lTr.SetPosition({0.0f, 1.38f, -0.45f});
+            lTr.SetUniformScale(0.28f);
+            auto& lMr = world.Emplace<MeshRendererComponent>(lantern);
+            lMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Sphere);
+            lMr.materialSlot = 3u;
+            lMr.color[0] = 1.0f;
+            lMr.color[1] = 0.76f;
+            lMr.color[2] = 0.34f;
+            auto& lLt = world.Emplace<LightComponent>(lantern);
+            lLt.kind = LightComponent::Kind::Point;
+            lLt.color[0] = 1.0f;
+            lLt.color[1] = 0.72f;
+            lLt.color[2] = 0.30f;
+            lLt.intensity = 18.0f;
+            lLt.range = 14.0f;
+            world.SetParent(lantern, boat);
+        }
+
+        // 5g. E8 Playable Harbor Sea-Beacon Hunt (5 Glowing Collectibles driven by HarborGameplay .so!)
+        {
+            struct BeaconDef {
+                const char* name;
+                float x, y, z;
+                float pitch;
+            };
+            const BeaconDef beacons[5] = {
+                {"SeaBeacon_Stairs", 2.35f, 2.15f, -0.55f, 1.00f},
+                {"SeaBeacon_Jetty", 0.0f, 1.55f, 8.25f, 1.12f},
+                {"SeaBeacon_EastCove", 9.20f, 0.72f, 10.80f, 1.26f},
+                {"SeaBeacon_Channel", -6.80f, 0.72f, 11.50f, 1.41f},
+                {"SeaBeacon_Lagoon", -9.50f, 0.72f, 1.80f, 1.50f},
+            };
+            for (const auto& bd : beacons) {
+                const EntityId b = world.CreateEntity(bd.name);
+                auto& bTr = world.Emplace<TransformComponent>(b);
+                bTr.SetPosition({bd.x, bd.y, bd.z});
+                bTr.SetUniformScale(0.46f);
+                auto& bMr = world.Emplace<MeshRendererComponent>(b);
+                bMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Sphere);
+                bMr.materialSlot = 3u;
+                bMr.color[0] = 0.28f;
+                bMr.color[1] = 0.96f;
+                bMr.color[2] = 0.86f;
+                auto& bLt = world.Emplace<LightComponent>(b);
+                bLt.kind = LightComponent::Kind::Point;
+                bLt.color[0] = 0.28f;
+                bLt.color[1] = 0.96f;
+                bLt.color[2] = 0.86f;
+                bLt.intensity = 16.0f;
+                bLt.range = 12.0f;
+                auto& bScr = world.Emplace<ScriptBehaviorComponent>(b);
+                bScr.scriptClass = "SeaCrystalCollectible";
+                bScr.paramA = 2.4f;
+                bScr.paramB = bd.y;
+                bScr.paramC = bd.pitch;
+            }
+        }
+
+        // 5f. Floating Ocean Cargo Crates & Navigation Buoy bobbing on the FFT waves
+        const float oceanCratePos[2][3] = {
+            {-2.75f, -0.18f, 6.85f},
+            {1.95f, -0.18f, 10.15f},
+        };
+        for (int i = 0; i < 2; ++i) {
+            const EntityId ocEnt = world.CreateEntity("OceanCrate_" + std::to_string(i));
+            auto& tr = world.Emplace<TransformComponent>(ocEnt);
+            tr.SetPosition({oceanCratePos[i][0], oceanCratePos[i][1], oceanCratePos[i][2]});
+            tr.SetUniformScale(0.70f + 0.06f * static_cast<float>(i));
+            auto& mr = world.Emplace<MeshRendererComponent>(ocEnt);
+            mr.meshId = static_cast<uint32_t>(PrimitiveMesh::Cube);
+            mr.materialSlot = 1u;
+            mr.color[0] = 0.88f;
+            mr.color[1] = 0.56f + 0.14f * static_cast<float>(i);
+            mr.color[2] = 0.28f;
+            auto& rb = world.Emplace<RigidBodyComponent>(ocEnt);
+            rb.motionType = BodyMotionType::Dynamic;
+            rb.mass = 210.0f;
+            rb.allowSleep = false;
+            auto& col = world.Emplace<ColliderComponent>(ocEnt);
+            col.shape = ColliderShape::Box;
+            col.halfExtents = {0.57735f, 0.57735f, 0.57735f};
+            auto& bu = world.Emplace<BuoyancyComponent>(ocEnt);
+            bu.waterDensity = 1025.0f;
+            bu.volumeScale = 1.05f;
+        }
+
+        {
+            const EntityId buoy = world.CreateEntity("ChannelBuoy");
+            auto& tr = world.Emplace<TransformComponent>(buoy);
+            tr.SetPosition({-4.25f, -0.15f, 3.95f});
+            tr.SetUniformScale(0.72f);
+            auto& mr = world.Emplace<MeshRendererComponent>(buoy);
+            mr.meshId = static_cast<uint32_t>(PrimitiveMesh::Cylinder);
+            mr.materialSlot = 3u;
+            mr.color[0] = 0.96f;
+            mr.color[1] = 0.26f;
+            mr.color[2] = 0.22f;
+            auto& rb = world.Emplace<RigidBodyComponent>(buoy);
+            rb.motionType = BodyMotionType::Dynamic;
+            rb.mass = 260.0f;
+            rb.allowSleep = false;
+            auto& col = world.Emplace<ColliderComponent>(buoy);
+            col.shape = ColliderShape::Capsule;
+            col.radius = 0.56f;
+            col.halfHeight = 0.45f;
+            auto& bu = world.Emplace<BuoyancyComponent>(buoy);
+            bu.waterDensity = 1025.0f;
+            bu.volumeScale = 1.15f;
+            bu.angularWaterDrag = 4.2f;
+        }
+    }
+
+    void RebindNamedHandles(World& world) {
+        atmosphereEntity_ = kInvalidEntity;
+        oceanEntity_ = kInvalidEntity;
+        orreryRoot_ = kInvalidEntity;
+        playerEntity_ = kInvalidEntity;
+        boatEntity_ = kInvalidEntity;
+        armRoots_.clear();
+        spawnedProps_.clear();
+
+        world.ForEach<TagComponent>([&](EntityId eid, const TagComponent& tag) {
+            if (tag.name == "SkyAtmosphere") {
+                atmosphereEntity_ = eid;
+            } else if (tag.name == "PacificOcean") {
+                oceanEntity_ = eid;
+            } else if (tag.name == "OrreryRoot") {
+                orreryRoot_ = eid;
+            } else if (tag.name == "PlayerCharacter") {
+                playerEntity_ = eid;
+            } else if (tag.name == "BuoyantBoat") {
+                boatEntity_ = eid;
+            } else if (tag.name.rfind("OrbitalArm_", 0) == 0) {
+                armRoots_.push_back(eid);
+            } else if (tag.name.rfind("DynamicProp_", 0) == 0 ||
+                       tag.name.rfind("DroppedCrate_", 0) == 0) {
+                spawnedProps_.push_back(eid);
+            }
+        });
+    }
+
+    void SpawnPhysicsCrate(World& world) {
+        const uint32_t idx = ++spawnCounter_;
+        const float jitterX = std::sin(static_cast<float>(idx) * 1.7f) * 1.4f;
+        const float jitterZ = 6.2f + std::cos(static_cast<float>(idx) * 1.3f) * 2.2f;
+        const EntityId e = world.CreateEntity("DroppedCrate_" + std::to_string(idx));
+        auto& tr = world.Emplace<TransformComponent>(e);
+        tr.SetPosition({jitterX, 3.85f, jitterZ});
+        tr.SetUniformScale(0.62f);
+
+        auto& mr = world.Emplace<MeshRendererComponent>(e);
+        mr.meshId = static_cast<uint32_t>(PrimitiveMesh::Cube);
+        mr.materialSlot = idx % 4u;
+        mr.color[0] = 0.88f;
+        mr.color[1] = 0.60f + 0.25f * std::sin(static_cast<float>(idx));
+        mr.color[2] = 0.32f;
+
+        auto& rb = world.Emplace<RigidBodyComponent>(e);
+        rb.motionType = BodyMotionType::Dynamic;
+        rb.mass = 175.0f;
+        rb.restitution = 0.14f;
+        rb.friction = 0.62f;
+
+        auto& col = world.Emplace<ColliderComponent>(e);
+        col.shape = ColliderShape::Box;
+        col.halfExtents = {0.57735f, 0.57735f, 0.57735f};
+
+        auto& bu = world.Emplace<BuoyancyComponent>(e);
+        bu.waterDensity = 1025.0f;
+        bu.volumeScale = 1.05f;
+
+        spawnedProps_.push_back(e);
+        (void)GetAudio().PlayOneShot3D("CrateThud", {jitterX, 3.85f, jitterZ}, 0.72f, 1.0f,
+                                       audio::AudioBus::Sfx);
+        GetEvents().Publish(DemoSpawnedEvent{e, idx});
+    }
+
+    void SpawnDynamicProp(World& world) {
+        const uint32_t idx = ++spawnCounter_;
+        const float angle = static_cast<float>(idx) * 0.85f;
+        const float ringRadius = 3.85f + 0.55f * static_cast<float>(idx % 3u);
+        const EntityId e = world.CreateEntity("DynamicProp_" + std::to_string(idx));
+        auto& tr = world.Emplace<TransformComponent>(e);
+        tr.SetPosition({std::cos(angle) * ringRadius, 1.45f, std::sin(angle) * ringRadius});
+        tr.SetUniformScale(0.42f + 0.08f * static_cast<float>(idx % 3u));
+
+        auto& mr = world.Emplace<MeshRendererComponent>(e);
+        mr.meshId = idx % 3u;  // Cube / Sphere / Cylinder
+        mr.materialSlot = idx % 4u;
+        mr.color[0] = 0.55f + 0.45f * std::sin(angle * 1.1f);
+        mr.color[1] = 0.55f + 0.45f * std::sin(angle * 1.7f + 2.0f);
+        mr.color[2] = 0.55f + 0.45f * std::sin(angle * 2.3f + 4.0f);
+        spawnedProps_.push_back(e);
+
+        GetEvents().Publish(DemoSpawnedEvent{e, idx});
+    }
+
+    void SpawnStreamedGltfProp(World& world, const std::string& customPath = {}) {
+        static const char* kBuiltinModels[4] = {
+            "assets://assets/models/animated_robot_showcase.glb",
+            "assets://assets/models/pbr_showcase.glb",
+            "assets://assets/models/gltf_materials_showcase.glb",
+            "assets://assets/models/gi_clearcoat_glass_showcase.glb",
+        };
+        const uint32_t idx = ++spawnCounter_;
+        const std::string chosen =
+            customPath.empty() ? std::string(kBuiltinModels[idx % 4u]) : customPath;
+        const float angle = static_cast<float>(idx) * 0.95f;
+        const float ringRadius = 3.65f + 0.45f * static_cast<float>(idx % 3u);
+
+        const EntityId e = world.CreateEntity("DynamicProp_GLTF_" + std::to_string(idx));
+        auto& tr = world.Emplace<TransformComponent>(e);
+        tr.SetPosition({std::cos(angle) * ringRadius, 1.55f, std::sin(angle) * ringRadius});
+        tr.SetUniformScale(0.75f);
+
+        auto& mr = world.Emplace<MeshRendererComponent>(e);
+        mr.meshAssetPath = chosen;
+        mr.placeholderMeshId = static_cast<uint32_t>(PrimitiveMesh::Sphere);
+        mr.materialSlot = idx % 4u;
+        mr.color[0] = 0.85f + 0.15f * std::sin(angle);
+        mr.color[1] = 0.85f + 0.15f * std::cos(angle);
+        mr.color[2] = 0.95f;
+        spawnedProps_.push_back(e);
+
+        GetEvents().Publish(DemoSpawnedEvent{e, idx});
+    }
+
+    void DespawnLastProp(World& world) {
+        if (spawnedProps_.empty()) {
+            GetDebugUi().ShowToast("NO SPAWNED PROPS TO REMOVE", 1.8f, true);
+            return;
+        }
+        const EntityId e = spawnedProps_.back();
+        spawnedProps_.pop_back();
+        world.DestroyEntity(e);
+        GetDebugUi().ShowToast("DESPAWNED LAST PROP (SLOT RECYCLED)", 1.8f, false);
+    }
+
+    void SaveSceneToVfs(const World& world) {
+        const std::string json = world.SerializeSceneJson();
+        if (GetVfs().WriteText("user://e1_scene.json", json)) {
+            GetDebugUi().ShowToast("SAVED user://e1_scene.json", 2.4f, false);
+            std::cout << "[EngineDemo] Saved scene to " << GetVfs().ResolvePath("user://e1_scene.json")
+                      << " (" << json.size() << " bytes)\n";
+        } else {
+            GetDebugUi().ShowToast("FAILED TO SAVE SCENE", 2.4f, true);
+        }
+    }
+
+    void LoadSceneFromVfs(World& world) {
+        std::string json;
+        if (!GetVfs().ReadText("user://e1_scene.json", json)) {
+            GetDebugUi().ShowToast("NO user://e1_scene.json FOUND", 2.4f, true);
+            return;
+        }
+        std::string err;
+        if (world.DeserializeSceneJson(json, &err)) {
+            RebindNamedHandles(world);
+            GetDebugUi().ShowToast("RELOADED user://e1_scene.json", 2.4f, false);
+        } else {
+            GetDebugUi().ShowToast("SCENE PARSE ERROR: " + err, 3.0f, true);
+        }
+    }
+
+    EntityId atmosphereEntity_ = kInvalidEntity;
+    EntityId oceanEntity_ = kInvalidEntity;
+    EntityId orreryRoot_ = kInvalidEntity;
+    EntityId playerEntity_ = kInvalidEntity;
+    EntityId boatEntity_ = kInvalidEntity;
+    assets::AssetHandle<assets::EnvironmentAsset> envHandle_{};
+    std::vector<EntityId> armRoots_;
+    std::vector<EntityId> spawnedProps_;
+    float simTime_ = 0.0f;
+    float orbitAngle_ = 0.25f;
+    float playerCamYaw_ = 0.0f;
+    float playerCamPitchOff_ = 0.0f;
+    float boatSplashTimer_ = 0.0f;
+    Vec3 chaseCamPos_{};
+    bool hasChaseCam_ = false;
+    uint32_t spawnCounter_ = 0u;
+};
+
+}  // namespace xtengine_demo

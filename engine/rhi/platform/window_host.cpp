@@ -1,4 +1,5 @@
 #include "engine/rhi/platform/window_host.h"
+#include "engine/rhi/platform/android_window_host.h"
 
 #include <algorithm>
 #include <cmath>
@@ -711,7 +712,12 @@ private:
 
 Result CreateWindowHost(const WindowDesc& desc, std::unique_ptr<WindowHost>& out) {
     out.reset();
-#if defined(RHI_USE_GLFW)
+#if defined(__ANDROID__) && defined(RHI_USE_ANDROID_NATIVE)
+    {
+        Result r = CreateAndroidNativeWindowHost(desc, out);
+        if (r.ok()) return Result::Success();
+    }
+#elif defined(RHI_USE_GLFW)
     auto host = std::make_unique<GlfwWindowHost>();
     Result r = host->Init(desc);
     if (r.ok()) {

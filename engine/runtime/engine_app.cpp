@@ -3,10 +3,13 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <iostream>
+#include <thread>
 
 #include "engine/core/reflect.h"
+#include "engine/rhi/platform/android_window_host.h"
 
 namespace engine::runtime {
 
@@ -107,6 +110,17 @@ int EngineApp::Run(const EngineAppConfig& config) {
     vfs_.Mount("assets://", config_.assetsMountRoot);
     vfs_.Mount("res://", config_.assetsMountRoot);
     vfs_.Mount("user://", config_.userMountRoot);
+    scripts_.SetShadowDirectory(config_.enableGameplayHotReload
+                                    ? (config_.userMountRoot + "/.hotreload")
+                                    : std::string{});
+    if (rhi::platform::AndroidNativeBridge::Instance().GetInternalDataPath().size() > 0u) {
+        vfs_.SetExternalReader("assets://", [](std::string_view rel, std::vector<uint8_t>& out) {
+            return rhi::platform::AndroidNativeBridge::Instance().ReadApkAsset(rel, out);
+        });
+        vfs_.SetExternalReader("res://", [](std::string_view rel, std::vector<uint8_t>& out) {
+            return rhi::platform::AndroidNativeBridge::Instance().ReadApkAsset(rel, out);
+        });
+    }
     clock_ = engine::FixedClock(config_.fixedDeltaSeconds);
     assets_.Initialize(jobs_, vfs_, config_.enableAssetHotReload);
 
@@ -117,9 +131,21 @@ int EngineApp::Run(const EngineAppConfig& config) {
     winDesc.title = config_.title.c_str();
     winDesc.headlessMaxFrames = config_.headlessMaxFrames;
 
+#if defined(RHI_USE_ANDROID_NATIVE)
+    auto logErr = [](const std::string& m) {
+        rhi::platform::AndroidNativeBridge::LogError("XTEngine", m.c_str());
+    };
+    auto logInf = [](const std::string& m) {
+        rhi::platform::AndroidNativeBridge::LogInfo("XTEngine", m.c_str());
+    };
+#else
+    auto logErr = [](const std::string& m) { std::cerr << "[XTEngine] " << m << "\n"; };
+    auto logInf = [](const std::string& m) { std::cout << "[XTEngine] " << m << "\n"; };
+#endif
+
     rhi::Result r = rhi::platform::CreateWindowHost(winDesc, host_);
     if (!r.ok()) {
-        std::cerr << "[XTEngine] CreateWindowHost failed: " << r.message << "\n";
+        logErr(std::string("CreateWindowHost failed: ") + r.message);
         ShutdownAll();
         return 1;
     }
@@ -128,7 +154,7 @@ int EngineApp::Run(const EngineAppConfig& config) {
         !rhi::platform::CreateInputController(inputCtrl_).ok() ||
         !rhi::platform::CreateTextAndClipboardService(textSvc_).ok() ||
         !rhi::platform::CreatePlatformPowerAndPresent(powerSvc_).ok()) {
-        std::cerr << "[XTEngine] Failed to initialize platform services\n";
+        logErr("Failed to initialize platform services");
         ShutdownAll();
         return 1;
     }
@@ -169,23 +195,26 @@ int EngineApp::Run(const EngineAppConfig& config) {
         r = rhi::CreateDevice(devDesc, device_);
     }
     if (!r.ok()) {
-        std::cerr << "[XTEngine] CreateDevice failed: " << r.message << "\n";
+        logErr(std::string("CreateDevice failed: ") + r.message);
         ShutdownAll();
         return 1;
     }
 
+    const bool isAndroidNative =
+        (host_->GetBackend() == rhi::platform::WindowBackend::NativeAndroid);
     const rhi::Extent2D fbSize = host_->GetFramebufferSize();
     rhi::SwapChainDesc scDesc{};
     scDesc.width = std::max<uint32_t>(1u, fbSize.width);
     scDesc.height = std::max<uint32_t>(1u, fbSize.height);
-    scDesc.imageCount = 2;
+    scDesc.imageCount = isAndroidNative ? 3u : 2u;
     scDesc.presentMode = rhi::PresentMode::Fifo;
-    scDesc.format = hasRealWindow_ ? rhi::Format::BGRA8Unorm : rhi::Format::RGBA8Unorm;
+    scDesc.format = (hasRealWindow_ && !isAndroidNative) ? rhi::Format::BGRA8Unorm
+                                                         : rhi::Format::RGBA8Unorm;
     if (hasRealWindow_) {
         void* opaqueSurface = nullptr;
         r = host_->CreateVulkanSurface(*device_, &opaqueSurface);
         if (!r.ok()) {
-            std::cerr << "[XTEngine] CreateVulkanSurface failed: " << r.message << "\n";
+            logErr(std::string("CreateVulkanSurface failed: ") + r.message);
             ShutdownAll();
             return 1;
         }
@@ -193,7 +222,7 @@ int EngineApp::Run(const EngineAppConfig& config) {
         r = rhi::platform::CheckQueueSurfaceSupport(*device_, rhi::QueueType::Graphics,
                                                     opaqueSurface, &canPresent);
         if (!r.ok() || !canPresent) {
-            std::cerr << "[XTEngine] Graphics queue cannot present to surface\n";
+            logErr("Graphics queue cannot present to surface");
             rhi::platform::DestroyVulkanSurface(*device_, opaqueSurface);
             ShutdownAll();
             return 1;
@@ -203,7 +232,7 @@ int EngineApp::Run(const EngineAppConfig& config) {
     }
     r = device_->CreateSwapChain(scDesc, swapChain_);
     if (!r.ok()) {
-        std::cerr << "[XTEngine] CreateSwapChain failed: " << r.message << "\n";
+        logErr(std::string("CreateSwapChain failed: ") + r.message);
         ShutdownAll();
         return 1;
     }
@@ -237,18 +266,20 @@ int EngineApp::Run(const EngineAppConfig& config) {
     sceneRenderer_ = std::make_unique<renderer::SceneRenderer>(*device_, swapChain_, renderCfg);
     r = sceneRenderer_->Initialize();
     if (!r.ok()) {
-        std::cerr << "[XTEngine] SceneRenderer::Initialize failed: " << r.message << "\n";
+        logErr(std::string("SceneRenderer::Initialize failed: ") + r.message);
         ShutdownAll();
         return 1;
     }
 
-    std::cout << "[XTEngine] Device: " << device_->GetAdapterInfo().name
-              << " | Workers=" << jobs_.GetWorkerCount()
-              << " | DynamicPool=" << sceneRenderer_->GetDynamicEntityCapacity()
-              << " | Meshes=" << sceneRenderer_->GetDynamicMeshCount()
-              << " | VisBuf=" << (sceneRenderer_->IsVisBufferActive() ? "ON" : "OFF")
-              << " | Clouds=" << (sceneRenderer_->IsVolumetricCloudsActive() ? "ON" : "OFF")
-              << " | Ocean=" << (sceneRenderer_->IsOceanActive() ? "ON" : "OFF");
+    std::string initSummary =
+        std::string("Device: ") + device_->GetAdapterInfo().name +
+        " | Surface=" + std::to_string(scDesc.width) + "x" + std::to_string(scDesc.height) +
+        " | Workers=" + std::to_string(jobs_.GetWorkerCount()) +
+        " | DynamicPool=" + std::to_string(sceneRenderer_->GetDynamicEntityCapacity()) +
+        " | Meshes=" + std::to_string(sceneRenderer_->GetDynamicMeshCount()) +
+        " | VisBuf=" + (sceneRenderer_->IsVisBufferActive() ? "ON" : "OFF") +
+        " | Clouds=" + (sceneRenderer_->IsVolumetricCloudsActive() ? "ON" : "OFF") +
+        " | Ocean=" + (sceneRenderer_->IsOceanActive() ? "ON" : "OFF");
 
     // 4b. E6 3D Spatial Audio Engine (AAudio/ALSA hardware in real window, Null in headless CI)
     if (config_.enableAudio) {
@@ -259,9 +290,10 @@ int EngineApp::Run(const EngineAppConfig& config) {
         aCfg.registerBuiltinSoundBank = true;
         (void)audio_.Initialize(aCfg);
         const auto aSt = audio_.GetStats();
-        std::cout << " | Audio=" << aSt.backendName << "(" << aSt.sampleRate << "Hz)";
+        initSummary +=
+            " | Audio=" + aSt.backendName + "(" + std::to_string(aSt.sampleRate) + "Hz)";
     }
-    std::cout << "\n";
+    logInf(initSummary);
 
     // Wire E5 Animation Event -> E6 3D Spatial Audio one-shots automatically
     events_.Subscribe<animation::AnimationEventNotification>(
@@ -348,7 +380,50 @@ int EngineApp::Run(const EngineAppConfig& config) {
             dtSeconds = static_cast<float>(config_.fixedDeltaSeconds);
         }
 
+        if (!host_->IsSurfaceAvailable()) {
+            if (isAndroidNative && swapChain_.IsValid()) {
+                (void)device_->Destroy(swapChain_);
+                swapChain_ = {};
+                sceneRenderer_->SetSwapChain({});
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+            prevTime = std::chrono::steady_clock::now();
+            continue;
+        }
+
+        if (hasRealWindow_ &&
+            (host_->ConsumeSurfaceRecreated() || (isAndroidNative && !swapChain_.IsValid()))) {
+            if (swapChain_.IsValid()) {
+                (void)device_->Destroy(swapChain_);
+                swapChain_ = {};
+            }
+            void* newSurf = nullptr;
+            if (host_->CreateVulkanSurface(*device_, &newSurf).ok() && newSurf) {
+                const rhi::Extent2D sz = host_->GetFramebufferSize();
+                rhi::SwapChainDesc recDesc{};
+                recDesc.width = std::max<uint32_t>(1u, sz.width);
+                recDesc.height = std::max<uint32_t>(1u, sz.height);
+                recDesc.imageCount = isAndroidNative ? 3u : 2u;
+                recDesc.presentMode = rhi::PresentMode::Fifo;
+                recDesc.format = isAndroidNative ? rhi::Format::RGBA8Unorm : rhi::Format::BGRA8Unorm;
+                recDesc.nativeSurface = newSurf;
+                recDesc.ownsSurface = true;
+                if (device_->CreateSwapChain(recDesc, swapChain_).ok()) {
+                    sceneRenderer_->SetSwapChain(swapChain_);
+                    sceneRenderer_->OnResize(recDesc.width, recDesc.height);
+                } else {
+                    rhi::platform::DestroyVulkanSurface(*device_, newSurf);
+                }
+            }
+            prevTime = std::chrono::steady_clock::now();
+            continue;
+        }
+
         rhi::SwapChain* sc = device_->GetSwapChain(swapChain_);
+        if (!sc) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+            continue;
+        }
         if (host_->ConsumeResized()) {
             const rhi::Extent2D sz = host_->GetFramebufferSize();
             if (sz.width > 0u && sz.height > 0u) {
@@ -454,20 +529,30 @@ int EngineApp::Run(const EngineAppConfig& config) {
             (inputState.keyW ? 1.0f : 0.0f) - (inputState.keyS ? 1.0f : 0.0f);
         gameplayInput_.wasdRight =
             (inputState.keyD ? 1.0f : 0.0f) - (inputState.keyA ? 1.0f : 0.0f);
+        bool stickSprint = false;
+        if (isAndroidNative) {
+            const auto stick = rhi::platform::AndroidNativeBridge::Instance().GetVirtualStick();
+            if (stick.active) {
+                if (std::fabs(stick.axisY) > 0.12f) gameplayInput_.wasdForward = stick.axisY;
+                if (std::fabs(stick.axisX) > 0.12f) gameplayInput_.wasdRight = stick.axisX;
+                const float mag = std::sqrt(stick.axisX * stick.axisX + stick.axisY * stick.axisY);
+                if (mag > 0.85f) stickSprint = true;
+            }
+        }
         gameplayInput_.altForward =
             ((inputState.keyI || inputState.keyUp) ? 1.0f : 0.0f) -
             ((inputState.keyK || inputState.keyDown) ? 1.0f : 0.0f);
         gameplayInput_.altRight =
             ((inputState.keyL || inputState.keyRight) ? 1.0f : 0.0f) -
             ((inputState.keyJ || inputState.keyLeft) ? 1.0f : 0.0f);
-        gameplayInput_.sprint = inputState.keyShift;
+        gameplayInput_.sprint = inputState.keyShift || stickSprint;
         gameplayInput_.jumpDown = inputState.keySpace;
 
         if (freeCamKeyboardEnabled_) {
             camInput.moveForward = gameplayInput_.wasdForward;
             camInput.moveRight = gameplayInput_.wasdRight;
             camInput.moveUp = (inputState.keyE ? 1.0f : 0.0f) - (inputState.keyQ ? 1.0f : 0.0f);
-            camInput.sprint = inputState.keyShift;
+            camInput.sprint = gameplayInput_.sprint;
         }
 
         // Feed latest async M23 FFT Ocean height-field readback into PhysicsWorld (zero WaitIdle!)
@@ -517,6 +602,49 @@ int EngineApp::Run(const EngineAppConfig& config) {
             debugUi_.EndFrame();
             const auto& uiVerts = debugUi_.GetVertices();
             combinedOverlayVerts_.insert(combinedOverlayVerts_.end(), uiVerts.begin(), uiVerts.end());
+
+            // Draw translucent bottom-left virtual movement thumbstick guide on Android touchscreen
+            if (isAndroidNative) {
+                const auto stick = rhi::platform::AndroidNativeBridge::Instance().GetVirtualStick();
+                const float baseCx = stick.active ? stick.originX : 112.0f;
+                const float baseCy =
+                    stick.active ? stick.originY : (static_cast<float>(curExtent.height) - 118.0f);
+                const float knobCx = stick.active ? stick.knobX : baseCx;
+                const float knobCy = stick.active ? stick.knobY : baseCy;
+                const float rad = stick.active ? stick.radius : 68.0f;
+                // Solid-white pixel cell in DebugHudPass 128x64 font atlas (col=0, row=6)
+                constexpr float kSolidU0 = 2.0f / 128.0f;
+                constexpr float kSolidU1 = 6.0f / 128.0f;
+                constexpr float kSolidV0 = (6.0f * 8.0f + 2.0f) / 64.0f;
+                constexpr float kSolidV1 = (6.0f * 8.0f + 6.0f) / 64.0f;
+                auto pushQuad = [&](float x0, float y0, float x1, float y1, float rC, float gC,
+                                    float bC, float aC) {
+                    const renderer::passes::HudVertex v0{x0, y0, kSolidU0, kSolidV0, rC, gC, bC, aC};
+                    const renderer::passes::HudVertex v1{x1, y0, kSolidU1, kSolidV0, rC, gC, bC, aC};
+                    const renderer::passes::HudVertex v2{x1, y1, kSolidU1, kSolidV1, rC, gC, bC, aC};
+                    const renderer::passes::HudVertex v3{x0, y1, kSolidU0, kSolidV1, rC, gC, bC, aC};
+                    combinedOverlayVerts_.push_back(v0);
+                    combinedOverlayVerts_.push_back(v1);
+                    combinedOverlayVerts_.push_back(v2);
+                    combinedOverlayVerts_.push_back(v0);
+                    combinedOverlayVerts_.push_back(v2);
+                    combinedOverlayVerts_.push_back(v3);
+                };
+                // Outer translucent pad + 20-dot ring + golden thumb knob
+                pushQuad(baseCx - rad, baseCy - rad, baseCx + rad, baseCy + rad, 0.04f, 0.08f,
+                         0.14f, stick.active ? 0.32f : 0.18f);
+                constexpr int kSegs = 20;
+                for (int s = 0; s < kSegs; ++s) {
+                    const float a0 = static_cast<float>(s) * (6.2831853f / kSegs);
+                    const float px = baseCx + std::cos(a0) * rad;
+                    const float py = baseCy + std::sin(a0) * rad;
+                    pushQuad(px - 3.5f, py - 3.5f, px + 3.5f, py + 3.5f, 0.25f, 0.88f, 0.96f,
+                             stick.active ? 0.90f : 0.52f);
+                }
+                pushQuad(knobCx - 20.0f, knobCy - 20.0f, knobCx + 20.0f, knobCy + 20.0f, 0.98f,
+                         0.84f, 0.34f, stick.active ? 0.92f : 0.60f);
+            }
+
             sceneRenderer_->SetCustomOverlayVertices(combinedOverlayVerts_);
         } else {
             sceneRenderer_->SetCustomOverlayVertices({});
@@ -602,6 +730,15 @@ int EngineApp::Run(const EngineAppConfig& config) {
         // Render frame
         r = sceneRenderer_->RenderFrame(frameIndex_, dtSeconds);
         if (!r.ok()) {
+            if (isAndroidNative &&
+                (r.code == rhi::ErrorCode::SwapChainOutOfDate || !host_->IsSurfaceAvailable())) {
+                if (swapChain_.IsValid()) {
+                    (void)device_->Destroy(swapChain_);
+                    swapChain_ = {};
+                    sceneRenderer_->SetSwapChain({});
+                }
+                continue;
+            }
             std::cerr << "[XTEngine] RenderFrame failed at frame " << frameIndex_ << ": "
                       << r.message << "\n";
             ShutdownAll();

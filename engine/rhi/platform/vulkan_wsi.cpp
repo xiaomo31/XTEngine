@@ -91,6 +91,12 @@ struct VkMetalSurfaceCreateInfoEXT_ABI {
     uint32_t flags;
     const void* pLayer;
 };
+struct VkAndroidSurfaceCreateInfoKHR_ABI {
+    uint32_t sType;  // 1000008000
+    const void* pNext;
+    uint32_t flags;
+    void* window;  // ANativeWindow*
+};
 
 using PFN_CreateGenericSurface = VkResult (*)(VkInstance, const void*,
                                               const VkAllocationCallbacks*, VkSurfaceKHR*);
@@ -164,6 +170,16 @@ Result CreateVulkanSurfaceFromNativeWindow(Device& device, const NativeWindowDes
                 getInstProc(inst, "vkCreateMetalSurfaceEXT"));
             if (!fn) return Result::Failure(ErrorCode::Unsupported, "VK_EXT_metal_surface not enabled");
             VkMetalSurfaceCreateInfoEXT_ABI ci{1000217000u, nullptr, 0, win.window};
+            vr = fn(inst, &ci, nullptr, &surface);
+            break;
+        }
+        case NativeWindowSystem::Android: {
+            auto fn = reinterpret_cast<PFN_CreateGenericSurface>(
+                getInstProc(inst, "vkCreateAndroidSurfaceKHR"));
+            if (!fn) {
+                return Result::Failure(ErrorCode::Unsupported, "VK_KHR_android_surface not enabled");
+            }
+            VkAndroidSurfaceCreateInfoKHR_ABI ci{1000008000u, nullptr, 0, win.window};
             vr = fn(inst, &ci, nullptr, &surface);
             break;
         }

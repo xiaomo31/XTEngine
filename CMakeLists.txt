@@ -40,6 +40,7 @@ target_link_libraries(rhi_backends PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
 add_library(rhi_platform STATIC
     engine/rhi/platform/vulkan_wsi.cpp
     engine/rhi/platform/window_host.cpp
+    engine/rhi/platform/android_window_host.cpp
     engine/rhi/platform/display_manager.cpp
     engine/rhi/platform/input_system.cpp
     engine/rhi/platform/text_clipboard.cpp

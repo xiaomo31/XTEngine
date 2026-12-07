@@ -1,0 +1,205 @@
+#include <android/asset_manager.h>
+#include <android/native_activity.h>
+#include <android/window.h>
+#include <dlfcn.h>
+
+#include <atomic>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "engine/rhi/platform/android_window_host.h"
+#include "examples/engine_demo/harbor_demo_app.h"
+
+namespace {
+
+struct AndroidActivityState {
+    ANativeActivity* activity = nullptr;
+    std::string internalDataPath;
+    std::string nativeLibDir;
+    std::thread engineThread;
+    std::atomic<bool> engineFinished{false};
+};
+
+std::string DiscoverNativeLibDir(void* symbolAddr) {
+    Dl_info info{};
+    if (dladdr(symbolAddr, &info) != 0 && info.dli_fname && info.dli_fname[0] != '\0') {
+        std::error_code ec;
+        const std::filesystem::path p(info.dli_fname);
+        if (p.has_parent_path()) {
+            return p.parent_path().string();
+        }
+    }
+    return {};
+}
+
+void ExtractAssetDirectory(AAssetManager* mgr, const char* apkSubDir,
+                           const std::filesystem::path& dstRoot) {
+    if (!mgr || !apkSubDir) return;
+    AAssetDir* dir = AAssetManager_openDir(mgr, apkSubDir);
+    if (!dir) return;
+
+    const std::filesystem::path dstDir = dstRoot / "assets" / apkSubDir;
+    std::error_code ec;
+    std::filesystem::create_directories(dstDir, ec);
+
+    const char* fileName = nullptr;
+    while ((fileName = AAssetDir_getNextFileName(dir)) != nullptr) {
+        const std::string apkRel = std::string(apkSubDir) + "/" + fileName;
+        AAsset* asset = AAssetManager_open(mgr, apkRel.c_str(), AASSET_MODE_STREAMING);
+        if (!asset) continue;
+
+        const off_t assetLen = AAsset_getLength(asset);
+        const std::filesystem::path outPath = dstDir / fileName;
+        bool needWrite = true;
+        if (assetLen >= 0 && std::filesystem::exists(outPath, ec)) {
+            const auto existingSize = std::filesystem::file_size(outPath, ec);
+            if (!ec && existingSize == static_cast<uintmax_t>(assetLen)) {
+                needWrite = false;
+            }
+        }
+
+        if (needWrite && assetLen >= 0) {
+            std::vector<char> buf(static_cast<size_t>(assetLen));
+            if (assetLen > 0) {
+                const int readN = AAsset_read(asset, buf.data(), static_cast<size_t>(assetLen));
+                if (readN == static_cast<int>(assetLen)) {
+                    std::ofstream ofs(outPath, std::ios::binary | std::ios::trunc);
+                    if (ofs) {
+                        ofs.write(buf.data(), static_cast<std::streamsize>(buf.size()));
+                    }
+                }
+            }
+        }
+        AAsset_close(asset);
+    }
+    AAssetDir_close(dir);
+}
+
+void OnNativeWindowCreated(ANativeActivity*, ANativeWindow* window) {
+    rhi::platform::AndroidNativeBridge::Instance().OnNativeWindowCreated(window);
+}
+
+void OnNativeWindowDestroyed(ANativeActivity*, ANativeWindow* window) {
+    rhi::platform::AndroidNativeBridge::Instance().OnNativeWindowDestroyed(window);
+}
+
+void OnNativeWindowResized(ANativeActivity*, ANativeWindow* window) {
+    rhi::platform::AndroidNativeBridge::Instance().OnNativeWindowResized(window);
+}
+
+void OnInputQueueCreated(ANativeActivity*, AInputQueue* queue) {
+    rhi::platform::AndroidNativeBridge::Instance().OnInputQueueCreated(queue);
+}
+
+void OnInputQueueDestroyed(ANativeActivity*, AInputQueue* queue) {
+    rhi::platform::AndroidNativeBridge::Instance().OnInputQueueDestroyed(queue);
+}
+
+void OnWindowFocusChanged(ANativeActivity*, int hasFocus) {
+    rhi::platform::AndroidNativeBridge::Instance().OnFocusChanged(hasFocus != 0);
+}
+
+void OnPause(ANativeActivity*) {
+    rhi::platform::AndroidNativeBridge::Instance().OnAppPause();
+}
+
+void OnResume(ANativeActivity*) {
+    rhi::platform::AndroidNativeBridge::Instance().OnAppResume();
+}
+
+void OnDestroy(ANativeActivity* activity) {
+    rhi::platform::AndroidNativeBridge::LogInfo("XTEngine", "NativeActivity onDestroy");
+    rhi::platform::AndroidNativeBridge::Instance().OnAppDestroy();
+    auto* state = static_cast<AndroidActivityState*>(activity->instance);
+    if (state) {
+        if (state->engineThread.joinable()) {
+            state->engineThread.join();
+        }
+        delete state;
+        activity->instance = nullptr;
+    }
+}
+
+void RunEngineThread(AndroidActivityState* state) {
+    auto& bridge = rhi::platform::AndroidNativeBridge::Instance();
+    rhi::platform::AndroidNativeBridge::LogInfo(
+        "XTEngine", ("Engine thread starting | data=" + state->internalDataPath +
+                     " | libs=" + state->nativeLibDir)
+                        .c_str());
+
+    // Unpack bundled APK glTF models + HDR environment once into app-private storage so
+    // AssetManager / gltf_loader / hdr_loader access physical files with zero latency.
+    if (state->activity && state->activity->assetManager) {
+        const std::filesystem::path dataRoot(state->internalDataPath);
+        ExtractAssetDirectory(state->activity->assetManager, "env", dataRoot);
+        ExtractAssetDirectory(state->activity->assetManager, "models", dataRoot);
+    }
+
+    engine::runtime::EngineAppConfig cfg{};
+    cfg.title = "XTEngine E8 — Sunset Harbor (Android Native)";
+    cfg.width = 1280u;
+    cfg.height = 720u;
+    cfg.dynamicEntityCapacity = 256u;
+    cfg.showUiByDefault = true;
+    cfg.enableEditor = true;
+    cfg.startInPlayMode = true;
+    cfg.enablePhysics = true;
+    cfg.enableOceanBuoyancyReadback = true;
+    cfg.enableAudio = true;
+    cfg.enableAssetHotReload = false;
+    cfg.enableGameplayHotReload = false;  // Direct dlopen from nativeLibraryDir (W^X safe)
+    cfg.assetsMountRoot = state->internalDataPath;
+    cfg.userMountRoot = state->internalDataPath;
+    if (!state->nativeLibDir.empty()) {
+        cfg.gameplayModulePath = state->nativeLibDir + "/libharbor_gameplay.so";
+    }
+
+    xtengine_demo::XTEngineE1Demo demo;
+    const int rc = demo.Run(cfg);
+    rhi::platform::AndroidNativeBridge::LogInfo(
+        "XTEngine", ("Engine thread finished with code " + std::to_string(rc)).c_str());
+
+    state->engineFinished.store(true, std::memory_order_release);
+    if (!bridge.IsDestroyRequested() && state->activity) {
+        ANativeActivity_finish(state->activity);
+    }
+}
+
+}  // namespace
+
+extern "C" __attribute__((visibility("default"))) void ANativeActivity_onCreate(
+    ANativeActivity* activity, void* /*savedState*/, size_t /*savedStateSize*/) {
+    if (!activity) return;
+
+    ANativeActivity_setWindowFlags(activity,
+                                   AWINDOW_FLAG_KEEP_SCREEN_ON | AWINDOW_FLAG_FULLSCREEN, 0);
+
+    auto* state = new AndroidActivityState();
+    state->activity = activity;
+    state->internalDataPath =
+        (activity->internalDataPath && activity->internalDataPath[0] != '\0')
+            ? std::string(activity->internalDataPath)
+            : std::string(".");
+    state->nativeLibDir = DiscoverNativeLibDir(reinterpret_cast<void*>(&ANativeActivity_onCreate));
+
+    auto& bridge = rhi::platform::AndroidNativeBridge::Instance();
+    bridge.Reset();
+    bridge.SetPaths(state->internalDataPath, state->nativeLibDir, activity->assetManager);
+
+    activity->instance = state;
+    activity->callbacks->onNativeWindowCreated = OnNativeWindowCreated;
+    activity->callbacks->onNativeWindowDestroyed = OnNativeWindowDestroyed;
+    activity->callbacks->onNativeWindowResized = OnNativeWindowResized;
+    activity->callbacks->onInputQueueCreated = OnInputQueueCreated;
+    activity->callbacks->onInputQueueDestroyed = OnInputQueueDestroyed;
+    activity->callbacks->onWindowFocusChanged = OnWindowFocusChanged;
+    activity->callbacks->onPause = OnPause;
+    activity->callbacks->onResume = OnResume;
+    activity->callbacks->onDestroy = OnDestroy;
+
+    state->engineThread = std::thread(RunEngineThread, state);
+}

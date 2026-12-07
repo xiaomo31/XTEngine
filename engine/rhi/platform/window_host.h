@@ -27,6 +27,7 @@ enum class WindowBackend : uint32_t {
     NativeWayland,
     NativeCocoa,
     NativeDrmKms,
+    NativeAndroid,
 };
 
 struct WindowStateFlags {
@@ -82,6 +83,8 @@ public:
     virtual Extent2D GetLogicalSize() const = 0;      // 逻辑坐标尺寸（DIP）
     virtual float GetDpiScale() const = 0;
     virtual bool ConsumeResized() = 0;
+    virtual bool ConsumeSurfaceRecreated() { return false; }
+    virtual bool IsSurfaceAvailable() const { return true; }
     virtual WindowStateFlags GetStateFlags() const = 0;
     virtual WindowMode GetWindowMode() const = 0;
     virtual uint32_t GetDisplayIndex() const = 0;

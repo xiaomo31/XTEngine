@@ -424,6 +424,9 @@ Result CreateTempVulkanInstance(const char* appName, bool enableWsiExts, bool en
 #elif defined(__APPLE__)
         (void)addExtIfNeeded("VK_EXT_metal_surface", false);
 #else
+#if defined(__ANDROID__)
+        (void)addExtIfNeeded("VK_KHR_android_surface", false);
+#endif
         (void)addExtIfNeeded("VK_KHR_xcb_surface", false);
         (void)addExtIfNeeded("VK_KHR_xlib_surface", false);
         (void)addExtIfNeeded("VK_KHR_wayland_surface", false);

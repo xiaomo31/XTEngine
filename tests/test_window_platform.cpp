@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "engine/rhi/core/rhi.h"
+#include "engine/rhi/platform/android_window_host.h"
 #include "engine/rhi/platform/platform.h"
 #include "test_framework.h"
 
@@ -321,6 +322,83 @@ void TestPowerPolicyRaiiAndWsiExtensionCheck_T03_T08() {
     RHI_EXPECT_ERR(CreateDevice(dd, dev), ErrorCode::Unsupported);
 }
 
+// ============================================================================
+// Android 原生窗口桥接与 VK_KHR_android_surface 生命周期/虚拟摇杆契约校验
+// ============================================================================
+void TestAndroidNativeBridgeAndWsiContract() {
+    auto& br = AndroidNativeBridge::Instance();
+    br.Reset();
+    RHI_EXPECT(br.GetCurrentWindow() == nullptr);
+    RHI_EXPECT(!br.IsDestroyRequested());
+    RHI_EXPECT(!br.IsPaused());
+
+    br.SetPaths("/data/user/0/com.xtengine.harbor/files",
+                "/data/app/com.xtengine.harbor/lib/arm64", nullptr);
+    RHI_EXPECT_EQ(br.GetInternalDataPath(), "/data/user/0/com.xtengine.harbor/files");
+    RHI_EXPECT_EQ(br.GetNativeLibDir(), "/data/app/com.xtengine.harbor/lib/arm64");
+
+    int dummyWin1 = 1;
+    int dummyWin2 = 2;
+    br.OnNativeWindowCreated(&dummyWin1);
+    RHI_EXPECT(br.GetCurrentWindow() == &dummyWin1);
+    RHI_EXPECT(!br.ConsumeWindowRecreated());  // 首次窗口创建不视为重建
+
+    br.OnNativeWindowResized(&dummyWin1);
+    RHI_EXPECT(br.ConsumeWindowResized());
+    RHI_EXPECT(!br.ConsumeWindowResized());
+
+    // 模拟切后台销毁再恢复创建：必须置位 ConsumeWindowRecreated 触发 SwapChain 重建
+    br.OnAppPause();
+    RHI_EXPECT(br.IsPaused());
+    br.OnNativeWindowDestroyed(&dummyWin1);
+    RHI_EXPECT(br.GetCurrentWindow() == nullptr);
+
+    br.OnAppResume();
+    RHI_EXPECT(!br.IsPaused());
+    br.OnNativeWindowCreated(&dummyWin2);
+    RHI_EXPECT(br.GetCurrentWindow() == &dummyWin2);
+    RHI_EXPECT(br.ConsumeWindowRecreated());
+    RHI_EXPECT(!br.ConsumeWindowRecreated());
+
+    // 多点触控虚拟摇杆状态线程安全读写
+    VirtualTouchStickState st{};
+    st.active = true;
+    st.axisX = -0.65f;
+    st.axisY = 0.90f;
+    st.originX = 120.0f;
+    st.originY = 600.0f;
+    st.knobX = 72.0f;
+    st.knobY = 533.0f;
+    br.SetVirtualStick(st);
+    const auto got = br.GetVirtualStick();
+    RHI_EXPECT(got.active);
+    RHI_EXPECT(std::fabs(got.axisX - (-0.65f)) < 1e-4f);
+    RHI_EXPECT(std::fabs(got.axisY - 0.90f) < 1e-4f);
+
+    // Android 原生 WSI 契约：Null 后端返回 Unsupported；Vulkan 后端传入空窗口句柄返回 InvalidArgument
+    std::unique_ptr<Device> nullDev;
+    DeviceDesc nd{};
+    nd.backend = BackendType::Null;
+    RHI_EXPECT_OK(CreateDevice(nd, nullDev));
+    void* surf = nullptr;
+    NativeWindowDesc badAndroid{NativeWindowSystem::Android, nullptr, nullptr};
+    RHI_EXPECT_ERR(CreateVulkanSurfaceFromNativeWindow(*nullDev, badAndroid, &surf),
+                   ErrorCode::Unsupported);
+
+    std::unique_ptr<Device> vkDev;
+    DeviceDesc vd{};
+    vd.backend = BackendType::Vulkan;
+    vd.enablePresentation = true;
+    if (CreateDevice(vd, vkDev).ok() && vkDev) {
+        RHI_EXPECT_ERR(CreateVulkanSurfaceFromNativeWindow(*vkDev, badAndroid, &surf),
+                       ErrorCode::InvalidArgument);
+    }
+
+    br.OnAppDestroy();
+    RHI_EXPECT(br.IsDestroyRequested());
+    br.Reset();
+}
+
 }  // namespace
 
 int main() {
@@ -329,5 +407,6 @@ int main() {
     TestInputRawMouseFocusUnlockAndGamepad_T05();
     TestTextClipboardImeAndFileDrop_T06_T07_C08();
     TestPowerPolicyRaiiAndWsiExtensionCheck_T03_T08();
+    TestAndroidNativeBridgeAndWsiContract();
     return rhi_test::Summary("Window_Platform_M1_M5");
 }
