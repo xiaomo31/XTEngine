@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+
+#include "engine/core/reflect.h"
 #include <limits>
 
 namespace engine::editor {
@@ -388,7 +390,8 @@ void EditorContext::BuildHierarchyPanel(ecs::World& world, ecs::RenderSceneBridg
                                         renderer::ui::DebugUiContext& ui,
                                         const ecs::BridgeSyncStats& bridgeStats,
                                         const physics::PhysicsWorld* physicsWorld,
-                                        audio::AudioEngine* audioEngine) {
+                                        audio::AudioEngine* audioEngine,
+                                        script::HotReloadManager* scriptMgr) {
     const char* title = (mode_ == EditorMode::Play) ? "EDITOR [PLAYING PIE]" : "XTENGINE E6 EDITOR";
     if (ui.BeginPanel("e3_hierarchy", title, 12.0f, 266.0f, 318.0f, 444.0f)) {
         const auto aStats = assets.GetStats();
@@ -417,6 +420,17 @@ void EditorContext::BuildHierarchyPanel(ecs::World& world, ecs::RenderSceneBridg
                           au.masterMuted ? " [MUTE]" : "");
             ui.Label(line, au.masterMuted ? renderer::ui::UiColor{0.92f, 0.55f, 0.45f, 1.0f}
                                           : renderer::ui::UiColor{0.62f, 0.96f, 0.72f, 1.0f});
+        }
+        if (scriptMgr) {
+            const auto sc = scriptMgr->GetStats(&world);
+            if (sc.loaded) {
+                std::snprintf(line, sizeof(line), "SO:%s v%u R:%u (%.1fms) %uE",
+                              sc.moduleName.c_str(), sc.moduleVersion, sc.reloadCount,
+                              static_cast<double>(sc.lastReloadMs), sc.activeScriptEntities);
+                ui.Label(line, {0.95f, 0.78f, 0.44f, 1.0f});
+            } else {
+                ui.Label("SO:NO MODULE LOADED", {0.72f, 0.74f, 0.78f, 1.0f});
+            }
         }
 
         // PIE Play / Stop + Undo/Redo controls
@@ -503,7 +517,8 @@ void EditorContext::BuildHierarchyPanel(ecs::World& world, ecs::RenderSceneBridg
 void EditorContext::BuildInspectorPanel(ecs::World& world, renderer::SceneRenderer& renderer,
                                         renderer::ui::DebugUiContext& ui,
                                         physics::PhysicsWorld* /*physicsWorld*/,
-                                        audio::AudioEngine* audioEngine) {
+                                        audio::AudioEngine* audioEngine,
+                                        script::HotReloadManager* scriptMgr) {
     if (ui.BeginPanel("e3_inspector", "INSPECTOR & GIZMO", 932.0f, 286.0f, 336.0f, 424.0f)) {
         // Gizmo mode bar
         const int gRow1 = ui.ButtonRow2("g_trans", "MOVE (1)",
@@ -790,6 +805,113 @@ void EditorContext::BuildInspectorPanel(ecs::World& world, renderer::SceneRender
                 }
             }
         }
+
+        // E7: Reflection-Driven ScriptBehavior Inspector & Automatic Reflected Field Browser
+        auto& reg = reflect::ReflectionRegistry::Instance();
+        if (const auto* sbInfo = reg.FindComponent("ScriptBehaviorComponent")) {
+            if (void* sbPtr = sbInfo->tryGetOnEntity(world, selectedEntity_)) {
+                if (ui.Section("ins_script", "SCRIPT BEHAVIOR (E7)", true)) {
+                    const std::string beforeJson =
+                        reflect::ReflectionRegistry::SerializeComponentJson(*sbInfo, sbPtr);
+                    bool edited = false;
+
+                    // Render all reflected fields automatically from ComponentTypeInfo metadata!
+                    for (size_t fi = 0; fi < sbInfo->fields.size(); ++fi) {
+                        const auto& f = sbInfo->fields[fi];
+                        char wid[64];
+                        std::snprintf(wid, sizeof(wid), "ref_sb_%zu", fi);
+                        if (f.IsReadOnly()) {
+                            const std::string valStr =
+                                reflect::ReflectionRegistry::FormatFieldValue(sbPtr, f);
+                            char rline[96];
+                            std::snprintf(rline, sizeof(rline), "%s: %s", f.label.c_str(),
+                                          valStr.c_str());
+                            ui.Label(rline, {0.66f, 0.94f, 0.84f, 1.0f});
+                        } else if (f.type == reflect::FieldType::Bool) {
+                            bool b = false;
+                            (void)reflect::ReflectionRegistry::GetFieldBool(sbPtr, f, b);
+                            if (ui.Checkbox(wid, f.label.c_str(), &b)) {
+                                (void)reflect::ReflectionRegistry::SetFieldBool(sbPtr, f, b);
+                                edited = true;
+                            }
+                        } else if (f.type == reflect::FieldType::Float) {
+                            float fv = 0.0f;
+                            (void)reflect::ReflectionRegistry::GetFieldFloat(sbPtr, f, fv);
+                            if (ui.SliderFloat(wid, f.label.c_str(), &fv, f.minVal, f.maxVal,
+                                               "%.2f")) {
+                                (void)reflect::ReflectionRegistry::SetFieldFloat(sbPtr, f, fv);
+                                edited = true;
+                            }
+                        } else if (f.type == reflect::FieldType::String &&
+                                   f.name == "scriptClass") {
+                            static const char* kScripts[2] = {"HarborBeaconPulse",
+                                                              "OrreryHarmonicDriver"};
+                            std::string cur;
+                            (void)reflect::ReflectionRegistry::GetFieldString(sbPtr, f, cur);
+                            int sIdx = (cur == kScripts[1]) ? 1 : 0;
+                            const int step = ui.CycleSelector(wid, f.label.c_str(), kScripts[sIdx]);
+                            if (step != 0) {
+                                sIdx = (sIdx + step + 2) % 2;
+                                (void)reflect::ReflectionRegistry::SetFieldString(sbPtr, f,
+                                                                                  kScripts[sIdx]);
+                                edited = true;
+                            }
+                        }
+                    }
+
+                    if (edited) {
+                        if (sbInfo->onPostEdit) sbInfo->onPostEdit(sbPtr);
+                        if (mode_ == EditorMode::Edit) {
+                            const std::string afterJson =
+                                reflect::ReflectionRegistry::SerializeComponentJson(*sbInfo, sbPtr);
+                            undoStack_.PushExecuted(std::make_unique<ReflectedComponentCommand>(
+                                selectedEntity_, sbInfo->name, beforeJson, afterJson,
+                                "Edit ScriptBehavior"));
+                        }
+                    }
+
+                    if (scriptMgr) {
+                        const auto sc = scriptMgr->GetStats(&world);
+                        const int act = ui.ButtonRow2("sc_rel", "HOT-RELOAD .SO (H)", false,
+                                                      "sc_rem", "REMOVE SCRIPT", false);
+                        if (act == 1) {
+                            (void)scriptMgr->ForceReload(world, audioEngine, &ui);
+                        } else if (act == 2) {
+                            world.Remove<ecs::ScriptBehaviorComponent>(selectedEntity_);
+                            ui.ShowToast("REMOVED SCRIPT BEHAVIOR", 1.5f, false);
+                        }
+                        if (!sc.lastError.empty()) {
+                            ui.Label(("ERR: " + sc.lastError).c_str(),
+                                     {0.96f, 0.45f, 0.40f, 1.0f});
+                        }
+                    }
+                }
+            }
+        }
+
+        // E7: Reflected Component Metadata Summary (auto-discovered via ReflectionRegistry)
+        const auto reflectedComps = reg.GetEntityComponents(world, selectedEntity_);
+        if (ui.Section("ins_refl", "REFLECTION METADATA", false)) {
+            char summary[96];
+            std::snprintf(summary, sizeof(summary), "COMPONENTS: %zu / %zu REGISTERED",
+                          reflectedComps.size(), reg.GetComponents().size());
+            ui.Label(summary, {0.58f, 0.88f, 0.98f, 1.0f});
+            for (const auto* ci : reflectedComps) {
+                char cl[96];
+                std::snprintf(cl, sizeof(cl), "- %s (%zu FIELDS)", ci->displayName.c_str(),
+                              ci->fields.size());
+                ui.Label(cl, {0.78f, 0.84f, 0.90f, 1.0f});
+            }
+            if (!world.Has<ecs::ScriptBehaviorComponent>(selectedEntity_)) {
+                if (ui.Button("ref_add_script", "+ ATTACH SCRIPT BEHAVIOR", false)) {
+                    world.Emplace<ecs::ScriptBehaviorComponent>(selectedEntity_);
+                    ui.ShowToast("ATTACHED SCRIPT BEHAVIOR", 1.6f, false);
+                }
+            }
+            if (scriptMgr && ui.Button("ref_reload_so", "HOT-RELOAD GAMEPLAY .SO (H)", false)) {
+                (void)scriptMgr->ForceReload(world, audioEngine, &ui);
+            }
+        }
     }
     ui.EndPanel();
 }
@@ -802,7 +924,8 @@ bool EditorContext::UpdateAndBuildOverlay(ecs::World& world, ecs::RenderSceneBri
                                           const ecs::BridgeSyncStats& bridgeStats,
                                           std::vector<renderer::passes::HudVertex>& outOverlayVertices,
                                           physics::PhysicsWorld* physicsWorld,
-                                          audio::AudioEngine* audioEngine) {
+                                          audio::AudioEngine* audioEngine,
+                                          script::HotReloadManager* scriptMgr) {
     outOverlayVertices.clear();
     if (!enabled_) return false;
 
@@ -815,8 +938,8 @@ bool EditorContext::UpdateAndBuildOverlay(ecs::World& world, ecs::RenderSceneBri
 
     // 2. Build Hierarchy & Inspector UI panels first so UI hit-testing takes priority over 3D viewport
     BuildHierarchyPanel(world, bridge, renderer, assets, vfs, ui, bridgeStats, physicsWorld,
-                        audioEngine);
-    BuildInspectorPanel(world, renderer, ui, physicsWorld, audioEngine);
+                        audioEngine, scriptMgr);
+    BuildInspectorPanel(world, renderer, ui, physicsWorld, audioEngine, scriptMgr);
     const bool uiCaptured = ui.WantsCaptureMouse();
 
     // 3. 3D Gizmo interaction (only in Edit mode and when mouse is not captured by UI panels)

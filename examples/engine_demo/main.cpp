@@ -132,6 +132,10 @@ protected:
         } else if (keyCode == 'M' || keyCode == 'm') {
             const bool muted = GetAudio().ToggleMasterMute();
             GetDebugUi().ShowToast(muted ? "AUDIO: MUTED" : "AUDIO: UNMUTED", 1.8f);
+        } else if (keyCode == 'H' || keyCode == 'h') {
+            if (!GetScripts().ForceReload(GetWorld(), &GetAudio(), &GetDebugUi())) {
+                GetDebugUi().ShowToast("NO GAMEPLAY .SO TO RELOAD", 2.0f, true);
+            }
         } else if (keyCode == 'B' || keyCode == 'b') {
             SpawnPhysicsCrate(GetWorld());
         } else if (keyCode == 'R' || keyCode == 'r') {
@@ -530,6 +534,11 @@ private:
             bLt.color[2] = beaconColors[i][2];
             bLt.intensity = 16.0f;
             bLt.range = 14.0f;
+            auto& bScr = world.Emplace<ScriptBehaviorComponent>(beacon);
+            bScr.scriptClass = "HarborBeaconPulse";
+            bScr.paramA = 2.2f;
+            bScr.paramB = 0.14f;
+            bScr.paramC = static_cast<float>(i) * 1.5707963f;
             world.SetParent(beacon, pillar);
         }
 
@@ -546,6 +555,11 @@ private:
         orAud.spatialize = true;
         orAud.minDistance = 4.5f;
         orAud.maxDistance = 32.0f;
+        auto& orScr = world.Emplace<ScriptBehaviorComponent>(orreryRoot_);
+        orScr.scriptClass = "OrreryHarmonicDriver";
+        orScr.paramA = 1.6f;
+        orScr.paramB = 0.22f;
+        orScr.paramC = 0.0f;
 
         const EntityId coreSphere = world.CreateEntity("SolarCore");
         auto& csTr = world.Emplace<TransformComponent>(coreSphere);
@@ -1123,13 +1137,14 @@ private:
 
 int main(int argc, char** argv) {
     EngineAppConfig cfg{};
-    cfg.title = "XTEngine E6 — 3D Spatial Audio, Animation FSM/IK & FFT Ocean Buoyancy";
+    cfg.title = "XTEngine E7 — Reflection, C++ .so Hot-Reload, 3D Audio & FFT Ocean";
     cfg.width = 1280u;
     cfg.height = 720u;
     cfg.headlessMaxFrames = 10u;
     cfg.dynamicEntityCapacity = 256u;
     cfg.enableEditor = true;
     cfg.startInPlayMode = false;
+    cfg.gameplayModulePath = "build/libharbor_gameplay.so";
 
     XTEngineE1Demo demo;
     for (int i = 1; i < argc; ++i) {
@@ -1144,6 +1159,10 @@ int main(int argc, char** argv) {
             cfg.showUiByDefault = false;
         } else if (arg == "--no-editor") {
             cfg.enableEditor = false;
+        } else if (arg == "--script" && i + 1 < argc) {
+            cfg.gameplayModulePath = argv[++i];
+        } else if (arg == "--no-script") {
+            cfg.gameplayModulePath.clear();
         } else if (arg == "--play") {
             cfg.startInPlayMode = true;
             demo.orbitCamera = true;
@@ -1156,12 +1175,13 @@ int main(int argc, char** argv) {
             demo.dumpScenePath = argv[++i];
         } else if (arg == "--help" || arg == "-h") {
             std::cout << "Usage: engine_demo [--width W] [--height H] [--frames N] [--play] "
-                         "[--no-editor] [--no-ui] [--no-orbit] [--load-scene <path>] [--save-scene <path>]\n"
-                         "Controls: P=Play/Stop PIE, C=3rd-Person KCC Cam (WASD+Shift+Space), "
-                         "IJKL/Arrows+Space=Move/Jump KCC, R=Toggle Upper-Body Wave Mask, "
-                         "B=Drop Buoyant Crate, M=Mute Audio, Click=1x1 VisBuf Pick, Drag RGB=3D Gizmo, "
-                         "1/2/3=Move/Rotate/Scale, Z/X=Undo/Redo, F=Focus, Del=Delete, "
-                         "G=Stream glTF, O=Orbit, Tab=UI, Esc=Quit\n";
+                         "[--script <so>] [--no-script] [--no-editor] [--no-ui] [--no-orbit] "
+                         "[--load-scene <path>] [--save-scene <path>]\n"
+                         "Controls: P=Play/Stop PIE, H=Hot-Reload .so, C=3rd-Person KCC Cam "
+                         "(WASD+Shift+Space), IJKL/Arrows+Space=Move/Jump KCC, R=Wave Mask, "
+                         "B=Drop Buoyant Crate, M=Mute Audio, Click=1x1 VisBuf Pick, "
+                         "Drag RGB=3D Gizmo, 1/2/3=Move/Rotate/Scale, Z/X=Undo/Redo, F=Focus, "
+                         "Del=Delete, G=Stream glTF, O=Orbit, Tab=UI, Esc=Quit\n";
             return 0;
         }
     }

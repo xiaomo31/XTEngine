@@ -14,6 +14,7 @@
 #include "engine/editor/gizmo_3d.h"
 #include "engine/editor/undo_stack.h"
 #include "engine/physics/physics_world.h"
+#include "engine/script/hot_reload_manager.h"
 #include "renderer/scene_renderer.h"
 #include "renderer/ui/debug_ui.h"
 
@@ -117,7 +118,8 @@ public:
                                const ecs::BridgeSyncStats& bridgeStats,
                                std::vector<renderer::passes::HudVertex>& outOverlayVertices,
                                physics::PhysicsWorld* physicsWorld = nullptr,
-                               audio::AudioEngine* audioEngine = nullptr);
+                               audio::AudioEngine* audioEngine = nullptr,
+                               script::HotReloadManager* scriptMgr = nullptr);
 
     // Keyboard shortcuts (returns true if consumed)
     bool HandleKeyDown(uint32_t keyCode, bool ctrlHeld, ecs::World& world,
@@ -130,11 +132,13 @@ private:
                              const Vfs& vfs, renderer::ui::DebugUiContext& ui,
                              const ecs::BridgeSyncStats& bridgeStats,
                              const physics::PhysicsWorld* physicsWorld,
-                             audio::AudioEngine* audioEngine);
+                             audio::AudioEngine* audioEngine,
+                             script::HotReloadManager* scriptMgr);
     void BuildInspectorPanel(ecs::World& world, renderer::SceneRenderer& renderer,
                              renderer::ui::DebugUiContext& ui,
                              physics::PhysicsWorld* physicsWorld,
-                             audio::AudioEngine* audioEngine);
+                             audio::AudioEngine* audioEngine,
+                             script::HotReloadManager* scriptMgr);
     void CollectHierarchyTree(const ecs::World& world, ecs::EntityId node, uint32_t depth,
                               std::vector<std::pair<ecs::EntityId, uint32_t>>& outList) const;
     ecs::EntityId FindEntityByName(const ecs::World& world, const std::string& name) const;

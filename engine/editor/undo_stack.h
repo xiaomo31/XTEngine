@@ -113,6 +113,27 @@ private:
     std::string label_;
 };
 
+// E7: Generic reflection-driven reversible component property command (works for ANY reflected ECS component)
+class ReflectedComponentCommand final : public IEditorCommand {
+public:
+    ReflectedComponentCommand(ecs::EntityId entity, std::string componentName,
+                              std::string beforeJson, std::string afterJson,
+                              std::string label = "Edit Reflected Component");
+
+    bool Execute(ecs::World& world) override;
+    bool Undo(ecs::World& world) override;
+    const char* GetLabel() const noexcept override { return label_.c_str(); }
+
+private:
+    bool Apply(ecs::World& world, const std::string& json);
+
+    ecs::EntityId entity_{};
+    std::string componentName_;
+    std::string beforeJson_;
+    std::string afterJson_;
+    std::string label_;
+};
+
 // E3: Bounded Undo / Redo command stack
 class UndoStack {
 public:
