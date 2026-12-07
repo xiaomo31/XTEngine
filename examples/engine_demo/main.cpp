@@ -129,6 +129,9 @@ protected:
             char buf[64];
             std::snprintf(buf, sizeof(buf), "ASSET GC RECLAIMED: %u", freed);
             GetDebugUi().ShowToast(buf, 2.0f, false);
+        } else if (keyCode == 'M' || keyCode == 'm') {
+            const bool muted = GetAudio().ToggleMasterMute();
+            GetDebugUi().ShowToast(muted ? "AUDIO: MUTED" : "AUDIO: UNMUTED", 1.8f);
         } else if (keyCode == 'B' || keyCode == 'b') {
             SpawnPhysicsCrate(GetWorld());
         } else if (keyCode == 'R' || keyCode == 'r') {
@@ -416,6 +419,7 @@ private:
         atmo.dirty = true;
 
         oceanEntity_ = world.CreateEntity("PacificOcean");
+        world.Emplace<TransformComponent>(oceanEntity_).SetPosition({0.0f, -0.35f, 0.0f});
         auto& oc = world.Emplace<OceanComponent>(oceanEntity_);
         oc.enabled = true;
         oc.waterLevel = -0.35f;
@@ -424,6 +428,13 @@ private:
         oc.waveAmplitude = 1.15f;
         oc.turbidity = 1.0f;
         oc.dirty = true;
+        auto& ocAud = world.Emplace<AudioSourceComponent>(oceanEntity_);
+        ocAud.clipName = "OceanSurf";
+        ocAud.bus = static_cast<uint8_t>(audio::AudioBus::Ambient);
+        ocAud.volume = 0.62f;
+        ocAud.looping = true;
+        ocAud.playOnStart = true;
+        ocAud.spatialize = false;
 
         // 2. Architectural Harbor Platform above FFT Ocean
         const EntityId harborRoot = world.CreateEntity("HarborRoot");
@@ -526,6 +537,15 @@ private:
         orreryRoot_ = world.CreateEntity("OrreryRoot");
         auto& orTr = world.Emplace<TransformComponent>(orreryRoot_);
         orTr.SetPosition({0.0f, 2.55f, 0.0f});
+        auto& orAud = world.Emplace<AudioSourceComponent>(orreryRoot_);
+        orAud.clipName = "OrreryHum";
+        orAud.bus = static_cast<uint8_t>(audio::AudioBus::Ambient);
+        orAud.volume = 0.55f;
+        orAud.looping = true;
+        orAud.playOnStart = true;
+        orAud.spatialize = true;
+        orAud.minDistance = 4.5f;
+        orAud.maxDistance = 32.0f;
 
         const EntityId coreSphere = world.CreateEntity("SolarCore");
         auto& csTr = world.Emplace<TransformComponent>(coreSphere);
@@ -802,6 +822,16 @@ private:
             bu.points[3] = {{0.78f, -0.24f, 0.0f}, 0.46f};
             bu.points[4] = {{-0.62f, -0.22f, 1.35f}, 0.44f};
             bu.points[5] = {{0.62f, -0.22f, 1.35f}, 0.44f};
+            auto& bAud = world.Emplace<AudioSourceComponent>(boat);
+            bAud.clipName = "BuoyBell";
+            bAud.bus = static_cast<uint8_t>(audio::AudioBus::Sfx);
+            bAud.volume = 0.85f;
+            bAud.looping = true;
+            bAud.playOnStart = true;
+            bAud.spatialize = true;
+            bAud.minDistance = 4.2f;
+            bAud.maxDistance = 36.0f;
+            bAud.dopplerScale = 1.0f;
 
             // 3 uniform-scale mahogany hull sections -> visually pitches & rolls with boat quaternion!
             struct HullPart {
@@ -985,6 +1015,8 @@ private:
         bu.volumeScale = 1.05f;
 
         spawnedProps_.push_back(e);
+        (void)GetAudio().PlayOneShot3D("CrateThud", {jitterX, 3.85f, jitterZ}, 0.72f, 1.0f,
+                                       audio::AudioBus::Sfx);
         GetEvents().Publish(DemoSpawnedEvent{e, idx});
     }
 
@@ -1091,7 +1123,7 @@ private:
 
 int main(int argc, char** argv) {
     EngineAppConfig cfg{};
-    cfg.title = "XTEngine E5 — Animation FSM, BlendTree, 2-Bone Foot IK & Ocean Buoyancy";
+    cfg.title = "XTEngine E6 — 3D Spatial Audio, Animation FSM/IK & FFT Ocean Buoyancy";
     cfg.width = 1280u;
     cfg.height = 720u;
     cfg.headlessMaxFrames = 10u;
@@ -1127,7 +1159,7 @@ int main(int argc, char** argv) {
                          "[--no-editor] [--no-ui] [--no-orbit] [--load-scene <path>] [--save-scene <path>]\n"
                          "Controls: P=Play/Stop PIE, C=3rd-Person KCC Cam (WASD+Shift+Space), "
                          "IJKL/Arrows+Space=Move/Jump KCC, R=Toggle Upper-Body Wave Mask, "
-                         "B=Drop Buoyant Crate, Click=1x1 VisBuf Pick, Drag RGB=3D Gizmo, "
+                         "B=Drop Buoyant Crate, M=Mute Audio, Click=1x1 VisBuf Pick, Drag RGB=3D Gizmo, "
                          "1/2/3=Move/Rotate/Scale, Z/X=Undo/Redo, F=Focus, Del=Delete, "
                          "G=Stream glTF, O=Orbit, Tab=UI, Esc=Quit\n";
             return 0;

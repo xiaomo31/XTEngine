@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "engine/assets/asset_manager.h"
+#include "engine/audio/audio_engine.h"
 #include "engine/core/vfs.h"
 #include "engine/ecs/entity.h"
 #include "engine/ecs/render_scene_bridge.h"
@@ -115,7 +116,8 @@ public:
                                const renderer::ui::UiInputState& uiInput,
                                const ecs::BridgeSyncStats& bridgeStats,
                                std::vector<renderer::passes::HudVertex>& outOverlayVertices,
-                               physics::PhysicsWorld* physicsWorld = nullptr);
+                               physics::PhysicsWorld* physicsWorld = nullptr,
+                               audio::AudioEngine* audioEngine = nullptr);
 
     // Keyboard shortcuts (returns true if consumed)
     bool HandleKeyDown(uint32_t keyCode, bool ctrlHeld, ecs::World& world,
@@ -127,10 +129,12 @@ private:
                              renderer::SceneRenderer& renderer, assets::AssetManager& assets,
                              const Vfs& vfs, renderer::ui::DebugUiContext& ui,
                              const ecs::BridgeSyncStats& bridgeStats,
-                             const physics::PhysicsWorld* physicsWorld);
+                             const physics::PhysicsWorld* physicsWorld,
+                             audio::AudioEngine* audioEngine);
     void BuildInspectorPanel(ecs::World& world, renderer::SceneRenderer& renderer,
                              renderer::ui::DebugUiContext& ui,
-                             physics::PhysicsWorld* physicsWorld);
+                             physics::PhysicsWorld* physicsWorld,
+                             audio::AudioEngine* audioEngine);
     void CollectHierarchyTree(const ecs::World& world, ecs::EntityId node, uint32_t depth,
                               std::vector<std::pair<ecs::EntityId, uint32_t>>& outList) const;
     ecs::EntityId FindEntityByName(const ecs::World& world, const std::string& name) const;

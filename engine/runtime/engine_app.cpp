@@ -66,6 +66,7 @@ void EngineApp::SetUiVisible(bool visible) noexcept {
 }
 
 void EngineApp::ShutdownAll() {
+    audio_.Shutdown();
     if (sceneRenderer_) {
         OnShutdown(world_);
         bridge_.Reset(sceneRenderer_.get(), &assets_);
@@ -242,11 +243,42 @@ int EngineApp::Run(const EngineAppConfig& config) {
               << " | Meshes=" << sceneRenderer_->GetDynamicMeshCount()
               << " | VisBuf=" << (sceneRenderer_->IsVisBufferActive() ? "ON" : "OFF")
               << " | Clouds=" << (sceneRenderer_->IsVolumetricCloudsActive() ? "ON" : "OFF")
-              << " | Ocean=" << (sceneRenderer_->IsOceanActive() ? "ON" : "OFF") << "\n";
+              << " | Ocean=" << (sceneRenderer_->IsOceanActive() ? "ON" : "OFF");
+
+    // 4b. E6 3D Spatial Audio Engine (AAudio/ALSA hardware in real window, Null in headless CI)
+    if (config_.enableAudio) {
+        audio::AudioEngineConfig aCfg{};
+        aCfg.sampleRate = 48000u;
+        aCfg.backend = hasRealWindow_ ? audio::AudioBackendPreference::Auto
+                                      : audio::AudioBackendPreference::ForceNull;
+        aCfg.registerBuiltinSoundBank = true;
+        (void)audio_.Initialize(aCfg);
+        const auto aSt = audio_.GetStats();
+        std::cout << " | Audio=" << aSt.backendName << "(" << aSt.sampleRate << "Hz)";
+    }
+    std::cout << "\n";
+
+    // Wire E5 Animation Event -> E6 3D Spatial Audio one-shots automatically
+    events_.Subscribe<animation::AnimationEventNotification>(
+        [this](const animation::AnimationEventNotification& n) {
+            if (!audio_.IsInitialized()) return;
+            Vec3 pos{};
+            if (const auto* tr = world_.TryGet<ecs::TransformComponent>(n.entity)) {
+                pos = tr->worldMatrix.ExtractTranslation();
+            }
+            if (n.event.eventName == "FootstepL" || n.event.eventName == "FootstepR") {
+                const float pitch = (n.event.eventName == "FootstepL") ? 0.96f : 1.05f;
+                (void)audio_.PlayOneShot3D("FootstepWood", pos, 0.72f, pitch,
+                                           audio::AudioBus::Sfx);
+            } else if (n.event.eventName == "SwimStroke") {
+                (void)audio_.PlayOneShot3D("WaterSplash", pos, 0.58f, 1.0f, audio::AudioBus::Sfx);
+            }
+        });
 
     // 5. Populate initial ECS world, configure Editor/Physics/Animation & perform initial bridge sync
     physics_.ResetRuntimeState();
     animSystem_.Reset();
+    audio_.ResetWorldBindings();
     lastOceanFieldGen_ = 0u;
     if (config_.enablePhysics && config_.enableOceanBuoyancyReadback &&
         sceneRenderer_->IsOceanActive()) {
@@ -256,6 +288,7 @@ int EngineApp::Run(const EngineAppConfig& config) {
     editor_.SetWorldRestoredCallback([this](ecs::World& w) {
         physics_.ResetRuntimeState();
         animSystem_.Reset();
+        audio_.ResetWorldBindings();
         OnWorldRestored(w);
         if (config_.enablePhysics) physics_.SyncBroadphase(w);
         animSystem_.Update(w, 0.0f, config_.enablePhysics ? &physics_ : nullptr, nullptr);
@@ -446,7 +479,8 @@ int EngineApp::Run(const EngineAppConfig& config) {
                 uiCapturesMouse = editor_.UpdateAndBuildOverlay(
                     world_, bridge_, *sceneRenderer_, assets_, vfs_, debugUi_, uiIn,
                     lastBridgeStats_, combinedOverlayVerts_,
-                    config_.enablePhysics ? &physics_ : nullptr);
+                    config_.enablePhysics ? &physics_ : nullptr,
+                    config_.enableAudio ? &audio_ : nullptr);
             } else {
                 OnBuildUi(world_, debugUi_, *sceneRenderer_, lastBridgeStats_);
                 uiCapturesMouse = debugUi_.WantsCaptureMouse();
@@ -500,6 +534,16 @@ int EngineApp::Run(const EngineAppConfig& config) {
             sceneRenderer_->UpdateCamera(applied, dtSeconds);
         }
         OnUpdate(world_, dtSeconds, camInput, uiCapturesMouse);
+
+        // E6: Sync 3D Audio Listener (camera/ECS) and all AudioSourceComponent entities
+        // (Keep live 3D audio audible in both Editor viewport & PIE Play mode; user can toggle M to mute)
+        if (config_.enableAudio && audio_.IsInitialized()) {
+            const auto cp = sceneRenderer_->GetCamera().GetPosition();
+            const auto cf = sceneRenderer_->GetCamera().GetForwardDir();
+            const auto cu = sceneRenderer_->GetCamera().GetUpDir();
+            audio_.SyncWorld(world_, {cp.x, cp.y, cp.z}, {cf.x, cf.y, cf.z}, {cu.x, cu.y, cu.z},
+                             dtSeconds, true);
+        }
 
         // Handle dropped asset files (e.g. .glb / .gltf hot-stream into ECS World)
         if (textSvc_) {

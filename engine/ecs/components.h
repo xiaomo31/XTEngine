@@ -277,4 +277,32 @@ struct BoneAttachmentComponent {
     Vec3 localOffset{0.0f, 0.0f, 0.0f};  // Optional offset in bone-local space (e.g. limb midpoint)
 };
 
+// --- E6: 3D Spatial Audio Engine Components ---
+
+struct AudioSourceComponent {
+    std::string clipName = "BuoyBell";
+    uint8_t bus = 2u;          // 0=Master, 1=Ambient, 2=Sfx, 3=Voice
+    float volume = 0.75f;
+    float pitch = 1.0f;
+    bool looping = true;
+    bool playOnStart = true;
+    bool spatialize = true;
+    float minDistance = 2.0f;
+    float maxDistance = 38.0f;
+    float rolloff = 1.0f;
+    float dopplerScale = 1.0f;
+    bool muted = false;
+
+    // Runtime read-only telemetry updated by AudioEngine::SyncWorld
+    bool isPlaying = false;
+    uint32_t activeVoiceId = 0u;
+    float lastDistance = 0.0f;
+    float lastPan = 0.0f;
+};
+
+struct AudioListenerComponent {
+    bool active = true;
+    float masterGain = 1.0f;
+};
+
 }  // namespace engine::ecs

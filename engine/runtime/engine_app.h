@@ -7,6 +7,7 @@
 
 #include "engine/animation/animation_system.h"
 #include "engine/assets/asset_manager.h"
+#include "engine/audio/audio_engine.h"
 #include "engine/core/event_bus.h"
 #include "engine/core/fixed_clock.h"
 #include "engine/core/job_system.h"
@@ -37,6 +38,7 @@ struct EngineAppConfig {
     bool startInPlayMode = false;
     bool enablePhysics = true;
     bool enableOceanBuoyancyReadback = true;
+    bool enableAudio = true;
     bool syncEcsPrimaryCamera = false;
     float assetUploadBudgetMs = 2.0f;
     bool enableAssetHotReload = true;
@@ -93,6 +95,8 @@ public:
     const physics::PhysicsWorld& GetPhysics() const noexcept { return physics_; }
     animation::AnimationSystem& GetAnimation() noexcept { return animSystem_; }
     const animation::AnimationSystem& GetAnimation() const noexcept { return animSystem_; }
+    audio::AudioEngine& GetAudio() noexcept { return audio_; }
+    const audio::AudioEngine& GetAudio() const noexcept { return audio_; }
     renderer::SceneRenderer* GetRenderer() noexcept { return sceneRenderer_.get(); }
     renderer::ui::DebugUiContext& GetDebugUi() noexcept { return debugUi_; }
     const ecs::BridgeSyncStats& GetLastBridgeStats() const noexcept { return lastBridgeStats_; }
@@ -142,6 +146,7 @@ private:
     editor::EditorContext editor_;
     physics::PhysicsWorld physics_;
     animation::AnimationSystem animSystem_;
+    audio::AudioEngine audio_;
     uint64_t lastOceanFieldGen_ = 0u;
     GameplayInput gameplayInput_{};
     bool freeCamKeyboardEnabled_ = true;
