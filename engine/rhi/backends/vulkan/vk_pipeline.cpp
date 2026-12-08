@@ -1767,9 +1767,15 @@ Result VulkanDevice::WaitPipelineReady(Handle<Pipeline> h, uint64_t timeoutNs) {
 // ============================================================================
 namespace {
 constexpr uint32_t kVkCacheMagic = 0x564B5043u;  // 'VKPC'
+constexpr uint32_t kVkCacheEnvelopeVersion = 2u;
 struct VkCacheEnvelope {
     uint32_t magic = kVkCacheMagic;
+    uint32_t envelopeVersion = kVkCacheEnvelopeVersion;
     uint32_t apiVersion = 0;
+    uint32_t vendorId = 0;
+    uint32_t deviceId = 0;
+    uint32_t driverVersion = 0;
+    uint8_t pipelineCacheUUID[VK_UUID_SIZE]{};
     uint32_t checksum = 0;
     uint32_t payloadSize = 0;
 };
@@ -1792,8 +1798,15 @@ Result VulkanDevice::GetPipelineCacheBlob(std::vector<std::byte>& out) const {
         }
     }
 
+    VkPhysicalDeviceProperties props{};
+    ip_.vkGetPhysicalDeviceProperties(physDev_, &props);
+
     VkCacheEnvelope env{};
     env.apiVersion = caps_.apiVersion;
+    env.vendorId = props.vendorID;
+    env.deviceId = props.deviceID;
+    env.driverVersion = props.driverVersion;
+    std::memcpy(env.pipelineCacheUUID, props.pipelineCacheUUID, VK_UUID_SIZE);
     env.payloadSize = static_cast<uint32_t>(raw.size());
     uint32_t sum = 0;
     for (std::byte b : raw) sum = sum * 131u + static_cast<uint8_t>(b);
@@ -1816,11 +1829,18 @@ Result VulkanDevice::SetPipelineCacheBlob(std::span<const std::byte> blob) {
     if (blob.size() < sizeof(VkCacheEnvelope)) {
         return Result::Failure(ErrorCode::InvalidArgument, "Pipeline cache blob truncated");
     }
+    VkPhysicalDeviceProperties props{};
+    ip_.vkGetPhysicalDeviceProperties(physDev_, &props);
+
     VkCacheEnvelope env{};
     std::memcpy(&env, blob.data(), sizeof(env));
-    if (env.magic != kVkCacheMagic || env.apiVersion != caps_.apiVersion ||
+    if (env.magic != kVkCacheMagic || env.envelopeVersion != kVkCacheEnvelopeVersion ||
+        env.apiVersion != caps_.apiVersion || env.vendorId != props.vendorID ||
+        env.deviceId != props.deviceID || env.driverVersion != props.driverVersion ||
+        std::memcmp(env.pipelineCacheUUID, props.pipelineCacheUUID, VK_UUID_SIZE) != 0 ||
         sizeof(env) + env.payloadSize != blob.size()) {
-        return Result::Failure(ErrorCode::InvalidArgument, "Pipeline cache blob header invalid");
+        return Result::Failure(ErrorCode::InvalidArgument,
+                               "Pipeline cache blob header/device UUID mismatch");
     }
     const std::byte* payload = blob.data() + sizeof(env);
     uint32_t sum = 0;

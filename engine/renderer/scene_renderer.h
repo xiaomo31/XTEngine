@@ -678,6 +678,22 @@ public:
     void SetBloomParams(float threshold, float intensity) noexcept;
     void SetAutoExposureKey(float keyValue) noexcept;
     void SetDynamicResolutionEnabled(bool enabled) noexcept;
+    // E13: DRS 动态分辨率闭环配置与实时遥测（联动 M16 TAAU + GPU Profiler）
+    struct DrsTelemetry {
+        bool enabled = false;
+        bool active = false;
+        float currentScale = 1.0f;
+        float minScale = 0.60f;
+        float targetFrameMs = 10.0f;
+        float lastSmoothedGpuMs = 0.0f;
+        uint32_t internalWidth = 0u;
+        uint32_t internalHeight = 0u;
+        uint64_t scaleAdjustCount = 0u;
+    };
+    void SetDrsBudget(float targetFrameMs, float minScale = 0.70f) noexcept;
+    DrsTelemetry GetDrsTelemetry() const noexcept;
+    // E13: 基于 SubmissionToken 排空全部在途帧（供 Android 后台暂停/表面重建安全销毁交换链，零 WaitIdle）
+    void DrainInFlightFrames() noexcept;
     void SetColorGradingParams(float lutStrength, float temperature, float tint, float saturation,
                                float contrast) noexcept;
     void SetLensEffects(float chromaticAberration, float filmGrain) noexcept;
@@ -1115,6 +1131,9 @@ private:
     // M18：附加交互式调试 UI 顶点缓存（零拷贝合批至 DebugHudPass 单 DrawCall）
     std::vector<passes::HudVertex> customOverlayVertices_;
     bool suppressDefaultHudPanel_ = false;
+    uint32_t lastDrsInternalWidth_ = 0u;
+    uint32_t lastDrsInternalHeight_ = 0u;
+    uint64_t drsScaleAdjustCount_ = 0u;
 };
 
 }  // namespace renderer

@@ -71,6 +71,22 @@ void EngineApp::SetUiVisible(bool visible) noexcept {
     }
 }
 
+void EngineApp::SetTargetRefreshHz(uint32_t hz) noexcept {
+    framePacer_.SetTargetRefreshHz(hz);
+    config_.targetRefreshHz = framePacer_.GetTargetRefreshHz();
+    if (sceneRenderer_) {
+        sceneRenderer_->SetDrsBudget(framePacer_.GetRecommendedDrsBudgetMs(), config_.drsMinScale);
+    }
+}
+
+void EngineApp::ToggleImmersiveHud() noexcept {
+    (void)hudCollapse_.Toggle();
+    (void)TriggerHaptic(HapticPattern::LightTap);
+    if (sceneRenderer_) {
+        sceneRenderer_->SetSuppressDefaultHudPanel(hudCollapse_.IsImmersive());
+    }
+}
+
 void EngineApp::ShutdownAll() {
     scripts_.UnloadModule(&world_, &audio_, &debugUi_);
     audio_.Shutdown();
@@ -84,6 +100,10 @@ void EngineApp::ShutdownAll() {
         assets_.Shutdown(nullptr);
     }
     if (device_) {
+        if (config_.enablePipelineCache && hasRealWindow_ && !config_.pipelineCacheVfsPath.empty()) {
+            (void)PipelineCacheStore::SaveToVfs(*device_, vfs_, config_.pipelineCacheVfsPath,
+                                                pipelineCacheReport_);
+        }
         if (swapChain_.IsValid()) {
             (void)device_->Destroy(swapChain_);
             swapChain_ = {};
@@ -201,6 +221,14 @@ int EngineApp::Run(const EngineAppConfig& config) {
         return 1;
     }
 
+    // E13: Load persistent Vulkan PipelineCache before any pipeline creation (ENG-C-15 self-healing)
+    framePacer_.SetTargetRefreshHz(config_.targetRefreshHz);
+    pipelineCacheReport_ = {};
+    if (config_.enablePipelineCache && hasRealWindow_ && !config_.pipelineCacheVfsPath.empty()) {
+        (void)PipelineCacheStore::LoadFromVfs(*device_, vfs_, config_.pipelineCacheVfsPath,
+                                              pipelineCacheReport_);
+    }
+
     const bool isAndroidNative =
         (host_->GetBackend() == rhi::platform::WindowBackend::NativeAndroid);
     const rhi::Extent2D fbSize = host_->GetFramebufferSize();
@@ -264,14 +292,25 @@ int EngineApp::Run(const EngineAppConfig& config) {
     renderCfg.enableGpuProfiler = true;
     renderCfg.showProfilerHud = true;
     renderCfg.enableHudOverlay = true;
+    renderCfg.enableDynamicResolution = config_.enableDynamicResolution;
+    renderCfg.drsMinScale = std::clamp(config_.drsMinScale, 0.5f, 1.0f);
+    renderCfg.drsTargetFrameMs = framePacer_.GetRecommendedDrsBudgetMs();
     OnConfigureRenderer(renderCfg);
 
+    const auto srInitStart = std::chrono::steady_clock::now();
     sceneRenderer_ = std::make_unique<renderer::SceneRenderer>(*device_, swapChain_, renderCfg);
     r = sceneRenderer_->Initialize();
     if (!r.ok()) {
         logErr(std::string("SceneRenderer::Initialize failed: ") + r.message);
         ShutdownAll();
         return 1;
+    }
+    pipelineCacheReport_.initDurationMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - srInitStart)
+            .count();
+    if (config_.enablePipelineCache && hasRealWindow_ && !config_.pipelineCacheVfsPath.empty()) {
+        (void)PipelineCacheStore::SaveToVfs(*device_, vfs_, config_.pipelineCacheVfsPath,
+                                            pipelineCacheReport_);
     }
 
     std::string initSummary =
@@ -283,7 +322,10 @@ int EngineApp::Run(const EngineAppConfig& config) {
         " | VisBuf=" + (sceneRenderer_->IsVisBufferActive() ? "ON" : "OFF") +
         " | Clouds=" + (sceneRenderer_->IsVolumetricCloudsActive() ? "ON" : "OFF") +
         " | Ocean=" + (sceneRenderer_->IsOceanActive() ? "ON" : "OFF") +
-        " | Particles=" + (sceneRenderer_->IsParticlesActive() ? "ON" : "OFF");
+        " | Particles=" + (sceneRenderer_->IsParticlesActive() ? "ON" : "OFF") +
+        " | PCache=" + pipelineCacheReport_.StateLabel() + "(" +
+        std::to_string(pipelineCacheReport_.savedBytes / 1024u) + "KB," +
+        std::to_string(static_cast<int>(pipelineCacheReport_.initDurationMs)) + "ms)";
 
     // 4b. E6 3D Spatial Audio Engine (AAudio/ALSA hardware in real window, Null in headless CI)
     if (config_.enableAudio) {
@@ -401,7 +443,8 @@ int EngineApp::Run(const EngineAppConfig& config) {
         if (host_->ShouldClose()) break;
         if (config_.maxFrames > 0u && frameIndex_ >= config_.maxFrames) break;
 
-        const auto now = std::chrono::steady_clock::now();
+        const auto frameStart = std::chrono::steady_clock::now();
+        const auto now = frameStart;
         float dtSeconds = std::chrono::duration<float>(now - prevTime).count();
         prevTime = now;
         if (!hasRealWindow_ || dtSeconds <= 0.0f || dtSeconds > 0.25f) {
@@ -409,19 +452,38 @@ int EngineApp::Run(const EngineAppConfig& config) {
         }
 
         if (!host_->IsSurfaceAvailable()) {
+            // E13 (ENG-C-15): Clean background pause — drain GPU tokens, persist PipelineCache,
+            // mute audio & release swapchain cleanly with zero leak and zero WaitIdle
             if (isAndroidNative && swapChain_.IsValid()) {
+                sceneRenderer_->DrainInFlightFrames();
+                if (config_.enablePipelineCache && !config_.pipelineCacheVfsPath.empty()) {
+                    (void)PipelineCacheStore::SaveToVfs(*device_, vfs_,
+                                                        config_.pipelineCacheVfsPath,
+                                                        pipelineCacheReport_);
+                }
                 (void)device_->Destroy(swapChain_);
                 swapChain_ = {};
                 sceneRenderer_->SetSwapChain({});
+            }
+            if (config_.enableAudio && audio_.IsInitialized() && !audioPausedByBackground_) {
+                prePauseAudioMuted_ = audio_.GetStats().masterMuted;
+                audio_.SetBusMuted(audio::AudioBus::Master, true);
+                audioPausedByBackground_ = true;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(16));
             prevTime = std::chrono::steady_clock::now();
             continue;
         }
 
+        if (audioPausedByBackground_ && config_.enableAudio && audio_.IsInitialized()) {
+            audio_.SetBusMuted(audio::AudioBus::Master, prePauseAudioMuted_);
+            audioPausedByBackground_ = false;
+        }
+
         if (hasRealWindow_ &&
             (host_->ConsumeSurfaceRecreated() || (isAndroidNative && !swapChain_.IsValid()))) {
             if (swapChain_.IsValid()) {
+                sceneRenderer_->DrainInFlightFrames();
                 (void)device_->Destroy(swapChain_);
                 swapChain_ = {};
             }
@@ -557,6 +619,7 @@ int EngineApp::Run(const EngineAppConfig& config) {
             (inputState.keyW ? 1.0f : 0.0f) - (inputState.keyS ? 1.0f : 0.0f);
         gameplayInput_.wasdRight =
             (inputState.keyD ? 1.0f : 0.0f) - (inputState.keyA ? 1.0f : 0.0f);
+        gameplayInput_.zoomDelta = inputState.wheelDeltaY;
         bool stickSprint = false;
         if (isAndroidNative) {
             const auto stick = rhi::platform::AndroidNativeBridge::Instance().GetVirtualStick();
@@ -597,7 +660,11 @@ int EngineApp::Run(const EngineAppConfig& config) {
             }
         }
 
-        // Interactive 2D Inspector / Built-in E3+E4 3D Scene Editor & Gizmo Overlay
+        // Interactive 2D Inspector / Built-in E3+E4 3D Scene Editor / E12 Flex SDF UI / E13 Immersive Fold
+        hudCollapse_.Update(dtSeconds);
+        const bool immersiveClean = hudCollapse_.IsImmersive();
+        sceneRenderer_->SetSuppressDefaultHudPanel(immersiveClean);
+
         bool uiCapturesMouse = false;
         if (uiVisible_) {
             const float dpi = std::max(0.5f, host_->GetDpiScale());
@@ -611,27 +678,30 @@ int EngineApp::Run(const EngineAppConfig& config) {
             uiIn.fbWidth = curExtent.width;
             uiIn.fbHeight = curExtent.height;
             uiIn.dtSeconds = dtSeconds;
-            debugUi_.BeginFrame(uiIn);
             combinedOverlayVerts_.clear();
-            if (editor_.IsEnabled()) {
-                uiCapturesMouse = editor_.UpdateAndBuildOverlay(
-                    world_, bridge_, *sceneRenderer_, assets_, vfs_, debugUi_, uiIn,
-                    lastBridgeStats_, combinedOverlayVerts_,
-                    config_.enablePhysics ? &physics_ : nullptr,
-                    config_.enableAudio ? &audio_ : nullptr, &scripts_, &ai_);
-                if (editor_.IsInPlayMode()) {
-                    OnBuildPlayHud(world_, debugUi_, *sceneRenderer_, lastBridgeStats_);
-                    uiCapturesMouse = uiCapturesMouse || debugUi_.WantsCaptureMouse();
+            if (!immersiveClean) {
+                debugUi_.BeginFrame(uiIn);
+                if (editor_.IsEnabled()) {
+                    uiCapturesMouse = editor_.UpdateAndBuildOverlay(
+                        world_, bridge_, *sceneRenderer_, assets_, vfs_, debugUi_, uiIn,
+                        lastBridgeStats_, combinedOverlayVerts_,
+                        config_.enablePhysics ? &physics_ : nullptr,
+                        config_.enableAudio ? &audio_ : nullptr, &scripts_, &ai_);
+                    if (editor_.IsInPlayMode()) {
+                        OnBuildPlayHud(world_, debugUi_, *sceneRenderer_, lastBridgeStats_);
+                        uiCapturesMouse = uiCapturesMouse || debugUi_.WantsCaptureMouse();
+                    }
+                } else {
+                    OnBuildUi(world_, debugUi_, *sceneRenderer_, lastBridgeStats_);
+                    uiCapturesMouse = debugUi_.WantsCaptureMouse();
                 }
-            } else {
-                OnBuildUi(world_, debugUi_, *sceneRenderer_, lastBridgeStats_);
-                uiCapturesMouse = debugUi_.WantsCaptureMouse();
+                debugUi_.EndFrame();
+                const auto& uiVerts = debugUi_.GetVertices();
+                combinedOverlayVerts_.insert(combinedOverlayVerts_.end(), uiVerts.begin(),
+                                             uiVerts.end());
             }
-            debugUi_.EndFrame();
-            const auto& uiVerts = debugUi_.GetVertices();
-            combinedOverlayVerts_.insert(combinedOverlayVerts_.end(), uiVerts.begin(), uiVerts.end());
 
-            // E12: Evaluate Flex Elastic Game UI + TrueType SDF Chinese/Latin vector text in the same single DrawCall
+            // E12/E13: Evaluate Flex Elastic Game UI + TrueType SDF vector text (or clean restore pill in Immersive mode)
             ui::UiPointerState flexPtr{};
             flexPtr.x = uiIn.mouseX;
             flexPtr.y = uiIn.mouseY;
@@ -651,7 +721,7 @@ int EngineApp::Run(const EngineAppConfig& config) {
             }
 
             // Draw translucent bottom-left virtual movement thumbstick guide on Android touchscreen
-            if (isAndroidNative) {
+            if (isAndroidNative && !immersiveClean) {
                 const auto stick = rhi::platform::AndroidNativeBridge::Instance().GetVirtualStick();
                 const float baseCx = stick.active ? stick.originX : 112.0f;
                 const float baseCy =
@@ -786,6 +856,7 @@ int EngineApp::Run(const EngineAppConfig& config) {
             if (isAndroidNative &&
                 (r.code == rhi::ErrorCode::SwapChainOutOfDate || !host_->IsSurfaceAvailable())) {
                 if (swapChain_.IsValid()) {
+                    sceneRenderer_->DrainInFlightFrames();
                     (void)device_->Destroy(swapChain_);
                     swapChain_ = {};
                     sceneRenderer_->SetSwapChain({});
@@ -797,6 +868,12 @@ int EngineApp::Run(const EngineAppConfig& config) {
             ShutdownAll();
             return 1;
         }
+        const float frameElapsedMs =
+            std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - frameStart)
+                .count();
+        framePacer_.RecordFrameDurationMs(frameElapsedMs);
+        framePacer_.PaceEndOfFrame(frameStart,
+                                   hasRealWindow_ && !isAndroidNative && config_.targetRefreshHz > 0u);
         ++frameIndex_;
     }
 
