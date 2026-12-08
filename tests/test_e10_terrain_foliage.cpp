@@ -387,6 +387,21 @@ void TestTerrainContractsAndExactPhysics() {
     EXPECT_TRUE(hKcc.isGrounded, "KCC remains grounded on HeightField slope");
     EXPECT_TRUE(groundedRatio >= 0.98f, "KCC stays continuously grounded uphill (no bouncing)");
     EXPECT_TRUE(maxVerticalJerk < 0.025f, "KCC uphill vertical motion is silky smooth (<25mm jerk)");
+
+    // 1g. Stand still on sloped hillside for 2.0 seconds (120 ticks) -> ZERO downhill sliding!
+    const Vec3 standStartPos = world.TryGet<TransformComponent>(hiker)->position;
+    for (int step = 0; step < 120; ++step) {
+        hKcc.desiredMoveDir = {0.0f, 0.0f, 0.0f};
+        phys.Step(world, 1.0f / 60.0f);
+    }
+    const Vec3 standEndPos = world.TryGet<TransformComponent>(hiker)->position;
+    const float standHorizDrift =
+        std::sqrt((standEndPos.x - standStartPos.x) * (standEndPos.x - standStartPos.x) +
+                  (standEndPos.z - standStartPos.z) * (standEndPos.z - standStartPos.z));
+    std::cout << "  KCC Standing on Slope (2.0s): horizDrift=" << (standHorizDrift * 1000.0f)
+              << " mm grounded=" << (hKcc.isGrounded ? 1 : 0) << "\n";
+    EXPECT_TRUE(standHorizDrift < 0.001f, "Standing still on walkable slope has < 1 mm drift");
+    EXPECT_TRUE(hKcc.isGrounded, "KCC stays grounded while standing still on slope");
 }
 
 // ============================================================================

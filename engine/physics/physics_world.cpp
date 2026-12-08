@@ -629,7 +629,8 @@ bool PhysicsWorld::TestCapsuleOverlapSolid(const WorldShape& cap,
 
 bool PhysicsWorld::ResolveCapsuleDepenetration(
     const WorldShape& baseCap, uint32_t excludeEntityIndex, Vec3& ioCenter, Vec3& outMaxNormal,
-    std::vector<std::pair<uint32_t, Vec3>>* outDynamicPushes, float blockSteepSlopeMinY) const {
+    std::vector<std::pair<uint32_t, Vec3>>* outDynamicPushes, float blockSteepSlopeMinY,
+    float walkableVerticalLiftMinY) const {
     bool anyHit = false;
     outMaxNormal = {0.0f, 0.0f, 0.0f};
     float bestUpDot = -2.0f;
@@ -659,8 +660,12 @@ bool PhysicsWorld::ResolveCapsuleDepenetration(
 
             // cp.normal points from capsule A -> obstacle B, so push capsule along -cp.normal
             const Vec3 pushDir = -cp.normal;
-            if (blockSteepSlopeMinY > 0.0f && pushDir.y > 0.01f &&
-                pushDir.y < blockSteepSlopeMinY) {
+            if (walkableVerticalLiftMinY > 0.0f && pushDir.y >= walkableVerticalLiftMinY) {
+                // Walkable ground contact: resolve purely along +Y so standing still or walking on
+                // a slope has ZERO artificial downhill horizontal drift!
+                ioCenter.y += cp.penetration / std::max(pushDir.y, walkableVerticalLiftMinY);
+            } else if (blockSteepSlopeMinY > 0.0f && pushDir.y > 0.01f &&
+                       pushDir.y < blockSteepSlopeMinY) {
                 // Unwalkable steep slope: block horizontal ascent cleanly without lifting Y
                 Vec3 horiz{pushDir.x, 0.0f, pushDir.z};
                 const float hLen = Length(horiz);
@@ -853,8 +858,9 @@ void PhysicsWorld::StepCharacterControllers(ecs::World& world, float fixedDt) {
         const Vec3 vertStart = pos;
         pos.y += kcc->velocity.y * fixedDt;
         Vec3 vertNormal{};
-        const bool hitVert =
-            ResolveCapsuleDepenetration(cap, e.index, pos, vertNormal, &dynamicPushes);
+        const float vertWalkableLiftMinY = (kcc->velocity.y <= 0.05f) ? minWalkableY : -1.0f;
+        const bool hitVert = ResolveCapsuleDepenetration(
+            cap, e.index, pos, vertNormal, &dynamicPushes, -1.0f, vertWalkableLiftMinY);
 
         if (hitVert && vertNormal.y >= minWalkableY && kcc->velocity.y <= 0.05f) {
             kcc->isGrounded = true;
@@ -878,7 +884,8 @@ void PhysicsWorld::StepCharacterControllers(ecs::World& world, float fixedDt) {
                 Vec3 snapPos = pos;
                 snapPos.y -= 0.18f;
                 Vec3 snapNormal{};
-                if (ResolveCapsuleDepenetration(cap, e.index, snapPos, snapNormal, nullptr) &&
+                if (ResolveCapsuleDepenetration(cap, e.index, snapPos, snapNormal, nullptr, -1.0f,
+                                                minWalkableY) &&
                     snapNormal.y >= minWalkableY && snapPos.y >= vertStart.y - 0.20f) {
                     pos = snapPos;
                     kcc->isGrounded = true;

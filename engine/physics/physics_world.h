@@ -165,7 +165,8 @@ private:
     bool ResolveCapsuleDepenetration(const WorldShape& cap, uint32_t excludeEntityIndex,
                                      Vec3& ioCenter, Vec3& outMaxNormal,
                                      std::vector<std::pair<uint32_t, Vec3>>* outDynamicPushes,
-                                     float blockSteepSlopeMinY = -1.0f) const;
+                                     float blockSteepSlopeMinY = -1.0f,
+                                     float walkableVerticalLiftMinY = -1.0f) const;
     bool TestCapsuleOverlapSolid(const WorldShape& cap, uint32_t excludeEntityIndex) const;
 
     Vec3 gravity_{0.0f, -9.81f, 0.0f};
