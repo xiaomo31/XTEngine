@@ -132,21 +132,50 @@ SRCS=(
 
 ANDROID_CXXFLAGS=(
     -std=c++20 -fPIC -O2 -Wall -Wextra -Wno-missing-field-initializers
+    -MMD -MP
     -DRHI_USE_ANDROID_NATIVE=1
     -I"$ROOT_DIR"
     -I"$ROOT_DIR/third_party"
 )
 
-# Compile changed translation units in parallel
+# Compile changed translation units in parallel (tracks all included .h headers via .d depfiles)
 OBJS=()
 TO_BUILD=()
 for src in "${SRCS[@]}"; do
-    obj="$OBJ_DIR/${src%.cpp}.o"
-    OBJS+=("$obj")
-    if [[ ! -f "$obj" || "$src" -nt "$obj" ]]; then
-        TO_BUILD+=("$src")
-    fi
+    OBJS+=("$OBJ_DIR/${src%.cpp}.o")
 done
+
+mapfile -t TO_BUILD < <(python3 - "$OBJ_DIR" "${SRCS[@]}" <<'PY'
+import os, sys
+
+obj_dir = sys.argv[1]
+srcs = sys.argv[2:]
+
+def needs_rebuild(src):
+    obj = os.path.join(obj_dir, os.path.splitext(src)[0] + ".o")
+    dep = os.path.join(obj_dir, os.path.splitext(src)[0] + ".d")
+    if not os.path.isfile(obj) or not os.path.isfile(dep):
+        return True
+    obj_mtime = os.path.getmtime(obj)
+    if os.path.getmtime(src) > obj_mtime:
+        return True
+    try:
+        text = open(dep, "r", encoding="utf-8").read().replace("\\\n", " ")
+        if ":" not in text:
+            return True
+        deps = text.split(":", 1)[1].split()
+        for d in deps:
+            if not os.path.exists(d) or os.path.getmtime(d) > obj_mtime:
+                return True
+    except OSError:
+        return True
+    return False
+
+for s in srcs:
+    if needs_rebuild(s):
+        print(s)
+PY
+)
 
 if [[ ${#TO_BUILD[@]} -gt 0 ]]; then
     echo "    Compiling ${#TO_BUILD[@]} C++ translation units with $JOBS workers..."
@@ -154,7 +183,7 @@ if [[ ${#TO_BUILD[@]} -gt 0 ]]; then
         src="$1"
         obj="'"$OBJ_DIR"'/${src%.cpp}.o"
         mkdir -p "$(dirname "$obj")"
-        "'"$CXX"'" '"${ANDROID_CXXFLAGS[*]}"' -c "$src" -o "$obj"
+        "'"$CXX"'" '"${ANDROID_CXXFLAGS[*]}"' -MF "${obj%.o}.d" -c "$src" -o "$obj"
     ' _ {}
 else
     echo "    All object files up to date."

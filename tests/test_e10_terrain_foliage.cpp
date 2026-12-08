@@ -503,6 +503,64 @@ void TestTerrainFoliageGpuEndToEnd() {
     }
 
     sr.ShutdownResources();
+
+    // 2f. Full Sunset Harbor Demo Stack (mirrors examples/engine_demo/harbor_demo_app.h 1:1):
+    // VisBuffer + Atmosphere + Clouds + Ocean + Particles + Terrain + CSM + RayTracedShadows +
+    // ClusteredLights + PointLights + GTAO + SSR + Bloom + TAA + AutoExposure + HUD
+    {
+        renderer::SceneRendererConfig hCfg{};
+        hCfg.enableDynamicEntityPool = true;
+        hCfg.dynamicEntityCapacity = 256u;
+        hCfg.sunAzimuthDeg = 180.0f;
+        hCfg.sunElevationDeg = 7.5f;
+        hCfg.cloudCoverage = 0.56f;
+        hCfg.cloudDensity = 1.25f;
+        hCfg.cloudWindSpeed = 0.75f;
+        hCfg.oceanWaterLevel = -0.35f;
+        hCfg.oceanWindSpeed = 14.5f;
+        hCfg.oceanChoppiness = 1.35f;
+        hCfg.oceanWaveAmplitude = 1.15f;
+        hCfg.oceanTurbidity = 1.0f;
+        hCfg.enableVisBuffer = true;
+        hCfg.enableAtmosphere = true;
+        hCfg.enableVolumetricClouds = true;
+        hCfg.enableOcean = true;
+        hCfg.enableParticles = true;
+        hCfg.enableTerrain = true;
+        hCfg.enableCsmShadows = true;
+        hCfg.enableRayTracedShadows = true;
+        hCfg.enableClusteredLighting = true;
+        hCfg.enablePointLights = true;
+        hCfg.enableGtao = true;
+        hCfg.enableSsr = true;
+        hCfg.enableBloom = true;
+        hCfg.enableTaa = true;
+        hCfg.enableAutoExposure = true;
+        hCfg.enableHudOverlay = true;
+        hCfg.enableGpuProfiler = true;
+
+        renderer::SceneRenderer harborSr(*device, {}, hCfg);
+        EXPECT_OK(harborSr.Initialize(rhi::Format::RGBA8Unorm),
+                  "Full Harbor Stack SceneRenderer::Initialize");
+        tc.dirty = true;
+        terrSys.Reset(nullptr);
+        terrSys.SyncWorld(world, nullptr, &harborSr);
+        harborSr.GetCamera().SetPosition(6.6f, 5.5f, 13.6f);
+        harborSr.GetCamera().SetAngles(-0.36f, -0.31f);
+
+        uint64_t hfIdx = 1u;
+        ReadbackImage imgHarbor{};
+        EXPECT_TRUE(RenderAndReadback(*device, harborSr, 640u, 360u, hfIdx, 4u, 0.0167f, imgHarbor),
+                    "Full Harbor 16-feature stack (with E10 Terrain + E9 Particles) renders cleanly");
+        const auto hStats = harborSr.GetLastFrameStats();
+        EXPECT_TRUE(hStats.terrainActive && hStats.oceanActive && hStats.particlesActive,
+                    "Harbor stack has Terrain + Ocean + Particles all active simultaneously");
+        std::cout << "  Full Harbor 16-Feature Stack OK (VisBuf=" << hStats.visBufferActive
+                  << " Ocean=" << hStats.oceanActive << " Particles=" << hStats.particlesActive
+                  << " Terrain=" << hStats.terrainActive << " GPU=" << hStats.gpuTotalMs
+                  << " ms)\n";
+        harborSr.ShutdownResources();
+    }
 }
 
 }  // namespace

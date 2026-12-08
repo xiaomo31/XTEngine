@@ -204,7 +204,7 @@ build/window_app: examples/window_app/main.cpp build/librhi.a
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $< build/librhi.a $(LDFLAGS) -o $@
 
-build/engine_demo: examples/engine_demo/main.cpp build/libxtengine.a build/librhi.a build/libharbor_gameplay.so
+build/engine_demo: examples/engine_demo/main.cpp examples/engine_demo/harbor_demo_app.h build/libxtengine.a build/librhi.a build/libharbor_gameplay.so
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $< build/libxtengine.a build/librhi.a $(LDFLAGS) -o $@
 
