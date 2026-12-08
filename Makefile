@@ -70,6 +70,7 @@ RENDERER_SRCS := \
 	engine/renderer/passes/atmosphere_pass.cpp \
 	engine/renderer/passes/ocean_pass.cpp \
 	engine/renderer/passes/particle_pass.cpp \
+	engine/renderer/passes/terrain_foliage_pass.cpp \
 	engine/renderer/passes/skybox_pass.cpp \
 	engine/renderer/passes/skinning_pass.cpp \
 	engine/renderer/passes/velocity_pass.cpp \
@@ -108,6 +109,7 @@ ENGINE_SRCS := \
 	engine/audio/backends/alsa_backend.cpp \
 	engine/script/hot_reload_manager.cpp \
 	engine/vfx/particle_system.cpp \
+	engine/terrain/terrain_system.cpp \
 	engine/editor/undo_stack.cpp \
 	engine/editor/gizmo_3d.cpp \
 	engine/editor/editor_context.cpp \
@@ -153,7 +155,8 @@ TEST_BINS := \
 	build/test_e6_spatial_audio \
 	build/test_e7_reflect_hotreload \
 	build/test_e8_playable_demo \
-	build/test_e9_gpu_particles
+	build/test_e9_gpu_particles \
+	build/test_e10_terrain_foliage
 
 .PHONY: all shaders android-apk test ci clean
 
@@ -201,7 +204,7 @@ build/window_app: examples/window_app/main.cpp build/librhi.a
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $< build/librhi.a $(LDFLAGS) -o $@
 
-build/engine_demo: examples/engine_demo/main.cpp build/libxtengine.a build/librhi.a build/libharbor_gameplay.so
+build/engine_demo: examples/engine_demo/main.cpp examples/engine_demo/harbor_demo_app.h build/libxtengine.a build/librhi.a build/libharbor_gameplay.so
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $< build/libxtengine.a build/librhi.a $(LDFLAGS) -o $@
 

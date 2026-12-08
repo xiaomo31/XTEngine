@@ -84,6 +84,7 @@ Vec3 ComputeLocalInvInertia(const WorldShape& shape, float mass, bool lockRotati
                     1.0f / std::max(ixz, 1e-5f)};
         }
         case ecs::ColliderShape::StaticMesh:
+        case ecs::ColliderShape::HeightField:
             return {0.0f, 0.0f, 0.0f};
     }
     return {0.0f, 0.0f, 0.0f};
@@ -107,6 +108,25 @@ void PhysicsWorld::RegisterStaticTriangleMesh(ecs::EntityId entity,
 
 void PhysicsWorld::UnregisterStaticTriangleMesh(ecs::EntityId entity) {
     staticMeshes_.erase(entity.Pack());
+}
+
+void PhysicsWorld::RegisterHeightField(ecs::EntityId entity, TerrainHeightFieldData heightField) {
+    heightField.RecomputeMinMax();
+    heightFields_[entity.Pack()] = std::move(heightField);
+}
+
+void PhysicsWorld::UnregisterHeightField(ecs::EntityId entity) {
+    heightFields_.erase(entity.Pack());
+}
+
+bool PhysicsWorld::SampleTerrainHeight(float worldX, float worldZ, float& outY,
+                                       Vec3& outNormal) const {
+    for (const auto& [id, hf] : heightFields_) {
+        if (hf.ContainsXZ(worldX, worldZ)) {
+            return hf.SampleHeightAndNormal(worldX, worldZ, outY, outNormal);
+        }
+    }
+    return false;
 }
 
 void PhysicsWorld::ResetRuntimeState() {
@@ -188,7 +208,8 @@ void PhysicsWorld::RebuildBodiesAndBvh(ecs::World& world) {
 
         if (rb) {
             sb.hasRigidBody = true;
-            sb.motionType = (col->shape == ecs::ColliderShape::StaticMesh)
+            sb.motionType = (col->shape == ecs::ColliderShape::StaticMesh ||
+                             col->shape == ecs::ColliderShape::HeightField)
                                 ? ecs::BodyMotionType::Static
                                 : rb->motionType;
             sb.lockRotation = rb->lockRotation;
@@ -232,6 +253,11 @@ void PhysicsWorld::RebuildBodiesAndBvh(ecs::World& world) {
             auto it = staticMeshes_.find(e.Pack());
             if (it != staticMeshes_.end()) {
                 sb.shape.triangles = &it->second;
+            }
+        } else if (col->shape == ecs::ColliderShape::HeightField) {
+            auto it = heightFields_.find(e.Pack());
+            if (it != heightFields_.end()) {
+                sb.shape.heightField = &it->second;
             }
         }
 
@@ -603,12 +629,13 @@ bool PhysicsWorld::TestCapsuleOverlapSolid(const WorldShape& cap,
 
 bool PhysicsWorld::ResolveCapsuleDepenetration(
     const WorldShape& baseCap, uint32_t excludeEntityIndex, Vec3& ioCenter, Vec3& outMaxNormal,
-    std::vector<std::pair<uint32_t, Vec3>>* outDynamicPushes, float blockSteepSlopeMinY) const {
+    std::vector<std::pair<uint32_t, Vec3>>* outDynamicPushes, float blockSteepSlopeMinY,
+    float walkableVerticalLiftMinY) const {
     bool anyHit = false;
     outMaxNormal = {0.0f, 0.0f, 0.0f};
     float bestUpDot = -2.0f;
 
-    for (int iter = 0; iter < 4; ++iter) {
+    for (int iter = 0; iter < 8; ++iter) {
         WorldShape cap = baseCap;
         cap.center = ioCenter;
         const Aabb query = ComputeWorldAabb(cap);
@@ -620,36 +647,47 @@ bool PhysicsWorld::ResolveCapsuleDepenetration(
             ContactManifold m{};
             if (!CollideShapes(cap, b.shape, m) || m.count == 0u) return true;
 
-            for (uint32_t i = 0u; i < m.count; ++i) {
-                const ContactPoint& cp = m.points[i];
-                if (cp.penetration <= 1e-4f) continue;
-                // cp.normal points from capsule A -> obstacle B, so push capsule along -cp.normal
-                const Vec3 pushDir = -cp.normal;
-                if (blockSteepSlopeMinY > 0.0f && pushDir.y > 0.01f &&
-                    pushDir.y < blockSteepSlopeMinY) {
-                    // Unwalkable steep slope: block horizontal ascent cleanly without lifting Y
-                    Vec3 horiz{pushDir.x, 0.0f, pushDir.z};
-                    const float hLen = Length(horiz);
-                    if (hLen > 1e-4f) {
-                        ioCenter += (horiz / hLen) * (cp.penetration / std::max(hLen, 0.25f));
-                    } else {
-                        ioCenter += pushDir * cp.penetration;
-                    }
+            // Resolve ONLY the single deepest contact per body per iteration so multi-triangle
+            // manifolds (HeightField / StaticMesh) never stack stale penetrations and bounce!
+            uint32_t bestIdx = 0u;
+            for (uint32_t i = 1u; i < m.count; ++i) {
+                if (m.points[i].penetration > m.points[bestIdx].penetration) {
+                    bestIdx = i;
+                }
+            }
+            const ContactPoint& cp = m.points[bestIdx];
+            if (cp.penetration <= 1e-4f) return true;
+
+            // cp.normal points from capsule A -> obstacle B, so push capsule along -cp.normal
+            const Vec3 pushDir = -cp.normal;
+            if (walkableVerticalLiftMinY > 0.0f && pushDir.y >= walkableVerticalLiftMinY) {
+                // Walkable ground contact: resolve purely along +Y so standing still or walking on
+                // a slope has ZERO artificial downhill horizontal drift!
+                ioCenter.y += cp.penetration / std::max(pushDir.y, walkableVerticalLiftMinY);
+            } else if (blockSteepSlopeMinY > 0.0f && pushDir.y > 0.01f &&
+                       pushDir.y < blockSteepSlopeMinY) {
+                // Unwalkable steep slope: block horizontal ascent cleanly without lifting Y
+                Vec3 horiz{pushDir.x, 0.0f, pushDir.z};
+                const float hLen = Length(horiz);
+                if (hLen > 1e-4f) {
+                    ioCenter += (horiz / hLen) * (cp.penetration / std::max(hLen, 0.25f));
                 } else {
                     ioCenter += pushDir * cp.penetration;
                 }
-                cap.center = ioCenter;
-                anyHit = true;
-                iterMoved = true;
+            } else {
+                ioCenter += pushDir * cp.penetration;
+            }
+            cap.center = ioCenter;
+            anyHit = true;
+            iterMoved = true;
 
-                if (pushDir.y > bestUpDot) {
-                    bestUpDot = pushDir.y;
-                    outMaxNormal = pushDir;
-                }
-                if (outDynamicPushes && b.motionType == ecs::BodyMotionType::Dynamic &&
-                    b.invMass > 0.0f) {
-                    outDynamicPushes->emplace_back(bodyIdx, cp.normal);
-                }
+            if (pushDir.y > bestUpDot) {
+                bestUpDot = pushDir.y;
+                outMaxNormal = pushDir;
+            }
+            if (outDynamicPushes && b.motionType == ecs::BodyMotionType::Dynamic &&
+                b.invMass > 0.0f) {
+                outDynamicPushes->emplace_back(bodyIdx, cp.normal);
             }
             return true;
         });
@@ -738,7 +776,7 @@ void PhysicsWorld::StepCharacterControllers(ecs::World& world, float fixedDt) {
         } else if (!kcc->isGrounded || kcc->velocity.y > 0.0f) {
             kcc->velocity.y = std::max(kcc->velocity.y - kcc->gravity * fixedDt, -28.0f);
         } else {
-            kcc->velocity.y = -0.35f;  // Gentle downward stick force on walkable slopes
+            kcc->velocity.y = -0.85f;  // Smooth downward stick force on walkable hills & slopes
         }
 
         const bool wasGrounded = kcc->isGrounded;
@@ -820,8 +858,9 @@ void PhysicsWorld::StepCharacterControllers(ecs::World& world, float fixedDt) {
         const Vec3 vertStart = pos;
         pos.y += kcc->velocity.y * fixedDt;
         Vec3 vertNormal{};
-        const bool hitVert =
-            ResolveCapsuleDepenetration(cap, e.index, pos, vertNormal, &dynamicPushes);
+        const float vertWalkableLiftMinY = (kcc->velocity.y <= 0.05f) ? minWalkableY : -1.0f;
+        const bool hitVert = ResolveCapsuleDepenetration(
+            cap, e.index, pos, vertNormal, &dynamicPushes, -1.0f, vertWalkableLiftMinY);
 
         if (hitVert && vertNormal.y >= minWalkableY && kcc->velocity.y <= 0.05f) {
             kcc->isGrounded = true;
@@ -843,10 +882,11 @@ void PhysicsWorld::StepCharacterControllers(ecs::World& world, float fixedDt) {
             kcc->isGrounded = false;
             if (wasGrounded && kcc->velocity.y <= 0.0f && !kcc->isSwimming) {
                 Vec3 snapPos = pos;
-                snapPos.y -= 0.12f;
+                snapPos.y -= 0.18f;
                 Vec3 snapNormal{};
-                if (ResolveCapsuleDepenetration(cap, e.index, snapPos, snapNormal, nullptr) &&
-                    snapNormal.y >= minWalkableY && snapPos.y >= vertStart.y - 0.14f) {
+                if (ResolveCapsuleDepenetration(cap, e.index, snapPos, snapNormal, nullptr, -1.0f,
+                                                minWalkableY) &&
+                    snapNormal.y >= minWalkableY && snapPos.y >= vertStart.y - 0.20f) {
                     pos = snapPos;
                     kcc->isGrounded = true;
                     kcc->groundNormal = snapNormal;

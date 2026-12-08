@@ -1,0 +1,121 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+struct GpuTerrainPatch {
+    vec4 minXZSizeMorph; // x = patchMinX, y = patchMinZ, z = patchWorldSize, w = morphFactor [0..1]
+    vec4 lodBoundsY;     // x = patchIndex, y = lodLevel, z = minY, w = maxY
+};
+
+struct DrawIndirectCmd {
+    uint vertexCount;
+    uint instanceCount;
+    uint firstVertex;
+    uint firstInstance;
+};
+
+layout(set = 0, binding = 0) uniform CameraUBO {
+    mat4 viewProj;
+    vec4 cameraPosAndTime;
+    vec4 lightDirAndAmbient;
+    mat4 invViewProj;
+    vec4 invViewportAndFlags;
+    uvec4 bindlessSlots;
+    mat4 prevViewProj;
+    vec4 hizParams;
+    vec4 jitterAndPrevJitter;
+    uvec4 extraSlots;
+    vec4 lightingParams;
+    vec4 reserved[4];
+} uCam;
+
+layout(set = 0, binding = 1) uniform TerrainUBO {
+    vec4 originSizeRes;     // x = originX, y = originZ, z = worldSizeXZ, w = gridRes (e.g. 257)
+    vec4 heightWaterWind;   // x = minY, y = maxY, z = waterLevel, w = windSpeed
+    vec4 foliageTimeDebug;  // x = foliageDensity, y = timeSec, z = debugMode, w = sunDayFactor
+    vec4 sunColorWindAngle; // rgb = sunColor, w = windAngleRad
+    vec4 frustumPlanes[6];  // Normalized world-space camera frustum planes
+} uTerr;
+
+layout(set = 0, binding = 2) uniform texture2D tHeightMap;
+
+layout(std430, set = 0, binding = 3) buffer VisiblePatchBuffer {
+    GpuTerrainPatch visiblePatches[];
+};
+
+layout(std430, set = 0, binding = 4) buffer TerrainIndirectBuffer {
+    DrawIndirectCmd drawCmd;
+};
+
+const uint kPatchesPerSide = 16u;
+const uint kMaxPatches = 256u;
+
+bool AabbOutsidePlane(vec3 bMin, vec3 bMax, vec4 plane) {
+    vec3 p = vec3(
+        plane.x >= 0.0 ? bMax.x : bMin.x,
+        plane.y >= 0.0 ? bMax.y : bMin.y,
+        plane.z >= 0.0 ? bMax.z : bMin.z
+    );
+    return (dot(plane.xyz, p) + plane.w) < 0.0;
+}
+
+void main() {
+    uint px = gl_GlobalInvocationID.x;
+    uint pz = gl_GlobalInvocationID.y;
+    if (px >= kPatchesPerSide || pz >= kPatchesPerSide) return;
+
+    if (px == 0u && pz == 0u) {
+        drawCmd.vertexCount = 16u * 16u * 6u; // 1536 vertices per patch
+        drawCmd.firstVertex = 0u;
+        drawCmd.firstInstance = 0u;
+    }
+
+    float worldSize = max(uTerr.originSizeRes.z, 16.0);
+    float halfSize = worldSize * 0.5;
+    float patchSize = worldSize / float(kPatchesPerSide);
+    float minX = uTerr.originSizeRes.x - halfSize + float(px) * patchSize;
+    float minZ = uTerr.originSizeRes.y - halfSize + float(pz) * patchSize;
+    float maxX = minX + patchSize;
+    float maxZ = minZ + patchSize;
+
+    // Tight patch Y bounds by sampling 3x3 heightfield points across the tile
+    int res = max(int(uTerr.originSizeRes.w + 0.5), 2);
+    int resM1 = res - 1;
+    float pMinY = 1e6;
+    float pMaxY = -1e6;
+    for (int sz = 0; sz <= 2; ++sz) {
+        for (int sx = 0; sx <= 2; ++sx) {
+            float u = (float(px) + 0.5 * float(sx)) / float(kPatchesPerSide);
+            float v = (float(pz) + 0.5 * float(sz)) / float(kPatchesPerSide);
+            int ix = clamp(int(round(u * float(resM1))), 0, resM1);
+            int iz = clamp(int(round(v * float(resM1))), 0, resM1);
+            float h = texelFetch(tHeightMap, ivec2(ix, iz), 0).r;
+            pMinY = min(pMinY, h);
+            pMaxY = max(pMaxY, h);
+        }
+    }
+    pMinY -= 1.25;
+    pMaxY += 1.25;
+
+    vec3 bMin = vec3(minX, pMinY, minZ);
+    vec3 bMax = vec3(maxX, pMaxY, maxZ);
+    for (int i = 0; i < 6; ++i) {
+        if (AabbOutsidePlane(bMin, bMax, uTerr.frustumPlanes[i])) {
+            return;
+        }
+    }
+
+    vec3 center = 0.5 * (bMin + bMax);
+    float dist = length(center - uCam.cameraPosAndTime.xyz);
+    // Smooth CDLOD vertex morph factor (0 = full 1:1 grid fidelity near camera, 1 = coarse LOD far)
+    float morphK = clamp((dist - 30.0) / 36.0, 0.0, 1.0);
+    float lodLevel = (dist < 30.0) ? 0.0 : ((dist < 66.0) ? 1.0 : 2.0);
+
+    uint slot = atomicAdd(drawCmd.instanceCount, 1u);
+    if (slot < kMaxPatches) {
+        GpuTerrainPatch outP;
+        outP.minXZSizeMorph = vec4(minX, minZ, patchSize, morphK);
+        outP.lodBoundsY = vec4(float(pz * kPatchesPerSide + px), lodLevel, pMinY, pMaxY);
+        visiblePatches[slot] = outP;
+    }
+}

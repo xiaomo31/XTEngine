@@ -52,6 +52,7 @@ protected:
         cfg.enableVolumetricClouds = true;
         cfg.enableOcean = true;
         cfg.enableParticles = true;
+        cfg.enableTerrain = true;
         cfg.enableCsmShadows = true;
         cfg.enableRayTracedShadows = true;
         cfg.enableClusteredLighting = true;
@@ -247,6 +248,22 @@ protected:
         } else if ((keyCode == 'E' || keyCode == 'e') &&
                    (!GetEditor().IsEnabled() || GetEditor().IsInPlayMode())) {
             ToggleBoardBoat(GetWorld());
+        } else if ((keyCode == 'F' || keyCode == 'f') &&
+                   (!GetEditor().IsEnabled() || GetEditor().IsInPlayMode())) {
+            if (auto* tc = GetWorld().TryGet<TerrainComponent>(terrainEntity_)) {
+                if (!tc->enabled) {
+                    tc->enabled = true;
+                    tc->foliageDensity = 0.68f;
+                    tc->dirty = true;
+                    GetDebugUi().ShowToast("ISLAND TERRAIN + WIND FOLIAGE: ON", 2.0f);
+                } else if (tc->foliageDensity > 0.1f) {
+                    tc->foliageDensity = 0.0f;
+                    GetDebugUi().ShowToast("WIND FOLIAGE: OFF (TERRAIN ONLY)", 2.0f);
+                } else {
+                    tc->enabled = false;
+                    GetDebugUi().ShowToast("ISLAND TERRAIN: OFF (OPEN OCEAN)", 2.0f);
+                }
+            }
         } else if (keyCode == 'T' || keyCode == 't') {
             if (auto* at = GetWorld().TryGet<AtmosphereComponent>(atmosphereEntity_)) {
                 at->timeOfDayCycle = !at->timeOfDayCycle;
@@ -460,6 +477,7 @@ protected:
             orbitCamera = false;
         }
         if (sailingBoat) {
+            hasPlayerCam_ = false;
             if (const auto* bTr = world.TryGet<TransformComponent>(boatEntity_)) {
                 if (auto* r = GetRenderer()) {
                     const Vec3 bp = bTr->worldMatrix.ExtractTranslation();
@@ -491,20 +509,53 @@ protected:
             }
             if (const auto* pTr = world.TryGet<TransformComponent>(playerEntity_)) {
                 if (auto* r = GetRenderer()) {
-                    const Vec3 p = pTr->worldMatrix.ExtractTranslation();
-                    const Vec3 target = p + Vec3{0.0f, 0.55f, 0.0f};
-                    const Vec3 eye =
-                        p + Vec3{std::sin(playerCamYaw_) * 5.6f, 3.1f + playerCamPitchOff_,
-                                 std::cos(playerCamYaw_) * 5.6f};
-                    const Vec3 d = target - eye;
+                    // Use FixedClock-interpolated player position (prevents 60Hz/120Hz beat judder)
+                    const float interpAlpha =
+                        std::clamp(static_cast<float>(GetClock().GetInterpAlpha()), 0.0f, 1.0f);
+                    const Vec3 curP = pTr->worldMatrix.ExtractTranslation();
+                    const Vec3 rawP = pTr->hasPrevSnapshot
+                                          ? Lerp(pTr->prevWorldMatrix.ExtractTranslation(), curP,
+                                                 interpAlpha)
+                                          : curP;
+                    const Vec3 desiredTarget = rawP + Vec3{0.0f, 0.55f, 0.0f};
+                    Vec3 desiredEye =
+                        desiredTarget + Vec3{std::sin(playerCamYaw_) * 5.6f,
+                                             2.55f + playerCamPitchOff_,
+                                             std::cos(playerCamYaw_) * 5.6f};
+                    // Keep 3rd-person camera cleanly above sloped hillsides behind the player
+                    float camGroundY = 0.0f;
+                    Vec3 camGroundN{};
+                    if (GetPhysics().SampleTerrainHeight(desiredEye.x, desiredEye.z, camGroundY,
+                                                         camGroundN)) {
+                        desiredEye.y = std::max(desiredEye.y, camGroundY + 1.25f);
+                    }
+                    if (!hasPlayerCam_) {
+                        playerCamTarget_ = desiredTarget;
+                        playerCamEye_ = desiredEye;
+                        hasPlayerCam_ = true;
+                    } else {
+                        // Critically-damped framing: crisp XZ follow, silky damped Y on hills
+                        const float kXZ = 1.0f - std::exp(-dtSeconds * 18.0f);
+                        const float kY = 1.0f - std::exp(-dtSeconds * 9.5f);
+                        const float kEyeXZ = 1.0f - std::exp(-dtSeconds * 16.0f);
+                        const float kEyeY = 1.0f - std::exp(-dtSeconds * 9.0f);
+                        playerCamTarget_.x = Lerp(playerCamTarget_.x, desiredTarget.x, kXZ);
+                        playerCamTarget_.y = Lerp(playerCamTarget_.y, desiredTarget.y, kY);
+                        playerCamTarget_.z = Lerp(playerCamTarget_.z, desiredTarget.z, kXZ);
+                        playerCamEye_.x = Lerp(playerCamEye_.x, desiredEye.x, kEyeXZ);
+                        playerCamEye_.y = Lerp(playerCamEye_.y, desiredEye.y, kEyeY);
+                        playerCamEye_.z = Lerp(playerCamEye_.z, desiredEye.z, kEyeXZ);
+                    }
+                    const Vec3 d = playerCamTarget_ - playerCamEye_;
                     const float horiz = std::sqrt(d.x * d.x + d.z * d.z);
-                    r->GetCamera().SetPosition(eye.x, eye.y, eye.z);
+                    r->GetCamera().SetPosition(playerCamEye_.x, playerCamEye_.y, playerCamEye_.z);
                     r->GetCamera().SetAngles(std::atan2(d.x, -d.z),
                                              std::atan2(d.y, std::max(horiz, 1e-4f)));
                 }
             }
         } else if (orbitCamera) {
             hasChaseCam_ = false;
+            hasPlayerCam_ = false;
             orbitAngle_ += dtSeconds * 0.22f;
             if (auto* r = GetRenderer()) {
                 constexpr float kRadius = 12.6f;
@@ -763,6 +814,15 @@ protected:
                         oc->dirty = true;
                     }
                 }
+                if (auto* tc = world.TryGet<TerrainComponent>(terrainEntity_)) {
+                    if (ui.Checkbox("chk_terr", "ISLAND TERRAIN (E10)", &tc->enabled)) {
+                        tc->dirty = true;
+                    }
+                    if (tc->enabled) {
+                        ui.SliderFloat("s_fol", "GRASS FOLIAGE", &tc->foliageDensity, 0.0f, 1.0f,
+                                       "%.2f");
+                    }
+                }
             }
 
             if (ui.Section("sec_view", "PIPELINE & CAMERA", true)) {
@@ -822,6 +882,22 @@ private:
         ocAud.looping = true;
         ocAud.playOnStart = true;
         ocAud.spatialize = false;
+
+        // 1b. E10 / M25 Procedural CDLOD Volcanic Island Archipelago + Wind-Swaying Foliage
+        // Shares the exact R32Float HeightField with PhysicsWorld (ENG-C-12 < 1 mm) and leaves
+        // the central Harbor Lagoon & South Jetty channel open while connecting a walkable sandy
+        // beach causeway off the West side of HarborDeck up onto lush emerald meadow hills.
+        terrainEntity_ = world.CreateEntity("HarborArchipelago");
+        world.Emplace<TransformComponent>(terrainEntity_).SetPosition({0.0f, 0.0f, 0.0f});
+        auto& tc = world.Emplace<TerrainComponent>(terrainEntity_);
+        tc.enabled = true;
+        tc.seed = 2026u;
+        tc.gridResolution = 257u;
+        tc.worldSizeXZ = 160.0f;
+        tc.heightScale = 14.0f;
+        tc.foliageDensity = 0.68f;
+        tc.generateCollider = true;
+        tc.dirty = true;
 
         // 2. Architectural Harbor Platform above FFT Ocean
         const EntityId harborRoot = world.CreateEntity("HarborRoot");
@@ -1450,6 +1526,7 @@ private:
     void RebindNamedHandles(World& world) {
         atmosphereEntity_ = kInvalidEntity;
         oceanEntity_ = kInvalidEntity;
+        terrainEntity_ = kInvalidEntity;
         orreryRoot_ = kInvalidEntity;
         playerEntity_ = kInvalidEntity;
         boatEntity_ = kInvalidEntity;
@@ -1462,6 +1539,8 @@ private:
                 atmosphereEntity_ = eid;
             } else if (tag.name == "PacificOcean") {
                 oceanEntity_ = eid;
+            } else if (tag.name == "HarborArchipelago") {
+                terrainEntity_ = eid;
             } else if (tag.name == "OrreryRoot") {
                 orreryRoot_ = eid;
             } else if (tag.name == "PlayerCharacter") {
@@ -1607,6 +1686,7 @@ private:
 
     EntityId atmosphereEntity_ = kInvalidEntity;
     EntityId oceanEntity_ = kInvalidEntity;
+    EntityId terrainEntity_ = kInvalidEntity;
     EntityId orreryRoot_ = kInvalidEntity;
     EntityId playerEntity_ = kInvalidEntity;
     EntityId boatEntity_ = kInvalidEntity;
@@ -1621,6 +1701,9 @@ private:
     float boatSplashTimer_ = 0.0f;
     Vec3 chaseCamPos_{};
     bool hasChaseCam_ = false;
+    Vec3 playerCamTarget_{};
+    Vec3 playerCamEye_{};
+    bool hasPlayerCam_ = false;
     uint32_t spawnCounter_ = 0u;
 };
 

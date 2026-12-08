@@ -914,6 +914,34 @@ void EditorContext::BuildInspectorPanel(ecs::World& world, renderer::SceneRender
             }
         }
 
+        // E10: Island Terrain + GPU Wind-Swaying Foliage Live Inspector
+        if (auto* tc = world.TryGet<ecs::TerrainComponent>(selectedEntity_)) {
+            if (ui.Section("ins_terrain", "ISLAND TERRAIN (E10)", true)) {
+                bool changed = false;
+                changed |= ui.Checkbox("tr_en", "ENABLED", &tc->enabled);
+                changed |=
+                    ui.SliderFloat("tr_h", "HEIGHT SCALE", &tc->heightScale, 4.0f, 28.0f, "%.1fm");
+                ui.SliderFloat("tr_fol", "FOLIAGE DENSITY", &tc->foliageDensity, 0.0f, 1.0f,
+                               "%.2f");
+                changed |= ui.Checkbox("tr_col", "HEIGHTFIELD COLLIDER", &tc->generateCollider);
+                char seedBuf[48];
+                std::snprintf(seedBuf, sizeof(seedBuf), "SEED #%u (%ux%u)", tc->seed,
+                              tc->gridResolution, tc->gridResolution);
+                ui.Label(seedBuf, {0.66f, 0.92f, 0.72f, 1.0f});
+                const int ta = ui.ButtonRow2("tr_seed", "NEXT SEED", false, "tr_regen",
+                                             "REGENERATE", true);
+                if (ta == 1) {
+                    tc->seed += 37u;
+                    changed = true;
+                    ui.ShowToast("NEW ISLAND ARCHIPELAGO SEED", 1.4f, false);
+                } else if (ta == 2) {
+                    changed = true;
+                    ui.ShowToast("REBUILT ISLAND HEIGHTFIELD", 1.4f, false);
+                }
+                if (changed) tc->dirty = true;
+            }
+        }
+
         // E7: Reflected Component Metadata Summary (auto-discovered via ReflectionRegistry)
         const auto reflectedComps = reg.GetEntityComponents(world, selectedEntity_);
         if (ui.Section("ins_refl", "REFLECTION METADATA", false)) {

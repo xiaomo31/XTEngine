@@ -850,9 +850,12 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     if (device_.GetCaps().computeShader && device_.GetCaps().indirectDraw) {
         r = particlePass_.Initialize(device_, hdrFormat_);
         if (!r.ok()) return r;
+        r = terrainFoliagePass_.Initialize(device_, hdrFormat_, depthFormat_);
+        if (!r.ok()) return r;
     }
     particlesActive_ = config_.enableParticles && particlePass_.IsSupported();
     particleFrameSeed_ = 1u;
+    terrainActive_ = config_.enableTerrain && terrainFoliagePass_.IsSupported();
 
     r = velocityPass_.Initialize(device_, depthFormat_);
     if (!r.ok()) return r;
@@ -3538,6 +3541,24 @@ void SceneRenderer::ResetParticles() noexcept {
     particlePass_.RequestReset();
 }
 
+bool SceneRenderer::SetTerrainEnabled(bool enabled) noexcept {
+    config_.enableTerrain = enabled;
+    if (!terrainFoliagePass_.IsSupported()) {
+        terrainActive_ = false;
+        return !enabled;
+    }
+    terrainActive_ = enabled;
+    return true;
+}
+
+void SceneRenderer::SetTerrainHeightField(const passes::TerrainHeightFieldUpload& desc) {
+    terrainFoliagePass_.SetHeightField(desc);
+}
+
+void SceneRenderer::SetTerrainFoliageDensity(float density) noexcept {
+    config_.terrainFoliageDensity = std::clamp(density, 0.0f, 1.0f);
+}
+
 void SceneRenderer::ApplyLivePresetConfig(const SceneRendererConfig& preset) noexcept {
     SetSunAngles(preset.sunAzimuthDeg, preset.sunElevationDeg);
     SetIblIntensity(preset.iblIntensity);
@@ -3562,6 +3583,8 @@ void SceneRenderer::ApplyLivePresetConfig(const SceneRendererConfig& preset) noe
     SetOceanParams(preset.oceanWaterLevel, preset.oceanWindSpeed, preset.oceanChoppiness,
                    preset.oceanWaveAmplitude, preset.oceanTurbidity);
     (void)SetParticlesEnabled(preset.enableParticles);
+    (void)SetTerrainEnabled(preset.enableTerrain);
+    SetTerrainFoliageDensity(preset.terrainFoliageDensity);
     (void)SetVolumetricFogEnabled(preset.enableVolumetricFog);
     SetVolumetricFogParams(preset.volumetricFogDensity, preset.volumetricFogAnisotropy,
                            preset.volumetricFogStrength);
@@ -3927,13 +3950,21 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         skyboxPass_.IsInitialized();
     const bool runCloudsThisFrame =
         volumetricCloudsActive_ && runAtmosphereThisFrame;
-    const bool runOceanThisFrame = oceanActive_ && oceanPass_.IsSupported();
+    const bool runOceanThisFrame =
+        oceanActive_ && oceanPass_.IsSupported() && (currentDebugView_ != DebugViewMode::Terrain);
     const bool runParticlesThisFrame =
         particlesActive_ && particlePass_.IsSupported() &&
         (currentDebugView_ == DebugViewMode::Final ||
          currentDebugView_ == DebugViewMode::Particles);
+    const bool runTerrainThisFrame =
+        terrainActive_ && terrainFoliagePass_.IsSupported() &&
+        terrainFoliagePass_.HasHeightField() &&
+        (currentDebugView_ == DebugViewMode::Final ||
+         currentDebugView_ == DebugViewMode::Terrain ||
+         currentDebugView_ == DebugViewMode::Water);
     const bool runSkyboxThisFrame =
-        (skyboxActive_ || runAtmosphereThisFrame) && skyboxPass_.IsInitialized();
+        (skyboxActive_ || runAtmosphereThisFrame) && skyboxPass_.IsInitialized() &&
+        (currentDebugView_ != DebugViewMode::Terrain);
     const bool runVisBufferThisFrame =
         visBufferActive_ && visBufferPass_.IsSupported() && bindlessActive_;
     const bool meshletActive =
@@ -4222,6 +4253,8 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     rhi::Handle<rhi::Buffer> pooledOceanUbo{};
     rhi::Handle<rhi::Buffer> pooledParticleUbo{};
     rhi::Handle<rhi::Buffer> pooledParticleEmitterBuf{};
+    rhi::Handle<rhi::Buffer> pooledTerrainUbo{};
+    rhi::Handle<rhi::Buffer> pooledTerrainHeightStaging{};
     rhi::Handle<rhi::Buffer> pooledVisShadeUbo{};
     rhi::Handle<rhi::Texture> pooledVisBufferTex{};
     rhi::Handle<rhi::Texture> pooledHdrTex{};
@@ -4295,6 +4328,12 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         if (pooledParticleUbo.IsValid()) resourcePool_->ReleaseBuffer(pooledParticleUbo, toks);
         if (pooledParticleEmitterBuf.IsValid()) {
             resourcePool_->ReleaseBuffer(pooledParticleEmitterBuf, toks);
+        }
+        if (pooledTerrainUbo.IsValid()) {
+            resourcePool_->ReleaseBuffer(pooledTerrainUbo, toks);
+        }
+        if (pooledTerrainHeightStaging.IsValid()) {
+            resourcePool_->ReleaseBuffer(pooledTerrainHeightStaging, toks);
         }
         if (pooledPostGradingUbo.IsValid()) {
             resourcePool_->ReleaseBuffer(pooledPostGradingUbo, toks);
@@ -5599,6 +5638,67 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         device_.UnmapBuffer(pooledParticleEmitterBuf);
     }
 
+    if (runTerrainThisFrame) {
+        rhi::BufferDesc tUboDesc{};
+        tUboDesc.size = sizeof(passes::TerrainUniformBlock);
+        tUboDesc.usage = rhi::BufferUsage::Uniform;
+        tUboDesc.memory = rhi::MemoryType::Upload;
+        tUboDesc.debugName = "PooledTerrainUBO";
+        r = resourcePool_->AcquireBuffer(tUboDesc, pooledTerrainUbo);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        passes::TerrainUniformBlock tu{};
+        tu.originSizeRes[0] = terrainFoliagePass_.GetOriginX();
+        tu.originSizeRes[1] = terrainFoliagePass_.GetOriginZ();
+        tu.originSizeRes[2] = terrainFoliagePass_.GetWorldSizeXZ();
+        tu.originSizeRes[3] = static_cast<float>(terrainFoliagePass_.GetHeightResolution());
+        tu.heightWaterWind[0] = terrainFoliagePass_.GetMinY();
+        tu.heightWaterWind[1] = terrainFoliagePass_.GetMaxY();
+        tu.heightWaterWind[2] = config_.oceanWaterLevel;
+        tu.heightWaterWind[3] = config_.oceanWindSpeed;
+        tu.foliageTimeDebug[0] = std::clamp(config_.terrainFoliageDensity, 0.0f, 1.0f);
+        tu.foliageTimeDebug[1] = oceanTimeSec_;
+        tu.foliageTimeDebug[2] = (currentDebugView_ == DebugViewMode::Terrain) ? 1.0f : 0.0f;
+        tu.foliageTimeDebug[3] = physDayFactor;
+        tu.sunColorWindAngle[0] = physSunColor[0];
+        tu.sunColorWindAngle[1] = physSunColor[1];
+        tu.sunColorWindAngle[2] = physSunColor[2];
+        tu.sunColorWindAngle[3] = 0.55f;
+        std::memcpy(tu.frustumPlanes, frustum.planes, sizeof(tu.frustumPlanes));
+
+        void* mappedTu = nullptr;
+        r = device_.MapBuffer(pooledTerrainUbo, &mappedTu);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        std::memcpy(mappedTu, &tu, sizeof(tu));
+        device_.UnmapBuffer(pooledTerrainUbo);
+
+        if (terrainFoliagePass_.HasPendingHeightUpload()) {
+            rhi::BufferDesc stgDesc{};
+            stgDesc.size = terrainFoliagePass_.GetPendingUploadBytes();
+            stgDesc.usage = rhi::BufferUsage::CopySrc;
+            stgDesc.memory = rhi::MemoryType::Upload;
+            stgDesc.debugName = "PooledTerrainHeightStaging";
+            r = resourcePool_->AcquireBuffer(stgDesc, pooledTerrainHeightStaging);
+            if (!r.ok()) {
+                releaseFramePooled({});
+                return r;
+            }
+            void* mappedStg = nullptr;
+            r = device_.MapBuffer(pooledTerrainHeightStaging, &mappedStg);
+            if (!r.ok()) {
+                releaseFramePooled({});
+                return r;
+            }
+            terrainFoliagePass_.CopyPendingHeightDataToStaging(mappedStg);
+            device_.UnmapBuffer(pooledTerrainHeightStaging);
+        }
+    }
+
     if (config_.enableHudOverlay) {
         passes::HudOverlayData hud{};
         hud.frameIndex = frameIndex;
@@ -5660,6 +5760,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         hud.volumetricCloudsActive = runCloudsThisFrame;
         hud.oceanActive = runOceanThisFrame;
         hud.particlesActive = runParticlesThisFrame;
+        hud.terrainActive = runTerrainThisFrame;
         hud.meshletActive = meshletActive;
         hud.gtaoActive = gtaoActive_;
         hud.autoExposureActive = autoExposureActive_;
@@ -7795,6 +7896,58 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         });
     }
 
+    // Pass 3T (M25 / E10): CDLOD Island Terrain + GPU Compute Wind-Swaying Foliage
+    // Placed right after Opaque/VisBuffer and BEFORE Clouds/Skybox/Ocean/Particles so that
+    // sky occlusion, FFT ocean shoreline depth & foam, and soft depth particles work automatically.
+    rhi::Result terrainRecordErr = rhi::Result::Success();
+    if (runTerrainThisFrame) {
+        std::array<graph::PassResourceUsage, 2> terrUsages{{
+            {vSceneHdr, graph::ResourceAccess::WriteRenderTarget, {0, 1, 0, 1}},
+            {vSceneDepth, graph::ResourceAccess::WriteDepthStencil, {0, 1, 0, 1}},
+        }};
+        const bool terrainDebugOnly = (currentDebugView_ == DebugViewMode::Terrain);
+        const bool drawFoliage = (config_.terrainFoliageDensity > 0.01f);
+        renderGraph_.AddPass(
+            "TerrainFoliagePass", rhi::QueueType::Graphics, terrUsages,
+            [this, vSceneDepth, pooledHdrView, pooledDepthView, pooledCameraUbo, pooledTerrainUbo,
+             pooledTerrainHeightStaging, width, height, terrainDebugOnly, drawFoliage,
+             &terrainRecordErr](rhi::CommandList& cl,
+                                const graph::RenderGraphPassResources& res) {
+                rhi::Result ur = terrainFoliagePass_.RecordUploadAndCull(
+                    cl, *descriptorCache_, pooledCameraUbo, pooledTerrainUbo,
+                    pooledTerrainHeightStaging, drawFoliage);
+                if (!ur.ok() && terrainRecordErr.ok()) terrainRecordErr = ur;
+
+                rhi::RenderPassAttachment colorAtt{};
+                colorAtt.view = pooledHdrView;
+                colorAtt.loadOp = terrainDebugOnly ? rhi::LoadOp::Clear : rhi::LoadOp::Load;
+                colorAtt.storeOp = rhi::StoreOp::Store;
+                colorAtt.clear.color = {0.03f, 0.05f, 0.09f, 1.0f};
+                std::array<rhi::RenderPassAttachment, 1> colors{colorAtt};
+
+                rhi::RenderPassAttachment depthAtt{};
+                depthAtt.view =
+                    pooledDepthView.IsValid() ? pooledDepthView : res.GetTextureView(vSceneDepth);
+                depthAtt.loadOp = terrainDebugOnly ? rhi::LoadOp::Clear : rhi::LoadOp::Load;
+                depthAtt.storeOp = rhi::StoreOp::Store;
+                depthAtt.clear.depth = 1.0f;
+                depthAtt.readOnly = false;
+
+                rhi::RenderPassDesc rp{};
+                rp.colorAttachments = colors;
+                rp.depthStencil = depthAtt;
+                rp.hasDepthStencil = true;
+                rp.renderArea = {0, 0, width, height};
+                rp.debugName = "TerrainFoliageRP";
+                cl.BeginRenderPass(rp);
+                rhi::Result dr = terrainFoliagePass_.RecordDraw(
+                    cl, *descriptorCache_, pooledCameraUbo, pooledTerrainUbo, width, height,
+                    drawFoliage);
+                if (!dr.ok() && terrainRecordErr.ok()) terrainRecordErr = dr;
+                cl.EndRenderPass();
+            });
+    }
+
     // Pass 3A-0 (M22): Hillaire 2020 实时多散射 Sky-View LUT 与半分辨率 3D 体积云光线步进
     if (runAtmosphereThisFrame) {
         std::array<graph::PassResourceUsage, 1> skyViewUsages{{
@@ -8757,6 +8910,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     if (!skyboxRecordErr.ok()) return skyboxRecordErr;
     if (!oceanRecordErr.ok()) return oceanRecordErr;
     if (!particleRecordErr.ok()) return particleRecordErr;
+    if (!terrainRecordErr.ok()) return terrainRecordErr;
     if (!postRecordErr.ok()) return postRecordErr;
     if (!statsEnqueueErr.ok()) return statsEnqueueErr;
     if (!exposureEnqueueErr.ok()) return exposureEnqueueErr;
@@ -9011,6 +9165,9 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     lastStats_.particlesActive = runParticlesThisFrame;
     lastStats_.particleEmitterCount = particleEmitterCountThisFrame;
     lastStats_.particleSpawnsThisFrame = particleSpawnsThisFrame;
+    lastStats_.terrainActive = runTerrainThisFrame;
+    lastStats_.terrainHeightRes =
+        runTerrainThisFrame ? terrainFoliagePass_.GetHeightResolution() : 0u;
     lastStats_.dynamicEntityPoolActive = dynamicEntityPoolActive_;
     lastStats_.dynamicEntityCapacity =
         dynamicEntityPoolActive_ ? static_cast<uint32_t>(cpuInstances_.size()) : 0u;
@@ -9074,6 +9231,7 @@ void SceneRenderer::ShutdownResources() {
     atmospherePass_.Shutdown();
     oceanPass_.Shutdown();
     particlePass_.Shutdown();
+    terrainFoliagePass_.Shutdown();
     volumetricFogPass_.Shutdown();
     velocityPass_.Shutdown();
     skinningPass_.Shutdown();

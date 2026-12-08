@@ -88,6 +88,11 @@ public:
     void RegisterStaticTriangleMesh(ecs::EntityId entity, std::vector<Triangle> triangles);
     void UnregisterStaticTriangleMesh(ecs::EntityId entity);
 
+    // E10: Registers shared exact CPU/GPU TerrainHeightFieldData for ColliderShape::HeightField
+    void RegisterHeightField(ecs::EntityId entity, TerrainHeightFieldData heightField);
+    void UnregisterHeightField(ecs::EntityId entity);
+    bool SampleTerrainHeight(float worldX, float worldZ, float& outY, Vec3& outNormal) const;
+
     void Step(ecs::World& world, float fixedDt) override;
     void SyncBroadphase(ecs::World& world) override;
 
@@ -160,7 +165,8 @@ private:
     bool ResolveCapsuleDepenetration(const WorldShape& cap, uint32_t excludeEntityIndex,
                                      Vec3& ioCenter, Vec3& outMaxNormal,
                                      std::vector<std::pair<uint32_t, Vec3>>* outDynamicPushes,
-                                     float blockSteepSlopeMinY = -1.0f) const;
+                                     float blockSteepSlopeMinY = -1.0f,
+                                     float walkableVerticalLiftMinY = -1.0f) const;
     bool TestCapsuleOverlapSolid(const WorldShape& cap, uint32_t excludeEntityIndex) const;
 
     Vec3 gravity_{0.0f, -9.81f, 0.0f};
@@ -174,6 +180,7 @@ private:
     std::vector<SolverConstraint> constraints_;
     std::vector<ContactEvent> contactEvents_;
     std::unordered_map<uint64_t, std::vector<Triangle>> staticMeshes_;
+    std::unordered_map<uint64_t, TerrainHeightFieldData> heightFields_;
 };
 
 }  // namespace engine::physics

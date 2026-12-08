@@ -17,6 +17,7 @@
 #include "engine/editor/editor_context.h"
 #include "engine/physics/physics_world.h"
 #include "engine/script/hot_reload_manager.h"
+#include "engine/terrain/terrain_system.h"
 #include "engine/vfx/particle_system.h"
 #include "engine/renderer/scene_renderer.h"
 #include "engine/renderer/ui/debug_ui.h"
@@ -112,6 +113,8 @@ public:
     const script::HotReloadManager& GetScripts() const noexcept { return scripts_; }
     vfx::ParticleSystem& GetParticles() noexcept { return particles_; }
     const vfx::ParticleSystem& GetParticles() const noexcept { return particles_; }
+    terrain::TerrainSystem& GetTerrain() noexcept { return terrain_; }
+    const terrain::TerrainSystem& GetTerrain() const noexcept { return terrain_; }
     renderer::SceneRenderer* GetRenderer() noexcept { return sceneRenderer_.get(); }
     renderer::ui::DebugUiContext& GetDebugUi() noexcept { return debugUi_; }
     const ecs::BridgeSyncStats& GetLastBridgeStats() const noexcept { return lastBridgeStats_; }
@@ -172,6 +175,7 @@ private:
     audio::AudioEngine audio_;
     script::HotReloadManager scripts_;
     vfx::ParticleSystem particles_;
+    terrain::TerrainSystem terrain_;
     uint64_t lastOceanFieldGen_ = 0u;
     GameplayInput gameplayInput_{};
     bool freeCamKeyboardEnabled_ = true;

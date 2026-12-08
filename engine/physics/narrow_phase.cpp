@@ -524,6 +524,162 @@ bool CollideShapeWithStaticMesh(const WorldShape& a, const WorldShape& mesh,
     return out.count > 0u;
 }
 
+void CollideShapeWithTerrainTriangle(const WorldShape& a, const Triangle& tri,
+                                     ContactManifold& out) noexcept {
+    if (a.type == ecs::ColliderShape::Sphere) {
+        const Vec3 q = ClosestPointOnTriangle(a.center, tri.a, tri.b, tri.c);
+        const Vec3 d = q - a.center;  // A -> B
+        const float d2 = LengthSq(d);
+        if (d2 < a.radius * a.radius) {
+            const float dist = std::sqrt(d2);
+            const float side = Dot(a.center - q, tri.normal);
+            if (side < 0.0f) {
+                out.Add(q, -tri.normal, a.radius + dist);
+            } else {
+                // Eliminate phantom internal-edge snags on continuous HeightField meshes:
+                // prefer true face normal when edge vector tilts steeper than the triangle face.
+                const Vec3 rawN = (dist > 1e-6f) ? (d / dist) : -tri.normal;
+                if (tri.normal.y > (-rawN.y) + 0.02f) {
+                    const float facePen = a.radius - side;
+                    if (facePen > 0.0f) out.Add(q, -tri.normal, facePen);
+                } else {
+                    out.Add(q, rawN, a.radius - dist);
+                }
+            }
+        }
+    } else if (a.type == ecs::ColliderShape::Capsule) {
+        Vec3 c0, c1;
+        GetCapsuleSegment(a, c0, c1);
+        float bestPen = 0.0f;
+        Vec3 bestQ{};
+        Vec3 bestN{};
+        constexpr int kSteps = 4;
+        for (int i = 0; i <= kSteps; ++i) {
+            const Vec3 p = Lerp(c0, c1, static_cast<float>(i) / static_cast<float>(kSteps));
+            const Vec3 q = ClosestPointOnTriangle(p, tri.a, tri.b, tri.c);
+            const Vec3 d = q - p;
+            const float d2 = LengthSq(d);
+            if (d2 < a.radius * a.radius) {
+                const float dist = std::sqrt(d2);
+                const float side = Dot(p - q, tri.normal);
+                float pen = 0.0f;
+                Vec3 n = -tri.normal;
+                if (side < 0.0f) {
+                    pen = a.radius + dist;
+                    n = -tri.normal;
+                } else {
+                    const Vec3 rawN = (dist > 1e-6f) ? (d / dist) : -tri.normal;
+                    // Eliminate phantom internal-edge snags on HeightField triangle seams:
+                    // if the edge contact normal is artificially steeper than the face normal,
+                    // resolve along the true upward triangle face normal instead.
+                    if (tri.normal.y > (-rawN.y) + 0.02f) {
+                        pen = a.radius - side;
+                        n = -tri.normal;
+                    } else {
+                        pen = a.radius - dist;
+                        n = rawN;
+                    }
+                }
+                if (pen > bestPen) {
+                    bestPen = pen;
+                    bestQ = q;
+                    bestN = n;
+                }
+            }
+        }
+        if (bestPen > 0.0f) {
+            out.Add(bestQ, bestN, bestPen);
+        }
+    } else if (a.type == ecs::ColliderShape::Box) {
+        const Vec3 triN = tri.normal;
+        const float planeD = Dot(triN, tri.a);
+        const Vec3 hx = a.halfExtents;
+        const Vec3 testPts[13] = {
+            {-hx.x, -hx.y, -hx.z}, {hx.x, -hx.y, -hx.z}, {-hx.x, hx.y, -hx.z},
+            {hx.x, hx.y, -hx.z},   {-hx.x, -hx.y, hx.z}, {hx.x, -hx.y, hx.z},
+            {-hx.x, hx.y, hx.z},   {hx.x, hx.y, hx.z},   {0.0f, -hx.y, -hx.z},
+            {0.0f, -hx.y, hx.z},   {-hx.x, -hx.y, 0.0f}, {hx.x, -hx.y, 0.0f},
+            {0.0f, -hx.y, 0.0f},
+        };
+        for (const Vec3& lp : testPts) {
+            const Vec3 wp = LocalToWorldBox(a, lp);
+            const float signedDist = Dot(triN, wp) - planeD;
+            if (signedDist < 0.0f && signedDist > -0.85f) {
+                const Vec3 proj = wp - triN * signedDist;
+                const Vec3 closest = ClosestPointOnTriangle(proj, tri.a, tri.b, tri.c);
+                if (LengthSq(closest - proj) < 1e-4f) {
+                    out.Add(closest, -triN, -signedDist);
+                }
+            }
+        }
+    }
+}
+
+bool CollideShapeWithHeightField(const WorldShape& a, const WorldShape& hfShape,
+                                 ContactManifold& out) noexcept {
+    if (!hfShape.heightField || !hfShape.heightField->IsValid()) return false;
+    const auto& hf = *hfShape.heightField;
+    const Aabb aBox = ComputeWorldAabb(a);
+    const Aabb hfBox{{hf.GetMinX(), hf.minY - 0.5f, hf.GetMinZ()},
+                     {hf.GetMaxX(), hf.maxY + 0.5f, hf.GetMaxZ()}};
+    if (!aBox.Overlaps(hfBox)) return false;
+
+    const float step = hf.GetCellSize();
+    const float invStep = 1.0f / std::max(step, 1e-5f);
+    const int32_t maxCell = static_cast<int32_t>(hf.resolution) - 2;
+    const int32_t ix0 = std::clamp(
+        static_cast<int32_t>(std::floor((aBox.min.x - hf.GetMinX()) * invStep)), 0, maxCell);
+    const int32_t ix1 = std::clamp(
+        static_cast<int32_t>(std::floor((aBox.max.x - hf.GetMinX()) * invStep)), 0, maxCell);
+    const int32_t iz0 = std::clamp(
+        static_cast<int32_t>(std::floor((aBox.min.z - hf.GetMinZ()) * invStep)), 0, maxCell);
+    const int32_t iz1 = std::clamp(
+        static_cast<int32_t>(std::floor((aBox.max.z - hf.GetMinZ()) * invStep)), 0, maxCell);
+
+    for (int32_t iz = iz0; iz <= iz1; ++iz) {
+        for (int32_t ix = ix0; ix <= ix1; ++ix) {
+            Vec3 v0[3]{}, v1[3]{};
+            Vec3 n0{}, n1{};
+            hf.GetCellTriangleVerts(static_cast<uint32_t>(ix), static_cast<uint32_t>(iz), v0, n0,
+                                    v1, n1);
+            const Triangle t0{v0[0], v0[1], v0[2], n0};
+            const Aabb b0{MinVec(MinVec(t0.a, t0.b), t0.c), MaxVec(MaxVec(t0.a, t0.b), t0.c)};
+            if (aBox.Overlaps(b0)) {
+                CollideShapeWithTerrainTriangle(a, t0, out);
+            }
+            const Triangle t1{v1[0], v1[1], v1[2], n1};
+            const Aabb b1{MinVec(MinVec(t1.a, t1.b), t1.c), MaxVec(MaxVec(t1.a, t1.b), t1.c)};
+            if (aBox.Overlaps(b1)) {
+                CollideShapeWithTerrainTriangle(a, t1, out);
+            }
+        }
+    }
+    return out.count > 0u;
+}
+
+bool RayTriangleIntersect(const Vec3& origin, const Vec3& unitDir, const Triangle& tri,
+                          float maxDist, float& outT, Vec3& outN) noexcept {
+    const Vec3 e1 = tri.b - tri.a;
+    const Vec3 e2 = tri.c - tri.a;
+    const Vec3 h = Cross(unitDir, e2);
+    const float det = Dot(e1, h);
+    if (std::fabs(det) < 1e-7f) return false;
+    const float invDet = 1.0f / det;
+    const Vec3 sVec = origin - tri.a;
+    const float u = invDet * Dot(sVec, h);
+    if (u < 0.0f || u > 1.0f) return false;
+    const Vec3 q = Cross(sVec, e1);
+    const float v = invDet * Dot(unitDir, q);
+    if (v < 0.0f || u + v > 1.0f) return false;
+    const float t = invDet * Dot(e2, q);
+    if (t >= 0.0f && t <= maxDist) {
+        outT = t;
+        outN = (Dot(tri.normal, unitDir) < 0.0f) ? tri.normal : -tri.normal;
+        return true;
+    }
+    return false;
+}
+
 void FlipManifold(ContactManifold& m) noexcept {
     for (uint32_t i = 0u; i < m.count; ++i) {
         m.points[i].normal = -m.points[i].normal;
@@ -642,6 +798,14 @@ Aabb ComputeWorldAabb(const WorldShape& s) noexcept {
             }
             return {mn, mx};
         }
+        case ecs::ColliderShape::HeightField: {
+            if (!s.heightField || !s.heightField->IsValid()) {
+                return {s.center, s.center};
+            }
+            const auto& hf = *s.heightField;
+            return {{hf.GetMinX(), hf.minY, hf.GetMinZ()},
+                    {hf.GetMaxX(), hf.maxY, hf.GetMaxZ()}};
+        }
     }
     return {s.center, s.center};
 }
@@ -650,6 +814,18 @@ bool CollideShapes(const WorldShape& a, const WorldShape& b, ContactManifold& ou
     out.count = 0u;
     if (a.type == ecs::ColliderShape::StaticMesh && b.type == ecs::ColliderShape::StaticMesh) {
         return false;
+    }
+    if ((a.type == ecs::ColliderShape::HeightField || a.type == ecs::ColliderShape::StaticMesh) &&
+        (b.type == ecs::ColliderShape::HeightField || b.type == ecs::ColliderShape::StaticMesh)) {
+        return false;
+    }
+    if (b.type == ecs::ColliderShape::HeightField) {
+        return CollideShapeWithHeightField(a, b, out);
+    }
+    if (a.type == ecs::ColliderShape::HeightField) {
+        const bool hit = CollideShapeWithHeightField(b, a, out);
+        if (hit) FlipManifold(out);
+        return hit;
     }
     if (b.type == ecs::ColliderShape::StaticMesh) {
         return CollideShapeWithStaticMesh(a, b, out);
@@ -833,6 +1009,109 @@ bool RaycastShape(const Vec3& origin, const Vec3& unitDir, float maxDist, const 
             outDist = bestT;
             outNormal = bestN;
             return true;
+        }
+        case ecs::ColliderShape::HeightField: {
+            if (!s.heightField || !s.heightField->IsValid()) return false;
+            const auto& hf = *s.heightField;
+            const Vec3 bMin{hf.GetMinX(), hf.minY - 0.1f, hf.GetMinZ()};
+            const Vec3 bMax{hf.GetMaxX(), hf.maxY + 0.1f, hf.GetMaxZ()};
+
+            // Slab ray-AABB intersection to clamp march interval [tEnter, tExit]
+            float tEnter = 0.0f;
+            float tExit = maxDist;
+            const float oArr[3] = {origin.x, origin.y, origin.z};
+            const float dArr[3] = {unitDir.x, unitDir.y, unitDir.z};
+            const float mnArr[3] = {bMin.x, bMin.y, bMin.z};
+            const float mxArr[3] = {bMax.x, bMax.y, bMax.z};
+            for (int i = 0; i < 3; ++i) {
+                if (std::fabs(dArr[i]) < 1e-8f) {
+                    if (oArr[i] < mnArr[i] || oArr[i] > mxArr[i]) return false;
+                } else {
+                    const float invD = 1.0f / dArr[i];
+                    float t1 = (mnArr[i] - oArr[i]) * invD;
+                    float t2 = (mxArr[i] - oArr[i]) * invD;
+                    if (t1 > t2) std::swap(t1, t2);
+                    tEnter = std::max(tEnter, t1);
+                    tExit = std::min(tExit, t2);
+                    if (tEnter > tExit) return false;
+                }
+            }
+
+            // 2D Amanatides-Woo DDA grid traversal over exact HeightField XZ cells
+            const float step = hf.GetCellSize();
+            const float invStep = 1.0f / std::max(step, 1e-5f);
+            const int32_t maxCell = static_cast<int32_t>(hf.resolution) - 2;
+            const Vec3 pStart = origin + unitDir * tEnter;
+            const Vec3 pEnd = origin + unitDir * tExit;
+            int32_t ix = std::clamp(
+                static_cast<int32_t>(std::floor((pStart.x - hf.GetMinX()) * invStep)), 0, maxCell);
+            int32_t iz = std::clamp(
+                static_cast<int32_t>(std::floor((pStart.z - hf.GetMinZ()) * invStep)), 0, maxCell);
+            const int32_t endIx = std::clamp(
+                static_cast<int32_t>(std::floor((pEnd.x - hf.GetMinX()) * invStep)), 0, maxCell);
+            const int32_t endIz = std::clamp(
+                static_cast<int32_t>(std::floor((pEnd.z - hf.GetMinZ()) * invStep)), 0, maxCell);
+
+            const int32_t stepX = (unitDir.x >= 0.0f) ? 1 : -1;
+            const int32_t stepZ = (unitDir.z >= 0.0f) ? 1 : -1;
+            const float nextBoundX =
+                hf.GetMinX() + static_cast<float>(ix + (stepX > 0 ? 1 : 0)) * step;
+            const float nextBoundZ =
+                hf.GetMinZ() + static_cast<float>(iz + (stepZ > 0 ? 1 : 0)) * step;
+            float tMaxX = (std::fabs(unitDir.x) > 1e-7f)
+                              ? (tEnter + (nextBoundX - pStart.x) / unitDir.x)
+                              : 1e30f;
+            float tMaxZ = (std::fabs(unitDir.z) > 1e-7f)
+                              ? (tEnter + (nextBoundZ - pStart.z) / unitDir.z)
+                              : 1e30f;
+            const float tDeltaX =
+                (std::fabs(unitDir.x) > 1e-7f) ? std::fabs(step / unitDir.x) : 1e30f;
+            const float tDeltaZ =
+                (std::fabs(unitDir.z) > 1e-7f) ? std::fabs(step / unitDir.z) : 1e30f;
+
+            float bestT = maxDist + 1.0f;
+            Vec3 bestN{0.0f, 1.0f, 0.0f};
+            const int32_t maxSteps = static_cast<int32_t>(hf.resolution) * 3;
+            for (int32_t iter = 0; iter < maxSteps; ++iter) {
+                Vec3 v0[3]{}, v1[3]{};
+                Vec3 n0{}, n1{};
+                hf.GetCellTriangleVerts(static_cast<uint32_t>(ix), static_cast<uint32_t>(iz), v0,
+                                        n0, v1, n1);
+                float hitT = 0.0f;
+                Vec3 hitN{};
+                if (RayTriangleIntersect(origin, unitDir, {v0[0], v0[1], v0[2], n0}, bestT, hitT,
+                                         hitN)) {
+                    bestT = hitT;
+                    bestN = hitN;
+                }
+                if (RayTriangleIntersect(origin, unitDir, {v1[0], v1[1], v1[2], n1}, bestT, hitT,
+                                         hitN)) {
+                    bestT = hitT;
+                    bestN = hitN;
+                }
+                if (bestT <= maxDist && bestT <= std::min(tMaxX, tMaxZ) + 1e-4f) {
+                    outDist = bestT;
+                    outNormal = bestN;
+                    return true;
+                }
+                if (ix == endIx && iz == endIz) break;
+                if (tMaxX < tMaxZ) {
+                    if (tMaxX > tExit) break;
+                    ix += stepX;
+                    tMaxX += tDeltaX;
+                } else {
+                    if (tMaxZ > tExit) break;
+                    iz += stepZ;
+                    tMaxZ += tDeltaZ;
+                }
+                if (ix < 0 || ix > maxCell || iz < 0 || iz > maxCell) break;
+            }
+            if (bestT <= maxDist) {
+                outDist = bestT;
+                outNormal = bestN;
+                return true;
+            }
+            return false;
         }
     }
     return false;

@@ -29,6 +29,7 @@
 #include "engine/renderer/passes/skinning_pass.h"
 #include "engine/renderer/passes/skybox_pass.h"
 #include "engine/renderer/passes/ssr_pass.h"
+#include "engine/renderer/passes/terrain_foliage_pass.h"
 #include "engine/renderer/passes/velocity_pass.h"
 #include "engine/renderer/passes/visbuffer_pass.h"
 #include "engine/renderer/passes/volumetric_fog_pass.h"
@@ -66,7 +67,8 @@ enum class DebugViewMode : uint32_t {
     Clouds = 18,
     Water = 19,
     Particles = 20,
-    Count = 21,
+    Terrain = 21,
+    Count = 22,
 };
 
 inline const char* DebugViewModeName(DebugViewMode mode) noexcept {
@@ -92,6 +94,7 @@ inline const char* DebugViewModeName(DebugViewMode mode) noexcept {
         case DebugViewMode::Clouds: return "CLOUDS";
         case DebugViewMode::Water: return "WATER";
         case DebugViewMode::Particles: return "PARTICLES";
+        case DebugViewMode::Terrain: return "TERRAIN";
         case DebugViewMode::Count: break;
     }
     return "FINAL";
@@ -250,6 +253,10 @@ struct SceneRendererConfig {
     // M24 / E9：GPU Compute 粒子特效与深度软粒子系统（零 CPU 回读 DrawIndirect）
     bool enableParticles = false;
 
+    // M25 / E10：实时 CDLOD 岛屿地形 + GPU Compute 风吹植被（与物理共享精确高度场）
+    bool enableTerrain = false;
+    float terrainFoliageDensity = 0.65f;
+
     // XTEngine E1/E2：零重建动态实体池与流式网格 Mega-Buffer（预构建 Cube/Sphere/Cylinder/Plane 4 图元 + 4 BLAS，
     // 支持运行期 RegisterDynamicMesh / UnregisterDynamicMesh 与 SyncDynamicInstance 零 WaitIdle 异步流式注册 glTF 网格）
     bool enableDynamicEntityPool = false;
@@ -403,6 +410,9 @@ struct SceneRendererStats {
     bool particlesActive = false;
     uint32_t particleEmitterCount = 0;
     uint32_t particleSpawnsThisFrame = 0;
+    // M25 / E10：CDLOD 岛屿地形与 GPU 植被状态
+    bool terrainActive = false;
+    uint32_t terrainHeightRes = 0;
     // XTEngine E1：动态实体池运行态
     bool dynamicEntityPoolActive = false;
     uint32_t dynamicEntityCapacity = 0;
@@ -642,6 +652,14 @@ public:
     void QueueParticleBurst(const passes::ParticleEmitterInput& burst);
     void ResetParticles() noexcept;
 
+    // M25 / E10：运行期零重建控制 CDLOD 岛屿地形与 GPU Compute 风吹植被（零 WaitIdle）
+    bool SetTerrainEnabled(bool enabled) noexcept;
+    bool IsTerrainActive() const noexcept { return terrainActive_; }
+    bool IsTerrainSupported() const noexcept { return terrainFoliagePass_.IsSupported(); }
+    void SetTerrainHeightField(const passes::TerrainHeightFieldUpload& desc);
+    void SetTerrainFoliageDensity(float density) noexcept;
+    float GetTerrainFoliageDensity() const noexcept { return config_.terrainFoliageDensity; }
+
     // XTEngine E4：非阻塞异步回读 M23 FFT 海洋位移场（默认关闭，开启后每 N 帧通过 ReadbackManager 回读）
     void SetOceanHeightReadbackEnabled(bool enabled, uint32_t frameInterval = 2u) noexcept;
     bool IsOceanHeightReadbackEnabled() const noexcept { return oceanHeightReadbackEnabled_; }
@@ -824,6 +842,7 @@ private:
     bool volumetricCloudsActive_ = false;
     bool oceanActive_ = false;
     bool particlesActive_ = false;
+    bool terrainActive_ = false;
     uint32_t particleFrameSeed_ = 1u;
     std::vector<passes::ParticleEmitterInput> frameParticleEmitters_;
     std::vector<passes::ParticleEmitterInput> queuedParticleBursts_;
@@ -903,6 +922,7 @@ private:
     passes::IblBaker iblBaker_;
     passes::OceanPass oceanPass_;
     passes::ParticlePass particlePass_;
+    passes::TerrainFoliagePass terrainFoliagePass_;
     passes::SkyboxPass skyboxPass_;
     passes::SkinningPass skinningPass_;
     passes::VelocityPass velocityPass_;
