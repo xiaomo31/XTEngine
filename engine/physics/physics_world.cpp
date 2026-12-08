@@ -634,7 +634,7 @@ bool PhysicsWorld::ResolveCapsuleDepenetration(
     outMaxNormal = {0.0f, 0.0f, 0.0f};
     float bestUpDot = -2.0f;
 
-    for (int iter = 0; iter < 4; ++iter) {
+    for (int iter = 0; iter < 8; ++iter) {
         WorldShape cap = baseCap;
         cap.center = ioCenter;
         const Aabb query = ComputeWorldAabb(cap);
@@ -646,36 +646,43 @@ bool PhysicsWorld::ResolveCapsuleDepenetration(
             ContactManifold m{};
             if (!CollideShapes(cap, b.shape, m) || m.count == 0u) return true;
 
-            for (uint32_t i = 0u; i < m.count; ++i) {
-                const ContactPoint& cp = m.points[i];
-                if (cp.penetration <= 1e-4f) continue;
-                // cp.normal points from capsule A -> obstacle B, so push capsule along -cp.normal
-                const Vec3 pushDir = -cp.normal;
-                if (blockSteepSlopeMinY > 0.0f && pushDir.y > 0.01f &&
-                    pushDir.y < blockSteepSlopeMinY) {
-                    // Unwalkable steep slope: block horizontal ascent cleanly without lifting Y
-                    Vec3 horiz{pushDir.x, 0.0f, pushDir.z};
-                    const float hLen = Length(horiz);
-                    if (hLen > 1e-4f) {
-                        ioCenter += (horiz / hLen) * (cp.penetration / std::max(hLen, 0.25f));
-                    } else {
-                        ioCenter += pushDir * cp.penetration;
-                    }
+            // Resolve ONLY the single deepest contact per body per iteration so multi-triangle
+            // manifolds (HeightField / StaticMesh) never stack stale penetrations and bounce!
+            uint32_t bestIdx = 0u;
+            for (uint32_t i = 1u; i < m.count; ++i) {
+                if (m.points[i].penetration > m.points[bestIdx].penetration) {
+                    bestIdx = i;
+                }
+            }
+            const ContactPoint& cp = m.points[bestIdx];
+            if (cp.penetration <= 1e-4f) return true;
+
+            // cp.normal points from capsule A -> obstacle B, so push capsule along -cp.normal
+            const Vec3 pushDir = -cp.normal;
+            if (blockSteepSlopeMinY > 0.0f && pushDir.y > 0.01f &&
+                pushDir.y < blockSteepSlopeMinY) {
+                // Unwalkable steep slope: block horizontal ascent cleanly without lifting Y
+                Vec3 horiz{pushDir.x, 0.0f, pushDir.z};
+                const float hLen = Length(horiz);
+                if (hLen > 1e-4f) {
+                    ioCenter += (horiz / hLen) * (cp.penetration / std::max(hLen, 0.25f));
                 } else {
                     ioCenter += pushDir * cp.penetration;
                 }
-                cap.center = ioCenter;
-                anyHit = true;
-                iterMoved = true;
+            } else {
+                ioCenter += pushDir * cp.penetration;
+            }
+            cap.center = ioCenter;
+            anyHit = true;
+            iterMoved = true;
 
-                if (pushDir.y > bestUpDot) {
-                    bestUpDot = pushDir.y;
-                    outMaxNormal = pushDir;
-                }
-                if (outDynamicPushes && b.motionType == ecs::BodyMotionType::Dynamic &&
-                    b.invMass > 0.0f) {
-                    outDynamicPushes->emplace_back(bodyIdx, cp.normal);
-                }
+            if (pushDir.y > bestUpDot) {
+                bestUpDot = pushDir.y;
+                outMaxNormal = pushDir;
+            }
+            if (outDynamicPushes && b.motionType == ecs::BodyMotionType::Dynamic &&
+                b.invMass > 0.0f) {
+                outDynamicPushes->emplace_back(bodyIdx, cp.normal);
             }
             return true;
         });
@@ -764,7 +771,7 @@ void PhysicsWorld::StepCharacterControllers(ecs::World& world, float fixedDt) {
         } else if (!kcc->isGrounded || kcc->velocity.y > 0.0f) {
             kcc->velocity.y = std::max(kcc->velocity.y - kcc->gravity * fixedDt, -28.0f);
         } else {
-            kcc->velocity.y = -0.35f;  // Gentle downward stick force on walkable slopes
+            kcc->velocity.y = -0.85f;  // Smooth downward stick force on walkable hills & slopes
         }
 
         const bool wasGrounded = kcc->isGrounded;
@@ -869,10 +876,10 @@ void PhysicsWorld::StepCharacterControllers(ecs::World& world, float fixedDt) {
             kcc->isGrounded = false;
             if (wasGrounded && kcc->velocity.y <= 0.0f && !kcc->isSwimming) {
                 Vec3 snapPos = pos;
-                snapPos.y -= 0.12f;
+                snapPos.y -= 0.18f;
                 Vec3 snapNormal{};
                 if (ResolveCapsuleDepenetration(cap, e.index, snapPos, snapNormal, nullptr) &&
-                    snapNormal.y >= minWalkableY && snapPos.y >= vertStart.y - 0.14f) {
+                    snapNormal.y >= minWalkableY && snapPos.y >= vertStart.y - 0.20f) {
                     pos = snapPos;
                     kcc->isGrounded = true;
                     kcc->groundNormal = snapNormal;

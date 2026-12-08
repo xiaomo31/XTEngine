@@ -477,6 +477,7 @@ protected:
             orbitCamera = false;
         }
         if (sailingBoat) {
+            hasPlayerCam_ = false;
             if (const auto* bTr = world.TryGet<TransformComponent>(boatEntity_)) {
                 if (auto* r = GetRenderer()) {
                     const Vec3 bp = bTr->worldMatrix.ExtractTranslation();
@@ -508,20 +509,53 @@ protected:
             }
             if (const auto* pTr = world.TryGet<TransformComponent>(playerEntity_)) {
                 if (auto* r = GetRenderer()) {
-                    const Vec3 p = pTr->worldMatrix.ExtractTranslation();
-                    const Vec3 target = p + Vec3{0.0f, 0.55f, 0.0f};
-                    const Vec3 eye =
-                        p + Vec3{std::sin(playerCamYaw_) * 5.6f, 3.1f + playerCamPitchOff_,
-                                 std::cos(playerCamYaw_) * 5.6f};
-                    const Vec3 d = target - eye;
+                    // Use FixedClock-interpolated player position (prevents 60Hz/120Hz beat judder)
+                    const float interpAlpha =
+                        std::clamp(static_cast<float>(GetClock().GetInterpAlpha()), 0.0f, 1.0f);
+                    const Vec3 curP = pTr->worldMatrix.ExtractTranslation();
+                    const Vec3 rawP = pTr->hasPrevSnapshot
+                                          ? Lerp(pTr->prevWorldMatrix.ExtractTranslation(), curP,
+                                                 interpAlpha)
+                                          : curP;
+                    const Vec3 desiredTarget = rawP + Vec3{0.0f, 0.55f, 0.0f};
+                    Vec3 desiredEye =
+                        desiredTarget + Vec3{std::sin(playerCamYaw_) * 5.6f,
+                                             2.55f + playerCamPitchOff_,
+                                             std::cos(playerCamYaw_) * 5.6f};
+                    // Keep 3rd-person camera cleanly above sloped hillsides behind the player
+                    float camGroundY = 0.0f;
+                    Vec3 camGroundN{};
+                    if (GetPhysics().SampleTerrainHeight(desiredEye.x, desiredEye.z, camGroundY,
+                                                         camGroundN)) {
+                        desiredEye.y = std::max(desiredEye.y, camGroundY + 1.25f);
+                    }
+                    if (!hasPlayerCam_) {
+                        playerCamTarget_ = desiredTarget;
+                        playerCamEye_ = desiredEye;
+                        hasPlayerCam_ = true;
+                    } else {
+                        // Critically-damped framing: crisp XZ follow, silky damped Y on hills
+                        const float kXZ = 1.0f - std::exp(-dtSeconds * 18.0f);
+                        const float kY = 1.0f - std::exp(-dtSeconds * 9.5f);
+                        const float kEyeXZ = 1.0f - std::exp(-dtSeconds * 16.0f);
+                        const float kEyeY = 1.0f - std::exp(-dtSeconds * 9.0f);
+                        playerCamTarget_.x = Lerp(playerCamTarget_.x, desiredTarget.x, kXZ);
+                        playerCamTarget_.y = Lerp(playerCamTarget_.y, desiredTarget.y, kY);
+                        playerCamTarget_.z = Lerp(playerCamTarget_.z, desiredTarget.z, kXZ);
+                        playerCamEye_.x = Lerp(playerCamEye_.x, desiredEye.x, kEyeXZ);
+                        playerCamEye_.y = Lerp(playerCamEye_.y, desiredEye.y, kEyeY);
+                        playerCamEye_.z = Lerp(playerCamEye_.z, desiredEye.z, kEyeXZ);
+                    }
+                    const Vec3 d = playerCamTarget_ - playerCamEye_;
                     const float horiz = std::sqrt(d.x * d.x + d.z * d.z);
-                    r->GetCamera().SetPosition(eye.x, eye.y, eye.z);
+                    r->GetCamera().SetPosition(playerCamEye_.x, playerCamEye_.y, playerCamEye_.z);
                     r->GetCamera().SetAngles(std::atan2(d.x, -d.z),
                                              std::atan2(d.y, std::max(horiz, 1e-4f)));
                 }
             }
         } else if (orbitCamera) {
             hasChaseCam_ = false;
+            hasPlayerCam_ = false;
             orbitAngle_ += dtSeconds * 0.22f;
             if (auto* r = GetRenderer()) {
                 constexpr float kRadius = 12.6f;
@@ -1667,6 +1701,9 @@ private:
     float boatSplashTimer_ = 0.0f;
     Vec3 chaseCamPos_{};
     bool hasChaseCam_ = false;
+    Vec3 playerCamTarget_{};
+    Vec3 playerCamEye_{};
+    bool hasPlayerCam_ = false;
     uint32_t spawnCounter_ = 0u;
 };
 

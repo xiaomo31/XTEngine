@@ -536,8 +536,15 @@ void CollideShapeWithTerrainTriangle(const WorldShape& a, const Triangle& tri,
             if (side < 0.0f) {
                 out.Add(q, -tri.normal, a.radius + dist);
             } else {
-                const Vec3 n = (dist > 1e-6f) ? (d / dist) : -tri.normal;
-                out.Add(q, n, a.radius - dist);
+                // Eliminate phantom internal-edge snags on continuous HeightField meshes:
+                // prefer true face normal when edge vector tilts steeper than the triangle face.
+                const Vec3 rawN = (dist > 1e-6f) ? (d / dist) : -tri.normal;
+                if (tri.normal.y > (-rawN.y) + 0.02f) {
+                    const float facePen = a.radius - side;
+                    if (facePen > 0.0f) out.Add(q, -tri.normal, facePen);
+                } else {
+                    out.Add(q, rawN, a.radius - dist);
+                }
             }
         }
     } else if (a.type == ecs::ColliderShape::Capsule) {
@@ -555,11 +562,28 @@ void CollideShapeWithTerrainTriangle(const WorldShape& a, const Triangle& tri,
             if (d2 < a.radius * a.radius) {
                 const float dist = std::sqrt(d2);
                 const float side = Dot(p - q, tri.normal);
-                const float pen = (side < 0.0f) ? (a.radius + dist) : (a.radius - dist);
+                float pen = 0.0f;
+                Vec3 n = -tri.normal;
+                if (side < 0.0f) {
+                    pen = a.radius + dist;
+                    n = -tri.normal;
+                } else {
+                    const Vec3 rawN = (dist > 1e-6f) ? (d / dist) : -tri.normal;
+                    // Eliminate phantom internal-edge snags on HeightField triangle seams:
+                    // if the edge contact normal is artificially steeper than the face normal,
+                    // resolve along the true upward triangle face normal instead.
+                    if (tri.normal.y > (-rawN.y) + 0.02f) {
+                        pen = a.radius - side;
+                        n = -tri.normal;
+                    } else {
+                        pen = a.radius - dist;
+                        n = rawN;
+                    }
+                }
                 if (pen > bestPen) {
                     bestPen = pen;
                     bestQ = q;
-                    bestN = (side < 0.0f || dist <= 1e-6f) ? -tri.normal : (d / dist);
+                    bestN = n;
                 }
             }
         }

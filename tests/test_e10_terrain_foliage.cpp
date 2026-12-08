@@ -341,9 +341,25 @@ void TestTerrainContractsAndExactPhysics() {
     hKcc.maxSlopeAngleDeg = 48.0f;
 
     (void)world.UpdateTransformHierarchy();
+    uint32_t groundedTicks = 0u;
+    uint32_t measuredTicks = 0u;
+    float prevY = hTr.position.y;
+    float prevDy = 0.0f;
+    float maxVerticalJerk = 0.0f;
     for (int step = 0; step < 120; ++step) {
         hKcc.desiredMoveDir = {-1.0f, 0.0f, 0.0f};  // Hike West up the sandy beach ramp
         phys.Step(world, 1.0f / 60.0f);
+        const float curY = world.TryGet<TransformComponent>(hiker)->position.y;
+        const float dy = curY - prevY;
+        if (step >= 18) {  // After initial 0.3s landing settle
+            ++measuredTicks;
+            if (hKcc.isGrounded) ++groundedTicks;
+            if (step >= 19) {
+                maxVerticalJerk = std::max(maxVerticalJerk, std::fabs(dy - prevDy));
+            }
+        }
+        prevY = curY;
+        prevDy = dy;
     }
 
     const Vec3 finalBallPos = world.TryGet<TransformComponent>(ball)->position;
@@ -354,16 +370,23 @@ void TestTerrainContractsAndExactPhysics() {
     const Vec3 finalHikerPos = world.TryGet<TransformComponent>(hiker)->position;
     float groundUnderHiker = 0.0f;
     hf.SampleHeightAndNormal(finalHikerPos.x, finalHikerPos.z, groundUnderHiker, dropN);
+    const float groundedRatio =
+        (measuredTicks > 0u) ? (static_cast<float>(groundedTicks) / static_cast<float>(measuredTicks))
+                             : 0.0f;
     std::cout << "  Dynamic Ball settled bottomErr=" << (ballBottomErr * 1000.0f)
               << " mm | KCC Hiker x=" << kccStartX << "->" << finalHikerPos.x
               << " y=" << kccStartGround << "->" << groundUnderHiker
-              << " grounded=" << (hKcc.isGrounded ? 1 : 0) << "\n";
+              << " grounded=" << (hKcc.isGrounded ? 1 : 0)
+              << " ratio=" << groundedRatio
+              << " maxVertJerk=" << (maxVerticalJerk * 1000.0f) << " mm\n";
     EXPECT_TRUE(ballBottomErr > -0.05f && ballBottomErr < 0.15f,
                 "Dynamic RigidBody rests cleanly on exact HeightField surface");
     EXPECT_TRUE(finalHikerPos.x < kccStartX - 4.0f, "KCC hiked > 4m West onto island");
     EXPECT_TRUE(groundUnderHiker > kccStartGround + 0.8f,
                 "KCC climbed higher terrain elevation smoothly");
     EXPECT_TRUE(hKcc.isGrounded, "KCC remains grounded on HeightField slope");
+    EXPECT_TRUE(groundedRatio >= 0.98f, "KCC stays continuously grounded uphill (no bouncing)");
+    EXPECT_TRUE(maxVerticalJerk < 0.025f, "KCC uphill vertical motion is silky smooth (<25mm jerk)");
 }
 
 // ============================================================================
