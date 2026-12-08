@@ -8,11 +8,12 @@
 +-----------------------------------------------------------------------+
 |                games/ & examples/ (游戏项目 / 演示应用入口)             |
 +-----------------------------------+-----------------------------------+
-                                    | 仅依赖 engine/ (E1~E8 已达成)
+                                    | 仅依赖 engine/ (E1~E13 已达成)
                                     v
 +-----------------------------------------------------------------------+
-|                engine/ (XTEngine 全量引擎源码，E1~E8 已达成)            |
+|         engine/ (XTEngine 全量引擎源码，E1~E13 达成 / E14~E18 规划)     |
 |  [上层运行时] core/ecs/assets/physics/animation/audio/script/editor/rt |
+|              vfx/terrain/ai/ui (+ Phase 3: streaming/gameplay/net)    |
 |                     规范: 引擎架构设计文档.md (ENG-)                    |
 +-------------------+-----------------------------------+---------------+
                     | RenderScene 增量提取               | 窗口/输入/拖放
@@ -20,7 +21,7 @@
 +---------------------------------------+   +---------------------------+
 | engine/renderer/ + shaders/ (渲染管线) |   | engine/rhi/platform/ (WSI)|
 | RenderGraph / VisBuf / Ocean / Clouds |   | Window / WSI / Display /  |
-| SceneRenderer (45-Pass / 20 Views)    |   | Input / IME / Drop / Power|
+| Particles / Terrain / 22 Views (M26)  |   | Input / IME / Drop / Power|
 | 规范: 渲染架构设计文档.md (RA-)         |   | 规范: 平台与窗口设计文档.md (WIN-) |
 +-------------------+-------------------+   +-------------+-------------+
                     | 仅依赖 engine/rhi/core（零原生类型）  | 受控 WSI 桥接
@@ -37,11 +38,11 @@
 
 | 文档 | 编号前缀 | 覆盖目录 | 核心职责 | 明确不管什么 |
 | --- | --- | --- | --- | --- |
-| [引擎架构设计文档.md](./引擎架构设计文档.md) | `ENG-` | `engine/`（Phase 1 E1～E8 已达成；Phase 2 E9～E13 已规划） | 顶层游戏引擎运行时架构：Sparse-Set ECS、JobSystem、固定步长主循环、`RenderScene` 增量解耦、异步流式资产管线、物理与 M23 海洋浮力、动画状态机/IK、3D 空间音频、反射/热重载、内置 3D 场景编辑器、端到端可玩示范，以及 Phase 2 规划（GPU 粒子、CDLOD 地形植被、NavMesh/AI/Boids、中文 SDF UI/Prefab、Android 实机精品化） | RHI 底层接口、Shader 具体着色算法、原生 WSI 细节 |
+| [引擎架构设计文档.md](./引擎架构设计文档.md) | `ENG-` | `engine/`（v3.0：Phase 1 E1～E8 与 Phase 2 E9～E13 已达成；Phase 3 E14～E18 已规划） | 顶层游戏引擎运行时架构：Sparse-Set ECS、JobSystem、固定步长主循环、`RenderScene` 增量解耦、异步流式资产管线、物理与 M23 海洋浮力、动画状态机/IK、3D 空间音频、反射/热重载、内置 3D 场景编辑器、GPU 粒子、CDLOD 地形植被、NavMesh/AI/Boids、中文 SDF UI/Prefab、Android 实机精品化，以及 Phase 3 规划（互动水波/生态/贴花、`.xtpak`/World Partition/存档、`XTScript` VM/任务对话、物理关节/XPBD 布料、ReSTIR/局域网联机） | RHI 底层接口、Shader 具体着色算法、原生 WSI 细节 |
 | [RHI设计文档.md](./RHI设计文档.md) | `RHI-` | `engine/rhi/core/`、`engine/rhi/backends/` | 底层 RHI 接口与句柄/错误码契约、`CommandList` 主次级状态机与 `DrawIndexedIndirectCount`、两阶段屏障与跨 API 映射、异步纹理/缓冲回读、`engine/rhi/core` 工具层（`CommandContext` / `DescriptorCache` / `ResourcePool`）、Null / Vulkan / D3D12 / Metal 后端约束、M1～M9 验收与决策档案 | 场景图、材质、帧图调度、窗口/输入事件 |
 | [渲染架构设计文档.md](./渲染架构设计文档.md) | `RA-` | `engine/renderer/`、`engine/shaders/` | 声明式 `RenderGraph`（DAG 拓扑、`R-01` 异步计算重叠、AS 调度、瞬态别名）、GPU-Driven / 两阶段 Hi-Z 遮挡剔除（`R-02`）/ `R-03` `MeshletPass`、glTF 2.0 + Meshlet 资产与着色器管线、多通道 `SceneRenderer` 基础架构契约、能力回退策略与全里程碑总览 | RHI 底层接口签名、原生 API 映射、系统窗口与输入 |
-| [高阶渲染管线技术实现文档.md](./高阶渲染管线技术实现文档.md) | `RA-` | `engine/renderer/`、`engine/shaders/`（M10～M23 已达成；M24～M26 已规划） | M10～M23 全部高阶渲染子系统的深入技术规格与数学/工程实现（KTX2/ASTC/BC7、3 级 GPU LOD、64-bit Visibility Buffer `textureGrad`、Hillaire 2020 物理多次散射大气 & 3D 体积云、Compute 2D Radix-2 FFT 物理海洋、SVGF/GI/混合 RT 反射/局部阴影/Froxel 体积雾、160B 影视级 PBR 扩展、TAAU/电影级后处理、20 视图调试器、零依赖交互 UI 与双端实机性能基线），以及 Phase 2 M24～M26 规划（GPU Compute 软粒子、CDLOD 地形植被与移动端 `PipelineCache`/DRS 稳帧） | RHI 底层接口签名、窗口/输入系统规范 |
-| [平台与窗口设计文档.md](./平台与窗口设计文档.md) | `WIN-` | `engine/rhi/platform/`、`android/` | 窗口模式与 HiDPI、WSI 表面桥接（含 `VK_KHR_android_surface`）、Android 零 Java `NativeActivity` 独立 APK 生命周期与多点触控、多显示器与 HDR/毫赫兹刷新率枚举、单调时间戳输入/Raw Mouse/指针锁定/独立手柄、UTF-8 剪贴板/CJK IME 隔离/拖放、RAII 电源抑制与 DRM-KMS 直出 | 渲染管线逻辑、RHI 资源/命令抽象、原生系统 UI 控件 |
+| [高阶渲染管线技术实现文档.md](./高阶渲染管线技术实现文档.md) | `RA-` | `engine/renderer/`、`engine/shaders/`（v2.0：M10～M26 已达成；Phase 3 M27～M28 已规划） | M10～M26 全部高阶渲染子系统的深入技术规格与数学/工程实现（KTX2/ASTC/BC7、3 级 GPU LOD、64-bit Visibility Buffer `textureGrad`、Hillaire 2020 物理多次散射大气 & 3D 体积云、Compute 2D Radix-2 FFT 物理海洋、GPU Compute 软粒子、CDLOD 海岛地形与万株风动植被、`PipelineCache`/DRS 移动端稳帧、SVGF/GI/混合 RT 反射/局部阴影/Froxel 体积雾、160B 影视级 PBR 扩展、TAAU/电影级后处理、22 视图调试器与双端实机性能基线），以及 Phase 3 规划（M27 浅水波互动尾迹/生态 Instancing/贴花与 M28 ReSTIR DI 多光源硬件光追） | RHI 底层接口签名、窗口/输入系统规范 |
+| [平台与窗口设计文档.md](./平台与窗口设计文档.md) | `WIN-` | `engine/rhi/platform/`、`android/`（v1.6） | 窗口模式与 HiDPI、WSI 表面桥接（含 `VK_KHR_android_surface`）、Android 零 Java `NativeActivity` 独立 APK 生命周期、多点触控/双指捏合与 JNI 触觉反馈、多显示器与 HDR/毫赫兹刷新率枚举、单调时间戳输入/Raw Mouse/指针锁定/独立手柄、UTF-8 剪贴板/CJK IME 隔离/拖放、RAII 电源抑制与 DRM-KMS 直出 | 渲染管线逻辑、RHI 资源/命令抽象、原生系统 UI 控件 |
 
 ## 3. 跨文档编号命名空间
 
