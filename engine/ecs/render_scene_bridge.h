@@ -9,6 +9,7 @@
 #include "engine/ecs/entity.h"
 #include "engine/ecs/world.h"
 #include "engine/renderer/scene_renderer.h"
+#include "engine/vfx/particle_system.h"
 
 namespace engine::ecs {
 
@@ -22,6 +23,9 @@ struct BridgeSyncStats {
     // E2: Streamed mesh asset resolution telemetry
     uint32_t streamedReadyInstances = 0;
     uint32_t streamedPlaceholderInstances = 0;
+    // E9: GPU Compute particle telemetry
+    uint32_t activeParticleEmitters = 0;
+    uint32_t particleSpawnsThisFrame = 0;
 };
 
 // E1/E2: Zero-WaitIdle incremental ECS World -> SceneRenderer bridge (ENG-C-01 / ENG-C-02 / ENG-C-06).
@@ -37,11 +41,13 @@ public:
     void Reset(renderer::SceneRenderer* renderer = nullptr,
                assets::AssetManager* assetManager = nullptr);
 
-    // Synchronizes ECS World entities, transforms, streamed meshes, lights, atmosphere, and ocean.
+    // Synchronizes ECS World entities, transforms, streamed meshes, lights, atmosphere, ocean & particles.
     // Performs zero device WaitIdle and skips redundant GPU uploads for static entities.
     BridgeSyncStats Sync(World& world, float interpAlpha, renderer::SceneRenderer& renderer,
                          bool syncPrimaryCamera = false,
-                         assets::AssetManager* assetManager = nullptr);
+                         assets::AssetManager* assetManager = nullptr,
+                         vfx::ParticleSystem* particleSystem = nullptr,
+                         float dtSeconds = 1.0f / 60.0f);
 
     // Look up the assigned GPU instance slot for a living entity (returns UINT32_MAX if none)
     uint32_t FindSlot(EntityId e) const noexcept;
@@ -74,6 +80,7 @@ private:
     bool hadLightsLastFrame_ = false;
     std::vector<renderer::passes::ClusterLightGpu> scratchClusterLights_;
     std::vector<renderer::PointLightGpu> scratchPointLights_;
+    std::vector<renderer::passes::ParticleEmitterInput> scratchParticles_;
 };
 
 }  // namespace engine::ecs

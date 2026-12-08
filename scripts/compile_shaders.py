@@ -89,6 +89,10 @@ SHADER_SPECS = [
     ("ocean_normal_foam.comp", "kOceanNormalFoamCompSpv", "Compute", "vulkan1.2"),
     ("ocean_water.vert", "kOceanWaterVertSpv", "Vertex", "vulkan1.2"),
     ("ocean_water.frag", "kOceanWaterFragSpv", "Fragment", "vulkan1.2"),
+    ("particle_sim.comp", "kParticleSimCompSpv", "Compute", "vulkan1.2"),
+    ("particle_emit.comp", "kParticleEmitCompSpv", "Compute", "vulkan1.2"),
+    ("particle_billboard.vert", "kParticleBillboardVertSpv", "Vertex", "vulkan1.2"),
+    ("particle_billboard.frag", "kParticleBillboardFragSpv", "Fragment", "vulkan1.2"),
 ]
 
 

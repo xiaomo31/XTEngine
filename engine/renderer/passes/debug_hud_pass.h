@@ -76,6 +76,8 @@ struct HudOverlayData {
     bool volumetricCloudsActive = false;
     // M23：GPU Compute FFT 物理海洋状态
     bool oceanActive = false;
+    // M24 / E9：GPU Compute 粒子特效状态
+    bool particlesActive = false;
 
     // M11：当前 Debug 视图与实时 GPU Profiler 数据
     std::string debugViewLabel = "FINAL";

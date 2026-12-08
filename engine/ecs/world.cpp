@@ -726,6 +726,37 @@ std::string World::SerializeSceneJson() const {
             os << "        \"stateValue\": " << FmtFloat(sb->stateValue) << "\n";
             os << "      }";
         }
+        if (const auto* pe = TryGet<ParticleEmitterComponent>(e)) {
+            os << ",\n      \"particleEmitter\": {\n";
+            os << "        \"active\": " << bstr(pe->active) << ",\n";
+            os << "        \"spawnRatePerSec\": " << FmtFloat(pe->spawnRatePerSec) << ",\n";
+            os << "        \"minLife\": " << FmtFloat(pe->minLife) << ",\n";
+            os << "        \"maxLife\": " << FmtFloat(pe->maxLife) << ",\n";
+            os << "        \"initialVelocity\": [" << FmtFloat(pe->initialVelocity.x) << ", "
+               << FmtFloat(pe->initialVelocity.y) << ", " << FmtFloat(pe->initialVelocity.z)
+               << "],\n";
+            os << "        \"velocitySpread\": " << FmtFloat(pe->velocitySpread) << ",\n";
+            os << "        \"spawnHalfExtents\": [" << FmtFloat(pe->spawnHalfExtents.x) << ", "
+               << FmtFloat(pe->spawnHalfExtents.y) << ", " << FmtFloat(pe->spawnHalfExtents.z)
+               << "],\n";
+            os << "        \"gravityScale\": " << FmtFloat(pe->gravityScale) << ",\n";
+            os << "        \"drag\": " << FmtFloat(pe->drag) << ",\n";
+            os << "        \"sizeStart\": " << FmtFloat(pe->sizeStart) << ",\n";
+            os << "        \"sizeEnd\": " << FmtFloat(pe->sizeEnd) << ",\n";
+            os << "        \"colorStart\": [" << FmtFloat(pe->colorStart[0]) << ", "
+               << FmtFloat(pe->colorStart[1]) << ", " << FmtFloat(pe->colorStart[2]) << ", "
+               << FmtFloat(pe->colorStart[3]) << "],\n";
+            os << "        \"colorEnd\": [" << FmtFloat(pe->colorEnd[0]) << ", "
+               << FmtFloat(pe->colorEnd[1]) << ", " << FmtFloat(pe->colorEnd[2]) << ", "
+               << FmtFloat(pe->colorEnd[3]) << "],\n";
+            os << "        \"softDepthFade\": " << FmtFloat(pe->softDepthFade) << ",\n";
+            os << "        \"stretchScale\": " << FmtFloat(pe->stretchScale) << ",\n";
+            os << "        \"additiveBlend\": " << bstr(pe->additiveBlend) << ",\n";
+            os << "        \"velocityStretch\": " << bstr(pe->velocityStretch) << ",\n";
+            os << "        \"oceanBounce\": " << bstr(pe->oceanBounce) << ",\n";
+            os << "        \"cameraAnchored\": " << bstr(pe->cameraAnchored) << "\n";
+            os << "      }";
+        }
         os << "\n    }" << ((i + 1 < alive.size()) ? "," : "") << "\n";
     }
     os << "  ]\n}\n";
@@ -774,6 +805,8 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
         AudioListenerComponent audioListener{};
         bool hasScriptBehavior = false;
         ScriptBehaviorComponent scriptBehavior{};
+        bool hasParticleEmitter = false;
+        ParticleEmitterComponent particleEmitter{};
     };
 
     std::vector<ParsedEntity> parsed;
@@ -1310,6 +1343,105 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
                                             break;
                                         }
                                     }
+                                } else if (ek == "particleEmitter") {
+                                    pe.hasParticleEmitter = true;
+                                    if (!r.Consume('{')) return fail("Expected particleEmitter object");
+                                    if (!r.Consume('}')) {
+                                        while (true) {
+                                            std::string pk;
+                                            if (!r.ReadString(pk) || !r.Consume(':')) {
+                                                return fail("Bad particleEmitter key");
+                                            }
+                                            if (pk == "active") {
+                                                if (!r.ReadBool(pe.particleEmitter.active)) {
+                                                    return fail("Bad pe.active");
+                                                }
+                                            } else if (pk == "spawnRatePerSec") {
+                                                if (!r.ReadFloat(pe.particleEmitter.spawnRatePerSec)) {
+                                                    return fail("Bad pe.spawnRatePerSec");
+                                                }
+                                            } else if (pk == "minLife") {
+                                                if (!r.ReadFloat(pe.particleEmitter.minLife)) {
+                                                    return fail("Bad pe.minLife");
+                                                }
+                                            } else if (pk == "maxLife") {
+                                                if (!r.ReadFloat(pe.particleEmitter.maxLife)) {
+                                                    return fail("Bad pe.maxLife");
+                                                }
+                                            } else if (pk == "initialVelocity") {
+                                                float v[3]{};
+                                                if (!r.ReadFloatArray(v, 3)) {
+                                                    return fail("Bad pe.initialVelocity");
+                                                }
+                                                pe.particleEmitter.initialVelocity = {v[0], v[1], v[2]};
+                                            } else if (pk == "velocitySpread") {
+                                                if (!r.ReadFloat(pe.particleEmitter.velocitySpread)) {
+                                                    return fail("Bad pe.velocitySpread");
+                                                }
+                                            } else if (pk == "spawnHalfExtents") {
+                                                float v[3]{};
+                                                if (!r.ReadFloatArray(v, 3)) {
+                                                    return fail("Bad pe.spawnHalfExtents");
+                                                }
+                                                pe.particleEmitter.spawnHalfExtents = {v[0], v[1], v[2]};
+                                            } else if (pk == "gravityScale") {
+                                                if (!r.ReadFloat(pe.particleEmitter.gravityScale)) {
+                                                    return fail("Bad pe.gravityScale");
+                                                }
+                                            } else if (pk == "drag") {
+                                                if (!r.ReadFloat(pe.particleEmitter.drag)) {
+                                                    return fail("Bad pe.drag");
+                                                }
+                                            } else if (pk == "sizeStart") {
+                                                if (!r.ReadFloat(pe.particleEmitter.sizeStart)) {
+                                                    return fail("Bad pe.sizeStart");
+                                                }
+                                            } else if (pk == "sizeEnd") {
+                                                if (!r.ReadFloat(pe.particleEmitter.sizeEnd)) {
+                                                    return fail("Bad pe.sizeEnd");
+                                                }
+                                            } else if (pk == "colorStart") {
+                                                if (!r.ReadFloatArray(pe.particleEmitter.colorStart, 4)) {
+                                                    return fail("Bad pe.colorStart");
+                                                }
+                                            } else if (pk == "colorEnd") {
+                                                if (!r.ReadFloatArray(pe.particleEmitter.colorEnd, 4)) {
+                                                    return fail("Bad pe.colorEnd");
+                                                }
+                                            } else if (pk == "softDepthFade") {
+                                                if (!r.ReadFloat(pe.particleEmitter.softDepthFade)) {
+                                                    return fail("Bad pe.softDepthFade");
+                                                }
+                                            } else if (pk == "stretchScale") {
+                                                if (!r.ReadFloat(pe.particleEmitter.stretchScale)) {
+                                                    return fail("Bad pe.stretchScale");
+                                                }
+                                            } else if (pk == "additiveBlend") {
+                                                if (!r.ReadBool(pe.particleEmitter.additiveBlend)) {
+                                                    return fail("Bad pe.additiveBlend");
+                                                }
+                                            } else if (pk == "velocityStretch") {
+                                                if (!r.ReadBool(pe.particleEmitter.velocityStretch)) {
+                                                    return fail("Bad pe.velocityStretch");
+                                                }
+                                            } else if (pk == "oceanBounce") {
+                                                if (!r.ReadBool(pe.particleEmitter.oceanBounce)) {
+                                                    return fail("Bad pe.oceanBounce");
+                                                }
+                                            } else if (pk == "cameraAnchored") {
+                                                if (!r.ReadBool(pe.particleEmitter.cameraAnchored)) {
+                                                    return fail("Bad pe.cameraAnchored");
+                                                }
+                                            } else if (!r.SkipValue()) {
+                                                return fail("Bad particleEmitter field");
+                                            }
+                                            if (r.Consume(',')) continue;
+                                            if (!r.Consume('}')) {
+                                                return fail("Unclosed particleEmitter");
+                                            }
+                                            break;
+                                        }
+                                    }
                                 } else if (!r.SkipValue()) {
                                     return fail("Bad entity field");
                                 }
@@ -1372,6 +1504,7 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
         if (pe.hasAudioSource) Emplace<AudioSourceComponent>(e, pe.audioSource);
         if (pe.hasAudioListener) Emplace<AudioListenerComponent>(e, pe.audioListener);
         if (pe.hasScriptBehavior) Emplace<ScriptBehaviorComponent>(e, pe.scriptBehavior);
+        if (pe.hasParticleEmitter) Emplace<ParticleEmitterComponent>(e, pe.particleEmitter);
     }
     for (size_t i = 0; i < parsed.size(); ++i) {
         const int pIdx = parsed[i].parent;

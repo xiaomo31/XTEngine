@@ -88,6 +88,10 @@ struct XTEngineGameplayHostApi {
     void (*showToast)(struct XTEngineHostContext* ctx, const char* text, float durationSec,
                       int32_t isWarning);
     void (*logInfo)(struct XTEngineHostContext* ctx, const char* text);
+
+    // E9: GPU Compute particle one-shot burst trigger (check structSize before calling from old v1 .so)
+    void (*spawnParticleBurst)(struct XTEngineHostContext* ctx, const float pos[3], uint32_t count,
+                               const float rgb[3], float speed, float size, int32_t additive);
 };
 
 // Exported vtable returned by XTEngine_GetGameplayModule() inside every gameplay .so

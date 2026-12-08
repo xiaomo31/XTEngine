@@ -884,6 +884,26 @@ void ReflectionRegistry::RegisterBuiltinComponents() {
         ENG_REFLECT_FIELD(stateTag, "STATE TAG", FieldType::Int32, kFieldPersistentState)
         ENG_REFLECT_FIELD(stateValue, "STATE VAL", FieldType::Float, kFieldPersistentState)
     ENG_REFLECT_COMPONENT_END(*this);
+
+    ENG_REFLECT_COMPONENT_BEGIN(ParticleEmitterComponent, "GPU PARTICLES", "VFX")
+        ENG_REFLECT_FIELD(active, "ACTIVE", FieldType::Bool, kFieldDefault)
+        ENG_REFLECT_RANGE(spawnRatePerSec, "RATE/S", FieldType::Float, 0.0f, 5000.0f, 10.0f, kFieldDefault)
+        ENG_REFLECT_RANGE(minLife, "MIN LIFE", FieldType::Float, 0.05f, 8.0f, 0.05f, kFieldDefault)
+        ENG_REFLECT_RANGE(maxLife, "MAX LIFE", FieldType::Float, 0.1f, 10.0f, 0.05f, kFieldDefault)
+        ENG_REFLECT_RANGE(initialVelocity, "INIT VEL", FieldType::Vec3, -25.0f, 25.0f, 0.1f, kFieldDefault)
+        ENG_REFLECT_RANGE(velocitySpread, "SPREAD", FieldType::Float, 0.0f, 12.0f, 0.1f, kFieldDefault)
+        ENG_REFLECT_RANGE(spawnHalfExtents, "BOX HALF", FieldType::Vec3, 0.0f, 30.0f, 0.1f, kFieldDefault)
+        ENG_REFLECT_RANGE(gravityScale, "GRAVITY", FieldType::Float, -4.0f, 4.0f, 0.05f, kFieldDefault)
+        ENG_REFLECT_RANGE(drag, "DRAG", FieldType::Float, 0.0f, 4.0f, 0.05f, kFieldDefault)
+        ENG_REFLECT_RANGE(sizeStart, "SIZE 0", FieldType::Float, 0.005f, 2.0f, 0.01f, kFieldDefault)
+        ENG_REFLECT_RANGE(sizeEnd, "SIZE 1", FieldType::Float, 0.002f, 3.0f, 0.01f, kFieldDefault)
+        ENG_REFLECT_RANGE(softDepthFade, "SOFT FADE", FieldType::Float, 0.0f, 3.0f, 0.05f, kFieldDefault)
+        ENG_REFLECT_RANGE(stretchScale, "STRETCH", FieldType::Float, 1.0f, 16.0f, 0.25f, kFieldDefault)
+        ENG_REFLECT_FIELD(additiveBlend, "ADDITIVE", FieldType::Bool, kFieldDefault)
+        ENG_REFLECT_FIELD(velocityStretch, "VEL STRETCH", FieldType::Bool, kFieldDefault)
+        ENG_REFLECT_FIELD(oceanBounce, "OCEAN BOUNCE", FieldType::Bool, kFieldDefault)
+        ENG_REFLECT_FIELD(cameraAnchored, "CAM ANCHOR", FieldType::Bool, kFieldDefault)
+    ENG_REFLECT_COMPONENT_END(*this);
 }
 
 }  // namespace engine::reflect

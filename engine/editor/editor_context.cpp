@@ -889,6 +889,31 @@ void EditorContext::BuildInspectorPanel(ecs::World& world, renderer::SceneRender
             }
         }
 
+        // E9: GPU Compute Particle Emitter live Inspector
+        if (auto* pe = world.TryGet<ecs::ParticleEmitterComponent>(selectedEntity_)) {
+            if (ui.Section("ins_particles", "GPU PARTICLES (E9)", true)) {
+                ui.Checkbox("pe_act", "ACTIVE", &pe->active);
+                ui.SliderFloat("pe_rate", "RATE/S", &pe->spawnRatePerSec, 0.0f, 3500.0f, "%.0f");
+                ui.SliderFloat("pe_grav", "GRAVITY", &pe->gravityScale, -2.0f, 3.0f, "%.2f");
+                ui.SliderFloat("pe_sprd", "SPREAD", &pe->velocitySpread, 0.0f, 8.0f, "%.2f");
+                ui.SliderFloat("pe_sz0", "SIZE 0", &pe->sizeStart, 0.01f, 0.8f, "%.3f");
+                ui.SliderFloat("pe_sz1", "SIZE 1", &pe->sizeEnd, 0.01f, 1.2f, "%.3f");
+                ui.SliderFloat("pe_soft", "SOFT FADE", &pe->softDepthFade, 0.0f, 2.0f, "%.2f");
+                ui.Checkbox("pe_add", "ADDITIVE BLOOM", &pe->additiveBlend);
+                ui.Checkbox("pe_str", "VEL STRETCH", &pe->velocityStretch);
+                ui.Checkbox("pe_bnc", "OCEAN BOUNCE", &pe->oceanBounce);
+                const int pa = ui.ButtonRow2("pe_burst", "+ BURST 128", true, "pe_rem",
+                                             "REMOVE VFX", false);
+                if (pa == 1) {
+                    pe->pendingBurstCount += 128u;
+                    ui.ShowToast("QUEUED 128 GPU PARTICLES", 1.2f, false);
+                } else if (pa == 2) {
+                    world.Remove<ecs::ParticleEmitterComponent>(selectedEntity_);
+                    ui.ShowToast("REMOVED PARTICLE EMITTER", 1.4f, false);
+                }
+            }
+        }
+
         // E7: Reflected Component Metadata Summary (auto-discovered via ReflectionRegistry)
         const auto reflectedComps = reg.GetEntityComponents(world, selectedEntity_);
         if (ui.Section("ins_refl", "REFLECTION METADATA", false)) {
@@ -901,6 +926,12 @@ void EditorContext::BuildInspectorPanel(ecs::World& world, renderer::SceneRender
                 std::snprintf(cl, sizeof(cl), "- %s (%zu FIELDS)", ci->displayName.c_str(),
                               ci->fields.size());
                 ui.Label(cl, {0.78f, 0.84f, 0.90f, 1.0f});
+            }
+            if (!world.Has<ecs::ParticleEmitterComponent>(selectedEntity_)) {
+                if (ui.Button("ref_add_ptcl", "+ ATTACH GPU PARTICLES (E9)", false)) {
+                    world.Emplace<ecs::ParticleEmitterComponent>(selectedEntity_);
+                    ui.ShowToast("ATTACHED GPU PARTICLE EMITTER", 1.6f, false);
+                }
             }
             if (!world.Has<ecs::ScriptBehaviorComponent>(selectedEntity_)) {
                 if (ui.Button("ref_add_script", "+ ATTACH SCRIPT BEHAVIOR", false)) {

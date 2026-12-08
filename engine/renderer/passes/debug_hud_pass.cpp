@@ -511,7 +511,8 @@ rhi::Result DebugHudPass::PrepareFrameVertices(rhi::ResourcePool& resourcePool,
     const float lineStep = 10.0f * scale;
     const bool showM20Row = data.lodActive || !data.compressedTexLabel.empty() ||
                             data.visBufferActive || data.atmosphereActive ||
-                            data.volumetricCloudsActive || data.oceanActive;
+                            data.volumetricCloudsActive || data.oceanActive ||
+                            data.particlesActive;
     const float panelW = std::min<float>(static_cast<float>(fbWidth) - 2.0f * pad, 244.0f * scale);
     const float panelH = std::min<float>(static_cast<float>(fbHeight) - 2.0f * pad,
                                          (showM20Row ? 106.0f : 96.0f) * scale);
@@ -611,7 +612,8 @@ rhi::Result DebugHudPass::PrepareFrameVertices(rhi::ResourcePool& resourcePool,
         const char* pipeTag = data.visBufferActive ? "VB" : "FWD";
         const char* skyTag = data.volumetricCloudsActive ? "ATMO+CLD"
                              : (data.atmosphereActive ? "ATMO" : "");
-        const char* oceanTag = data.oceanActive ? " OCEAN" : "";
+        const char* oceanTag = data.oceanActive ? (data.particlesActive ? " OCEAN+PTCL" : " OCEAN")
+                                                : (data.particlesActive ? " PTCL" : "");
         if (data.lodActive) {
             std::snprintf(lineBuf, sizeof(lineBuf), "%s LOD %u/%u/%u | %s %.1fx%s", pipeTag,
                           data.gpuLod0Count, data.gpuLod1Count, data.gpuLod2Count, texTag,
