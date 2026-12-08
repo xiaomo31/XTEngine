@@ -768,6 +768,43 @@ std::string World::SerializeSceneJson() const {
             os << "        \"generateCollider\": " << bstr(tc->generateCollider) << "\n";
             os << "      }";
         }
+        if (const auto* na = TryGet<NavAgentComponent>(e)) {
+            os << ",\n      \"navAgent\": {\n";
+            os << "        \"enabled\": " << bstr(na->enabled) << ",\n";
+            os << "        \"radius\": " << FmtFloat(na->radius) << ",\n";
+            os << "        \"height\": " << FmtFloat(na->height) << ",\n";
+            os << "        \"maxSpeed\": " << FmtFloat(na->maxSpeed) << ",\n";
+            os << "        \"stoppingDistance\": " << FmtFloat(na->stoppingDistance) << ",\n";
+            os << "        \"avoidanceRadius\": " << FmtFloat(na->avoidanceRadius) << ",\n";
+            os << "        \"targetPosition\": [" << FmtFloat(na->targetPosition.x) << ", "
+               << FmtFloat(na->targetPosition.y) << ", " << FmtFloat(na->targetPosition.z)
+               << "],\n";
+            os << "        \"hasTarget\": " << bstr(na->hasTarget) << ",\n";
+            os << "        \"patrolEnabled\": " << bstr(na->patrolEnabled) << ",\n";
+            os << "        \"patrolIndex\": " << na->patrolIndex << "\n";
+            os << "      }";
+        }
+        if (const auto* bo = TryGet<BoidAgentComponent>(e)) {
+            os << ",\n      \"boidAgent\": {\n";
+            os << "        \"enabled\": " << bstr(bo->enabled) << ",\n";
+            os << "        \"flockId\": " << bo->flockId << ",\n";
+            os << "        \"minSpeed\": " << FmtFloat(bo->minSpeed) << ",\n";
+            os << "        \"maxSpeed\": " << FmtFloat(bo->maxSpeed) << ",\n";
+            os << "        \"neighborRadius\": " << FmtFloat(bo->neighborRadius) << ",\n";
+            os << "        \"separationRadius\": " << FmtFloat(bo->separationRadius) << ",\n";
+            os << "        \"separationWeight\": " << FmtFloat(bo->separationWeight) << ",\n";
+            os << "        \"alignmentWeight\": " << FmtFloat(bo->alignmentWeight) << ",\n";
+            os << "        \"cohesionWeight\": " << FmtFloat(bo->cohesionWeight) << ",\n";
+            os << "        \"homeCenter\": [" << FmtFloat(bo->homeCenter.x) << ", "
+               << FmtFloat(bo->homeCenter.y) << ", " << FmtFloat(bo->homeCenter.z) << "],\n";
+            os << "        \"homeRadius\": " << FmtFloat(bo->homeRadius) << ",\n";
+            os << "        \"minAltitude\": " << FmtFloat(bo->minAltitude) << ",\n";
+            os << "        \"maxAltitude\": " << FmtFloat(bo->maxAltitude) << ",\n";
+            os << "        \"velocity\": [" << FmtFloat(bo->velocity.x) << ", "
+               << FmtFloat(bo->velocity.y) << ", " << FmtFloat(bo->velocity.z) << "],\n";
+            os << "        \"wingPhase\": " << FmtFloat(bo->wingPhase) << "\n";
+            os << "      }";
+        }
         os << "\n    }" << ((i + 1 < alive.size()) ? "," : "") << "\n";
     }
     os << "  ]\n}\n";
@@ -820,6 +857,10 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
         ParticleEmitterComponent particleEmitter{};
         bool hasTerrain = false;
         TerrainComponent terrain{};
+        bool hasNavAgent = false;
+        NavAgentComponent navAgent{};
+        bool hasBoidAgent = false;
+        BoidAgentComponent boidAgent{};
     };
 
     std::vector<ParsedEntity> parsed;
@@ -1502,6 +1543,150 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
                                             break;
                                         }
                                     }
+                                } else if (ek == "navAgent") {
+                                    pe.hasNavAgent = true;
+                                    if (!r.Consume('{')) return fail("Expected navAgent object");
+                                    if (!r.Consume('}')) {
+                                        while (true) {
+                                            std::string nk;
+                                            if (!r.ReadString(nk) || !r.Consume(':')) {
+                                                return fail("Bad navAgent key");
+                                            }
+                                            if (nk == "enabled") {
+                                                if (!r.ReadBool(pe.navAgent.enabled)) {
+                                                    return fail("Bad navAgent.enabled");
+                                                }
+                                            } else if (nk == "radius") {
+                                                if (!r.ReadFloat(pe.navAgent.radius)) {
+                                                    return fail("Bad navAgent.radius");
+                                                }
+                                            } else if (nk == "height") {
+                                                if (!r.ReadFloat(pe.navAgent.height)) {
+                                                    return fail("Bad navAgent.height");
+                                                }
+                                            } else if (nk == "maxSpeed") {
+                                                if (!r.ReadFloat(pe.navAgent.maxSpeed)) {
+                                                    return fail("Bad navAgent.maxSpeed");
+                                                }
+                                            } else if (nk == "stoppingDistance") {
+                                                if (!r.ReadFloat(pe.navAgent.stoppingDistance)) {
+                                                    return fail("Bad navAgent.stoppingDistance");
+                                                }
+                                            } else if (nk == "avoidanceRadius") {
+                                                if (!r.ReadFloat(pe.navAgent.avoidanceRadius)) {
+                                                    return fail("Bad navAgent.avoidanceRadius");
+                                                }
+                                            } else if (nk == "targetPosition") {
+                                                float v[3]{};
+                                                if (!r.ReadFloatArray(v, 3)) {
+                                                    return fail("Bad navAgent.targetPosition");
+                                                }
+                                                pe.navAgent.targetPosition = {v[0], v[1], v[2]};
+                                            } else if (nk == "hasTarget") {
+                                                if (!r.ReadBool(pe.navAgent.hasTarget)) {
+                                                    return fail("Bad navAgent.hasTarget");
+                                                }
+                                            } else if (nk == "patrolEnabled") {
+                                                if (!r.ReadBool(pe.navAgent.patrolEnabled)) {
+                                                    return fail("Bad navAgent.patrolEnabled");
+                                                }
+                                            } else if (nk == "patrolIndex") {
+                                                if (!r.ReadUint(pe.navAgent.patrolIndex)) {
+                                                    return fail("Bad navAgent.patrolIndex");
+                                                }
+                                            } else if (!r.SkipValue()) {
+                                                return fail("Bad navAgent field");
+                                            }
+                                            if (r.Consume(',')) continue;
+                                            if (!r.Consume('}')) {
+                                                return fail("Unclosed navAgent");
+                                            }
+                                            break;
+                                        }
+                                    }
+                                } else if (ek == "boidAgent") {
+                                    pe.hasBoidAgent = true;
+                                    if (!r.Consume('{')) return fail("Expected boidAgent object");
+                                    if (!r.Consume('}')) {
+                                        while (true) {
+                                            std::string bk;
+                                            if (!r.ReadString(bk) || !r.Consume(':')) {
+                                                return fail("Bad boidAgent key");
+                                            }
+                                            if (bk == "enabled") {
+                                                if (!r.ReadBool(pe.boidAgent.enabled)) {
+                                                    return fail("Bad boidAgent.enabled");
+                                                }
+                                            } else if (bk == "flockId") {
+                                                if (!r.ReadUint(pe.boidAgent.flockId)) {
+                                                    return fail("Bad boidAgent.flockId");
+                                                }
+                                            } else if (bk == "minSpeed") {
+                                                if (!r.ReadFloat(pe.boidAgent.minSpeed)) {
+                                                    return fail("Bad boidAgent.minSpeed");
+                                                }
+                                            } else if (bk == "maxSpeed") {
+                                                if (!r.ReadFloat(pe.boidAgent.maxSpeed)) {
+                                                    return fail("Bad boidAgent.maxSpeed");
+                                                }
+                                            } else if (bk == "neighborRadius") {
+                                                if (!r.ReadFloat(pe.boidAgent.neighborRadius)) {
+                                                    return fail("Bad boidAgent.neighborRadius");
+                                                }
+                                            } else if (bk == "separationRadius") {
+                                                if (!r.ReadFloat(pe.boidAgent.separationRadius)) {
+                                                    return fail("Bad boidAgent.separationRadius");
+                                                }
+                                            } else if (bk == "separationWeight") {
+                                                if (!r.ReadFloat(pe.boidAgent.separationWeight)) {
+                                                    return fail("Bad boidAgent.separationWeight");
+                                                }
+                                            } else if (bk == "alignmentWeight") {
+                                                if (!r.ReadFloat(pe.boidAgent.alignmentWeight)) {
+                                                    return fail("Bad boidAgent.alignmentWeight");
+                                                }
+                                            } else if (bk == "cohesionWeight") {
+                                                if (!r.ReadFloat(pe.boidAgent.cohesionWeight)) {
+                                                    return fail("Bad boidAgent.cohesionWeight");
+                                                }
+                                            } else if (bk == "homeCenter") {
+                                                float v[3]{};
+                                                if (!r.ReadFloatArray(v, 3)) {
+                                                    return fail("Bad boidAgent.homeCenter");
+                                                }
+                                                pe.boidAgent.homeCenter = {v[0], v[1], v[2]};
+                                            } else if (bk == "homeRadius") {
+                                                if (!r.ReadFloat(pe.boidAgent.homeRadius)) {
+                                                    return fail("Bad boidAgent.homeRadius");
+                                                }
+                                            } else if (bk == "minAltitude") {
+                                                if (!r.ReadFloat(pe.boidAgent.minAltitude)) {
+                                                    return fail("Bad boidAgent.minAltitude");
+                                                }
+                                            } else if (bk == "maxAltitude") {
+                                                if (!r.ReadFloat(pe.boidAgent.maxAltitude)) {
+                                                    return fail("Bad boidAgent.maxAltitude");
+                                                }
+                                            } else if (bk == "velocity") {
+                                                float v[3]{};
+                                                if (!r.ReadFloatArray(v, 3)) {
+                                                    return fail("Bad boidAgent.velocity");
+                                                }
+                                                pe.boidAgent.velocity = {v[0], v[1], v[2]};
+                                            } else if (bk == "wingPhase") {
+                                                if (!r.ReadFloat(pe.boidAgent.wingPhase)) {
+                                                    return fail("Bad boidAgent.wingPhase");
+                                                }
+                                            } else if (!r.SkipValue()) {
+                                                return fail("Bad boidAgent field");
+                                            }
+                                            if (r.Consume(',')) continue;
+                                            if (!r.Consume('}')) {
+                                                return fail("Unclosed boidAgent");
+                                            }
+                                            break;
+                                        }
+                                    }
                                 } else if (!r.SkipValue()) {
                                     return fail("Bad entity field");
                                 }
@@ -1570,6 +1755,8 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
             t.dirty = true;
             Emplace<TerrainComponent>(e, t);
         }
+        if (pe.hasNavAgent) Emplace<NavAgentComponent>(e, pe.navAgent);
+        if (pe.hasBoidAgent) Emplace<BoidAgentComponent>(e, pe.boidAgent);
     }
     for (size_t i = 0; i < parsed.size(); ++i) {
         const int pIdx = parsed[i].parent;

@@ -381,6 +381,36 @@ AudioClipData MakeOrreryAmbientHum(float durationSec, uint32_t sampleRate) {
     return c;
 }
 
+AudioClipData MakeSeagullCallLoop(float durationSec, uint32_t sampleRate) {
+    AudioClipData c{};
+    c.name = "SeagullCall";
+    c.sampleRate = sampleRate;
+    c.channels = 1u;
+    c.frameCount = std::max<uint32_t>(512u, static_cast<uint32_t>(durationSec * sampleRate));
+    c.samples.assign(c.frameCount, 0.0f);
+
+    // Two gentle coastal seagull cries separated by breezy coastal silence
+    auto addCry = [&](float startSec, float lenSec, float startHz, float endHz, float gain) {
+        const uint32_t sIdx = static_cast<uint32_t>(startSec * sampleRate);
+        const uint32_t nFrames = static_cast<uint32_t>(lenSec * sampleRate);
+        float phase = 0.0f;
+        for (uint32_t k = 0u; k < nFrames && (sIdx + k) < c.frameCount; ++k) {
+            const float u = static_cast<float>(k) / static_cast<float>(std::max(1u, nFrames));
+            const float env = std::sin(3.14159265f * std::pow(u, 0.65f));
+            const float freq =
+                startHz + (endHz - startHz) * (u * u) + 38.0f * std::sin(kTwoPi * 16.0f * u);
+            phase += kTwoPi * freq / static_cast<float>(sampleRate);
+            const float tone = 0.68f * std::sin(phase) + 0.24f * std::sin(2.0f * phase) +
+                               0.08f * std::sin(3.0f * phase);
+            c.samples[sIdx + k] =
+                std::clamp(c.samples[sIdx + k] + tone * env * gain, -0.85f, 0.85f);
+        }
+    };
+    addCry(0.45f, 0.58f, 1820.0f, 1180.0f, 0.38f);
+    addCry(1.22f, 0.44f, 1680.0f, 1080.0f, 0.28f);
+    return c;
+}
+
 }  // namespace synth
 
 }  // namespace engine::audio

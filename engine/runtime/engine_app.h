@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "engine/ai/ai_system.h"
 #include "engine/animation/animation_system.h"
 #include "engine/assets/asset_manager.h"
 #include "engine/audio/audio_engine.h"
@@ -115,6 +116,8 @@ public:
     const vfx::ParticleSystem& GetParticles() const noexcept { return particles_; }
     terrain::TerrainSystem& GetTerrain() noexcept { return terrain_; }
     const terrain::TerrainSystem& GetTerrain() const noexcept { return terrain_; }
+    ai::AiSystem& GetAi() noexcept { return ai_; }
+    const ai::AiSystem& GetAi() const noexcept { return ai_; }
     renderer::SceneRenderer* GetRenderer() noexcept { return sceneRenderer_.get(); }
     renderer::ui::DebugUiContext& GetDebugUi() noexcept { return debugUi_; }
     const ecs::BridgeSyncStats& GetLastBridgeStats() const noexcept { return lastBridgeStats_; }
@@ -176,6 +179,7 @@ private:
     script::HotReloadManager scripts_;
     vfx::ParticleSystem particles_;
     terrain::TerrainSystem terrain_;
+    ai::AiSystem ai_;
     uint64_t lastOceanFieldGen_ = 0u;
     GameplayInput gameplayInput_{};
     bool freeCamKeyboardEnabled_ = true;

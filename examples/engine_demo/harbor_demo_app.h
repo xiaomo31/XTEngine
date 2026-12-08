@@ -1521,6 +1521,162 @@ private:
             world.Emplace<ParticleEmitterComponent>(weatherRainEntity_,
                                                     vfx::ParticleSystem::MakeStormRainPreset());
         }
+
+        // 6. E11 AI Ecosystem: Patrolling Harbor Warden NPC (NavMesh + A* + Funnel + RVO + BT +
+        //    15-Bone Foot IK) & 12 Circling 3D Boids Seagulls with Flapping Wings & 3D Calls
+        {
+            const EntityId warden = world.CreateEntity("HarborWarden");
+            auto& wTr = world.Emplace<TransformComponent>(warden);
+            wTr.SetPosition({-2.1f, 1.56f, 1.9f});
+            wTr.SetUniformScale(1.0f);
+            auto& wKcc = world.Emplace<CharacterControllerComponent>(warden);
+            wKcc.radius = 0.34f;
+            wKcc.halfHeight = 0.44f;
+            wKcc.maxSlopeAngleDeg = 46.0f;
+            wKcc.stepHeight = 0.38f;
+            wKcc.moveSpeed = 2.6f;
+
+            auto& wAnim = world.Emplace<AnimatorComponent>(warden);
+            wAnim.enabled = true;
+            wAnim.driveFromKcc = true;
+            wAnim.enableFootIk = true;
+            wAnim.footIkWeight = 1.0f;
+            wAnim.enableLookAtIk = false;
+
+            auto& wNav = world.Emplace<NavAgentComponent>(warden);
+            wNav.enabled = true;
+            wNav.radius = 0.36f;
+            wNav.height = 1.68f;
+            wNav.maxSpeed = 2.6f;
+            wNav.stoppingDistance = 0.75f;
+            wNav.avoidanceRadius = 0.70f;
+            wNav.patrolEnabled = true;
+            wNav.patrolIndex = 1u;
+
+            struct WardenPart {
+                const char* name;
+                const char* bone;
+                Vec3 localOff;
+                PrimitiveMesh prim;
+                float scale;
+                uint32_t mat;
+                float r, g, b;
+            };
+            const WardenPart wParts[] = {
+                {"WardenPelvis", "Pelvis", {0.0f, 0.0f, 0.0f}, PrimitiveMesh::Cube, 0.31f, 2u,
+                 0.20f, 0.24f, 0.34f},
+                {"WardenCoat", "Chest", {0.0f, 0.0f, 0.0f}, PrimitiveMesh::Cube, 0.43f, 1u,
+                 0.94f, 0.66f, 0.16f},
+                {"WardenHead", "Head", {0.0f, 0.02f, 0.0f}, PrimitiveMesh::Sphere, 0.23f, 0u,
+                 0.96f, 0.82f, 0.68f},
+                {"WardenCap", "Head", {0.0f, 0.16f, 0.02f}, PrimitiveMesh::Cylinder, 0.24f, 3u,
+                 0.82f, 0.20f, 0.18f},
+                {"WardenArmL", "UpperArmL", {0.0f, -0.15f, 0.0f}, PrimitiveMesh::Cylinder, 0.19f,
+                 1u, 0.92f, 0.62f, 0.16f},
+                {"WardenArmR", "UpperArmR", {0.0f, -0.15f, 0.0f}, PrimitiveMesh::Cylinder, 0.19f,
+                 1u, 0.92f, 0.62f, 0.16f},
+                {"WardenHandR", "ForeArmR", {0.0f, -0.24f, 0.0f}, PrimitiveMesh::Sphere, 0.12f, 3u,
+                 1.0f, 0.90f, 0.55f},
+                {"WardenLegL", "ThighL", {0.0f, -0.19f, 0.0f}, PrimitiveMesh::Cylinder, 0.21f, 2u,
+                 0.18f, 0.26f, 0.40f},
+                {"WardenBootL", "FootL", {0.0f, 0.03f, 0.05f}, PrimitiveMesh::Cube, 0.20f, 1u,
+                 0.36f, 0.22f, 0.12f},
+                {"WardenLegR", "ThighR", {0.0f, -0.19f, 0.0f}, PrimitiveMesh::Cylinder, 0.21f, 2u,
+                 0.18f, 0.26f, 0.40f},
+                {"WardenBootR", "FootR", {0.0f, 0.03f, 0.05f}, PrimitiveMesh::Cube, 0.20f, 1u,
+                 0.36f, 0.22f, 0.12f},
+            };
+            for (const auto& wp : wParts) {
+                const EntityId limb = world.CreateEntity(wp.name);
+                auto& lTr = world.Emplace<TransformComponent>(limb);
+                lTr.SetUniformScale(wp.scale);
+                auto& lMr = world.Emplace<MeshRendererComponent>(limb);
+                lMr.meshId = static_cast<uint32_t>(wp.prim);
+                lMr.materialSlot = wp.mat;
+                lMr.color[0] = wp.r;
+                lMr.color[1] = wp.g;
+                lMr.color[2] = wp.b;
+                auto& ba = world.Emplace<BoneAttachmentComponent>(limb);
+                ba.boneName = wp.bone;
+                ba.localOffset = wp.localOff;
+                world.SetParent(limb, warden);
+            }
+        }
+
+        // 12 Circling Harbor Seagulls (3D Reynolds Boids + flapping wings + 3D spatial calls)
+        for (int g = 0; g < 12; ++g) {
+            const float ang = static_cast<float>(g) * (6.2831853f / 12.0f);
+            const float ringR = 13.5f + static_cast<float>(g % 3) * 3.8f;
+            const float gx = -6.0f + std::cos(ang) * ringR;
+            const float gz = -5.0f + std::sin(ang) * ringR;
+            const float gy = 8.2f + static_cast<float>(g % 4) * 1.35f;
+
+            const std::string gName = "Seagull_" + std::to_string(g);
+            const EntityId gull = world.CreateEntity(gName);
+            auto& gTr = world.Emplace<TransformComponent>(gull);
+            gTr.SetPosition({gx, gy, gz});
+            gTr.SetUniformScale(0.28f);
+            auto& gMr = world.Emplace<MeshRendererComponent>(gull);
+            gMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Sphere);
+            gMr.materialSlot = 0u;
+            gMr.color[0] = 0.98f;
+            gMr.color[1] = 0.98f;
+            gMr.color[2] = 0.96f;
+
+            auto& boid = world.Emplace<BoidAgentComponent>(gull);
+            boid.enabled = true;
+            boid.flockId = 0u;
+            boid.minSpeed = 4.6f;
+            boid.maxSpeed = 8.2f;
+            boid.neighborRadius = 7.0f;
+            boid.separationRadius = 2.2f;
+            boid.homeCenter = {-6.0f, 9.5f, -5.0f};
+            boid.homeRadius = 23.0f;
+            boid.minAltitude = 4.8f;
+            boid.maxAltitude = 16.5f;
+            boid.velocity = {-std::sin(ang) * 6.0f, 0.25f * std::sin(ang * 2.0f),
+                             std::cos(ang) * 6.0f};
+            boid.wingPhase = ang * 1.7f;
+
+            // Flapping left & right gull wings (animated by BoidsSystem)
+            const EntityId wingL = world.CreateEntity(gName + "_WingL");
+            auto& wlTr = world.Emplace<TransformComponent>(wingL);
+            wlTr.SetPosition({-0.88f, 0.05f, 0.0f});
+            wlTr.SetUniformScale(0.95f);
+            auto& wlMr = world.Emplace<MeshRendererComponent>(wingL);
+            wlMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Plane);
+            wlMr.materialSlot = 0u;
+            wlMr.color[0] = 0.94f;
+            wlMr.color[1] = 0.95f;
+            wlMr.color[2] = 0.98f;
+            world.SetParent(wingL, gull);
+
+            const EntityId wingR = world.CreateEntity(gName + "_WingR");
+            auto& wrTr = world.Emplace<TransformComponent>(wingR);
+            wrTr.SetPosition({0.88f, 0.05f, 0.0f});
+            wrTr.SetUniformScale(0.95f);
+            auto& wrMr = world.Emplace<MeshRendererComponent>(wingR);
+            wrMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Plane);
+            wrMr.materialSlot = 0u;
+            wrMr.color[0] = 0.94f;
+            wrMr.color[1] = 0.95f;
+            wrMr.color[2] = 0.98f;
+            world.SetParent(wingR, gull);
+
+            // Lead seagulls carry spatial 3D coastal gull cries (AudioEngine::SyncWorld)
+            if (g == 0 || g == 6) {
+                auto& gAud = world.Emplace<AudioSourceComponent>(gull);
+                gAud.clipName = "SeagullCall";
+                gAud.bus = static_cast<uint8_t>(audio::AudioBus::Ambient);
+                gAud.volume = 0.36f;
+                gAud.pitch = (g == 0) ? 1.0f : 1.12f;
+                gAud.looping = true;
+                gAud.playOnStart = true;
+                gAud.spatialize = true;
+                gAud.minDistance = 6.0f;
+                gAud.maxDistance = 42.0f;
+            }
+        }
     }
 
     void RebindNamedHandles(World& world) {

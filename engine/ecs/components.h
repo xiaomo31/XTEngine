@@ -366,4 +366,44 @@ struct TerrainComponent {
     bool dirty = true;
 };
 
+// --- E11: AI Navigation (NavMesh + A* + Funnel + RVO), Behavior Tree & 3D Boids Flock ---
+
+struct NavAgentComponent {
+    bool enabled = true;
+    float radius = 0.36f;
+    float height = 1.65f;
+    float maxSpeed = 3.2f;
+    float stoppingDistance = 0.65f;
+    float avoidanceRadius = 0.65f;
+    Vec3 targetPosition{0.0f, 0.0f, 0.0f};
+    bool hasTarget = false;
+    bool patrolEnabled = false;
+    uint32_t patrolIndex = 0u;
+
+    // Runtime read-only telemetry updated by AiSystem
+    bool hasValidPath = false;
+    uint32_t pathWaypointCount = 0u;
+    std::string btStateName = "Idle";
+};
+
+struct BoidAgentComponent {
+    bool enabled = true;
+    uint32_t flockId = 0u;
+    float minSpeed = 4.2f;
+    float maxSpeed = 8.4f;
+    float neighborRadius = 6.5f;
+    float separationRadius = 2.1f;
+    float separationWeight = 2.4f;
+    float alignmentWeight = 1.15f;
+    float cohesionWeight = 0.95f;
+    Vec3 homeCenter{-8.0f, 9.5f, -6.0f};
+    float homeRadius = 24.0f;
+    float minAltitude = 4.2f;
+    float maxAltitude = 16.5f;
+
+    // Persistent flight state (serialized so PIE snapshots restore smoothly)
+    Vec3 velocity{4.8f, 0.0f, 1.2f};
+    float wingPhase = 0.0f;
+};
+
 }  // namespace engine::ecs

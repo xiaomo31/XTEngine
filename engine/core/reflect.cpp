@@ -917,6 +917,38 @@ void ReflectionRegistry::RegisterBuiltinComponents() {
             static_cast<TerrainComponent*>(p)->dirty = true;
         })
     ENG_REFLECT_COMPONENT_END(*this);
+
+    ENG_REFLECT_COMPONENT_BEGIN(NavAgentComponent, "NAV AGENT", "AI")
+        ENG_REFLECT_FIELD(enabled, "ENABLED", FieldType::Bool, kFieldDefault)
+        ENG_REFLECT_RANGE(radius, "RADIUS", FieldType::Float, 0.15f, 2.0f, 0.02f, kFieldDefault)
+        ENG_REFLECT_RANGE(height, "HEIGHT", FieldType::Float, 0.5f, 4.0f, 0.05f, kFieldDefault)
+        ENG_REFLECT_RANGE(maxSpeed, "MAX SPEED", FieldType::Float, 0.5f, 10.0f, 0.1f, kFieldDefault)
+        ENG_REFLECT_RANGE(stoppingDistance, "STOP DIST", FieldType::Float, 0.1f, 3.0f, 0.05f, kFieldDefault)
+        ENG_REFLECT_RANGE(avoidanceRadius, "RVO RADIUS", FieldType::Float, 0.2f, 3.0f, 0.05f, kFieldDefault)
+        ENG_REFLECT_RANGE(targetPosition, "TARGET", FieldType::Vec3, -120.0f, 120.0f, 0.25f, kFieldDefault)
+        ENG_REFLECT_FIELD(hasTarget, "HAS TARGET", FieldType::Bool, kFieldDefault)
+        ENG_REFLECT_FIELD(patrolEnabled, "PATROL BT", FieldType::Bool, kFieldDefault)
+        ENG_REFLECT_FIELD(patrolIndex, "PATROL IDX", FieldType::UInt32, kFieldDefault)
+        ENG_REFLECT_FIELD(hasValidPath, "PATH OK", FieldType::Bool, kFieldTelemetry)
+        ENG_REFLECT_FIELD(pathWaypointCount, "WAYPOINTS", FieldType::UInt32, kFieldTelemetry)
+        ENG_REFLECT_FIELD(btStateName, "BT STATE", FieldType::String, kFieldTelemetry)
+    ENG_REFLECT_COMPONENT_END(*this);
+
+    ENG_REFLECT_COMPONENT_BEGIN(BoidAgentComponent, "BOID AGENT", "AI")
+        ENG_REFLECT_FIELD(enabled, "ENABLED", FieldType::Bool, kFieldDefault)
+        ENG_REFLECT_FIELD(flockId, "FLOCK ID", FieldType::UInt32, kFieldDefault)
+        ENG_REFLECT_RANGE(minSpeed, "MIN SPEED", FieldType::Float, 1.0f, 12.0f, 0.1f, kFieldDefault)
+        ENG_REFLECT_RANGE(maxSpeed, "MAX SPEED", FieldType::Float, 2.0f, 20.0f, 0.1f, kFieldDefault)
+        ENG_REFLECT_RANGE(neighborRadius, "NEIGHBOR R", FieldType::Float, 1.5f, 20.0f, 0.25f, kFieldDefault)
+        ENG_REFLECT_RANGE(separationRadius, "SEP RAD", FieldType::Float, 0.5f, 8.0f, 0.1f, kFieldDefault)
+        ENG_REFLECT_RANGE(separationWeight, "SEP WT", FieldType::Float, 0.0f, 6.0f, 0.1f, kFieldDefault)
+        ENG_REFLECT_RANGE(alignmentWeight, "ALIGN WT", FieldType::Float, 0.0f, 6.0f, 0.1f, kFieldDefault)
+        ENG_REFLECT_RANGE(cohesionWeight, "COHES WT", FieldType::Float, 0.0f, 6.0f, 0.1f, kFieldDefault)
+        ENG_REFLECT_RANGE(homeCenter, "HOME", FieldType::Vec3, -120.0f, 120.0f, 0.5f, kFieldDefault)
+        ENG_REFLECT_RANGE(homeRadius, "HOME RAD", FieldType::Float, 5.0f, 80.0f, 1.0f, kFieldDefault)
+        ENG_REFLECT_RANGE(minAltitude, "MIN ALT", FieldType::Float, 1.5f, 25.0f, 0.25f, kFieldDefault)
+        ENG_REFLECT_RANGE(maxAltitude, "MAX ALT", FieldType::Float, 4.0f, 40.0f, 0.25f, kFieldDefault)
+    ENG_REFLECT_COMPONENT_END(*this);
 }
 
 }  // namespace engine::reflect

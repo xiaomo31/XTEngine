@@ -391,7 +391,8 @@ void EditorContext::BuildHierarchyPanel(ecs::World& world, ecs::RenderSceneBridg
                                         const ecs::BridgeSyncStats& bridgeStats,
                                         const physics::PhysicsWorld* physicsWorld,
                                         audio::AudioEngine* audioEngine,
-                                        script::HotReloadManager* scriptMgr) {
+                                        script::HotReloadManager* scriptMgr,
+                                        const ai::AiSystem* aiSystem) {
     const char* title = (mode_ == EditorMode::Play) ? "EDITOR [PLAYING PIE]" : "XTENGINE E6 EDITOR";
     if (ui.BeginPanel("e3_hierarchy", title, 12.0f, 266.0f, 318.0f, 444.0f)) {
         const auto aStats = assets.GetStats();
@@ -431,6 +432,14 @@ void EditorContext::BuildHierarchyPanel(ecs::World& world, ecs::RenderSceneBridg
             } else {
                 ui.Label("SO:NO MODULE LOADED", {0.72f, 0.74f, 0.78f, 1.0f});
             }
+        }
+        if (aiSystem) {
+            const auto aiSt = aiSystem->GetStats();
+            std::snprintf(line, sizeof(line), "AI:NAV %uC | NPC:%u BOID:%u (%.2fms)",
+                          aiSt.nav.walkableCells, aiSt.activeNavAgents, aiSt.boids.activeBoids,
+                          static_cast<double>(aiSt.lastUpdateMs));
+            ui.Label(line, {0.58f, 0.96f, 0.82f, 1.0f});
+            ui.Checkbox("chk_nav_wire", "SHOW NAV-MESH OVERLAY (E11)", &showNavMeshOverlay_);
         }
 
         // PIE Play / Stop + Undo/Redo controls
@@ -942,6 +951,33 @@ void EditorContext::BuildInspectorPanel(ecs::World& world, renderer::SceneRender
             }
         }
 
+        // E11: AI NavAgent & Behavior Tree Live Inspector
+        if (auto* na = world.TryGet<ecs::NavAgentComponent>(selectedEntity_)) {
+            if (ui.Section("ins_nav", "NAV AGENT & BT (E11)", true)) {
+                ui.Checkbox("na_en", "ENABLED", &na->enabled);
+                ui.Checkbox("na_pat", "PATROL BT", &na->patrolEnabled);
+                ui.SliderFloat("na_spd", "MAX SPEED", &na->maxSpeed, 0.5f, 8.0f, "%.1f m/s");
+                ui.SliderFloat("na_rvo", "RVO RADIUS", &na->avoidanceRadius, 0.2f, 2.5f, "%.2fm");
+                char stBuf[96];
+                std::snprintf(stBuf, sizeof(stBuf), "BT:%s | PATH:%s (%u WP)",
+                              na->btStateName.c_str(), na->hasValidPath ? "OK" : "--",
+                              na->pathWaypointCount);
+                ui.Label(stBuf, {0.62f, 0.94f, 0.86f, 1.0f});
+            }
+        }
+
+        // E11: 3D Boids Flock Live Inspector
+        if (auto* bo = world.TryGet<ecs::BoidAgentComponent>(selectedEntity_)) {
+            if (ui.Section("ins_boid", "3D BOIDS FLOCK (E11)", true)) {
+                ui.Checkbox("bo_en", "ENABLED", &bo->enabled);
+                ui.SliderFloat("bo_spd", "MAX SPEED", &bo->maxSpeed, 2.0f, 16.0f, "%.1f");
+                ui.SliderFloat("bo_sep", "SEPARATION", &bo->separationWeight, 0.0f, 5.0f, "%.2f");
+                ui.SliderFloat("bo_ali", "ALIGNMENT", &bo->alignmentWeight, 0.0f, 4.0f, "%.2f");
+                ui.SliderFloat("bo_coh", "COHESION", &bo->cohesionWeight, 0.0f, 4.0f, "%.2f");
+                ui.SliderFloat("bo_alt", "MIN ALTITUDE", &bo->minAltitude, 2.0f, 14.0f, "%.1fm");
+            }
+        }
+
         // E7: Reflected Component Metadata Summary (auto-discovered via ReflectionRegistry)
         const auto reflectedComps = reg.GetEntityComponents(world, selectedEntity_);
         if (ui.Section("ins_refl", "REFLECTION METADATA", false)) {
@@ -975,6 +1011,80 @@ void EditorContext::BuildInspectorPanel(ecs::World& world, renderer::SceneRender
     ui.EndPanel();
 }
 
+void EditorContext::EmitNavMeshOverlay(
+    const ai::AiSystem& aiSystem, const renderer::scene::FpsCamera& camera, uint32_t fbW,
+    uint32_t fbH, std::vector<renderer::passes::HudVertex>& outOverlayVertices) const {
+    if (fbW == 0u || fbH == 0u) return;
+    const auto& nav = aiSystem.GetNavWorld();
+    if (!nav.IsBaked()) return;
+
+    const float aspect = static_cast<float>(fbW) / static_cast<float>(fbH);
+    const auto vp = camera.GetViewProjMatrix(aspect);
+    constexpr float kSolidU = 4.0f / 128.0f;
+    constexpr float kSolidV = 52.0f / 64.0f;
+
+    auto emitLine = [&](const Vec3& a, const Vec3& b, float thick, float r, float g, float bl,
+                        float al) {
+        float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+        if (!Gizmo3D::ProjectWorldToScreen(a, vp, fbW, fbH, x0, y0)) return;
+        if (!Gizmo3D::ProjectWorldToScreen(b, vp, fbW, fbH, x1, y1)) return;
+        const float dx = x1 - x0;
+        const float dy = y1 - y0;
+        const float len = std::sqrt(dx * dx + dy * dy);
+        if (len < 1.0f || len > static_cast<float>(fbW) * 1.2f) return;
+        const float nx = (-dy / len) * (thick * 0.5f);
+        const float ny = (dx / len) * (thick * 0.5f);
+        const renderer::passes::HudVertex v0{x0 + nx, y0 + ny, kSolidU, kSolidV, r, g, bl, al};
+        const renderer::passes::HudVertex v1{x1 + nx, y1 + ny, kSolidU, kSolidV, r, g, bl, al};
+        const renderer::passes::HudVertex v2{x1 - nx, y1 - ny, kSolidU, kSolidV, r, g, bl, al};
+        const renderer::passes::HudVertex v3{x0 - nx, y0 - ny, kSolidU, kSolidV, r, g, bl, al};
+        outOverlayVertices.push_back(v0);
+        outOverlayVertices.push_back(v1);
+        outOverlayVertices.push_back(v2);
+        outOverlayVertices.push_back(v0);
+        outOverlayVertices.push_back(v2);
+        outOverlayVertices.push_back(v3);
+    };
+
+    // 1. Walkable NavMesh wireframe (subsampled every 2nd cell to keep vertex budget crisp & light)
+    const uint32_t gw = nav.GetGridWidth();
+    const uint32_t gh = nav.GetGridHeight();
+    const auto& cells = nav.GetCells();
+    for (uint32_t iz = 0u; iz < gh; iz += 2u) {
+        for (uint32_t ix = 0u; ix < gw; ix += 2u) {
+            const auto& c = cells[static_cast<size_t>(iz) * gw + ix];
+            if (!c.walkable) continue;
+            Vec3 p0 = nav.CellToWorld(static_cast<int32_t>(ix), static_cast<int32_t>(iz));
+            p0.y += 0.08f;
+            if (ix + 2u < gw && cells[static_cast<size_t>(iz) * gw + (ix + 2u)].walkable) {
+                Vec3 pE = nav.CellToWorld(static_cast<int32_t>(ix + 2u), static_cast<int32_t>(iz));
+                pE.y += 0.08f;
+                if (std::fabs(pE.y - p0.y) <= 0.9f) {
+                    emitLine(p0, pE, 1.5f, 0.16f, 0.88f, 0.72f, 0.42f);
+                }
+            }
+            if (iz + 2u < gh && cells[static_cast<size_t>(iz + 2u) * gw + ix].walkable) {
+                Vec3 pN = nav.CellToWorld(static_cast<int32_t>(ix), static_cast<int32_t>(iz + 2u));
+                pN.y += 0.08f;
+                if (std::fabs(pN.y - p0.y) <= 0.9f) {
+                    emitLine(p0, pN, 1.5f, 0.16f, 0.88f, 0.72f, 0.42f);
+                }
+            }
+        }
+    }
+
+    // 2. Active NPC A* + Funnel smoothed paths in bright gold
+    for (const auto& ap : aiSystem.GetDebugPaths()) {
+        for (size_t i = 0u; i + 1u < ap.waypoints.size(); ++i) {
+            Vec3 a = ap.waypoints[i];
+            Vec3 b = ap.waypoints[i + 1u];
+            a.y += 0.25f;
+            b.y += 0.25f;
+            emitLine(a, b, 3.2f, 1.0f, 0.84f, 0.22f, 0.92f);
+        }
+    }
+}
+
 bool EditorContext::UpdateAndBuildOverlay(ecs::World& world, ecs::RenderSceneBridge& bridge,
                                           renderer::SceneRenderer& renderer,
                                           assets::AssetManager& assets, const Vfs& vfs,
@@ -984,7 +1094,8 @@ bool EditorContext::UpdateAndBuildOverlay(ecs::World& world, ecs::RenderSceneBri
                                           std::vector<renderer::passes::HudVertex>& outOverlayVertices,
                                           physics::PhysicsWorld* physicsWorld,
                                           audio::AudioEngine* audioEngine,
-                                          script::HotReloadManager* scriptMgr) {
+                                          script::HotReloadManager* scriptMgr,
+                                          const ai::AiSystem* aiSystem) {
     outOverlayVertices.clear();
     if (!enabled_) return false;
 
@@ -998,7 +1109,7 @@ bool EditorContext::UpdateAndBuildOverlay(ecs::World& world, ecs::RenderSceneBri
     // 2. Build Hierarchy & Inspector UI panels first so UI hit-testing takes priority over 3D viewport
     if (!(mode_ == EditorMode::Play && hideEditorPanelsInPlayMode_)) {
         BuildHierarchyPanel(world, bridge, renderer, assets, vfs, ui, bridgeStats, physicsWorld,
-                            audioEngine, scriptMgr);
+                            audioEngine, scriptMgr, aiSystem);
         BuildInspectorPanel(world, renderer, ui, physicsWorld, audioEngine, scriptMgr);
     }
     const bool uiCaptured = ui.WantsCaptureMouse();
@@ -1040,7 +1151,11 @@ bool EditorContext::UpdateAndBuildOverlay(ecs::World& world, ecs::RenderSceneBri
         viewportPressActive_ = false;
     }
 
-    // 5. Emit 3D Gizmo geometry behind UI panels (single DebugHudPass DrawCall!)
+    // 5. Emit optional NavMesh + active A* path debug overlay and 3D Gizmo (single DrawCall!)
+    if (showNavMeshOverlay_ && aiSystem) {
+        EmitNavMeshOverlay(*aiSystem, renderer.GetCamera(), uiInput.fbWidth, uiInput.fbHeight,
+                           outOverlayVertices);
+    }
     if (mode_ == EditorMode::Edit && selectedEntity_.IsValid()) {
         gizmo_.EmitOverlayVertices(world, selectedEntity_, renderer.GetCamera(), uiInput.fbWidth,
                                    uiInput.fbHeight, outOverlayVertices);

@@ -123,6 +123,10 @@ SRCS=(
     engine/script/hot_reload_manager.cpp
     engine/vfx/particle_system.cpp
     engine/terrain/terrain_system.cpp
+    engine/ai/nav_world.cpp
+    engine/ai/behavior_tree.cpp
+    engine/ai/boids_system.cpp
+    engine/ai/ai_system.cpp
     engine/editor/undo_stack.cpp
     engine/editor/gizmo_3d.cpp
     engine/editor/editor_context.cpp
