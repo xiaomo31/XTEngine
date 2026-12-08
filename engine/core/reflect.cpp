@@ -804,7 +804,7 @@ void ReflectionRegistry::RegisterBuiltinComponents() {
 
     ENG_REFLECT_COMPONENT_BEGIN(ColliderComponent, "COLLIDER", "Physics")
         ENG_REFLECT_ENUM(shape, "SHAPE", FieldType::EnumU8, kFieldDefault,
-                         "Box", "Sphere", "Capsule", "StaticMesh")
+                         "Box", "Sphere", "Capsule", "StaticMesh", "HeightField")
         ENG_REFLECT_RANGE(halfExtents, "HALF EXT", FieldType::Vec3, 0.05f, 10.0f, 0.05f, kFieldDefault)
         ENG_REFLECT_RANGE(radius, "RADIUS", FieldType::Float, 0.05f, 5.0f, 0.02f, kFieldDefault)
         ENG_REFLECT_RANGE(halfHeight, "HALF HEIGHT", FieldType::Float, 0.05f, 5.0f, 0.02f, kFieldDefault)
@@ -903,6 +903,19 @@ void ReflectionRegistry::RegisterBuiltinComponents() {
         ENG_REFLECT_FIELD(velocityStretch, "VEL STRETCH", FieldType::Bool, kFieldDefault)
         ENG_REFLECT_FIELD(oceanBounce, "OCEAN BOUNCE", FieldType::Bool, kFieldDefault)
         ENG_REFLECT_FIELD(cameraAnchored, "CAM ANCHOR", FieldType::Bool, kFieldDefault)
+    ENG_REFLECT_COMPONENT_END(*this);
+
+    ENG_REFLECT_COMPONENT_BEGIN(TerrainComponent, "ISLAND TERRAIN", "Environment")
+        ENG_REFLECT_FIELD(enabled, "ENABLED", FieldType::Bool, kFieldDefault)
+        ENG_REFLECT_RANGE(seed, "SEED", FieldType::UInt32, 1.0f, 99999.0f, 1.0f, kFieldDefault)
+        ENG_REFLECT_RANGE(gridResolution, "GRID RES", FieldType::UInt32, 33.0f, 513.0f, 32.0f, kFieldDefault)
+        ENG_REFLECT_RANGE(worldSizeXZ, "WORLD SIZE", FieldType::Float, 32.0f, 512.0f, 4.0f, kFieldDefault)
+        ENG_REFLECT_RANGE(heightScale, "HEIGHT SCALE", FieldType::Float, 2.0f, 48.0f, 0.5f, kFieldDefault)
+        ENG_REFLECT_RANGE(foliageDensity, "FOLIAGE", FieldType::Float, 0.0f, 1.0f, 0.02f, kFieldDefault)
+        ENG_REFLECT_FIELD(generateCollider, "COLLIDER", FieldType::Bool, kFieldDefault)
+        ENG_REFLECT_POST_EDIT([](void* p) {
+            static_cast<TerrainComponent*>(p)->dirty = true;
+        })
     ENG_REFLECT_COMPONENT_END(*this);
 }
 

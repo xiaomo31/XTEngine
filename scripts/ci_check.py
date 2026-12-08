@@ -45,6 +45,8 @@ UPPER_ENGINE_SUBDIRS = (
     "animation",
     "audio",
     "script",
+    "vfx",
+    "terrain",
     "editor",
     "runtime",
 )

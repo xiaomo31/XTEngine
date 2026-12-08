@@ -84,6 +84,7 @@ Vec3 ComputeLocalInvInertia(const WorldShape& shape, float mass, bool lockRotati
                     1.0f / std::max(ixz, 1e-5f)};
         }
         case ecs::ColliderShape::StaticMesh:
+        case ecs::ColliderShape::HeightField:
             return {0.0f, 0.0f, 0.0f};
     }
     return {0.0f, 0.0f, 0.0f};
@@ -107,6 +108,25 @@ void PhysicsWorld::RegisterStaticTriangleMesh(ecs::EntityId entity,
 
 void PhysicsWorld::UnregisterStaticTriangleMesh(ecs::EntityId entity) {
     staticMeshes_.erase(entity.Pack());
+}
+
+void PhysicsWorld::RegisterHeightField(ecs::EntityId entity, TerrainHeightFieldData heightField) {
+    heightField.RecomputeMinMax();
+    heightFields_[entity.Pack()] = std::move(heightField);
+}
+
+void PhysicsWorld::UnregisterHeightField(ecs::EntityId entity) {
+    heightFields_.erase(entity.Pack());
+}
+
+bool PhysicsWorld::SampleTerrainHeight(float worldX, float worldZ, float& outY,
+                                       Vec3& outNormal) const {
+    for (const auto& [id, hf] : heightFields_) {
+        if (hf.ContainsXZ(worldX, worldZ)) {
+            return hf.SampleHeightAndNormal(worldX, worldZ, outY, outNormal);
+        }
+    }
+    return false;
 }
 
 void PhysicsWorld::ResetRuntimeState() {
@@ -188,7 +208,8 @@ void PhysicsWorld::RebuildBodiesAndBvh(ecs::World& world) {
 
         if (rb) {
             sb.hasRigidBody = true;
-            sb.motionType = (col->shape == ecs::ColliderShape::StaticMesh)
+            sb.motionType = (col->shape == ecs::ColliderShape::StaticMesh ||
+                             col->shape == ecs::ColliderShape::HeightField)
                                 ? ecs::BodyMotionType::Static
                                 : rb->motionType;
             sb.lockRotation = rb->lockRotation;
@@ -232,6 +253,11 @@ void PhysicsWorld::RebuildBodiesAndBvh(ecs::World& world) {
             auto it = staticMeshes_.find(e.Pack());
             if (it != staticMeshes_.end()) {
                 sb.shape.triangles = &it->second;
+            }
+        } else if (col->shape == ecs::ColliderShape::HeightField) {
+            auto it = heightFields_.find(e.Pack());
+            if (it != heightFields_.end()) {
+                sb.shape.heightField = &it->second;
             }
         }
 

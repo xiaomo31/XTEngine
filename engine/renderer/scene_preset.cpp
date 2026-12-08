@@ -89,6 +89,7 @@ const char* DebugViewToJsonName(DebugViewMode m) noexcept {
         case DebugViewMode::Clouds: return "clouds";
         case DebugViewMode::Water: return "water";
         case DebugViewMode::Particles: return "particles";
+        case DebugViewMode::Terrain: return "terrain";
         case DebugViewMode::Final:
         case DebugViewMode::Count: break;
     }
@@ -116,6 +117,7 @@ DebugViewMode DebugViewFromJsonName(const std::string& s) noexcept {
     if (s == "clouds") return DebugViewMode::Clouds;
     if (s == "water" || s == "ocean") return DebugViewMode::Water;
     if (s == "particles" || s == "vfx") return DebugViewMode::Particles;
+    if (s == "terrain" || s == "foliage") return DebugViewMode::Terrain;
     return DebugViewMode::Final;
 }
 
@@ -295,6 +297,8 @@ std::string SerializeRenderPresetJson(const SceneRendererConfig& cfg) {
     os << "  \"enableTimeOfDayCycle\": " << bstr(cfg.enableTimeOfDayCycle) << ",\n";
     os << "  \"enableOcean\": " << bstr(cfg.enableOcean) << ",\n";
     os << "  \"enableParticles\": " << bstr(cfg.enableParticles) << ",\n";
+    os << "  \"enableTerrain\": " << bstr(cfg.enableTerrain) << ",\n";
+    os << "  \"terrainFoliageDensity\": " << fmtFloat(cfg.terrainFoliageDensity) << ",\n";
     os << "  \"oceanWaterLevel\": " << fmtFloat(cfg.oceanWaterLevel) << ",\n";
     os << "  \"oceanWindSpeed\": " << fmtFloat(cfg.oceanWindSpeed) << ",\n";
     os << "  \"oceanChoppiness\": " << fmtFloat(cfg.oceanChoppiness) << ",\n";
@@ -397,6 +401,10 @@ bool DeserializeRenderPresetJson(std::string_view jsonText, SceneRendererConfig&
         else if (key == "enableTimeOfDayCycle") ok = readBool(tmp.enableTimeOfDayCycle);
         else if (key == "enableOcean") ok = readBool(tmp.enableOcean);
         else if (key == "enableParticles") ok = readBool(tmp.enableParticles);
+        else if (key == "enableTerrain") ok = readBool(tmp.enableTerrain);
+        else if (key == "terrainFoliageDensity") {
+            ok = readFloat(tmp.terrainFoliageDensity, 0.0f, 1.0f);
+        }
         else if (key == "oceanWaterLevel") ok = readFloat(tmp.oceanWaterLevel, -20.0f, 20.0f);
         else if (key == "oceanWindSpeed") ok = readFloat(tmp.oceanWindSpeed, 1.0f, 35.0f);
         else if (key == "oceanChoppiness") ok = readFloat(tmp.oceanChoppiness, 0.0f, 2.5f);

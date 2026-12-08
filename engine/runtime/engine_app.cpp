@@ -259,6 +259,7 @@ int EngineApp::Run(const EngineAppConfig& config) {
     renderCfg.enableVolumetricClouds = true;
     renderCfg.enableOcean = true;
     renderCfg.enableParticles = true;
+    renderCfg.enableTerrain = true;
     renderCfg.enableGpuProfiler = true;
     renderCfg.showProfilerHud = true;
     renderCfg.enableHudOverlay = true;
@@ -319,6 +320,7 @@ int EngineApp::Run(const EngineAppConfig& config) {
     animSystem_.Reset();
     audio_.ResetWorldBindings();
     particles_.Reset();
+    terrain_.Reset(&physics_);
     scripts_.SetParticleSystem(&particles_);
     lastOceanFieldGen_ = 0u;
     if (config_.enablePhysics && config_.enableOceanBuoyancyReadback &&
@@ -331,8 +333,10 @@ int EngineApp::Run(const EngineAppConfig& config) {
         animSystem_.Reset();
         audio_.ResetWorldBindings();
         particles_.Reset();
+        terrain_.Reset(&physics_);
         if (sceneRenderer_) sceneRenderer_->ResetParticles();
         OnWorldRestored(w);
+        terrain_.SyncWorld(w, config_.enablePhysics ? &physics_ : nullptr, sceneRenderer_.get());
         if (config_.enablePhysics) physics_.SyncBroadphase(w);
         animSystem_.Update(w, 0.0f, config_.enablePhysics ? &physics_ : nullptr, nullptr);
     });
@@ -345,13 +349,16 @@ int EngineApp::Run(const EngineAppConfig& config) {
         animSystem_.Reset();
         audio_.ResetWorldBindings();
         particles_.Reset();
+        terrain_.Reset(&physics_);
         OnWorldRestored(w);
+        terrain_.SyncWorld(w, config_.enablePhysics ? &physics_ : nullptr, sceneRenderer_.get());
         if (config_.enablePhysics) physics_.SyncBroadphase(w);
         animSystem_.Update(w, 0.0f, config_.enablePhysics ? &physics_ : nullptr, nullptr);
     });
     OnInit(world_);
     (void)world_.UpdateTransformHierarchy();
     world_.SnapshotPreviousTransforms();
+    terrain_.SyncWorld(world_, config_.enablePhysics ? &physics_ : nullptr, sceneRenderer_.get());
     if (!config_.gameplayModulePath.empty()) {
         std::error_code ec;
         if (std::filesystem::exists(config_.gameplayModulePath, ec)) {
@@ -732,6 +739,10 @@ int EngineApp::Run(const EngineAppConfig& config) {
         // Poll FileWatcher hot-reloads & pump frame-budgeted async GPU asset uploads (ENG-C-06)
         (void)assets_.PollHotReloads(dtSeconds);
         (void)assets_.PumpMainThreadUploads(sceneRenderer_.get(), config_.assetUploadBudgetMs);
+
+        // Sync E10 CDLOD Island Terrain & shared exact HeightField collider (zero WaitIdle)
+        terrain_.SyncWorld(world_, config_.enablePhysics ? &physics_ : nullptr,
+                           sceneRenderer_.get());
 
         // Zero-WaitIdle incremental ECS World -> SceneRenderer synchronization
         lastBridgeStats_ = bridge_.Sync(world_, static_cast<float>(clock_.GetInterpAlpha()),

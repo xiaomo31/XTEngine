@@ -93,6 +93,12 @@ SHADER_SPECS = [
     ("particle_emit.comp", "kParticleEmitCompSpv", "Compute", "vulkan1.2"),
     ("particle_billboard.vert", "kParticleBillboardVertSpv", "Vertex", "vulkan1.2"),
     ("particle_billboard.frag", "kParticleBillboardFragSpv", "Fragment", "vulkan1.2"),
+    ("terrain_cull.comp", "kTerrainCullCompSpv", "Compute", "vulkan1.2"),
+    ("terrain_cdlod.vert", "kTerrainCdlodVertSpv", "Vertex", "vulkan1.2"),
+    ("terrain_cdlod.frag", "kTerrainCdlodFragSpv", "Fragment", "vulkan1.2"),
+    ("foliage_cull.comp", "kFoliageCullCompSpv", "Compute", "vulkan1.2"),
+    ("foliage_wind.vert", "kFoliageWindVertSpv", "Vertex", "vulkan1.2"),
+    ("foliage_wind.frag", "kFoliageWindFragSpv", "Fragment", "vulkan1.2"),
 ]
 
 

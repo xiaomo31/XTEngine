@@ -5,6 +5,7 @@
 
 #include "engine/core/math.h"
 #include "engine/ecs/components.h"
+#include "engine/physics/terrain_heightfield.h"
 
 namespace engine::physics {
 
@@ -24,6 +25,7 @@ struct WorldShape {
     float radius = 0.5f;                 // Sphere / Capsule
     float halfHeight = 0.5f;             // Capsule
     const std::vector<Triangle>* triangles = nullptr;  // StaticMesh
+    const TerrainHeightFieldData* heightField = nullptr;  // HeightField
 };
 
 struct ContactPoint {

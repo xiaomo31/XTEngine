@@ -78,6 +78,8 @@ struct HudOverlayData {
     bool oceanActive = false;
     // M24 / E9：GPU Compute 粒子特效状态
     bool particlesActive = false;
+    // M25 / E10：CDLOD 岛屿地形与风吹草地状态
+    bool terrainActive = false;
 
     // M11：当前 Debug 视图与实时 GPU Profiler 数据
     std::string debugViewLabel = "FINAL";

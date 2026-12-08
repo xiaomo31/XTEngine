@@ -88,6 +88,11 @@ public:
     void RegisterStaticTriangleMesh(ecs::EntityId entity, std::vector<Triangle> triangles);
     void UnregisterStaticTriangleMesh(ecs::EntityId entity);
 
+    // E10: Registers shared exact CPU/GPU TerrainHeightFieldData for ColliderShape::HeightField
+    void RegisterHeightField(ecs::EntityId entity, TerrainHeightFieldData heightField);
+    void UnregisterHeightField(ecs::EntityId entity);
+    bool SampleTerrainHeight(float worldX, float worldZ, float& outY, Vec3& outNormal) const;
+
     void Step(ecs::World& world, float fixedDt) override;
     void SyncBroadphase(ecs::World& world) override;
 
@@ -174,6 +179,7 @@ private:
     std::vector<SolverConstraint> constraints_;
     std::vector<ContactEvent> contactEvents_;
     std::unordered_map<uint64_t, std::vector<Triangle>> staticMeshes_;
+    std::unordered_map<uint64_t, TerrainHeightFieldData> heightFields_;
 };
 
 }  // namespace engine::physics

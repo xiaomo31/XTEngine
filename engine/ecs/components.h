@@ -178,6 +178,7 @@ enum class ColliderShape : uint8_t {
     Sphere = 1u,
     Capsule = 2u,
     StaticMesh = 3u,
+    HeightField = 4u,
 };
 
 struct ColliderComponent {
@@ -348,6 +349,21 @@ struct ParticleEmitterComponent {
 
     // Runtime fractional spawn accumulator (not serialized)
     float spawnAccumulator = 0.0f;
+};
+
+// --- E10 / M25: Procedural CDLOD Island Terrain + GPU Wind-Swaying Foliage Component ---
+
+struct TerrainComponent {
+    bool enabled = true;
+    uint32_t seed = 2026u;
+    uint32_t gridResolution = 257u;
+    float worldSizeXZ = 160.0f;
+    float heightScale = 14.0f;
+    float foliageDensity = 0.68f;
+    bool generateCollider = true;
+
+    // Runtime dirty flag (not serialized; forces heightfield regeneration & zero-WaitIdle GPU upload)
+    bool dirty = true;
 };
 
 }  // namespace engine::ecs

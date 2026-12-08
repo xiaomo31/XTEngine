@@ -757,6 +757,17 @@ std::string World::SerializeSceneJson() const {
             os << "        \"cameraAnchored\": " << bstr(pe->cameraAnchored) << "\n";
             os << "      }";
         }
+        if (const auto* tc = TryGet<TerrainComponent>(e)) {
+            os << ",\n      \"terrain\": {\n";
+            os << "        \"enabled\": " << bstr(tc->enabled) << ",\n";
+            os << "        \"seed\": " << tc->seed << ",\n";
+            os << "        \"gridResolution\": " << tc->gridResolution << ",\n";
+            os << "        \"worldSizeXZ\": " << FmtFloat(tc->worldSizeXZ) << ",\n";
+            os << "        \"heightScale\": " << FmtFloat(tc->heightScale) << ",\n";
+            os << "        \"foliageDensity\": " << FmtFloat(tc->foliageDensity) << ",\n";
+            os << "        \"generateCollider\": " << bstr(tc->generateCollider) << "\n";
+            os << "      }";
+        }
         os << "\n    }" << ((i + 1 < alive.size()) ? "," : "") << "\n";
     }
     os << "  ]\n}\n";
@@ -807,6 +818,8 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
         ScriptBehaviorComponent scriptBehavior{};
         bool hasParticleEmitter = false;
         ParticleEmitterComponent particleEmitter{};
+        bool hasTerrain = false;
+        TerrainComponent terrain{};
     };
 
     std::vector<ParsedEntity> parsed;
@@ -1057,7 +1070,7 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
                                                 uint32_t s = 0u;
                                                 if (!r.ReadUint(s)) return fail("Bad shape");
                                                 pe.collider.shape =
-                                                    static_cast<ColliderShape>(std::min(s, 3u));
+                                                    static_cast<ColliderShape>(std::min(s, 4u));
                                             } else if (ck == "halfExtents") {
                                                 float h[3]{};
                                                 if (!r.ReadFloatArray(h, 3)) return fail("Bad he");
@@ -1442,6 +1455,53 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
                                             break;
                                         }
                                     }
+                                } else if (ek == "terrain") {
+                                    pe.hasTerrain = true;
+                                    if (!r.Consume('{')) return fail("Expected terrain object");
+                                    if (!r.Consume('}')) {
+                                        while (true) {
+                                            std::string tk;
+                                            if (!r.ReadString(tk) || !r.Consume(':')) {
+                                                return fail("Bad terrain key");
+                                            }
+                                            if (tk == "enabled") {
+                                                if (!r.ReadBool(pe.terrain.enabled)) {
+                                                    return fail("Bad terrain.enabled");
+                                                }
+                                            } else if (tk == "seed") {
+                                                if (!r.ReadUint(pe.terrain.seed)) {
+                                                    return fail("Bad terrain.seed");
+                                                }
+                                            } else if (tk == "gridResolution") {
+                                                if (!r.ReadUint(pe.terrain.gridResolution)) {
+                                                    return fail("Bad terrain.gridResolution");
+                                                }
+                                            } else if (tk == "worldSizeXZ") {
+                                                if (!r.ReadFloat(pe.terrain.worldSizeXZ)) {
+                                                    return fail("Bad terrain.worldSizeXZ");
+                                                }
+                                            } else if (tk == "heightScale") {
+                                                if (!r.ReadFloat(pe.terrain.heightScale)) {
+                                                    return fail("Bad terrain.heightScale");
+                                                }
+                                            } else if (tk == "foliageDensity") {
+                                                if (!r.ReadFloat(pe.terrain.foliageDensity)) {
+                                                    return fail("Bad terrain.foliageDensity");
+                                                }
+                                            } else if (tk == "generateCollider") {
+                                                if (!r.ReadBool(pe.terrain.generateCollider)) {
+                                                    return fail("Bad terrain.generateCollider");
+                                                }
+                                            } else if (!r.SkipValue()) {
+                                                return fail("Bad terrain field");
+                                            }
+                                            if (r.Consume(',')) continue;
+                                            if (!r.Consume('}')) {
+                                                return fail("Unclosed terrain");
+                                            }
+                                            break;
+                                        }
+                                    }
                                 } else if (!r.SkipValue()) {
                                     return fail("Bad entity field");
                                 }
@@ -1505,6 +1565,11 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
         if (pe.hasAudioListener) Emplace<AudioListenerComponent>(e, pe.audioListener);
         if (pe.hasScriptBehavior) Emplace<ScriptBehaviorComponent>(e, pe.scriptBehavior);
         if (pe.hasParticleEmitter) Emplace<ParticleEmitterComponent>(e, pe.particleEmitter);
+        if (pe.hasTerrain) {
+            auto t = pe.terrain;
+            t.dirty = true;
+            Emplace<TerrainComponent>(e, t);
+        }
     }
     for (size_t i = 0; i < parsed.size(); ++i) {
         const int pIdx = parsed[i].parent;

@@ -52,6 +52,7 @@ protected:
         cfg.enableVolumetricClouds = true;
         cfg.enableOcean = true;
         cfg.enableParticles = true;
+        cfg.enableTerrain = true;
         cfg.enableCsmShadows = true;
         cfg.enableRayTracedShadows = true;
         cfg.enableClusteredLighting = true;
@@ -247,6 +248,22 @@ protected:
         } else if ((keyCode == 'E' || keyCode == 'e') &&
                    (!GetEditor().IsEnabled() || GetEditor().IsInPlayMode())) {
             ToggleBoardBoat(GetWorld());
+        } else if ((keyCode == 'F' || keyCode == 'f') &&
+                   (!GetEditor().IsEnabled() || GetEditor().IsInPlayMode())) {
+            if (auto* tc = GetWorld().TryGet<TerrainComponent>(terrainEntity_)) {
+                if (!tc->enabled) {
+                    tc->enabled = true;
+                    tc->foliageDensity = 0.68f;
+                    tc->dirty = true;
+                    GetDebugUi().ShowToast("ISLAND TERRAIN + WIND FOLIAGE: ON", 2.0f);
+                } else if (tc->foliageDensity > 0.1f) {
+                    tc->foliageDensity = 0.0f;
+                    GetDebugUi().ShowToast("WIND FOLIAGE: OFF (TERRAIN ONLY)", 2.0f);
+                } else {
+                    tc->enabled = false;
+                    GetDebugUi().ShowToast("ISLAND TERRAIN: OFF (OPEN OCEAN)", 2.0f);
+                }
+            }
         } else if (keyCode == 'T' || keyCode == 't') {
             if (auto* at = GetWorld().TryGet<AtmosphereComponent>(atmosphereEntity_)) {
                 at->timeOfDayCycle = !at->timeOfDayCycle;
@@ -763,6 +780,15 @@ protected:
                         oc->dirty = true;
                     }
                 }
+                if (auto* tc = world.TryGet<TerrainComponent>(terrainEntity_)) {
+                    if (ui.Checkbox("chk_terr", "ISLAND TERRAIN (E10)", &tc->enabled)) {
+                        tc->dirty = true;
+                    }
+                    if (tc->enabled) {
+                        ui.SliderFloat("s_fol", "GRASS FOLIAGE", &tc->foliageDensity, 0.0f, 1.0f,
+                                       "%.2f");
+                    }
+                }
             }
 
             if (ui.Section("sec_view", "PIPELINE & CAMERA", true)) {
@@ -822,6 +848,22 @@ private:
         ocAud.looping = true;
         ocAud.playOnStart = true;
         ocAud.spatialize = false;
+
+        // 1b. E10 / M25 Procedural CDLOD Volcanic Island Archipelago + Wind-Swaying Foliage
+        // Shares the exact R32Float HeightField with PhysicsWorld (ENG-C-12 < 1 mm) and leaves
+        // the central Harbor Lagoon & South Jetty channel open while connecting a walkable sandy
+        // beach causeway off the West side of HarborDeck up onto lush emerald meadow hills.
+        terrainEntity_ = world.CreateEntity("HarborArchipelago");
+        world.Emplace<TransformComponent>(terrainEntity_).SetPosition({0.0f, 0.0f, 0.0f});
+        auto& tc = world.Emplace<TerrainComponent>(terrainEntity_);
+        tc.enabled = true;
+        tc.seed = 2026u;
+        tc.gridResolution = 257u;
+        tc.worldSizeXZ = 160.0f;
+        tc.heightScale = 14.0f;
+        tc.foliageDensity = 0.68f;
+        tc.generateCollider = true;
+        tc.dirty = true;
 
         // 2. Architectural Harbor Platform above FFT Ocean
         const EntityId harborRoot = world.CreateEntity("HarborRoot");
@@ -1450,6 +1492,7 @@ private:
     void RebindNamedHandles(World& world) {
         atmosphereEntity_ = kInvalidEntity;
         oceanEntity_ = kInvalidEntity;
+        terrainEntity_ = kInvalidEntity;
         orreryRoot_ = kInvalidEntity;
         playerEntity_ = kInvalidEntity;
         boatEntity_ = kInvalidEntity;
@@ -1462,6 +1505,8 @@ private:
                 atmosphereEntity_ = eid;
             } else if (tag.name == "PacificOcean") {
                 oceanEntity_ = eid;
+            } else if (tag.name == "HarborArchipelago") {
+                terrainEntity_ = eid;
             } else if (tag.name == "OrreryRoot") {
                 orreryRoot_ = eid;
             } else if (tag.name == "PlayerCharacter") {
@@ -1607,6 +1652,7 @@ private:
 
     EntityId atmosphereEntity_ = kInvalidEntity;
     EntityId oceanEntity_ = kInvalidEntity;
+    EntityId terrainEntity_ = kInvalidEntity;
     EntityId orreryRoot_ = kInvalidEntity;
     EntityId playerEntity_ = kInvalidEntity;
     EntityId boatEntity_ = kInvalidEntity;

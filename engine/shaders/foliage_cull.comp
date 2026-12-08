@@ -1,0 +1,177 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+struct GpuFoliageInst {
+    vec4 posScale;   // xyz = world base position, w = blade height scale
+    vec4 normalHash; // xyz = terrain surface normal, w = deterministic hash [0..1]
+};
+
+struct DrawIndirectCmd {
+    uint vertexCount;
+    uint instanceCount;
+    uint firstVertex;
+    uint firstInstance;
+};
+
+layout(set = 0, binding = 0) uniform CameraUBO {
+    mat4 viewProj;
+    vec4 cameraPosAndTime;
+    vec4 lightDirAndAmbient;
+    mat4 invViewProj;
+    vec4 invViewportAndFlags;
+    uvec4 bindlessSlots;
+    mat4 prevViewProj;
+    vec4 hizParams;
+    vec4 jitterAndPrevJitter;
+    uvec4 extraSlots;
+    vec4 lightingParams;
+    vec4 reserved[4];
+} uCam;
+
+layout(set = 0, binding = 1) uniform TerrainUBO {
+    vec4 originSizeRes;     // x = originX, y = originZ, z = worldSizeXZ, w = gridRes
+    vec4 heightWaterWind;   // x = minY, y = maxY, z = waterLevel, w = windSpeed
+    vec4 foliageTimeDebug;  // x = foliageDensity, y = timeSec, z = debugMode, w = sunDayFactor
+    vec4 sunColorWindAngle; // rgb = sunColor, w = windAngleRad
+    vec4 frustumPlanes[6];
+} uTerr;
+
+layout(set = 0, binding = 2) uniform texture2D tHeightMap;
+
+layout(std430, set = 0, binding = 3) buffer VisibleFoliageBuffer {
+    GpuFoliageInst visibleFoliage[];
+};
+
+layout(std430, set = 0, binding = 4) buffer FoliageIndirectBuffer {
+    DrawIndirectCmd drawCmd;
+};
+
+const uint kGridSide = 192u;
+const uint kMaxFoliage = 32768u;
+const float kSpacing = 0.36;
+
+// Workgroup 64x shared-memory batching cuts global atomics by 64x on Adreno TBDR
+shared uint sCount;
+shared uint sBase;
+shared GpuFoliageInst sLocal[64];
+
+uint PcgHash(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float SampleExactHeight(vec2 worldXZ) {
+    float worldSize = max(uTerr.originSizeRes.z, 16.0);
+    int res = max(int(uTerr.originSizeRes.w + 0.5), 2);
+    int resM1 = res - 1;
+    vec2 norm = (worldXZ - uTerr.originSizeRes.xy) / worldSize + vec2(0.5);
+    vec2 g = clamp(norm, vec2(0.0), vec2(1.0)) * float(resM1);
+    int ix = min(int(floor(g.x)), resM1 - 1);
+    int iz = min(int(floor(g.y)), resM1 - 1);
+    float fx = clamp(g.x - float(ix), 0.0, 1.0);
+    float fz = clamp(g.y - float(iz), 0.0, 1.0);
+
+    float h00 = texelFetch(tHeightMap, ivec2(ix, iz), 0).r;
+    float h10 = texelFetch(tHeightMap, ivec2(ix + 1, iz), 0).r;
+    float h01 = texelFetch(tHeightMap, ivec2(ix, iz + 1), 0).r;
+    float h11 = texelFetch(tHeightMap, ivec2(ix + 1, iz + 1), 0).r;
+    if (fx >= fz) {
+        return h00 + fx * (h10 - h00) + fz * (h11 - h10);
+    }
+    return h00 + fz * (h01 - h00) + fx * (h11 - h01);
+}
+
+vec3 SampleNormal(vec2 worldXZ) {
+    float worldSize = max(uTerr.originSizeRes.z, 16.0);
+    float stepW = worldSize / max(uTerr.originSizeRes.w - 1.0, 1.0);
+    float hL = SampleExactHeight(worldXZ - vec2(stepW, 0.0));
+    float hR = SampleExactHeight(worldXZ + vec2(stepW, 0.0));
+    float hD = SampleExactHeight(worldXZ - vec2(0.0, stepW));
+    float hU = SampleExactHeight(worldXZ + vec2(0.0, stepW));
+    return normalize(vec3(hL - hR, 2.0 * stepW, hD - hU));
+}
+
+void main() {
+    uint gx = gl_GlobalInvocationID.x;
+    uint gz = gl_GlobalInvocationID.y;
+    uint lid = gl_LocalInvocationIndex;
+
+    if (lid == 0u) {
+        sCount = 0u;
+    }
+    if (gx == 0u && gz == 0u) {
+        drawCmd.vertexCount = 15u; // 3-blade crossed grass tuft (5 triangles)
+        drawCmd.firstVertex = 0u;
+        drawCmd.firstInstance = 0u;
+    }
+    barrier();
+
+    float density = clamp(uTerr.foliageTimeDebug.x, 0.0, 1.0);
+    if (gx < kGridSide && gz < kGridSide && density > 0.005) {
+        // World-snapped integer cell around camera so tufts stay rock-solid while walking
+        ivec2 camCell = ivec2(floor(uCam.cameraPosAndTime.xz / kSpacing));
+        ivec2 cell = camCell + ivec2(int(gx) - int(kGridSide / 2u), int(gz) - int(kGridSide / 2u));
+
+        uint h0 = PcgHash(uint(cell.x) * 73856093u ^ uint(cell.y) * 19349663u ^ 0x9E3779B9u);
+        uint h1 = PcgHash(h0 ^ 0x85EBCA6Bu);
+        uint h2 = PcgHash(h1 ^ 0xC2B2AE35u);
+        float rDen = float(h0 & 0xFFFFu) / 65535.0;
+        if (rDen <= density) {
+            vec2 jitter = vec2(float(h1 & 0xFFFFu) / 65535.0 - 0.5,
+                               float(h2 & 0xFFFFu) / 65535.0 - 0.5) * (kSpacing * 0.85);
+            vec2 wxz = (vec2(cell) + vec2(0.5)) * kSpacing + jitter;
+
+            float halfSize = uTerr.originSizeRes.z * 0.5;
+            vec2 relOrigin = wxz - uTerr.originSizeRes.xy;
+            // Keep strictly inside heightmap & outside central stone Harbor platform
+            bool inTerrain = abs(relOrigin.x) < (halfSize - 1.5) && abs(relOrigin.y) < (halfSize - 1.5);
+            bool outsideHarborDeck = !(abs(wxz.x) < 4.6 && abs(wxz.y) < 4.6);
+            if (inTerrain && outsideHarborDeck) {
+                float dist = length(wxz - uCam.cameraPosAndTime.xz);
+                if (dist < 56.0) {
+                    float y = SampleExactHeight(wxz);
+                    float relH = y - uTerr.heightWaterWind.z;
+                    vec3 N = SampleNormal(wxz);
+                    // Lush meadow biome filter: dry hills above beach, walkable slope
+                    if (relH > 1.35 && relH < 10.6 && N.y > 0.74) {
+                        vec3 center = vec3(wxz.x, y + 0.35, wxz.y);
+                        bool visible = true;
+                        for (int i = 0; i < 6; ++i) {
+                            if (dot(uTerr.frustumPlanes[i].xyz, center) + uTerr.frustumPlanes[i].w < -0.95) {
+                                visible = false;
+                                break;
+                            }
+                        }
+                        if (visible) {
+                            float distFade = 1.0 - smoothstep(42.0, 56.0, dist);
+                            float meadowEdge = smoothstep(1.35, 2.25, relH) * (1.0 - smoothstep(9.0, 10.6, relH));
+                            float hScale = (0.38 + 0.44 * (float((h1 >> 16u) & 0xFFFFu) / 65535.0)) *
+                                           distFade * (0.45 + 0.55 * meadowEdge);
+                            if (hScale > 0.08) {
+                                uint ls = atomicAdd(sCount, 1u);
+                                if (ls < 64u) {
+                                    GpuFoliageInst inst;
+                                    inst.posScale = vec4(wxz.x, y - 0.02, wxz.y, hScale);
+                                    inst.normalHash = vec4(N, float((h2 >> 16u) & 0xFFFFu) / 65535.0);
+                                    sLocal[ls] = inst;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    barrier();
+
+    if (lid == 0u && sCount > 0u) {
+        sBase = atomicAdd(drawCmd.instanceCount, sCount);
+    }
+    barrier();
+
+    if (lid < sCount && (sBase + lid) < kMaxFoliage) {
+        visibleFoliage[sBase + lid] = sLocal[lid];
+    }
+}

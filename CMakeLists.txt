@@ -84,6 +84,7 @@ add_library(minimal_renderer STATIC
     engine/renderer/passes/atmosphere_pass.cpp
     engine/renderer/passes/ocean_pass.cpp
     engine/renderer/passes/particle_pass.cpp
+    engine/renderer/passes/terrain_foliage_pass.cpp
     engine/renderer/passes/skybox_pass.cpp
     engine/renderer/passes/skinning_pass.cpp
     engine/renderer/passes/velocity_pass.cpp
@@ -124,6 +125,7 @@ add_library(xtengine STATIC
     engine/audio/backends/alsa_backend.cpp
     engine/script/hot_reload_manager.cpp
     engine/vfx/particle_system.cpp
+    engine/terrain/terrain_system.cpp
     engine/editor/undo_stack.cpp
     engine/editor/gizmo_3d.cpp
     engine/editor/editor_context.cpp
@@ -189,7 +191,8 @@ foreach(eng_test_name
     test_e6_spatial_audio
     test_e7_reflect_hotreload
     test_e8_playable_demo
-    test_e9_gpu_particles)
+    test_e9_gpu_particles
+    test_e10_terrain_foliage)
     add_executable(${eng_test_name} tests/${eng_test_name}.cpp)
     target_link_libraries(${eng_test_name} PRIVATE xtengine)
     add_test(NAME ${eng_test_name} COMMAND ${eng_test_name} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
