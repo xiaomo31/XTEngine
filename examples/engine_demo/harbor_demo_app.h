@@ -189,6 +189,7 @@ protected:
     void ToggleBoardBoat(World& world) {
         if (!world.IsAlive(boatEntity_) || !world.IsAlive(playerEntity_)) return;
         sailingBoat = !sailingBoat;
+        (void)TriggerHaptic(HapticPattern::BoatBoard);
         if (sailingBoat) {
             orbitCamera = false;
             playerControlCam = false;
@@ -472,6 +473,14 @@ protected:
             return;
         }
         SetFreeCameraKeyboardEnabled(!playerControlCam && !sailingBoat);
+        // E13: Smooth two-finger pinch-to-zoom / mouse-wheel camera distance zoom
+        if (!uiCapturesMouse) {
+            const float zDelta = GetGameplayInput().zoomDelta;
+            if (std::fabs(zDelta) > 1e-4f) {
+                playerCamZoomDist_ =
+                    PinchGestureRecognizer::ApplyZoomDelta(playerCamZoomDist_, zDelta, 2.6f, 12.0f);
+            }
+        }
         if (!uiCapturesMouse && !playerControlCam && !sailingBoat &&
             (camInput.moveForward != 0.0f || camInput.moveRight != 0.0f ||
              camInput.moveUp != 0.0f)) {
@@ -485,7 +494,9 @@ protected:
                     Vec3 fwd = Quat::RotateVec(bTr->rotation, {0.0f, 0.0f, 1.0f});
                     fwd.y = 0.0f;
                     fwd = Normalize(fwd, {0.0f, 0.0f, 1.0f});
-                    const Vec3 desiredEye = bp - fwd * 8.4f + Vec3{0.0f, 4.1f, 0.0f};
+                    const float boatZoom = std::clamp(playerCamZoomDist_ * 1.45f, 4.5f, 15.0f);
+                    const Vec3 desiredEye =
+                        bp - fwd * boatZoom + Vec3{0.0f, 1.6f + boatZoom * 0.30f, 0.0f};
                     if (!hasChaseCam_) {
                         chaseCamPos_ = desiredEye;
                         hasChaseCam_ = true;
@@ -520,9 +531,9 @@ protected:
                                           : curP;
                     const Vec3 desiredTarget = rawP + Vec3{0.0f, 0.55f, 0.0f};
                     Vec3 desiredEye =
-                        desiredTarget + Vec3{std::sin(playerCamYaw_) * 5.6f,
-                                             2.55f + playerCamPitchOff_,
-                                             std::cos(playerCamYaw_) * 5.6f};
+                        desiredTarget + Vec3{std::sin(playerCamYaw_) * playerCamZoomDist_,
+                                             0.45f * playerCamZoomDist_ + playerCamPitchOff_,
+                                             std::cos(playerCamYaw_) * playerCamZoomDist_};
                     // Keep 3rd-person camera cleanly above sloped hillsides behind the player
                     float camGroundY = 0.0f;
                     Vec3 camGroundN{};
@@ -744,28 +755,53 @@ protected:
                 ++total;
                 if (sb.stateTag != 0) ++collected;
             });
+        // E13: Tactile haptic feedback when collecting a Sea Beacon
+        if (collected > lastCollectedBeacons_) {
+            (void)TriggerHaptic(HapticPattern::BeaconCollect);
+        }
+        lastCollectedBeacons_ = collected;
 
         const ui::SafeAreaInsets safe{16.0f, 14.0f, 16.0f, 16.0f};
         bool captured = false;
         std::vector<std::string> clicked;
+
+        // E13: 一键沉浸纯净观景模式 — 仅保留底部居中极简半透明展开胶囊
+        if (GetHudCollapse().IsImmersive()) {
+            auto pill = ui::UiCanvas::MakePanel("e13_restore_pill", ui::FlexDirection::Row,
+                                                {0.04f, 0.08f, 0.14f, 0.56f}, 8.0f, 6.0f, 6.0f);
+            pill.interactive = true;
+            pill.style.anchor = ui::FlexAnchor::BottomCenter;
+            pill.style.borderColor = {0.38f, 0.84f, 0.98f, 0.60f};
+            pill.AddChild(ui::UiCanvas::MakeButton("btn_restore_hud",
+                                                   chineseUi_ ? "展开界面  (HUD)" : "SHOW HUD",
+                                                   15.0f, {0.12f, 0.24f, 0.36f, 0.78f}));
+            ui::UiCanvas::EvaluateAndEmit(pill, font, viewportW, viewportH, safe, pointer,
+                                          outOverlayVerts, &clicked, &captured);
+            for (const auto& cid : clicked) {
+                if (cid == "btn_restore_hud") {
+                    ToggleImmersiveHud();
+                }
+            }
+            return captured;
+        }
 
         // 1. 底部居中弹性 Flex 双语 HUD（TrueType SDF 中英矢量字体 + 安全区适配 + 单 DrawCall 合批）
         auto bar = ui::UiCanvas::MakePanel("e12_flex_bar", ui::FlexDirection::Column,
                                            {0.05f, 0.09f, 0.16f, 0.84f}, 14.0f, 9.0f, 6.0f);
         bar.interactive = true;
         bar.style.anchor = ui::FlexAnchor::BottomCenter;
-        bar.style.minWidth = std::min(430.0f, viewportW * 0.56f);
+        bar.style.minWidth = std::min(480.0f, viewportW * 0.62f);
         bar.style.borderColor = {0.98f, 0.72f, 0.30f, 0.78f};
 
         auto topRow = ui::UiCanvas::MakePanel("e12_top_row", ui::FlexDirection::Row,
-                                              {0.0f, 0.0f, 0.0f, 0.0f}, 0.0f, 0.0f, 10.0f);
+                                              {0.0f, 0.0f, 0.0f, 0.0f}, 0.0f, 0.0f, 8.0f);
         topRow.style.borderWidth = 0.0f;
         topRow.style.align = ui::FlexAlign::Center;
         topRow.style.justify = ui::FlexJustify::SpaceBetween;
 
         char titleBuf[160];
         if (chineseUi_) {
-            std::snprintf(titleBuf, sizeof(titleBuf), "日落海岛港口  |  海上信标 %u/%u  |  灯笼 %u",
+            std::snprintf(titleBuf, sizeof(titleBuf), "日落海岛港口  |  信标 %u/%u  |  灯笼 %u",
                           collected, total, spawnedLanternCount_);
         } else {
             std::snprintf(titleBuf, sizeof(titleBuf),
@@ -780,12 +816,15 @@ protected:
         auto btnLang = ui::UiCanvas::MakeButton("btn_lang", chineseUi_ ? "EN" : "中文", 15.0f,
                                                 {0.16f, 0.28f, 0.44f, 0.92f});
         auto btnSpawn = ui::UiCanvas::MakeButton(
-            "btn_prefab_spawn", chineseUi_ ? "+灯笼预制体" : "+PREFAB", 15.0f,
+            "btn_prefab_spawn", chineseUi_ ? "+灯笼" : "+PREFAB", 15.0f,
             {0.22f, 0.34f, 0.24f, 0.94f});
+        auto btnClean = ui::UiCanvas::MakeButton("btn_immersive", chineseUi_ ? "沉浸" : "CLEAN",
+                                                 15.0f, {0.14f, 0.30f, 0.34f, 0.94f});
         auto btnMenu = ui::UiCanvas::MakeButton("btn_pause_menu", chineseUi_ ? "菜单" : "MENU",
                                                 15.0f, {0.34f, 0.22f, 0.16f, 0.94f});
         topRow.AddChild(std::move(btnLang));
         topRow.AddChild(std::move(btnSpawn));
+        topRow.AddChild(std::move(btnClean));
         topRow.AddChild(std::move(btnMenu));
         bar.AddChild(std::move(topRow));
 
@@ -798,56 +837,92 @@ protected:
         ui::UiCanvas::EvaluateAndEmit(bar, font, viewportW, viewportH, safe, pointer,
                                       outOverlayVerts, &clicked, &captured);
 
-        // 2. 居中双语暂停与预制体工坊菜单（Flex 弹性列布局）
+        // 2. 居中双语暂停、预制体工坊与 E13 移动端性能面板（Flex 弹性列布局）
         if (pauseMenuOpen_) {
             auto menu = ui::UiCanvas::MakePanel("e12_pause_menu", ui::FlexDirection::Column,
-                                                {0.04f, 0.07f, 0.13f, 0.93f}, 18.0f, 16.0f, 10.0f);
+                                                {0.04f, 0.07f, 0.13f, 0.93f}, 18.0f, 16.0f, 9.0f);
             menu.interactive = true;
             menu.style.anchor = ui::FlexAnchor::Center;
-            menu.style.minWidth = std::min(440.0f, viewportW - 48.0f);
+            menu.style.minWidth = std::min(460.0f, viewportW - 48.0f);
             menu.style.borderWidth = 2.0f;
             menu.style.borderColor = {0.32f, 0.84f, 0.98f, 0.85f};
 
             auto hdr = ui::UiCanvas::MakeLabel(
                 "menu_hdr",
-                chineseUi_ ? "日落海岛 · 菜单与预制体工坊 (E12)"
-                           : "SUNSET HARBOR · MENU & PREFAB WORKSHOP (E12)",
-                21.0f, {1.0f, 0.90f, 0.56f, 1.0f});
+                chineseUi_ ? "日落海岛 · 菜单与移动实机调优 (E12/E13)"
+                           : "SUNSET HARBOR · MENU & MOBILE POLISH (E12/E13)",
+                20.0f, {1.0f, 0.90f, 0.56f, 1.0f});
             hdr.style.centerText = true;
             menu.AddChild(std::move(hdr));
 
             const auto fs = font.GetStats();
-            char statBuf[160];
+            const auto pc = GetPipelineCacheReport();
+            const auto fp = GetFramePacer().GetStats();
+            const auto drs = GetRenderer() ? GetRenderer()->GetDrsTelemetry()
+                                           : renderer::SceneRenderer::DrsTelemetry{};
+            const uint64_t rssMb = ReadProcessRssKb() / 1024u;
+
+            char statBuf[180];
             if (chineseUi_) {
                 std::snprintf(statBuf, sizeof(statBuf),
-                              "SDF 矢量图集 %ux%u | 活跃字形 %u/%u | LRU 淘汰 %llu",
-                              fs.atlasSize, fs.atlasSize, fs.activeGlyphs, fs.capacity,
-                              static_cast<unsigned long long>(fs.evictionCount));
+                              "SDF 字形 %u/%u | 缓存:%s | DRS:%s(%d%%) | %uHz | RAM:%lluMB",
+                              fs.activeGlyphs, fs.capacity, pc.StateLabel(),
+                              drs.enabled ? "开" : "关",
+                              static_cast<int>(drs.currentScale * 100.0f + 0.5f),
+                              fp.targetRefreshHz, static_cast<unsigned long long>(rssMb));
             } else {
                 std::snprintf(statBuf, sizeof(statBuf),
-                              "SDF Atlas %ux%u | Cached Glyphs %u/%u | LRU Evictions %llu",
-                              fs.atlasSize, fs.atlasSize, fs.activeGlyphs, fs.capacity,
-                              static_cast<unsigned long long>(fs.evictionCount));
+                              "SDF %u/%u | PCache:%s | DRS:%s(%d%%) | %uHz | RAM:%lluMB",
+                              fs.activeGlyphs, fs.capacity, pc.StateLabel(),
+                              drs.enabled ? "ON" : "OFF",
+                              static_cast<int>(drs.currentScale * 100.0f + 0.5f),
+                              fp.targetRefreshHz, static_cast<unsigned long long>(rssMb));
             }
-            menu.AddChild(
-                ui::UiCanvas::MakeLabel("menu_sdf_stat", statBuf, 15.0f, {0.62f, 0.92f, 0.96f, 1.0f}));
+            menu.AddChild(ui::UiCanvas::MakeLabel("menu_sdf_stat", statBuf, 14.5f,
+                                                  {0.62f, 0.92f, 0.96f, 1.0f}));
 
             menu.AddChild(ui::UiCanvas::MakeButton(
-                "menu_resume", chineseUi_ ? "继续探索  (RESUME)" : "RESUME EXPLORATION", 17.0f,
+                "menu_resume", chineseUi_ ? "继续探索  (RESUME)" : "RESUME EXPLORATION", 16.5f,
                 {0.14f, 0.36f, 0.44f, 0.95f}));
+
+            auto e13Row = ui::UiCanvas::MakePanel("menu_e13_row", ui::FlexDirection::Row,
+                                                  {0.0f, 0.0f, 0.0f, 0.0f}, 0.0f, 0.0f, 8.0f);
+            e13Row.style.borderWidth = 0.0f;
+            char hzLabel[64];
+            std::snprintf(hzLabel, sizeof(hzLabel),
+                          chineseUi_ ? "帧率步调: %uHz" : "PACING: %uHz", fp.targetRefreshHz);
+            auto bHz = ui::UiCanvas::MakeButton("menu_cycle_hz", hzLabel, 15.5f,
+                                                {0.18f, 0.30f, 0.44f, 0.95f});
+            bHz.style.flexGrow = 1.0f;
+            auto bDrs = ui::UiCanvas::MakeButton(
+                "menu_toggle_drs",
+                chineseUi_ ? (drs.enabled ? "DRS 稳帧: 开启" : "DRS 稳帧: 关闭")
+                           : (drs.enabled ? "DRS: ON" : "DRS: OFF"),
+                15.5f,
+                drs.enabled ? ui::UiColor{0.16f, 0.38f, 0.30f, 0.95f}
+                            : ui::UiColor{0.24f, 0.24f, 0.32f, 0.95f});
+            bDrs.style.flexGrow = 1.0f;
+            e13Row.AddChild(std::move(bHz));
+            e13Row.AddChild(std::move(bDrs));
+            menu.AddChild(std::move(e13Row));
+
             menu.AddChild(ui::UiCanvas::MakeButton(
                 "menu_spawn_lantern",
                 chineseUi_ ? "生成港口灯笼预制体  (.prefab.json)" : "SPAWN HARBOR LANTERN PREFAB",
-                17.0f, {0.20f, 0.36f, 0.24f, 0.95f}));
+                16.0f, {0.20f, 0.36f, 0.24f, 0.95f}));
             menu.AddChild(ui::UiCanvas::MakeButton(
                 "menu_sync_proto",
                 chineseUi_ ? "同步灯笼原型至全部实例  (保留覆写)"
                            : "SYNC LANTERN PROTOTYPE (KEEP OVERRIDES)",
-                17.0f, {0.30f, 0.26f, 0.42f, 0.95f}));
+                16.0f, {0.30f, 0.26f, 0.42f, 0.95f}));
+            menu.AddChild(ui::UiCanvas::MakeButton(
+                "menu_immersive",
+                chineseUi_ ? "进入沉浸观景模式  (隐藏全部 HUD)" : "ENTER IMMERSIVE CLEAN VIEW",
+                16.0f, {0.14f, 0.30f, 0.36f, 0.95f}));
             menu.AddChild(ui::UiCanvas::MakeButton(
                 "menu_toggle_lang", chineseUi_ ? "切换界面语言: 中文 -> English"
                                                : "SWITCH LANGUAGE: English -> 中文",
-                17.0f, {0.18f, 0.24f, 0.36f, 0.95f}));
+                16.0f, {0.18f, 0.24f, 0.36f, 0.95f}));
 
             bool menuCap = false;
             ui::UiCanvas::EvaluateAndEmit(menu, font, viewportW, viewportH, safe, pointer,
@@ -858,8 +933,24 @@ protected:
         for (const auto& cid : clicked) {
             if (cid == "btn_lang" || cid == "menu_toggle_lang") {
                 chineseUi_ = !chineseUi_;
+                (void)TriggerHaptic(HapticPattern::LightTap);
             } else if (cid == "btn_pause_menu" || cid == "menu_resume") {
                 pauseMenuOpen_ = !pauseMenuOpen_;
+                (void)TriggerHaptic(HapticPattern::LightTap);
+            } else if (cid == "btn_immersive" || cid == "menu_immersive") {
+                pauseMenuOpen_ = false;
+                ToggleImmersiveHud();
+            } else if (cid == "menu_cycle_hz") {
+                const uint32_t nextHz = GetFramePacer().CycleRefreshHz();
+                SetTargetRefreshHz(nextHz);
+                (void)TriggerHaptic(HapticPattern::LightTap);
+            } else if (cid == "menu_toggle_drs") {
+                if (auto* r = GetRenderer()) {
+                    const bool nextDrs = !r->GetDrsTelemetry().enabled;
+                    r->SetDynamicResolutionEnabled(nextDrs);
+                    r->SetDrsBudget(GetFramePacer().GetRecommendedDrsBudgetMs(), 0.70f);
+                    (void)TriggerHaptic(HapticPattern::LightTap);
+                }
             } else if (cid == "btn_prefab_spawn" || cid == "menu_spawn_lantern") {
                 SpawnHarborLanternPrefab(world);
             } else if (cid == "menu_sync_proto") {
@@ -902,6 +993,7 @@ protected:
             assets::InstantiatePrefab(world, lantern, prefabPath, spawnPos, ovBuf);
         if (root != kInvalidEntity) {
             ++spawnedLanternCount_;
+            (void)TriggerHaptic(HapticPattern::LightTap);
             GetDebugUi().ShowToast(
                 chineseUi_ ? "SPAWNED HARBOR LANTERN (.prefab.json)" : "SPAWNED HARBOR LANTERN",
                 1.8f, false);
@@ -2067,11 +2159,13 @@ private:
     Vec3 playerCamTarget_{};
     Vec3 playerCamEye_{};
     bool hasPlayerCam_ = false;
+    float playerCamZoomDist_ = 5.6f;
     uint32_t spawnCounter_ = 0u;
     bool chineseUi_ = true;
     bool pauseMenuOpen_ = false;
     bool protoSyncToggle_ = false;
     uint32_t spawnedLanternCount_ = 0u;
+    uint32_t lastCollectedBeacons_ = 0u;
 };
 
 }  // namespace xtengine_demo

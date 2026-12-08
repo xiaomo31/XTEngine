@@ -29,6 +29,7 @@ public:
 
     void Reset();
     void SetPaths(std::string internalDataPath, std::string nativeLibDir, void* assetManager);
+    void SetNativeActivity(void* nativeActivity);
 
     // Lifecycle callbacks invoked on Android UI thread by ANativeActivity
     void OnNativeWindowCreated(void* nativeWindow);
@@ -58,6 +59,11 @@ public:
     // Virtual left-bottom touch thumbstick state updated by AndroidNativeWindowHost::PollEvents
     void SetVirtualStick(const VirtualTouchStickState& st);
     VirtualTouchStickState GetVirtualStick() const;
+
+    // E13: Native Android tactile micro-vibration via JNI Vibrator (records telemetry on all platforms)
+    bool TriggerHapticVibration(uint32_t durationMs, uint8_t amplitude = 180u);
+    uint64_t GetHapticTriggerCount() const;
+    uint32_t GetLastHapticDurationMs() const;
 
     // Logs directly to Android logcat (or stdout fallback on non-Android)
     static void LogInfo(const char* tag, const char* msg);

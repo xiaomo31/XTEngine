@@ -136,6 +136,7 @@ add_library(xtengine STATIC
     engine/editor/undo_stack.cpp
     engine/editor/gizmo_3d.cpp
     engine/editor/editor_context.cpp
+    engine/runtime/mobile_polish.cpp
     engine/runtime/engine_app.cpp
 )
 target_link_libraries(xtengine PUBLIC minimal_renderer rhi_platform rhi_backends Threads::Threads)
@@ -201,7 +202,8 @@ foreach(eng_test_name
     test_e9_gpu_particles
     test_e10_terrain_foliage
     test_e11_navmesh_ai_boids
-    test_e12_sdf_ui_prefab)
+    test_e12_sdf_ui_prefab
+    test_e13_mobile_polish)
     add_executable(${eng_test_name} tests/${eng_test_name}.cpp)
     target_link_libraries(${eng_test_name} PRIVATE xtengine)
     add_test(NAME ${eng_test_name} COMMAND ${eng_test_name} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

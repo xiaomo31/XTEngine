@@ -3405,6 +3405,44 @@ void SceneRenderer::SetAutoExposureKey(float keyValue) noexcept {
 
 void SceneRenderer::SetDynamicResolutionEnabled(bool enabled) noexcept {
     config_.enableDynamicResolution = enabled;
+    if (!enabled) {
+        currentRenderScale_ = std::clamp(config_.renderScale, 0.5f, 1.0f);
+    }
+}
+
+void SceneRenderer::SetDrsBudget(float targetFrameMs, float minScale) noexcept {
+    config_.drsTargetFrameMs = std::clamp(targetFrameMs, 0.1f, 200.0f);
+    config_.drsMinScale = std::clamp(minScale, 0.5f, 1.0f);
+    if (currentRenderScale_ < config_.drsMinScale) {
+        currentRenderScale_ = config_.drsMinScale;
+    }
+}
+
+SceneRenderer::DrsTelemetry SceneRenderer::GetDrsTelemetry() const noexcept {
+    DrsTelemetry t{};
+    t.enabled = config_.enableDynamicResolution;
+    t.active = config_.enableDynamicResolution && taaActive_ &&
+               (currentDebugView_ == DebugViewMode::Final) && gpuProfiler_.IsEnabled();
+    t.currentScale = currentRenderScale_;
+    t.minScale = config_.drsMinScale;
+    t.targetFrameMs = config_.drsTargetFrameMs;
+    const auto& snap = gpuProfiler_.GetLastSnapshot();
+    t.lastSmoothedGpuMs = snap.valid ? static_cast<float>(snap.smoothedTotalGpuMs) : 0.0f;
+    t.internalWidth = lastDrsInternalWidth_;
+    t.internalHeight = lastDrsInternalHeight_;
+    t.scaleAdjustCount = drsScaleAdjustCount_;
+    return t;
+}
+
+void SceneRenderer::DrainInFlightFrames() noexcept {
+    for (auto& slot : frameSlots_) {
+        for (const auto& tok : slot.inFlightTokens) {
+            if (tok.IsValid()) {
+                (void)device_.WaitForToken(tok, 2000000000ull);
+            }
+        }
+        slot.inFlightTokens.clear();
+    }
 }
 
 void SceneRenderer::SetColorGradingParams(float lutStrength, float temperature, float tint,
@@ -3978,18 +4016,22 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         meshletPass_.IsMeshletActive() && totalClusterCount_ > 0u && !runVisBufferThisFrame;
     const bool meshletIndirectActive = meshletActive && meshletPass_.IsIndirectMeshActive();
 
-    // 1. M16 动态分辨率缩放 (DRS) 与 TAAU 内部渲染分辨率协商
+    // 1. M16/E13 动态分辨率缩放 (DRS) 与 TAAU 内部渲染分辨率闭环协商
     const bool taauAllowed = taaActive_ && (currentDebugView_ == DebugViewMode::Final);
     if (config_.enableDynamicResolution && taauAllowed && gpuProfiler_.IsEnabled()) {
         const auto& snap = gpuProfiler_.GetLastSnapshot();
         if (snap.valid && snap.smoothedTotalGpuMs > 0.0) {
-            const float targetMs = std::max(4.0f, config_.drsTargetFrameMs);
+            const float targetMs = std::max(0.1f, config_.drsTargetFrameMs);
             const float minScale = std::clamp(config_.drsMinScale, 0.5f, 1.0f);
             const float gpuMs = static_cast<float>(snap.smoothedTotalGpuMs);
+            const float prevScale = currentRenderScale_;
             if (gpuMs > targetMs * 1.08f) {
                 currentRenderScale_ = std::max(minScale, currentRenderScale_ - 0.04f);
             } else if (gpuMs < targetMs * 0.82f) {
                 currentRenderScale_ = std::min(1.0f, currentRenderScale_ + 0.02f);
+            }
+            if (std::fabs(currentRenderScale_ - prevScale) > 1e-4f) {
+                ++drsScaleAdjustCount_;
             }
         }
     }
@@ -4002,6 +4044,8 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         (activeScale < 0.999f)
             ? std::max(32u, static_cast<uint32_t>(std::lround(displayHeight * activeScale)) & ~1u)
             : displayHeight;
+    lastDrsInternalWidth_ = width;
+    lastDrsInternalHeight_ = height;
     const bool taauUpscalingThisFrame = (width < displayWidth) || (height < displayHeight);
 
     // 计算相机矩阵、TAA/TAAU Halton 抖动与视锥裁剪面，并从 ResourcePool 借出本帧动态缓冲与附件

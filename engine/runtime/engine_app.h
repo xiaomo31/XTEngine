@@ -17,6 +17,7 @@
 #include "engine/ecs/world.h"
 #include "engine/editor/editor_context.h"
 #include "engine/physics/physics_world.h"
+#include "engine/runtime/mobile_polish.h"
 #include "engine/script/hot_reload_manager.h"
 #include "engine/terrain/terrain_system.h"
 #include "engine/ui/flex_ui.h"
@@ -52,6 +53,12 @@ struct EngineAppConfig {
     bool enableGameplayHotReload = true;
     std::string assetsMountRoot = ".";
     std::string userMountRoot = "build";
+    // E13: Android 原生实机精品化（Vulkan PipelineCache 持久化、DRS 闭环自适应稳帧与刷新率步调）
+    bool enablePipelineCache = true;
+    std::string pipelineCacheVfsPath = "user://vk_pipeline_cache.bin";
+    bool enableDynamicResolution = false;
+    float drsMinScale = 0.70f;
+    uint32_t targetRefreshHz = 60u;
 };
 
 // E1: XTEngine application runtime orchestrating FixedClock, JobSystem, EventBus, VFS,
@@ -87,6 +94,7 @@ public:
         float wasdRight = 0.0f;
         float altForward = 0.0f;  // I/K or Up/Down arrows
         float altRight = 0.0f;    // L/J or Right/Left arrows
+        float zoomDelta = 0.0f;   // Desktop mouse wheel OR Android two-finger pinch-to-zoom (E13)
         bool sprint = false;
         bool jumpDown = false;
         bool jumpPressed = false;
@@ -122,6 +130,15 @@ public:
     const ai::AiSystem& GetAi() const noexcept { return ai_; }
     ui::SdfFontAtlas& GetSdfFont() noexcept { return sdfFont_; }
     const ui::SdfFontAtlas& GetSdfFont() const noexcept { return sdfFont_; }
+    const PipelineCacheReport& GetPipelineCacheReport() const noexcept {
+        return pipelineCacheReport_;
+    }
+    FramePacer& GetFramePacer() noexcept { return framePacer_; }
+    const FramePacer& GetFramePacer() const noexcept { return framePacer_; }
+    HudCollapseStateMachine& GetHudCollapse() noexcept { return hudCollapse_; }
+    const HudCollapseStateMachine& GetHudCollapse() const noexcept { return hudCollapse_; }
+    void SetTargetRefreshHz(uint32_t hz) noexcept;
+    void ToggleImmersiveHud() noexcept;
     renderer::SceneRenderer* GetRenderer() noexcept { return sceneRenderer_.get(); }
     renderer::ui::DebugUiContext& GetDebugUi() noexcept { return debugUi_; }
     const ecs::BridgeSyncStats& GetLastBridgeStats() const noexcept { return lastBridgeStats_; }
@@ -197,6 +214,11 @@ private:
     terrain::TerrainSystem terrain_;
     ai::AiSystem ai_;
     ui::SdfFontAtlas sdfFont_{};
+    FramePacer framePacer_{60u};
+    PipelineCacheReport pipelineCacheReport_{};
+    HudCollapseStateMachine hudCollapse_{};
+    bool audioPausedByBackground_ = false;
+    bool prePauseAudioMuted_ = false;
     uint64_t lastOceanFieldGen_ = 0u;
     GameplayInput gameplayInput_{};
     bool freeCamKeyboardEnabled_ = true;

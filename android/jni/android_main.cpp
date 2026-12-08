@@ -131,16 +131,17 @@ void RunEngineThread(AndroidActivityState* state) {
                      " | libs=" + state->nativeLibDir)
                         .c_str());
 
-    // Unpack bundled APK glTF models + HDR environment once into app-private storage so
-    // AssetManager / gltf_loader / hdr_loader access physical files with zero latency.
+    // Unpack bundled APK glTF models + HDR environment + Prefabs once into app-private storage so
+    // AssetManager / gltf_loader / hdr_loader / PrefabSystem access physical files with zero latency.
     if (state->activity && state->activity->assetManager) {
         const std::filesystem::path dataRoot(state->internalDataPath);
         ExtractAssetDirectory(state->activity->assetManager, "env", dataRoot);
         ExtractAssetDirectory(state->activity->assetManager, "models", dataRoot);
+        ExtractAssetDirectory(state->activity->assetManager, "prefabs", dataRoot);
     }
 
     engine::runtime::EngineAppConfig cfg{};
-    cfg.title = "XTEngine E8 — Sunset Harbor (Android Native)";
+    cfg.title = "XTEngine E13 — Sunset Harbor (Android Native)";
     cfg.width = 1280u;
     cfg.height = 720u;
     cfg.dynamicEntityCapacity = 256u;
@@ -152,6 +153,11 @@ void RunEngineThread(AndroidActivityState* state) {
     cfg.enableAudio = true;
     cfg.enableAssetHotReload = false;
     cfg.enableGameplayHotReload = false;  // Direct dlopen from nativeLibraryDir (W^X safe)
+    cfg.enablePipelineCache = true;
+    cfg.pipelineCacheVfsPath = "user://vk_pipeline_cache.bin";
+    cfg.enableDynamicResolution = true;
+    cfg.drsMinScale = 0.70f;
+    cfg.targetRefreshHz = 60u;
     cfg.assetsMountRoot = state->internalDataPath;
     cfg.userMountRoot = state->internalDataPath;
     if (!state->nativeLibDir.empty()) {
@@ -189,6 +195,7 @@ extern "C" __attribute__((visibility("default"))) void ANativeActivity_onCreate(
     auto& bridge = rhi::platform::AndroidNativeBridge::Instance();
     bridge.Reset();
     bridge.SetPaths(state->internalDataPath, state->nativeLibDir, activity->assetManager);
+    bridge.SetNativeActivity(activity);
 
     activity->instance = state;
     activity->callbacks->onNativeWindowCreated = OnNativeWindowCreated;

@@ -133,6 +133,7 @@ SRCS=(
     engine/editor/undo_stack.cpp
     engine/editor/gizmo_3d.cpp
     engine/editor/editor_context.cpp
+    engine/runtime/mobile_polish.cpp
     engine/runtime/engine_app.cpp
     android/jni/android_main.cpp
 )

@@ -120,6 +120,7 @@ ENGINE_SRCS := \
 	engine/editor/undo_stack.cpp \
 	engine/editor/gizmo_3d.cpp \
 	engine/editor/editor_context.cpp \
+	engine/runtime/mobile_polish.cpp \
 	engine/runtime/engine_app.cpp
 
 LIB_SRCS := $(CORE_SRCS) $(NULL_SRCS) $(VULKAN_SRCS) $(PLATFORM_SRCS) $(RENDERER_SRCS)
@@ -165,7 +166,8 @@ TEST_BINS := \
 	build/test_e9_gpu_particles \
 	build/test_e10_terrain_foliage \
 	build/test_e11_navmesh_ai_boids \
-	build/test_e12_sdf_ui_prefab
+	build/test_e12_sdf_ui_prefab \
+	build/test_e13_mobile_polish
 
 .PHONY: all shaders android-apk test ci clean
 

@@ -14,7 +14,9 @@
 #include <android/input.h>
 #include <android/keycodes.h>
 #include <android/log.h>
+#include <android/native_activity.h>
 #include <android/native_window.h>
+#include <jni.h>
 #endif
 
 namespace rhi::platform {
@@ -27,6 +29,7 @@ struct BridgeState {
     void* nativeWindow = nullptr;
     void* inputQueue = nullptr;
     void* assetManager = nullptr;
+    void* nativeActivity = nullptr;
     std::string internalDataPath;
     std::string nativeLibDir;
     bool destroyRequested = false;
@@ -36,6 +39,8 @@ struct BridgeState {
     bool windowResized = false;
     bool hadInitialWindow = false;
     VirtualTouchStickState stick{};
+    uint64_t hapticCount = 0u;
+    uint32_t lastHapticDurationMs = 0u;
 };
 
 BridgeState& State() {
@@ -331,12 +336,25 @@ private:
                     if (inputCallbacks_.onMouseButton) {
                         inputCallbacks_.onMouseButton(0u, 0u, true, lx, ly);
                     }
+                } else if (pinchPointerId_ < 0 && pid != camPointerId_) {
+                    // E13: Second non-stick finger initiates two-finger pinch-to-zoom camera control
+                    pinchPointerId_ = pid;
+                    lastPinchX_ = lx;
+                    lastPinchY_ = ly;
+                    lastPinchDist_ =
+                        std::hypot(lastPinchX_ - lastCamX_, lastPinchY_ - lastCamY_);
+                    if (inputCallbacks_.onMouseButton) {
+                        inputCallbacks_.onMouseButton(0u, 0u, false, lastCamX_, lastCamY_);
+                    }
                 }
             }
             return 1;
         }
 
         if (actionMasked == AMOTION_EVENT_ACTION_MOVE) {
+            bool camMoved = false;
+            float camDx = 0.0f;
+            float camDy = 0.0f;
             for (size_t i = 0; i < ptrCount; ++i) {
                 const int32_t pid = AMotionEvent_getPointerId(ev, i);
                 const float lx = AMotionEvent_getX(ev, i) * touchScaleX_;
@@ -344,14 +362,30 @@ private:
                 if (pid == stickPointerId_) {
                     updateStickFromPos(lx, ly);
                 } else if (pid == camPointerId_) {
-                    const float dx = lx - lastCamX_;
-                    const float dy = ly - lastCamY_;
+                    camDx = lx - lastCamX_;
+                    camDy = ly - lastCamY_;
                     lastCamX_ = lx;
                     lastCamY_ = ly;
-                    if (inputCallbacks_.onCursorPos) inputCallbacks_.onCursorPos(lx, ly);
-                    if (inputCallbacks_.onRawMouseDelta && (dx != 0.0f || dy != 0.0f)) {
-                        inputCallbacks_.onRawMouseDelta(dx * 1.4f, dy * 1.4f);
+                    camMoved = true;
+                } else if (pid == pinchPointerId_) {
+                    lastPinchX_ = lx;
+                    lastPinchY_ = ly;
+                }
+            }
+            if (camPointerId_ >= 0 && pinchPointerId_ >= 0) {
+                const float curDist =
+                    std::hypot(lastPinchX_ - lastCamX_, lastPinchY_ - lastCamY_);
+                if (lastPinchDist_ > 4.0f && curDist > 4.0f) {
+                    const float pinchDelta = (curDist - lastPinchDist_) * 0.020f;
+                    if (std::fabs(pinchDelta) > 1e-4f && inputCallbacks_.onMouseWheel) {
+                        inputCallbacks_.onMouseWheel(0.0f, pinchDelta);
                     }
+                }
+                lastPinchDist_ = curDist;
+            } else if (camMoved) {
+                if (inputCallbacks_.onCursorPos) inputCallbacks_.onCursorPos(lastCamX_, lastCamY_);
+                if (inputCallbacks_.onRawMouseDelta && (camDx != 0.0f || camDy != 0.0f)) {
+                    inputCallbacks_.onRawMouseDelta(camDx * 1.4f, camDy * 1.4f);
                 }
             }
             return 1;
@@ -368,17 +402,38 @@ private:
                 VirtualTouchStickState zero{};
                 AndroidNativeBridge::Instance().SetVirtualStick(zero);
             }
-            if (isCancel || upPid == camPointerId_) {
-                float lx = lastCamX_;
-                float ly = lastCamY_;
-                if (!isCancel && actionIdx < ptrCount) {
-                    lx = AMotionEvent_getX(ev, actionIdx) * touchScaleX_;
-                    ly = AMotionEvent_getY(ev, actionIdx) * touchScaleY_;
+            if (isCancel) {
+                pinchPointerId_ = -1;
+                lastPinchDist_ = 0.0f;
+                if (camPointerId_ >= 0) {
+                    camPointerId_ = -1;
+                    if (inputCallbacks_.onMouseButton) {
+                        inputCallbacks_.onMouseButton(0u, 0u, false, lastCamX_, lastCamY_);
+                    }
                 }
-                camPointerId_ = -1;
-                if (inputCallbacks_.onCursorPos) inputCallbacks_.onCursorPos(lx, ly);
-                if (inputCallbacks_.onMouseButton) {
-                    inputCallbacks_.onMouseButton(0u, 0u, false, lx, ly);
+            } else if (upPid == pinchPointerId_) {
+                pinchPointerId_ = -1;
+                lastPinchDist_ = 0.0f;
+            } else if (upPid == camPointerId_) {
+                if (pinchPointerId_ >= 0) {
+                    // Promote surviving pinch finger smoothly with zero camera jump
+                    camPointerId_ = pinchPointerId_;
+                    lastCamX_ = lastPinchX_;
+                    lastCamY_ = lastPinchY_;
+                    pinchPointerId_ = -1;
+                    lastPinchDist_ = 0.0f;
+                } else {
+                    float lx = lastCamX_;
+                    float ly = lastCamY_;
+                    if (actionIdx < ptrCount) {
+                        lx = AMotionEvent_getX(ev, actionIdx) * touchScaleX_;
+                        ly = AMotionEvent_getY(ev, actionIdx) * touchScaleY_;
+                    }
+                    camPointerId_ = -1;
+                    if (inputCallbacks_.onCursorPos) inputCallbacks_.onCursorPos(lx, ly);
+                    if (inputCallbacks_.onMouseButton) {
+                        inputCallbacks_.onMouseButton(0u, 0u, false, lx, ly);
+                    }
                 }
             }
             return 1;
@@ -404,8 +459,12 @@ private:
 
     int32_t stickPointerId_ = -1;
     int32_t camPointerId_ = -1;
+    int32_t pinchPointerId_ = -1;
     float lastCamX_ = 0.0f;
     float lastCamY_ = 0.0f;
+    float lastPinchX_ = 0.0f;
+    float lastPinchY_ = 0.0f;
+    float lastPinchDist_ = 0.0f;
 
     std::vector<std::function<void()>> pollCallbacks_;
     std::vector<std::function<void()>> focusLostCallbacks_;
@@ -427,6 +486,7 @@ void AndroidNativeBridge::Reset() {
     st.nativeWindow = nullptr;
     st.inputQueue = nullptr;
     st.assetManager = nullptr;
+    st.nativeActivity = nullptr;
     st.internalDataPath.clear();
     st.nativeLibDir.clear();
     st.destroyRequested = false;
@@ -436,6 +496,8 @@ void AndroidNativeBridge::Reset() {
     st.windowResized = false;
     st.hadInitialWindow = false;
     st.stick = {};
+    st.hapticCount = 0u;
+    st.lastHapticDurationMs = 0u;
 }
 
 void AndroidNativeBridge::SetPaths(std::string internalDataPath, std::string nativeLibDir,
@@ -445,6 +507,12 @@ void AndroidNativeBridge::SetPaths(std::string internalDataPath, std::string nat
     st.internalDataPath = std::move(internalDataPath);
     st.nativeLibDir = std::move(nativeLibDir);
     st.assetManager = assetManager;
+}
+
+void AndroidNativeBridge::SetNativeActivity(void* nativeActivity) {
+    auto& st = State();
+    std::lock_guard<std::mutex> lock(st.mtx);
+    st.nativeActivity = nativeActivity;
 }
 
 void AndroidNativeBridge::OnNativeWindowCreated(void* nativeWindow) {
@@ -649,6 +717,108 @@ VirtualTouchStickState AndroidNativeBridge::GetVirtualStick() const {
     auto& st = State();
     std::lock_guard<std::mutex> lock(st.mtx);
     return st.stick;
+}
+
+bool AndroidNativeBridge::TriggerHapticVibration(uint32_t durationMs, uint8_t amplitude) {
+    const uint32_t clampedMs = std::clamp<uint32_t>(durationMs, 4u, 250u);
+    const uint8_t clampedAmp = std::max<uint8_t>(1u, amplitude);
+    void* actPtr = nullptr;
+    {
+        auto& st = State();
+        std::lock_guard<std::mutex> lock(st.mtx);
+        ++st.hapticCount;
+        st.lastHapticDurationMs = clampedMs;
+        actPtr = st.nativeActivity;
+    }
+
+#if defined(__ANDROID__) && defined(RHI_USE_ANDROID_NATIVE)
+    if (!actPtr) return false;
+    auto* activity = static_cast<ANativeActivity*>(actPtr);
+    if (!activity->vm || !activity->clazz) return false;
+
+    JNIEnv* env = nullptr;
+    bool attachedHere = false;
+    const jint envRes = activity->vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
+    if (envRes == JNI_EDETACHED) {
+        if (activity->vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) {
+            return false;
+        }
+        attachedHere = true;
+    } else if (envRes != JNI_OK || !env) {
+        return false;
+    }
+
+    bool ok = false;
+    jclass ctxCls = env->GetObjectClass(activity->clazz);
+    if (ctxCls) {
+        jmethodID getSvc = env->GetMethodID(
+            ctxCls, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;");
+        jstring svcName = env->NewStringUTF("vibrator");
+        if (getSvc && svcName) {
+            jobject vibrator = env->CallObjectMethod(activity->clazz, getSvc, svcName);
+            if (!env->ExceptionCheck() && vibrator) {
+                jclass vibCls = env->GetObjectClass(vibrator);
+                jclass effCls = env->FindClass("android/os/VibrationEffect");
+                if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
+                    effCls = nullptr;
+                }
+                if (vibCls && effCls) {
+                    jmethodID createOneShot = env->GetStaticMethodID(
+                        effCls, "createOneShot", "(JI)Landroid/os/VibrationEffect;");
+                    jmethodID vibrateEff = env->GetMethodID(
+                        vibCls, "vibrate", "(Landroid/os/VibrationEffect;)V");
+                    if (createOneShot && vibrateEff) {
+                        jobject eff = env->CallStaticObjectMethod(
+                            effCls, createOneShot, static_cast<jlong>(clampedMs),
+                            static_cast<jint>(clampedAmp));
+                        if (!env->ExceptionCheck() && eff) {
+                            env->CallVoidMethod(vibrator, vibrateEff, eff);
+                            if (!env->ExceptionCheck()) ok = true;
+                            env->DeleteLocalRef(eff);
+                        }
+                    }
+                    if (env->ExceptionCheck()) env->ExceptionClear();
+                    env->DeleteLocalRef(effCls);
+                } else if (vibCls) {
+                    jmethodID vibrateLegacy = env->GetMethodID(vibCls, "vibrate", "(J)V");
+                    if (vibrateLegacy) {
+                        env->CallVoidMethod(vibrator, vibrateLegacy, static_cast<jlong>(clampedMs));
+                        if (!env->ExceptionCheck()) ok = true;
+                        else env->ExceptionClear();
+                    }
+                }
+                if (vibCls) env->DeleteLocalRef(vibCls);
+                env->DeleteLocalRef(vibrator);
+            } else if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+            }
+        }
+        if (svcName) env->DeleteLocalRef(svcName);
+        env->DeleteLocalRef(ctxCls);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (attachedHere) {
+        activity->vm->DetachCurrentThread();
+    }
+    return ok;
+#else
+    (void)actPtr;
+    (void)clampedAmp;
+    return true;
+#endif
+}
+
+uint64_t AndroidNativeBridge::GetHapticTriggerCount() const {
+    auto& st = State();
+    std::lock_guard<std::mutex> lock(st.mtx);
+    return st.hapticCount;
+}
+
+uint32_t AndroidNativeBridge::GetLastHapticDurationMs() const {
+    auto& st = State();
+    std::lock_guard<std::mutex> lock(st.mtx);
+    return st.lastHapticDurationMs;
 }
 
 void AndroidNativeBridge::LogInfo(const char* tag, const char* msg) {
