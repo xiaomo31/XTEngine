@@ -161,9 +161,10 @@ def needs_rebuild(src):
         return True
     try:
         text = open(dep, "r", encoding="utf-8").read().replace("\\\n", " ")
-        if ":" not in text:
+        first_rule = text.splitlines()[0] if text.splitlines() else ""
+        if ":" not in first_rule:
             return True
-        deps = text.split(":", 1)[1].split()
+        deps = first_rule.split(":", 1)[1].split()
         for d in deps:
             if not os.path.exists(d) or os.path.getmtime(d) > obj_mtime:
                 return True
