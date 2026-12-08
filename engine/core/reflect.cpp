@@ -525,10 +525,165 @@ bool ReflectionRegistry::SetEntityString(ecs::World& world, ecs::EntityId entity
     return true;
 }
 
+std::string ReflectionRegistry::SerializeFieldJson(const FieldInfo& f, const void* compPtr) {
+    if (!compPtr) return "null";
+    const auto* base = static_cast<const uint8_t*>(compPtr);
+    std::ostringstream os;
+    switch (f.type) {
+        case FieldType::Bool: {
+            bool b = false;
+            std::memcpy(&b, base + f.offset, sizeof(bool));
+            os << (b ? "true" : "false");
+            break;
+        }
+        case FieldType::Int32: {
+            int32_t v = 0;
+            std::memcpy(&v, base + f.offset, sizeof(int32_t));
+            os << v;
+            break;
+        }
+        case FieldType::UInt32:
+        case FieldType::EnumU32: {
+            uint32_t v = 0u;
+            std::memcpy(&v, base + f.offset, sizeof(uint32_t));
+            os << v;
+            break;
+        }
+        case FieldType::UInt8:
+        case FieldType::EnumU8: {
+            uint8_t v = 0u;
+            std::memcpy(&v, base + f.offset, sizeof(uint8_t));
+            os << static_cast<uint32_t>(v);
+            break;
+        }
+        case FieldType::Float: {
+            float v = 0.0f;
+            std::memcpy(&v, base + f.offset, sizeof(float));
+            os << FmtFloat(v);
+            break;
+        }
+        case FieldType::Vec3:
+        case FieldType::Color3: {
+            Vec3 v{};
+            (void)GetFieldVec3(compPtr, f, v);
+            os << "[" << FmtFloat(v.x) << "," << FmtFloat(v.y) << "," << FmtFloat(v.z) << "]";
+            break;
+        }
+        case FieldType::Color4: {
+            float c[4]{};
+            std::memcpy(c, base + f.offset, sizeof(c));
+            os << "[" << FmtFloat(c[0]) << "," << FmtFloat(c[1]) << "," << FmtFloat(c[2]) << ","
+               << FmtFloat(c[3]) << "]";
+            break;
+        }
+        case FieldType::Quat: {
+            Quat q{};
+            std::memcpy(&q, base + f.offset, sizeof(Quat));
+            os << "[" << FmtFloat(q.x) << "," << FmtFloat(q.y) << "," << FmtFloat(q.z) << ","
+               << FmtFloat(q.w) << "]";
+            break;
+        }
+        case FieldType::String: {
+            std::string s;
+            (void)GetFieldString(compPtr, f, s);
+            os << "\"" << EscapeJson(s) << "\"";
+            break;
+        }
+    }
+    return os.str();
+}
+
+bool ReflectionRegistry::FieldsEqual(const FieldInfo& f, const void* aPtr,
+                                     const void* bPtr) noexcept {
+    if (!aPtr || !bPtr) return aPtr == bPtr;
+    const auto* a = static_cast<const uint8_t*>(aPtr);
+    const auto* b = static_cast<const uint8_t*>(bPtr);
+    constexpr float kEps = 1e-4f;
+    switch (f.type) {
+        case FieldType::Bool: {
+            bool va = false, vb = false;
+            std::memcpy(&va, a + f.offset, sizeof(bool));
+            std::memcpy(&vb, b + f.offset, sizeof(bool));
+            return va == vb;
+        }
+        case FieldType::Int32: {
+            int32_t va = 0, vb = 0;
+            std::memcpy(&va, a + f.offset, sizeof(int32_t));
+            std::memcpy(&vb, b + f.offset, sizeof(int32_t));
+            return va == vb;
+        }
+        case FieldType::UInt32:
+        case FieldType::EnumU32: {
+            uint32_t va = 0u, vb = 0u;
+            std::memcpy(&va, a + f.offset, sizeof(uint32_t));
+            std::memcpy(&vb, b + f.offset, sizeof(uint32_t));
+            return va == vb;
+        }
+        case FieldType::UInt8:
+        case FieldType::EnumU8: {
+            uint8_t va = 0u, vb = 0u;
+            std::memcpy(&va, a + f.offset, sizeof(uint8_t));
+            std::memcpy(&vb, b + f.offset, sizeof(uint8_t));
+            return va == vb;
+        }
+        case FieldType::Float: {
+            float va = 0.0f, vb = 0.0f;
+            std::memcpy(&va, a + f.offset, sizeof(float));
+            std::memcpy(&vb, b + f.offset, sizeof(float));
+            return std::fabs(va - vb) <= kEps;
+        }
+        case FieldType::Vec3:
+        case FieldType::Color3: {
+            Vec3 va{}, vb{};
+            (void)GetFieldVec3(aPtr, f, va);
+            (void)GetFieldVec3(bPtr, f, vb);
+            return std::fabs(va.x - vb.x) <= kEps && std::fabs(va.y - vb.y) <= kEps &&
+                   std::fabs(va.z - vb.z) <= kEps;
+        }
+        case FieldType::Color4: {
+            float ca[4]{}, cb[4]{};
+            std::memcpy(ca, a + f.offset, sizeof(ca));
+            std::memcpy(cb, b + f.offset, sizeof(cb));
+            return std::fabs(ca[0] - cb[0]) <= kEps && std::fabs(ca[1] - cb[1]) <= kEps &&
+                   std::fabs(ca[2] - cb[2]) <= kEps && std::fabs(ca[3] - cb[3]) <= kEps;
+        }
+        case FieldType::Quat: {
+            Quat qa{}, qb{};
+            std::memcpy(&qa, a + f.offset, sizeof(Quat));
+            std::memcpy(&qb, b + f.offset, sizeof(Quat));
+            return std::fabs(qa.x - qb.x) <= kEps && std::fabs(qa.y - qb.y) <= kEps &&
+                   std::fabs(qa.z - qb.z) <= kEps && std::fabs(qa.w - qb.w) <= kEps;
+        }
+        case FieldType::String: {
+            const auto* sa = reinterpret_cast<const std::string*>(a + f.offset);
+            const auto* sb = reinterpret_cast<const std::string*>(b + f.offset);
+            return *sa == *sb;
+        }
+    }
+    return false;
+}
+
+std::string ReflectionRegistry::ComputeComponentDiffJson(const ComponentTypeInfo& comp,
+                                                         const void* basePtr,
+                                                         const void* targetPtr) {
+    if (!basePtr || !targetPtr) return "{}";
+    std::ostringstream os;
+    os << "{";
+    bool first = true;
+    for (const auto& f : comp.fields) {
+        if (!f.IsSerializable()) continue;
+        if (FieldsEqual(f, basePtr, targetPtr)) continue;
+        if (!first) os << ",";
+        first = false;
+        os << "\"" << EscapeJson(f.name) << "\":" << SerializeFieldJson(f, targetPtr);
+    }
+    os << "}";
+    return os.str();
+}
+
 std::string ReflectionRegistry::SerializeComponentJson(const ComponentTypeInfo& comp,
                                                        const void* compPtr) {
     if (!compPtr) return "{}";
-    const auto* base = static_cast<const uint8_t*>(compPtr);
     std::ostringstream os;
     os << "{";
     bool first = true;
@@ -536,68 +691,7 @@ std::string ReflectionRegistry::SerializeComponentJson(const ComponentTypeInfo& 
         if (!f.IsSerializable()) continue;
         if (!first) os << ",";
         first = false;
-        os << "\"" << EscapeJson(f.name) << "\":";
-        switch (f.type) {
-            case FieldType::Bool: {
-                bool b = false;
-                std::memcpy(&b, base + f.offset, sizeof(bool));
-                os << (b ? "true" : "false");
-                break;
-            }
-            case FieldType::Int32: {
-                int32_t v = 0;
-                std::memcpy(&v, base + f.offset, sizeof(int32_t));
-                os << v;
-                break;
-            }
-            case FieldType::UInt32:
-            case FieldType::EnumU32: {
-                uint32_t v = 0u;
-                std::memcpy(&v, base + f.offset, sizeof(uint32_t));
-                os << v;
-                break;
-            }
-            case FieldType::UInt8:
-            case FieldType::EnumU8: {
-                uint8_t v = 0u;
-                std::memcpy(&v, base + f.offset, sizeof(uint8_t));
-                os << static_cast<uint32_t>(v);
-                break;
-            }
-            case FieldType::Float: {
-                float v = 0.0f;
-                std::memcpy(&v, base + f.offset, sizeof(float));
-                os << FmtFloat(v);
-                break;
-            }
-            case FieldType::Vec3:
-            case FieldType::Color3: {
-                Vec3 v{};
-                (void)GetFieldVec3(compPtr, f, v);
-                os << "[" << FmtFloat(v.x) << "," << FmtFloat(v.y) << "," << FmtFloat(v.z) << "]";
-                break;
-            }
-            case FieldType::Color4: {
-                float c[4]{};
-                std::memcpy(c, base + f.offset, sizeof(c));
-                os << "[" << FmtFloat(c[0]) << "," << FmtFloat(c[1]) << "," << FmtFloat(c[2]) << ","
-                   << FmtFloat(c[3]) << "]";
-                break;
-            }
-            case FieldType::Quat: {
-                Quat q{};
-                std::memcpy(&q, base + f.offset, sizeof(Quat));
-                os << "[" << FmtFloat(q.x) << "," << FmtFloat(q.y) << "," << FmtFloat(q.z) << ","
-                   << FmtFloat(q.w) << "]";
-                break;
-            }
-            case FieldType::String: {
-                std::string s;
-                (void)GetFieldString(compPtr, f, s);
-                os << "\"" << EscapeJson(s) << "\"";
-                break;
-            }
-        }
+        os << "\"" << EscapeJson(f.name) << "\":" << SerializeFieldJson(f, compPtr);
     }
     os << "}";
     return os.str();
@@ -897,6 +991,8 @@ void ReflectionRegistry::RegisterBuiltinComponents() {
         ENG_REFLECT_RANGE(drag, "DRAG", FieldType::Float, 0.0f, 4.0f, 0.05f, kFieldDefault)
         ENG_REFLECT_RANGE(sizeStart, "SIZE 0", FieldType::Float, 0.005f, 2.0f, 0.01f, kFieldDefault)
         ENG_REFLECT_RANGE(sizeEnd, "SIZE 1", FieldType::Float, 0.002f, 3.0f, 0.01f, kFieldDefault)
+        ENG_REFLECT_RANGE(colorStart, "COLOR 0", FieldType::Color4, 0.0f, 1.0f, 0.02f, kFieldDefault)
+        ENG_REFLECT_RANGE(colorEnd, "COLOR 1", FieldType::Color4, 0.0f, 1.0f, 0.02f, kFieldDefault)
         ENG_REFLECT_RANGE(softDepthFade, "SOFT FADE", FieldType::Float, 0.0f, 3.0f, 0.05f, kFieldDefault)
         ENG_REFLECT_RANGE(stretchScale, "STRETCH", FieldType::Float, 1.0f, 16.0f, 0.25f, kFieldDefault)
         ENG_REFLECT_FIELD(additiveBlend, "ADDITIVE", FieldType::Bool, kFieldDefault)
@@ -948,6 +1044,12 @@ void ReflectionRegistry::RegisterBuiltinComponents() {
         ENG_REFLECT_RANGE(homeRadius, "HOME RAD", FieldType::Float, 5.0f, 80.0f, 1.0f, kFieldDefault)
         ENG_REFLECT_RANGE(minAltitude, "MIN ALT", FieldType::Float, 1.5f, 25.0f, 0.25f, kFieldDefault)
         ENG_REFLECT_RANGE(maxAltitude, "MAX ALT", FieldType::Float, 4.0f, 40.0f, 0.25f, kFieldDefault)
+    ENG_REFLECT_COMPONENT_END(*this);
+
+    ENG_REFLECT_COMPONENT_BEGIN(PrefabInstanceComponent, "PREFAB INSTANCE", "Assets")
+        ENG_REFLECT_FIELD(prefabVfsPath, "PREFAB", FieldType::String, kFieldDefault)
+        ENG_REFLECT_FIELD(prefabNodeIndex, "NODE IDX", FieldType::UInt32, kFieldPersistentState)
+        ENG_REFLECT_FIELD(overridesJson, "OVERRIDES", FieldType::String, kFieldDefault)
     ENG_REFLECT_COMPONENT_END(*this);
 }
 

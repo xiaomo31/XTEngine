@@ -103,6 +103,7 @@ SRCS=(
     engine/core/reflect.cpp
     engine/assets/file_watcher.cpp
     engine/assets/asset_manager.cpp
+    engine/assets/prefab.cpp
     engine/ecs/world.cpp
     engine/ecs/render_scene_bridge.cpp
     engine/physics/dynamic_bvh.cpp
@@ -127,6 +128,8 @@ SRCS=(
     engine/ai/behavior_tree.cpp
     engine/ai/boids_system.cpp
     engine/ai/ai_system.cpp
+    engine/ui/ttf_sdf_font.cpp
+    engine/ui/flex_ui.cpp
     engine/editor/undo_stack.cpp
     engine/editor/gizmo_3d.cpp
     engine/editor/editor_context.cpp

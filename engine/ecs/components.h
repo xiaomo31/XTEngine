@@ -406,4 +406,12 @@ struct BoidAgentComponent {
     float wingPhase = 0.0f;
 };
 
+// --- E12: Hierarchical Prefab Instance & Reflection-Driven Property Overrides (ENG-C-14) ---
+
+struct PrefabInstanceComponent {
+    std::string prefabVfsPath;     // e.g. "assets://prefabs/harbor_lantern.prefab.json"
+    uint32_t prefabNodeIndex = 0u; // Node index inside the .prefab.json hierarchy (0 = root)
+    std::string overridesJson = "{}"; // Minimal JSON diff: {"ComponentName":{"field":value,...}}
+};
+
 }  // namespace engine::ecs

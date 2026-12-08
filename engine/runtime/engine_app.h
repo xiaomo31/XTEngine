@@ -19,6 +19,8 @@
 #include "engine/physics/physics_world.h"
 #include "engine/script/hot_reload_manager.h"
 #include "engine/terrain/terrain_system.h"
+#include "engine/ui/flex_ui.h"
+#include "engine/ui/ttf_sdf_font.h"
 #include "engine/vfx/particle_system.h"
 #include "engine/renderer/scene_renderer.h"
 #include "engine/renderer/ui/debug_ui.h"
@@ -118,6 +120,8 @@ public:
     const terrain::TerrainSystem& GetTerrain() const noexcept { return terrain_; }
     ai::AiSystem& GetAi() noexcept { return ai_; }
     const ai::AiSystem& GetAi() const noexcept { return ai_; }
+    ui::SdfFontAtlas& GetSdfFont() noexcept { return sdfFont_; }
+    const ui::SdfFontAtlas& GetSdfFont() const noexcept { return sdfFont_; }
     renderer::SceneRenderer* GetRenderer() noexcept { return sceneRenderer_.get(); }
     renderer::ui::DebugUiContext& GetDebugUi() noexcept { return debugUi_; }
     const ecs::BridgeSyncStats& GetLastBridgeStats() const noexcept { return lastBridgeStats_; }
@@ -158,6 +162,18 @@ protected:
         (void)renderer;
         (void)bridgeStats;
     }
+    // E12: Flex elastic game UI + TrueType SDF bilingual Chinese/English vector text (single DrawCall)
+    virtual bool OnBuildFlexUi(ecs::World& world, ui::SdfFontAtlas& font, float viewportW,
+                               float viewportH, const ui::UiPointerState& pointer,
+                               std::vector<renderer::passes::HudVertex>& outOverlayVerts) {
+        (void)world;
+        (void)font;
+        (void)viewportW;
+        (void)viewportH;
+        (void)pointer;
+        (void)outOverlayVerts;
+        return false;
+    }
     virtual void OnShutdown(ecs::World& world) { (void)world; }
 
 private:
@@ -180,6 +196,7 @@ private:
     vfx::ParticleSystem particles_;
     terrain::TerrainSystem terrain_;
     ai::AiSystem ai_;
+    ui::SdfFontAtlas sdfFont_{};
     uint64_t lastOceanFieldGen_ = 0u;
     GameplayInput gameplayInput_{};
     bool freeCamKeyboardEnabled_ = true;

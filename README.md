@@ -45,9 +45,10 @@
   - `engine/renderer/ui/debug_ui.{h,cpp}`：M18 内置零外部依赖即时模式交互调试 UI（可拖动/可折叠/可滚动悬浮面板、折叠分组、Checkbox、连续拖拽滑块、枚举选择器、双列按钮、操作 Toast 与鼠标/滚轮输入捕获隔离）
   - `engine/renderer/scene_preset.{h,cpp}`：M18 零外部依赖渲染预设 JSON 序列化/反序列化与文件存取（支持全部光照/光追/体积雾/DOF/调色/资产路径参数与越界安全钳制）
   - `engine/renderer/scene/fps_camera.{h,cpp}`：平台无关 3D FPS 漫游相机、`[0, 1]` 深度透视/逆透视矩阵、TAA Halton(2,3) 抖动投影与 Gribb-Hartmann 世界视锥平面提取
-- `engine/`：**XTEngine** 顶层游戏引擎运行时层（**E1～E8 全部达成**，严格遵循 `ENG-C-01` 零原生图形/窗口类型、帧内零 `WaitIdle`、音频回调零锁/零堆分配 `ENG-C-09`，仅依赖 `engine/renderer/` 与 `engine/rhi/platform/` 抽象契约，独立构建为 `libxtengine.a`）：
-  - `engine/core/`：`math.h`（`Vec3`/`Quat`/`Mat3`/`Mat4`/`Aabb`）、`job_system.{h,cpp}`（Work-Helping 防死锁多线程作业系统）、`event_bus.h`（类型安全同步+延迟事件总线）、`vfs.{h,cpp}`（`assets://`/`res://`/`user://` 虚拟文件系统与二进制读写）、`fixed_clock.h`（确定性固定步长与防死亡螺旋时钟）与 `reflect.{h,cpp}`（E7 零依赖 C++20 组件反射注册表、`ENG_REFLECT_*` 宏、覆盖全部 16 类 ECS 组件与通用反射 JSON 序列化）
-  - `engine/assets/`：`asset_types.h`（128-bit 确定性 `AssetId` 与类型句柄）、`file_watcher.{h,cpp}`（跨平台零依赖轮询文件监听）与 `asset_manager.{h,cpp}`（`JobSystem` 后台异步解码 glTF/KTX2/HDR + 2ms 帧预算主线程 GPU Mega-Buffer/BLAS 上传、占位→就绪无缝切换、引用计数 GC 回收与磁盘热重载）
+- `engine/`：**XTEngine** 顶层游戏引擎运行时层（**Phase 1 E1～E8 与 Phase 2 E9～E12 全部达成**，严格遵循 `ENG-C-01` 零原生图形/窗口类型、帧内零 `WaitIdle`、音频回调零锁/零堆分配 `ENG-C-09`，仅依赖 `engine/renderer/` 与 `engine/rhi/platform/` 抽象契约，独立构建为 `libxtengine.a`）：
+  - `engine/core/`：`math.h`（`Vec3`/`Quat`/`Mat3`/`Mat4`/`Aabb`）、`job_system.{h,cpp}`（Work-Helping 防死锁多线程作业系统）、`event_bus.h`（类型安全同步+延迟事件总线）、`vfs.{h,cpp}`（`assets://`/`res://`/`user://` 虚拟文件系统与二进制读写）、`fixed_clock.h`（确定性固定步长与防死亡螺旋时钟）与 `reflect.{h,cpp}`（零依赖 C++20 组件反射注册表、`ENG_REFLECT_*` 宏、覆盖全部 21 类 ECS 组件与通用反射 JSON 序列化/差量比对）
+  - `engine/assets/`：`asset_types.h`（128-bit 确定性 `AssetId` 与类型句柄）、`file_watcher.{h,cpp}`（跨平台零依赖轮询文件监听）、`asset_manager.{h,cpp}`（`JobSystem` 后台异步解码 glTF/KTX2/HDR + 2ms 帧预算主线程 GPU Mega-Buffer/BLAS 上传、占位→就绪无缝切换、引用计数 GC 回收与磁盘热重载）与 `prefab.{h,cpp}`（E12 全反射驱动 `.prefab.json` 层级预制体存取、实例化、最小覆写差量 `overridesJson` 与原型同步传播 `ENG-C-14`）
+  - `engine/ui/`：E12 `ttf_sdf_font.{h,cpp}`（零外部依赖 TrueType `glyf`/`cmap` 4&12 解析、非零环绕精确 SDF 栅格化、内置矢量 SDF 兜底、安全 UTF-8 解码与 $O(1)$ 动态 LRU `R8Unorm` 字形图集）与 `flex_ui.{h,cpp}`（Flex 弹性布局、`SafeAreaInsets` 与单 DrawCall 双语游戏 UI 画布 `UiCanvas`）
   - `engine/ecs/`：`entity.h`（64-bit 代际安全 `EntityId`）、`sparse_set.h`（`O(1)` 连续内存容器）、`components.h`（`Tag`/`Transform`/`Hierarchy`/`MeshRenderer`/`Light`/`Camera`/`Atmosphere`/`Ocean`/`RigidBody`/`Collider`/`Buoyancy`/`CharacterController`/`Animator`/`BoneAttachment`/`AudioSource`/`AudioListener`/`ScriptBehavior`）、`world.{h,cpp}`（拓扑缓存 10K 3 级层级稳态 `0.45 ms` 矩阵更新、环检测与零依赖 `.scene.json` 无损序列化）及 `render_scene_bridge.{h,cpp}`（零 `WaitIdle` 增量实体/流式 glTF 占位切换/插值/多光源/大气/海洋渲染桥接与反向槽位映射）
   - `engine/physics/`：`dynamic_bvh.{h,cpp}`（SAH 动态膨胀 AABB 树、宽相查询与射线加速）、`ocean_height_field.{h,cpp}`（镜像 M23 `ocean_water.vert` 双倍频周期双线性波浪采样器）、`narrow_phase.{h,cpp}`（Sphere/OBB/Capsule/StaticMesh 精确碰撞与 SAT 4 点裁剪接触流形）及 `physics_world.{h,cpp}`（`IPhysicsWorld` 抽象与内置 8 迭代 Sequential Impulse 确定性刚体求解、休眠唤醒、多点阿基米德 M23 FFT 海洋浮力与 Capsule Sweep-and-Slide 角色控制器 KCC）
   - `engine/animation/`：`pose.{h,cpp}`（glTF 2.0 蒙皮骨架与 15 骨骼人形 `Skeleton`/`LocalPose`/`BoneMask`/`AnimationClip`）、`blend_tree.{h,cpp}`（`BlendTree1D` 相位同步混合、`BlendTree2D` Johansen 梯度带混合、`AnimationStateMachine` 平滑 Cross-Fade/遮罩叠加层与事件帧）、`ik_solver.{h,cpp}`（解析余弦定理 2-Bone IK、解剖限位 LookAt IK 与物理 Raycast 双脚台阶贴合 IK）、`procedural_humanoid.{h,cpp}` 与 `animation_system.{h,cpp}`（ECS 动画状态机/IK 驱动与子实体骨骼绑定同步）
@@ -94,10 +95,11 @@
   - `test_e9_gpu_particles`：XTEngine E9 / M24 GPU Compute 粒子特效与深度软粒子双端实机验证套件（`ParticleEmitterComponent` 17 字段反射与 `.scene.json` 无损往返、`ParticleSystem` `ENG-C-11` 32,768 池容量封顶、Workgroup 64× 共享内存原子归约仿真与 `DrawIndirect` Alpha+Additive 软粒子渲染、实机深度遮挡 0 漏画、`PARTICLES` 第 21 诊断视图、24K 压测与动态 Resize，Adreno 840 日落港全套 VFX 实测 `0.44 ms` 且与 Lavapipe 像素一致）
   - `test_e10_terrain_foliage`：XTEngine E10 / M25 实时 CDLOD 海岛地形、GPU Compute 风动植被与共享精确高度场物理双端实机验证套件（`TerrainComponent` 7 字段反射与 `.scene.json` 无损往返、`ENG-C-12` 500 随机子格点 CPU/GPU 误差 `0.000 mm` 与 2D DDA Raycast 误差 `0.0067 mm`、动态刚体稳态落点 `-0.47 mm` 与 KCC 沿西沙滩坡道平滑爬坡、CDLOD 4 层生态混合 + 万株风动 5 叶草丛 + `TERRAIN` 第 22 诊断视图 + 零 `WaitIdle` 动态种子重建与 Resize，Adreno 840 实测 `TerrainFoliagePass = 1.55 ms` 且与 Lavapipe 像素一致）
   - `test_e11_navmesh_ai_boids`：XTEngine E11 AI 导航（NavMesh + A\* + Funnel + RVO）、行为树与 3D Boids 生态验证套件（`NavAgentComponent`/`BoidAgentComponent` 反射与 `.scene.json` 无损往返、102×88 港口+岛屿 NavMesh 烘焙 `2.30 ms`、`ENG-C-13` 确定性寻路与深水/陡坡过滤 + 不可达优雅失败、RVO 对向无碰避让、行为树驱动守望者 NPC 巡逻↔挥手迎宾切换及 64 只海鸥 Boids 并行更新实测 `0.041–0.078 ms/tick < 0.3 ms`）
+  - `test_e12_sdf_ui_prefab`：XTEngine E12 零依赖 TrueType/SDF 中英文矢量字体、Flex 弹性布局 UI 与 `.prefab.json` 反射覆写验证套件（UTF-8 解码与畸形字节安全容错、系统拉丁+中文 TTF 精确 SDF 栅格化与 16 槽 LRU 淘汰压测、Flex 弹性布局与 `SafeAreaInsets` 命中检测、第 21 类反射组件 `PrefabInstanceComponent` `.scene.json` 往返与原型同步传播 `ENG-C-14`，以及 Adreno 840 & Lavapipe 双端单 DrawCall 双语 SDF UI 渲染、帧内零 `WaitIdle` 动态图集重上传与动态 Resize 像素一致验证）
 
 ## 构建与运行
 
-默认构建并运行全部 37 套契约/Vulkan 端到端测试、`libharbor_gameplay.so`、`window_app` 与 `engine_demo`：
+默认构建并运行全部 38 套契约/Vulkan 端到端测试、`libharbor_gameplay.so`、`window_app` 与 `engine_demo`：
 
 ```bash
 make test

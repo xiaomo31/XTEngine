@@ -683,6 +683,10 @@ public:
     void SetLensEffects(float chromaticAberration, float filmGrain) noexcept;
     void ApplyLivePresetConfig(const SceneRendererConfig& preset) noexcept;
     void SetCustomOverlayVertices(std::span<const passes::HudVertex> verts);
+    // E12：提交动态更新的 R8Unorm SDF 矢量字形图集（帧内经池化 Staging 异步上传，零 WaitIdle）
+    void UpdateSdfFontAtlas(uint32_t width, uint32_t height, std::span<const uint8_t> r8Pixels);
+    void SetSuppressDefaultHudPanel(bool suppress) noexcept { suppressDefaultHudPanel_ = suppress; }
+    bool IsDefaultHudPanelSuppressed() const noexcept { return suppressDefaultHudPanel_; }
 
     SceneRendererStats GetLastFrameStats() const noexcept { return lastStats_; }
     bool IsGpuDrivenActive() const noexcept {
@@ -1110,6 +1114,7 @@ private:
 
     // M18：附加交互式调试 UI 顶点缓存（零拷贝合批至 DebugHudPass 单 DrawCall）
     std::vector<passes::HudVertex> customOverlayVertices_;
+    bool suppressDefaultHudPanel_ = false;
 };
 
 }  // namespace renderer

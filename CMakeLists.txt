@@ -106,6 +106,7 @@ add_library(xtengine STATIC
     engine/core/reflect.cpp
     engine/assets/file_watcher.cpp
     engine/assets/asset_manager.cpp
+    engine/assets/prefab.cpp
     engine/ecs/world.cpp
     engine/ecs/render_scene_bridge.cpp
     engine/physics/dynamic_bvh.cpp
@@ -130,6 +131,8 @@ add_library(xtengine STATIC
     engine/ai/behavior_tree.cpp
     engine/ai/boids_system.cpp
     engine/ai/ai_system.cpp
+    engine/ui/ttf_sdf_font.cpp
+    engine/ui/flex_ui.cpp
     engine/editor/undo_stack.cpp
     engine/editor/gizmo_3d.cpp
     engine/editor/editor_context.cpp
@@ -197,7 +200,8 @@ foreach(eng_test_name
     test_e8_playable_demo
     test_e9_gpu_particles
     test_e10_terrain_foliage
-    test_e11_navmesh_ai_boids)
+    test_e11_navmesh_ai_boids
+    test_e12_sdf_ui_prefab)
     add_executable(${eng_test_name} tests/${eng_test_name}.cpp)
     target_link_libraries(${eng_test_name} PRIVATE xtengine)
     add_test(NAME ${eng_test_name} COMMAND ${eng_test_name} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

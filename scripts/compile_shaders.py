@@ -99,6 +99,8 @@ SHADER_SPECS = [
     ("foliage_cull.comp", "kFoliageCullCompSpv", "Compute", "vulkan1.2"),
     ("foliage_wind.vert", "kFoliageWindVertSpv", "Vertex", "vulkan1.2"),
     ("foliage_wind.frag", "kFoliageWindFragSpv", "Fragment", "vulkan1.2"),
+    ("hud_sdf.vert", "kHudSdfVertSpv", "Vertex", "vulkan1.2"),
+    ("hud_sdf.frag", "kHudSdfFragSpv", "Fragment", "vulkan1.2"),
 ]
 
 

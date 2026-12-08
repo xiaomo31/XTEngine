@@ -98,6 +98,8 @@ struct HudOverlayData {
     uint32_t imeSelectionLength = 0;
     std::string committedText;
     uint32_t droppedFileCount = 0;
+    // E12：设为 true 时仅绘制 extraVertices（供纯 SDF / Flex UI 视图或自动化测试隔离对比使用）
+    bool suppressDefaultPanel = false;
 };
 
 struct HudVertex {
@@ -122,35 +124,68 @@ public:
     void Shutdown();
 
     rhi::Handle<rhi::Texture> GetFontAtlasTexture() const noexcept { return fontAtlasTex_; }
-    void MarkAtlasUploaded() noexcept { atlasNeedsInitialBarrier_ = false; }
+    rhi::Handle<rhi::Texture> GetSdfAtlasTexture() const noexcept { return sdfAtlasTex_; }
+    void MarkAtlasUploaded() noexcept {
+        atlasNeedsInitialBarrier_ = false;
+        sdfAtlasNeedsInitialBarrier_ = false;
+        sdfTexInitialized_ = true;
+    }
     uint32_t GetLastVertexCount() const noexcept { return lastVertexCount_; }
 
-    // 生成本帧 2D 面板与 5x7 位图字符顶点（可附加外部交互 UI 顶点合批），并从 ResourcePool 获取并填充 Upload 顶点缓冲
+    // E12：提交动态更新的 R8Unorm SDF 矢量字形图集像素（零 WaitIdle，帧内经池化 Staging 上传）
+    void StageSdfAtlas(uint32_t width, uint32_t height, std::span<const uint8_t> r8Pixels);
+    bool HasPendingSdfUpload() const noexcept { return sdfUploadPending_; }
+    uint32_t GetSdfAtlasWidth() const noexcept { return sdfAtlasW_; }
+    uint32_t GetSdfAtlasHeight() const noexcept { return sdfAtlasH_; }
+
+    [[nodiscard]] rhi::Result PrepareSdfAtlasUpload(rhi::ResourcePool& resourcePool,
+                                                    rhi::Handle<rhi::Buffer>& outPooledStaging);
+
+    // 生成本帧 2D 面板与 5x7 位图字符顶点（可附加外部交互 UI / SDF 文本顶点合批），并从 ResourcePool 获取并填充 Upload 顶点缓冲
     [[nodiscard]] rhi::Result PrepareFrameVertices(
         rhi::ResourcePool& resourcePool, uint32_t fbWidth, uint32_t fbHeight,
         const HudOverlayData& data, rhi::Handle<rhi::Buffer>& outPooledVb,
         std::span<const HudVertex> extraVertices = {});
 
-    // 在目标颜色附件视图上以 Alpha 混合叠加绘制自绘调试面板与 IME 文本框
+    // 在目标颜色附件视图上以 Alpha 混合叠加绘制自绘调试面板、Flex UI 与 SDF 中英矢量文本（单 DrawCall）
     [[nodiscard]] rhi::Result RecordOverlay(rhi::CommandList& cmd,
                                             rhi::DescriptorCache& descriptorCache,
                                             rhi::Handle<rhi::TextureView> targetView,
                                             uint32_t fbWidth, uint32_t fbHeight,
-                                            rhi::Handle<rhi::Buffer> vertexBuffer);
+                                            rhi::Handle<rhi::Buffer> vertexBuffer,
+                                            rhi::Handle<rhi::Buffer> sdfStagingBuffer = {});
 
 private:
+    struct RetiredSdfTexture {
+        rhi::Handle<rhi::Texture> tex{};
+        rhi::Handle<rhi::TextureView> view{};
+    };
+
     [[nodiscard]] rhi::Result RebuildPipeline(rhi::Format targetFormat);
+    [[nodiscard]] rhi::Result EnsureSdfAtlasTexture(uint32_t width, uint32_t height);
 
     rhi::Device* device_ = nullptr;
     rhi::Format currentTargetFormat_ = rhi::Format::Undefined;
     bool atlasNeedsInitialBarrier_ = false;
+    bool sdfAtlasNeedsInitialBarrier_ = false;
+    bool sdfTexInitialized_ = false;
+    bool sdfUploadPending_ = false;
+    uint32_t sdfAtlasW_ = 0;
+    uint32_t sdfAtlasH_ = 0;
+    uint32_t pendingSdfW_ = 0;
+    uint32_t pendingSdfH_ = 0;
     uint32_t lastVertexCount_ = 0;
 
     std::vector<HudVertex> cpuVertices_;
+    std::vector<uint8_t> pendingSdfPixels_;
+    std::vector<RetiredSdfTexture> retiredSdfTextures_;
 
     rhi::Handle<rhi::Texture> fontAtlasTex_{};
     rhi::Handle<rhi::TextureView> fontAtlasView_{};
     rhi::Handle<rhi::Sampler> nearestSampler_{};
+    rhi::Handle<rhi::Texture> sdfAtlasTex_{};
+    rhi::Handle<rhi::TextureView> sdfAtlasView_{};
+    rhi::Handle<rhi::Sampler> linearSampler_{};
     rhi::Handle<rhi::Shader> hudVs_{};
     rhi::Handle<rhi::Shader> hudFs_{};
     rhi::Handle<rhi::BindingLayout> bindingLayout_{};

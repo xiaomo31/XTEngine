@@ -2571,6 +2571,7 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         }
         if (config_.enableHudOverlay) {
             addPreTexUpload(hudPass_.GetFontAtlasTexture());
+            addPreTexUpload(hudPass_.GetSdfAtlasTexture());
         }
         addPreTexUpload(defaultShadowAoTex_);
         if (bindlessActive_) {
@@ -2703,6 +2704,7 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
 
         if (config_.enableHudOverlay && hudPass_.GetFontAtlasTexture().IsValid()) {
             addPostTexRead(hudPass_.GetFontAtlasTexture());
+            addPostTexRead(hudPass_.GetSdfAtlasTexture());
             hudPass_.MarkAtlasUploaded();
         }
         addPostTexRead(defaultShadowAoTex_);
@@ -3610,6 +3612,11 @@ void SceneRenderer::SetCustomOverlayVertices(std::span<const passes::HudVertex> 
     customOverlayVertices_.assign(verts.begin(), verts.end());
 }
 
+void SceneRenderer::UpdateSdfFontAtlas(uint32_t width, uint32_t height,
+                                       std::span<const uint8_t> r8Pixels) {
+    hudPass_.StageSdfAtlas(width, height, r8Pixels);
+}
+
 bool SceneRenderer::RequestPixelPick(float normX, float normY, uint64_t requestId) noexcept {
     if (!initialized_ || !visBufferActive_ || !visBufferPass_.IsSupported() || !bindlessActive_) {
         return false;
@@ -4274,6 +4281,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     rhi::Handle<rhi::Texture> pooledRawGtaoTex{};
     rhi::Handle<rhi::Texture> pooledCombinedShadowTex{};
     rhi::Handle<rhi::Buffer> pooledHudVb{};
+    rhi::Handle<rhi::Buffer> pooledSdfAtlasStaging{};
     rhi::Handle<rhi::Buffer> pooledStreamVbUpload{};
     rhi::Handle<rhi::Buffer> pooledStreamIbUpload{};
     rhi::Handle<rhi::Buffer> pooledStreamBlasPosUpload{};
@@ -4291,6 +4299,9 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         }
         if (pooledStreamVbUpload.IsValid()) {
             resourcePool_->ReleaseBuffer(pooledStreamVbUpload, toks);
+        }
+        if (pooledSdfAtlasStaging.IsValid()) {
+            resourcePool_->ReleaseBuffer(pooledSdfAtlasStaging, toks);
         }
         if (pooledHudVb.IsValid()) resourcePool_->ReleaseBuffer(pooledHudVb, toks);
         if (pooledCombinedShadowTex.IsValid()) {
@@ -5793,12 +5804,20 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         hud.imeSelectionLength = textState_.imeSelectionLength;
         hud.committedText = textState_.committedText;
         hud.droppedFileCount = textState_.droppedFileCount;
+        hud.suppressDefaultPanel = suppressDefaultHudPanel_;
 
         r = hudPass_.PrepareFrameVertices(*resourcePool_, displayWidth, displayHeight, hud,
                                           pooledHudVb, customOverlayVertices_);
         if (!r.ok()) {
             releaseFramePooled({});
             return r;
+        }
+        if (hudPass_.HasPendingSdfUpload()) {
+            r = hudPass_.PrepareSdfAtlasUpload(*resourcePool_, pooledSdfAtlasStaging);
+            if (!r.ok()) {
+                releaseFramePooled({});
+                return r;
+            }
         }
     }
 
@@ -8863,19 +8882,19 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             cl.EndRenderPass();
         });
 
-    // Pass 5: DebugHudOverlay (Graphics 队列，自绘调试统计与 IME 文本叠加层)
+    // Pass 5: DebugHudOverlay (Graphics 队列，自绘调试统计、Flex UI 与 SDF 中英矢量文本单 DrawCall 叠加层)
     rhi::Result hudRecordErr = rhi::Result::Success();
-    if (config_.enableHudOverlay && pooledHudVb.IsValid()) {
+    if (config_.enableHudOverlay && (pooledHudVb.IsValid() || pooledSdfAtlasStaging.IsValid())) {
         std::array<graph::PassResourceUsage, 1> hudUsages{{
             {vOutput, graph::ResourceAccess::WriteRenderTarget, {0, 1, 0, 1}},
         }};
         renderGraph_.AddPass(
             "DebugHudOverlay", rhi::QueueType::Graphics, hudUsages,
-            [this, vOutput, displayWidth, displayHeight, pooledHudVb, &hudRecordErr](
-                rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
+            [this, vOutput, displayWidth, displayHeight, pooledHudVb, pooledSdfAtlasStaging,
+             &hudRecordErr](rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
                 hudRecordErr = hudPass_.RecordOverlay(
                     cl, *descriptorCache_, res.GetTextureView(vOutput), displayWidth, displayHeight,
-                    pooledHudVb);
+                    pooledHudVb, pooledSdfAtlasStaging);
             });
     }
 

@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "engine/assets/prefab.h"
 #include "engine/core/math.h"
 #include "engine/ecs/components.h"
 #include "engine/ecs/world.h"
@@ -728,6 +729,212 @@ protected:
             }
             ui.EndPanel();
         }
+    }
+
+    bool OnBuildFlexUi(World& world, ui::SdfFontAtlas& font, float viewportW, float viewportH,
+                       const ui::UiPointerState& pointer,
+                       std::vector<renderer::passes::HudVertex>& outOverlayVerts) override {
+        if (viewportW < 420.0f || viewportH < 240.0f) return false;
+
+        uint32_t collected = 0u;
+        uint32_t total = 0u;
+        world.ForEach<ScriptBehaviorComponent>(
+            [&](EntityId, const ScriptBehaviorComponent& sb) {
+                if (sb.scriptClass != "SeaCrystalCollectible") return;
+                ++total;
+                if (sb.stateTag != 0) ++collected;
+            });
+
+        const ui::SafeAreaInsets safe{16.0f, 14.0f, 16.0f, 16.0f};
+        bool captured = false;
+        std::vector<std::string> clicked;
+
+        // 1. 底部居中弹性 Flex 双语 HUD（TrueType SDF 中英矢量字体 + 安全区适配 + 单 DrawCall 合批）
+        auto bar = ui::UiCanvas::MakePanel("e12_flex_bar", ui::FlexDirection::Column,
+                                           {0.05f, 0.09f, 0.16f, 0.84f}, 14.0f, 9.0f, 6.0f);
+        bar.interactive = true;
+        bar.style.anchor = ui::FlexAnchor::BottomCenter;
+        bar.style.minWidth = std::min(430.0f, viewportW * 0.56f);
+        bar.style.borderColor = {0.98f, 0.72f, 0.30f, 0.78f};
+
+        auto topRow = ui::UiCanvas::MakePanel("e12_top_row", ui::FlexDirection::Row,
+                                              {0.0f, 0.0f, 0.0f, 0.0f}, 0.0f, 0.0f, 10.0f);
+        topRow.style.borderWidth = 0.0f;
+        topRow.style.align = ui::FlexAlign::Center;
+        topRow.style.justify = ui::FlexJustify::SpaceBetween;
+
+        char titleBuf[160];
+        if (chineseUi_) {
+            std::snprintf(titleBuf, sizeof(titleBuf), "日落海岛港口  |  海上信标 %u/%u  |  灯笼 %u",
+                          collected, total, spawnedLanternCount_);
+        } else {
+            std::snprintf(titleBuf, sizeof(titleBuf),
+                          "SUNSET HARBOR  |  BEACONS %u/%u  |  LANTERNS %u", collected, total,
+                          spawnedLanternCount_);
+        }
+        auto titleLbl = ui::UiCanvas::MakeLabel("e12_title", titleBuf, 18.0f,
+                                                {1.0f, 0.92f, 0.68f, 1.0f});
+        titleLbl.style.flexGrow = 1.0f;
+        topRow.AddChild(std::move(titleLbl));
+
+        auto btnLang = ui::UiCanvas::MakeButton("btn_lang", chineseUi_ ? "EN" : "中文", 15.0f,
+                                                {0.16f, 0.28f, 0.44f, 0.92f});
+        auto btnSpawn = ui::UiCanvas::MakeButton(
+            "btn_prefab_spawn", chineseUi_ ? "+灯笼预制体" : "+PREFAB", 15.0f,
+            {0.22f, 0.34f, 0.24f, 0.94f});
+        auto btnMenu = ui::UiCanvas::MakeButton("btn_pause_menu", chineseUi_ ? "菜单" : "MENU",
+                                                15.0f, {0.34f, 0.22f, 0.16f, 0.94f});
+        topRow.AddChild(std::move(btnLang));
+        topRow.AddChild(std::move(btnSpawn));
+        topRow.AddChild(std::move(btnMenu));
+        bar.AddChild(std::move(topRow));
+
+        const float frac =
+            (total > 0u) ? (static_cast<float>(collected) / static_cast<float>(total)) : 0.0f;
+        auto prog = ui::UiCanvas::MakeProgressBar("e12_beacon_prog", frac, 8.0f,
+                                                  {0.98f, 0.76f, 0.28f, 0.96f});
+        bar.AddChild(std::move(prog));
+
+        ui::UiCanvas::EvaluateAndEmit(bar, font, viewportW, viewportH, safe, pointer,
+                                      outOverlayVerts, &clicked, &captured);
+
+        // 2. 居中双语暂停与预制体工坊菜单（Flex 弹性列布局）
+        if (pauseMenuOpen_) {
+            auto menu = ui::UiCanvas::MakePanel("e12_pause_menu", ui::FlexDirection::Column,
+                                                {0.04f, 0.07f, 0.13f, 0.93f}, 18.0f, 16.0f, 10.0f);
+            menu.interactive = true;
+            menu.style.anchor = ui::FlexAnchor::Center;
+            menu.style.minWidth = std::min(440.0f, viewportW - 48.0f);
+            menu.style.borderWidth = 2.0f;
+            menu.style.borderColor = {0.32f, 0.84f, 0.98f, 0.85f};
+
+            auto hdr = ui::UiCanvas::MakeLabel(
+                "menu_hdr",
+                chineseUi_ ? "日落海岛 · 菜单与预制体工坊 (E12)"
+                           : "SUNSET HARBOR · MENU & PREFAB WORKSHOP (E12)",
+                21.0f, {1.0f, 0.90f, 0.56f, 1.0f});
+            hdr.style.centerText = true;
+            menu.AddChild(std::move(hdr));
+
+            const auto fs = font.GetStats();
+            char statBuf[160];
+            if (chineseUi_) {
+                std::snprintf(statBuf, sizeof(statBuf),
+                              "SDF 矢量图集 %ux%u | 活跃字形 %u/%u | LRU 淘汰 %llu",
+                              fs.atlasSize, fs.atlasSize, fs.activeGlyphs, fs.capacity,
+                              static_cast<unsigned long long>(fs.evictionCount));
+            } else {
+                std::snprintf(statBuf, sizeof(statBuf),
+                              "SDF Atlas %ux%u | Cached Glyphs %u/%u | LRU Evictions %llu",
+                              fs.atlasSize, fs.atlasSize, fs.activeGlyphs, fs.capacity,
+                              static_cast<unsigned long long>(fs.evictionCount));
+            }
+            menu.AddChild(
+                ui::UiCanvas::MakeLabel("menu_sdf_stat", statBuf, 15.0f, {0.62f, 0.92f, 0.96f, 1.0f}));
+
+            menu.AddChild(ui::UiCanvas::MakeButton(
+                "menu_resume", chineseUi_ ? "继续探索  (RESUME)" : "RESUME EXPLORATION", 17.0f,
+                {0.14f, 0.36f, 0.44f, 0.95f}));
+            menu.AddChild(ui::UiCanvas::MakeButton(
+                "menu_spawn_lantern",
+                chineseUi_ ? "生成港口灯笼预制体  (.prefab.json)" : "SPAWN HARBOR LANTERN PREFAB",
+                17.0f, {0.20f, 0.36f, 0.24f, 0.95f}));
+            menu.AddChild(ui::UiCanvas::MakeButton(
+                "menu_sync_proto",
+                chineseUi_ ? "同步灯笼原型至全部实例  (保留覆写)"
+                           : "SYNC LANTERN PROTOTYPE (KEEP OVERRIDES)",
+                17.0f, {0.30f, 0.26f, 0.42f, 0.95f}));
+            menu.AddChild(ui::UiCanvas::MakeButton(
+                "menu_toggle_lang", chineseUi_ ? "切换界面语言: 中文 -> English"
+                                               : "SWITCH LANGUAGE: English -> 中文",
+                17.0f, {0.18f, 0.24f, 0.36f, 0.95f}));
+
+            bool menuCap = false;
+            ui::UiCanvas::EvaluateAndEmit(menu, font, viewportW, viewportH, safe, pointer,
+                                          outOverlayVerts, &clicked, &menuCap);
+            captured = captured || menuCap;
+        }
+
+        for (const auto& cid : clicked) {
+            if (cid == "btn_lang" || cid == "menu_toggle_lang") {
+                chineseUi_ = !chineseUi_;
+            } else if (cid == "btn_pause_menu" || cid == "menu_resume") {
+                pauseMenuOpen_ = !pauseMenuOpen_;
+            } else if (cid == "btn_prefab_spawn" || cid == "menu_spawn_lantern") {
+                SpawnHarborLanternPrefab(world);
+            } else if (cid == "menu_sync_proto") {
+                SyncHarborLanternPrototype(world);
+            }
+        }
+        return captured;
+    }
+
+    void SpawnHarborLanternPrefab(World& world) {
+        const std::string prefabPath = "assets://assets/prefabs/harbor_lantern.prefab.json";
+        assets::PrefabAsset lantern{};
+        std::string err;
+        if (!assets::LoadPrefabFromVfs(GetVfs(), prefabPath, lantern, &err)) {
+            GetDebugUi().ShowToast(("PREFAB LOAD ERR: " + err).c_str(), 2.2f, true);
+            return;
+        }
+
+        Vec3 spawnPos{2.5f + static_cast<float>(spawnedLanternCount_ % 5u) * 1.4f, 1.38f, -1.8f};
+        if (const auto* pTr = world.TryGet<TransformComponent>(playerEntity_)) {
+            const Vec3 pp = pTr->worldMatrix.ExtractTranslation();
+            const float angle = 0.65f * static_cast<float>(spawnedLanternCount_);
+            spawnPos = {pp.x + std::cos(angle) * 2.2f, pp.y + 0.35f, pp.z + std::sin(angle) * 2.2f};
+        }
+
+        // 每个实例赋予独特的灯柱颜色反射覆写（验证 ENG-C-14 原型同步时覆写 100% 保留）
+        static const float kPostPalette[4][3] = {
+            {0.42f, 0.28f, 0.16f},
+            {0.20f, 0.34f, 0.44f},
+            {0.38f, 0.22f, 0.28f},
+            {0.24f, 0.38f, 0.26f},
+        };
+        const auto& col = kPostPalette[spawnedLanternCount_ % 4u];
+        char ovBuf[160];
+        std::snprintf(ovBuf, sizeof(ovBuf),
+                      "{\"MeshRendererComponent\":{\"color\":[%.2f,%.2f,%.2f,1.0]}}", col[0],
+                      col[1], col[2]);
+
+        const EntityId root =
+            assets::InstantiatePrefab(world, lantern, prefabPath, spawnPos, ovBuf);
+        if (root != kInvalidEntity) {
+            ++spawnedLanternCount_;
+            GetDebugUi().ShowToast(
+                chineseUi_ ? "SPAWNED HARBOR LANTERN (.prefab.json)" : "SPAWNED HARBOR LANTERN",
+                1.8f, false);
+        }
+    }
+
+    void SyncHarborLanternPrototype(World& world) {
+        const std::string prefabPath = "assets://assets/prefabs/harbor_lantern.prefab.json";
+        assets::PrefabAsset proto{};
+        if (!assets::LoadPrefabFromVfs(GetVfs(), prefabPath, proto)) {
+            GetDebugUi().ShowToast("HARBOR LANTERN PREFAB NOT FOUND", 2.0f, true);
+            return;
+        }
+        // 在原型上轮换灯光亮度并广播至全部场景实例，同时保留每盏灯笼的位置与自定义灯柱色彩覆写
+        protoSyncToggle_ = !protoSyncToggle_;
+        const float newIntensity = protoSyncToggle_ ? 16.5f : 10.5f;
+        if (proto.nodes.size() >= 2u) {
+            for (auto& [compName, compJson] : proto.nodes[1].components) {
+                if (compName == "LightComponent") {
+                    char lbuf[256];
+                    std::snprintf(lbuf, sizeof(lbuf),
+                                  "{\"kind\":0,\"color\":[1.0,%.2f,%.2f],\"intensity\":%.1f,"
+                                  "\"range\":16.0,\"innerConeDeg\":25,\"outerConeDeg\":45,\"enabled\":true}",
+                                  protoSyncToggle_ ? 0.86f : 0.74f,
+                                  protoSyncToggle_ ? 0.56f : 0.34f, newIntensity);
+                    compJson = lbuf;
+                }
+            }
+        }
+        const uint32_t synced = assets::SyncPrototypeToWorld(world, proto, prefabPath);
+        char msg[96];
+        std::snprintf(msg, sizeof(msg), "SYNCED %u PREFAB NODES (OVERRIDES KEPT)", synced);
+        GetDebugUi().ShowToast(msg, 2.2f, false);
     }
 
     void OnBuildUi(World& world, renderer::ui::DebugUiContext& ui,
@@ -1861,6 +2068,10 @@ private:
     Vec3 playerCamEye_{};
     bool hasPlayerCam_ = false;
     uint32_t spawnCounter_ = 0u;
+    bool chineseUi_ = true;
+    bool pauseMenuOpen_ = false;
+    bool protoSyncToggle_ = false;
+    uint32_t spawnedLanternCount_ = 0u;
 };
 
 }  // namespace xtengine_demo
