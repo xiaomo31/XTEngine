@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 
+#include "engine/assets/prefab.h"
 #include "engine/core/reflect.h"
 #include <limits>
 
@@ -524,7 +525,7 @@ void EditorContext::BuildHierarchyPanel(ecs::World& world, ecs::RenderSceneBridg
 }
 
 void EditorContext::BuildInspectorPanel(ecs::World& world, renderer::SceneRenderer& renderer,
-                                        renderer::ui::DebugUiContext& ui,
+                                        const Vfs& vfs, renderer::ui::DebugUiContext& ui,
                                         physics::PhysicsWorld* /*physicsWorld*/,
                                         audio::AudioEngine* audioEngine,
                                         script::HotReloadManager* scriptMgr) {
@@ -978,6 +979,77 @@ void EditorContext::BuildInspectorPanel(ecs::World& world, renderer::SceneRender
             }
         }
 
+        // E12: Hierarchical Prefab Workflow & Reflection-Driven Property Overrides (ENG-C-14)
+        if (ui.Section("ins_prefab", "PREFAB ASSETS (E12)",
+                       world.Has<ecs::PrefabInstanceComponent>(selectedEntity_))) {
+            const int pfAct = ui.ButtonRow2("pf_save", "SAVE PREFAB", false, "pf_spawn",
+                                            "+ SPAWN LANTERN", true);
+            if (pfAct == 1) {
+                std::string pName = "EntityPrefab";
+                if (const auto* tag = world.TryGet<ecs::TagComponent>(selectedEntity_)) {
+                    if (!tag->name.empty()) pName = tag->name;
+                }
+                const auto prefab =
+                    assets::CaptureEntitySubtreeAsPrefab(world, selectedEntity_, pName, true);
+                const std::string outPath = "user://prefabs/" + pName + ".prefab.json";
+                std::string err;
+                if (assets::SavePrefabToVfs(vfs, outPath, prefab, &err)) {
+                    ui.ShowToast(("SAVED " + outPath).c_str(), 2.0f, false);
+                } else {
+                    ui.ShowToast(("PREFAB SAVE ERR: " + err).c_str(), 2.4f, true);
+                }
+            } else if (pfAct == 2) {
+                assets::PrefabAsset lantern{};
+                std::string err;
+                const std::string lanternPath = "assets://assets/prefabs/harbor_lantern.prefab.json";
+                if (assets::LoadPrefabFromVfs(vfs, lanternPath, lantern, &err)) {
+                    const auto& cam = renderer.GetCamera();
+                    const auto cPos = cam.GetPosition();
+                    const auto cFwd = cam.GetForwardDir();
+                    const Vec3 spawnPos = {cPos.x + cFwd.x * 4.0f,
+                                           std::max(0.45f, cPos.y + cFwd.y * 2.0f - 0.5f),
+                                           cPos.z + cFwd.z * 4.0f};
+                    const ecs::EntityId spawned =
+                        assets::InstantiatePrefab(world, lantern, lanternPath, spawnPos);
+                    if (spawned != ecs::kInvalidEntity) {
+                        selectedEntity_ = spawned;
+                        ui.ShowToast("SPAWNED HARBOR LANTERN PREFAB", 1.8f, false);
+                    }
+                } else {
+                    ui.ShowToast(("PREFAB LOAD ERR: " + err).c_str(), 2.4f, true);
+                }
+            }
+
+            if (auto* pf = world.TryGet<ecs::PrefabInstanceComponent>(selectedEntity_)) {
+                char pfBuf[128];
+                std::snprintf(pfBuf, sizeof(pfBuf), "SRC: %s [N#%u]",
+                              pf->prefabVfsPath.c_str(), pf->prefabNodeIndex);
+                ui.Label(pfBuf, {0.60f, 0.92f, 1.0f, 1.0f});
+                std::string ovPreview = pf->overridesJson;
+                if (ovPreview.size() > 44u) ovPreview = ovPreview.substr(0, 41u) + "...";
+                ui.Label(("OVR: " + ovPreview).c_str(), {0.96f, 0.84f, 0.52f, 1.0f});
+                const int ovAct = ui.ButtonRow2("pf_diff", "CAPTURE DIFF", false, "pf_sync",
+                                                "SYNC PROTOTYPE", false);
+                if (ovAct == 1 || ovAct == 2) {
+                    assets::PrefabAsset proto{};
+                    if (assets::LoadPrefabFromVfs(vfs, pf->prefabVfsPath, proto)) {
+                        if (ovAct == 1) {
+                            (void)assets::RefreshInstanceOverrides(world, selectedEntity_, proto);
+                            ui.ShowToast("CAPTURED REFLECTION OVERRIDES", 1.6f, false);
+                        } else {
+                            const uint32_t n =
+                                assets::SyncPrototypeToWorld(world, proto, pf->prefabVfsPath);
+                            char msg[64];
+                            std::snprintf(msg, sizeof(msg), "SYNCED %u PREFAB NODES", n);
+                            ui.ShowToast(msg, 1.8f, false);
+                        }
+                    } else {
+                        ui.ShowToast("PROTOTYPE VFS NOT FOUND", 2.0f, true);
+                    }
+                }
+            }
+        }
+
         // E7: Reflected Component Metadata Summary (auto-discovered via ReflectionRegistry)
         const auto reflectedComps = reg.GetEntityComponents(world, selectedEntity_);
         if (ui.Section("ins_refl", "REFLECTION METADATA", false)) {
@@ -1110,7 +1182,7 @@ bool EditorContext::UpdateAndBuildOverlay(ecs::World& world, ecs::RenderSceneBri
     if (!(mode_ == EditorMode::Play && hideEditorPanelsInPlayMode_)) {
         BuildHierarchyPanel(world, bridge, renderer, assets, vfs, ui, bridgeStats, physicsWorld,
                             audioEngine, scriptMgr, aiSystem);
-        BuildInspectorPanel(world, renderer, ui, physicsWorld, audioEngine, scriptMgr);
+        BuildInspectorPanel(world, renderer, vfs, ui, physicsWorld, audioEngine, scriptMgr);
     }
     const bool uiCaptured = ui.WantsCaptureMouse();
 

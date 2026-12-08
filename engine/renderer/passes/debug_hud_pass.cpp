@@ -1,4 +1,5 @@
 #include "engine/renderer/passes/debug_hud_pass.h"
+#include "engine/renderer/generated/compiled_shaders.h"
 
 #include <algorithm>
 #include <array>
@@ -14,123 +15,6 @@ constexpr uint32_t kCellSize = 8;
 constexpr uint32_t kAtlasCols = kAtlasWidth / kCellSize;  // 16
 constexpr uint32_t kMaxHudVertices = 65536;
 constexpr uint64_t kPooledHudBufferBytes = kMaxHudVertices * sizeof(HudVertex);  // 2 MB 固定池桶（兼容交互 UI 合批）
-
-// 经 glslangValidator + spirv-val 验证的 SPIR-V 1.0 HUD 顶点着色器
-static constexpr uint32_t kHudOverlayVertSpv[] = {
-    0x07230203u, 0x00010000u, 0x0008000Bu, 0x0000003Bu, 0x00000000u, 0x00020011u,
-    0x00000001u, 0x0006000Bu, 0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu,
-    0x00000000u, 0x0003000Eu, 0x00000000u, 0x00000001u, 0x000B000Fu, 0x00000000u,
-    0x00000004u, 0x6E69616Du, 0x00000000u, 0x0000000Bu, 0x0000002Bu, 0x00000034u,
-    0x00000035u, 0x00000037u, 0x00000039u, 0x00030003u, 0x00000002u, 0x000001C2u,
-    0x00040005u, 0x00000004u, 0x6E69616Du, 0x00000000u, 0x00030005u, 0x00000009u,
-    0x0063646Eu, 0x00050005u, 0x0000000Bu, 0x69506E69u, 0x506C6578u, 0x0000736Fu,
-    0x00040005u, 0x00000011u, 0x50647548u, 0x00000043u, 0x00070006u, 0x00000011u,
-    0x00000000u, 0x53766E69u, 0x65657263u, 0x7A69536Eu, 0x00000065u, 0x00040006u,
-    0x00000011u, 0x00000001u, 0x00646170u, 0x00030005u, 0x00000013u, 0x00006370u,
-    0x00060005u, 0x00000029u, 0x505F6C67u, 0x65567265u, 0x78657472u, 0x00000000u,
-    0x00060006u, 0x00000029u, 0x00000000u, 0x505F6C67u, 0x7469736Fu, 0x006E6F69u,
-    0x00070006u, 0x00000029u, 0x00000001u, 0x505F6C67u, 0x746E696Fu, 0x657A6953u,
-    0x00000000u, 0x00070006u, 0x00000029u, 0x00000002u, 0x435F6C67u, 0x4470696Cu,
-    0x61747369u, 0x0065636Eu, 0x00070006u, 0x00000029u, 0x00000003u, 0x435F6C67u,
-    0x446C6C75u, 0x61747369u, 0x0065636Eu, 0x00030005u, 0x0000002Bu, 0x00000000u,
-    0x00040005u, 0x00000034u, 0x5574756Fu, 0x00000076u, 0x00040005u, 0x00000035u,
-    0x76556E69u, 0x00000000u, 0x00050005u, 0x00000037u, 0x4374756Fu, 0x726F6C6Fu,
-    0x00000000u, 0x00040005u, 0x00000039u, 0x6F436E69u, 0x00726F6Cu, 0x00040047u,
-    0x0000000Bu, 0x0000001Eu, 0x00000000u, 0x00030047u, 0x00000011u, 0x00000002u,
-    0x00050048u, 0x00000011u, 0x00000000u, 0x00000023u, 0x00000000u, 0x00050048u,
-    0x00000011u, 0x00000001u, 0x00000023u, 0x00000008u, 0x00030047u, 0x00000029u,
-    0x00000002u, 0x00050048u, 0x00000029u, 0x00000000u, 0x0000000Bu, 0x00000000u,
-    0x00050048u, 0x00000029u, 0x00000001u, 0x0000000Bu, 0x00000001u, 0x00050048u,
-    0x00000029u, 0x00000002u, 0x0000000Bu, 0x00000003u, 0x00050048u, 0x00000029u,
-    0x00000003u, 0x0000000Bu, 0x00000004u, 0x00040047u, 0x00000034u, 0x0000001Eu,
-    0x00000000u, 0x00040047u, 0x00000035u, 0x0000001Eu, 0x00000001u, 0x00040047u,
-    0x00000037u, 0x0000001Eu, 0x00000001u, 0x00040047u, 0x00000039u, 0x0000001Eu,
-    0x00000002u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u,
-    0x00030016u, 0x00000006u, 0x00000020u, 0x00040017u, 0x00000007u, 0x00000006u,
-    0x00000002u, 0x00040020u, 0x00000008u, 0x00000007u, 0x00000007u, 0x00040020u,
-    0x0000000Au, 0x00000001u, 0x00000007u, 0x0004003Bu, 0x0000000Au, 0x0000000Bu,
-    0x00000001u, 0x00040015u, 0x0000000Cu, 0x00000020u, 0x00000000u, 0x0004002Bu,
-    0x0000000Cu, 0x0000000Du, 0x00000000u, 0x00040020u, 0x0000000Eu, 0x00000001u,
-    0x00000006u, 0x0004001Eu, 0x00000011u, 0x00000007u, 0x00000007u, 0x00040020u,
-    0x00000012u, 0x00000009u, 0x00000011u, 0x0004003Bu, 0x00000012u, 0x00000013u,
-    0x00000009u, 0x00040015u, 0x00000014u, 0x00000020u, 0x00000001u, 0x0004002Bu,
-    0x00000014u, 0x00000015u, 0x00000000u, 0x00040020u, 0x00000016u, 0x00000009u,
-    0x00000006u, 0x0004002Bu, 0x00000006u, 0x0000001Au, 0x40000000u, 0x0004002Bu,
-    0x00000006u, 0x0000001Cu, 0x3F800000u, 0x0004002Bu, 0x0000000Cu, 0x0000001Eu,
-    0x00000001u, 0x00040017u, 0x00000027u, 0x00000006u, 0x00000004u, 0x0004001Cu,
-    0x00000028u, 0x00000006u, 0x0000001Eu, 0x0006001Eu, 0x00000029u, 0x00000027u,
-    0x00000006u, 0x00000028u, 0x00000028u, 0x00040020u, 0x0000002Au, 0x00000003u,
-    0x00000029u, 0x0004003Bu, 0x0000002Au, 0x0000002Bu, 0x00000003u, 0x0004002Bu,
-    0x00000006u, 0x0000002Du, 0x00000000u, 0x00040020u, 0x00000031u, 0x00000003u,
-    0x00000027u, 0x00040020u, 0x00000033u, 0x00000003u, 0x00000007u, 0x0004003Bu,
-    0x00000033u, 0x00000034u, 0x00000003u, 0x0004003Bu, 0x0000000Au, 0x00000035u,
-    0x00000001u, 0x0004003Bu, 0x00000031u, 0x00000037u, 0x00000003u, 0x00040020u,
-    0x00000038u, 0x00000001u, 0x00000027u, 0x0004003Bu, 0x00000038u, 0x00000039u,
-    0x00000001u, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u,
-    0x000200F8u, 0x00000005u, 0x0004003Bu, 0x00000008u, 0x00000009u, 0x00000007u,
-    0x00050041u, 0x0000000Eu, 0x0000000Fu, 0x0000000Bu, 0x0000000Du, 0x0004003Du,
-    0x00000006u, 0x00000010u, 0x0000000Fu, 0x00060041u, 0x00000016u, 0x00000017u,
-    0x00000013u, 0x00000015u, 0x0000000Du, 0x0004003Du, 0x00000006u, 0x00000018u,
-    0x00000017u, 0x00050085u, 0x00000006u, 0x00000019u, 0x00000010u, 0x00000018u,
-    0x00050085u, 0x00000006u, 0x0000001Bu, 0x00000019u, 0x0000001Au, 0x00050083u,
-    0x00000006u, 0x0000001Du, 0x0000001Bu, 0x0000001Cu, 0x00050041u, 0x0000000Eu,
-    0x0000001Fu, 0x0000000Bu, 0x0000001Eu, 0x0004003Du, 0x00000006u, 0x00000020u,
-    0x0000001Fu, 0x00060041u, 0x00000016u, 0x00000021u, 0x00000013u, 0x00000015u,
-    0x0000001Eu, 0x0004003Du, 0x00000006u, 0x00000022u, 0x00000021u, 0x00050085u,
-    0x00000006u, 0x00000023u, 0x00000020u, 0x00000022u, 0x00050085u, 0x00000006u,
-    0x00000024u, 0x00000023u, 0x0000001Au, 0x00050083u, 0x00000006u, 0x00000025u,
-    0x0000001Cu, 0x00000024u, 0x00050050u, 0x00000007u, 0x00000026u, 0x0000001Du,
-    0x00000025u, 0x0003003Eu, 0x00000009u, 0x00000026u, 0x0004003Du, 0x00000007u,
-    0x0000002Cu, 0x00000009u, 0x00050051u, 0x00000006u, 0x0000002Eu, 0x0000002Cu,
-    0x00000000u, 0x00050051u, 0x00000006u, 0x0000002Fu, 0x0000002Cu, 0x00000001u,
-    0x00070050u, 0x00000027u, 0x00000030u, 0x0000002Eu, 0x0000002Fu, 0x0000002Du,
-    0x0000001Cu, 0x00050041u, 0x00000031u, 0x00000032u, 0x0000002Bu, 0x00000015u,
-    0x0003003Eu, 0x00000032u, 0x00000030u, 0x0004003Du, 0x00000007u, 0x00000036u,
-    0x00000035u, 0x0003003Eu, 0x00000034u, 0x00000036u, 0x0004003Du, 0x00000027u,
-    0x0000003Au, 0x00000039u, 0x0003003Eu, 0x00000037u, 0x0000003Au, 0x000100FDu,
-    0x00010038u,
-};
-
-// 经 glslangValidator + spirv-val 验证的 SPIR-V 1.0 HUD 片元着色器
-static constexpr uint32_t kHudOverlayFragSpv[] = {
-    0x07230203u, 0x00010000u, 0x0008000Bu, 0x00000020u, 0x00000000u, 0x00020011u,
-    0x00000001u, 0x0006000Bu, 0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu,
-    0x00000000u, 0x0003000Eu, 0x00000000u, 0x00000001u, 0x0008000Fu, 0x00000004u,
-    0x00000004u, 0x6E69616Du, 0x00000000u, 0x00000016u, 0x0000001Au, 0x0000001Cu,
-    0x00030010u, 0x00000004u, 0x00000007u, 0x00030003u, 0x00000002u, 0x000001C2u,
-    0x00040005u, 0x00000004u, 0x6E69616Du, 0x00000000u, 0x00040005u, 0x00000009u,
-    0x6B73616Du, 0x00000000u, 0x00050005u, 0x0000000Cu, 0x6E6F4674u, 0x6C744174u,
-    0x00007361u, 0x00050005u, 0x00000010u, 0x61654E73u, 0x74736572u, 0x00000000u,
-    0x00040005u, 0x00000016u, 0x76556E69u, 0x00000000u, 0x00050005u, 0x0000001Au,
-    0x4374756Fu, 0x726F6C6Fu, 0x00000000u, 0x00040005u, 0x0000001Cu, 0x6F436E69u,
-    0x00726F6Cu, 0x00040047u, 0x0000000Cu, 0x00000021u, 0x00000000u, 0x00040047u,
-    0x0000000Cu, 0x00000022u, 0x00000000u, 0x00040047u, 0x00000010u, 0x00000021u,
-    0x00000001u, 0x00040047u, 0x00000010u, 0x00000022u, 0x00000000u, 0x00040047u,
-    0x00000016u, 0x0000001Eu, 0x00000000u, 0x00040047u, 0x0000001Au, 0x0000001Eu,
-    0x00000000u, 0x00040047u, 0x0000001Cu, 0x0000001Eu, 0x00000001u, 0x00020013u,
-    0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00030016u, 0x00000006u,
-    0x00000020u, 0x00040017u, 0x00000007u, 0x00000006u, 0x00000004u, 0x00040020u,
-    0x00000008u, 0x00000007u, 0x00000007u, 0x00090019u, 0x0000000Au, 0x00000006u,
-    0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000001u, 0x00000000u,
-    0x00040020u, 0x0000000Bu, 0x00000000u, 0x0000000Au, 0x0004003Bu, 0x0000000Bu,
-    0x0000000Cu, 0x00000000u, 0x0002001Au, 0x0000000Eu, 0x00040020u, 0x0000000Fu,
-    0x00000000u, 0x0000000Eu, 0x0004003Bu, 0x0000000Fu, 0x00000010u, 0x00000000u,
-    0x0003001Bu, 0x00000012u, 0x0000000Au, 0x00040017u, 0x00000014u, 0x00000006u,
-    0x00000002u, 0x00040020u, 0x00000015u, 0x00000001u, 0x00000014u, 0x0004003Bu,
-    0x00000015u, 0x00000016u, 0x00000001u, 0x00040020u, 0x00000019u, 0x00000003u,
-    0x00000007u, 0x0004003Bu, 0x00000019u, 0x0000001Au, 0x00000003u, 0x00040020u,
-    0x0000001Bu, 0x00000001u, 0x00000007u, 0x0004003Bu, 0x0000001Bu, 0x0000001Cu,
-    0x00000001u, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u,
-    0x000200F8u, 0x00000005u, 0x0004003Bu, 0x00000008u, 0x00000009u, 0x00000007u,
-    0x0004003Du, 0x0000000Au, 0x0000000Du, 0x0000000Cu, 0x0004003Du, 0x0000000Eu,
-    0x00000011u, 0x00000010u, 0x00050056u, 0x00000012u, 0x00000013u, 0x0000000Du,
-    0x00000011u, 0x0004003Du, 0x00000014u, 0x00000017u, 0x00000016u, 0x00050057u,
-    0x00000007u, 0x00000018u, 0x00000013u, 0x00000017u, 0x0003003Eu, 0x00000009u,
-    0x00000018u, 0x0004003Du, 0x00000007u, 0x0000001Du, 0x0000001Cu, 0x0004003Du,
-    0x00000007u, 0x0000001Eu, 0x00000009u, 0x00050085u, 0x00000007u, 0x0000001Fu,
-    0x0000001Du, 0x0000001Eu, 0x0003003Eu, 0x0000001Au, 0x0000001Fu, 0x000100FDu,
-    0x00010038u,
-};
 
 // 紧凑 5x7 ASCII 位图字库（每行低 5 bit，高位在左：0x10..0x01），覆盖 0x20..0x7E 共 95 字符 + 1 个 CJK 图标
 static constexpr uint8_t kGlyph5x7[96][7] = {
@@ -373,25 +257,50 @@ rhi::Result DebugHudPass::Initialize(rhi::Device& device, rhi::Format targetForm
     r = device.CreateSampler(sd, nearestSampler_);
     if (!r.ok()) return r;
 
-    // 2. 创建着色器与管线布局
+    // 1.5 E12：创建初始 4x4 零填充 R8Unorm SDF 图集占位纹理与双线性采样器
+    rhi::SamplerDesc lsd{};
+    lsd.minFilter = rhi::Filter::Linear;
+    lsd.magFilter = rhi::Filter::Linear;
+    lsd.mipFilter = rhi::Filter::Nearest;
+    lsd.addressU = rhi::AddressMode::ClampToEdge;
+    lsd.addressV = rhi::AddressMode::ClampToEdge;
+    lsd.debugName = "DebugHudSdfLinearSampler";
+    r = device.CreateSampler(lsd, linearSampler_);
+    if (!r.ok()) return r;
+
+    r = EnsureSdfAtlasTexture(4u, 4u);
+    if (!r.ok()) return r;
+    const std::array<uint8_t, 16> zeroSdf{};
+    rhi::UploadTextureDesc upSdf{};
+    upSdf.texture = sdfAtlasTex_;
+    upSdf.extent = {4u, 4u, 1u};
+    upSdf.data = zeroSdf.data();
+    upSdf.dataSize = zeroSdf.size();
+    r = device.GetUploadManager()->UploadTexture(upSdf);
+    if (!r.ok()) return r;
+    sdfAtlasNeedsInitialBarrier_ = true;
+
+    // 2. 创建 SDF + 位图单 DrawCall 合批着色器与管线布局
     const auto lang = device.GetCaps().shaderLanguage;
-    std::span<const std::byte> vsBytes(reinterpret_cast<const std::byte*>(kHudOverlayVertSpv),
-                                       sizeof(kHudOverlayVertSpv));
     r = device.CreateShader(
-        {rhi::ShaderStage::Vertex, lang, vsBytes, "main", "DebugHudVS"}, hudVs_);
+        {rhi::ShaderStage::Vertex, lang,
+         compiled_shaders::SpvBytes(compiled_shaders::kHudSdfVertSpv), "main", "DebugHudSdfVS"},
+        hudVs_);
     if (!r.ok()) return r;
 
-    std::span<const std::byte> fsBytes(reinterpret_cast<const std::byte*>(kHudOverlayFragSpv),
-                                       sizeof(kHudOverlayFragSpv));
     r = device.CreateShader(
-        {rhi::ShaderStage::Fragment, lang, fsBytes, "main", "DebugHudFS"}, hudFs_);
+        {rhi::ShaderStage::Fragment, lang,
+         compiled_shaders::SpvBytes(compiled_shaders::kHudSdfFragSpv), "main", "DebugHudSdfFS"},
+        hudFs_);
     if (!r.ok()) return r;
 
-    std::array<rhi::BindingLayoutItem, 2> items{{
+    std::array<rhi::BindingLayoutItem, 4> items{{
         {0, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Fragment, false, {}},
         {1, rhi::BindingType::Sampler, 1, rhi::ShaderStageFlags::Fragment, false, {}},
+        {2, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Fragment, false, {}},
+        {3, rhi::BindingType::Sampler, 1, rhi::ShaderStageFlags::Fragment, false, {}},
     }};
-    r = device.CreateBindingLayout({items, "DebugHudBL"}, bindingLayout_);
+    r = device.CreateBindingLayout({items, "DebugHudSdfBL"}, bindingLayout_);
     if (!r.ok()) return r;
 
     std::array<rhi::Handle<rhi::BindingLayout>, 1> setLayouts{bindingLayout_};
@@ -399,6 +308,84 @@ rhi::Result DebugHudPass::Initialize(rhi::Device& device, rhi::Format targetForm
     if (!r.ok()) return r;
 
     return RebuildPipeline(targetFormat);
+}
+
+rhi::Result DebugHudPass::EnsureSdfAtlasTexture(uint32_t width, uint32_t height) {
+    if (!device_ || width == 0 || height == 0) {
+        return rhi::Result::Failure(rhi::ErrorCode::InvalidArgument, "Invalid SDF atlas dimensions");
+    }
+    if (sdfAtlasTex_.IsValid() && sdfAtlasW_ == width && sdfAtlasH_ == height) {
+        return rhi::Result::Success();
+    }
+    if (sdfAtlasTex_.IsValid() || sdfAtlasView_.IsValid()) {
+        // 延迟至 Shutdown 销毁旧占位图集，避免在途帧与 DescriptorCache 产生悬空引用（零 WaitIdle）
+        retiredSdfTextures_.push_back({sdfAtlasTex_, sdfAtlasView_});
+        sdfAtlasTex_ = {};
+        sdfAtlasView_ = {};
+    }
+
+    rhi::TextureDesc td{};
+    td.type = rhi::TextureType::Texture2D;
+    td.format = rhi::Format::R8Unorm;
+    td.extent = {width, height, 1u};
+    td.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::CopyDst;
+    td.debugName = "DebugHudSdfFontAtlas";
+    rhi::Result r = device_->CreateTexture(td, sdfAtlasTex_);
+    if (!r.ok()) return r;
+
+    rhi::TextureViewDesc tvd{};
+    tvd.texture = sdfAtlasTex_;
+    tvd.viewType = rhi::TextureViewType::Texture2D;
+    tvd.format = rhi::Format::R8Unorm;
+    tvd.debugName = "DebugHudSdfFontAtlasView";
+    r = device_->CreateTextureView(tvd, sdfAtlasView_);
+    if (!r.ok()) {
+        (void)device_->Destroy(sdfAtlasTex_);
+        sdfAtlasTex_ = {};
+        return r;
+    }
+
+    sdfAtlasW_ = width;
+    sdfAtlasH_ = height;
+    sdfTexInitialized_ = false;
+    return rhi::Result::Success();
+}
+
+void DebugHudPass::StageSdfAtlas(uint32_t width, uint32_t height,
+                                 std::span<const uint8_t> r8Pixels) {
+    if (width == 0 || height == 0 ||
+        r8Pixels.size() != static_cast<size_t>(width) * static_cast<size_t>(height)) {
+        return;
+    }
+    pendingSdfW_ = width;
+    pendingSdfH_ = height;
+    pendingSdfPixels_.assign(r8Pixels.begin(), r8Pixels.end());
+    sdfUploadPending_ = true;
+}
+
+rhi::Result DebugHudPass::PrepareSdfAtlasUpload(rhi::ResourcePool& resourcePool,
+                                                rhi::Handle<rhi::Buffer>& outPooledStaging) {
+    outPooledStaging = {};
+    if (!device_ || !sdfUploadPending_ || pendingSdfPixels_.empty()) {
+        return rhi::Result::Success();
+    }
+    rhi::Result r = EnsureSdfAtlasTexture(pendingSdfW_, pendingSdfH_);
+    if (!r.ok()) return r;
+
+    rhi::BufferDesc sd{};
+    sd.size = static_cast<uint64_t>(pendingSdfPixels_.size());
+    sd.usage = rhi::BufferUsage::CopySrc;
+    sd.memory = rhi::MemoryType::Upload;
+    sd.debugName = "PooledHudSdfAtlasStaging";
+    r = resourcePool.AcquireBuffer(sd, outPooledStaging);
+    if (!r.ok()) return r;
+
+    void* mapped = nullptr;
+    r = device_->MapBuffer(outPooledStaging, &mapped);
+    if (!r.ok()) return r;
+    std::memcpy(mapped, pendingSdfPixels_.data(), pendingSdfPixels_.size());
+    device_->UnmapBuffer(outPooledStaging);
+    return rhi::Result::Success();
 }
 
 rhi::Result DebugHudPass::RebuildPipeline(rhi::Format targetFormat) {
@@ -475,6 +462,23 @@ void DebugHudPass::Shutdown() {
         (void)device_->Destroy(hudVs_);
         hudVs_ = {};
     }
+    if (linearSampler_.IsValid()) {
+        (void)device_->Destroy(linearSampler_);
+        linearSampler_ = {};
+    }
+    if (sdfAtlasView_.IsValid()) {
+        (void)device_->Destroy(sdfAtlasView_);
+        sdfAtlasView_ = {};
+    }
+    if (sdfAtlasTex_.IsValid()) {
+        (void)device_->Destroy(sdfAtlasTex_);
+        sdfAtlasTex_ = {};
+    }
+    for (auto& rt : retiredSdfTextures_) {
+        if (rt.view.IsValid()) (void)device_->Destroy(rt.view);
+        if (rt.tex.IsValid()) (void)device_->Destroy(rt.tex);
+    }
+    retiredSdfTextures_.clear();
     if (nearestSampler_.IsValid()) {
         (void)device_->Destroy(nearestSampler_);
         nearestSampler_ = {};
@@ -489,6 +493,14 @@ void DebugHudPass::Shutdown() {
     }
     currentTargetFormat_ = rhi::Format::Undefined;
     atlasNeedsInitialBarrier_ = false;
+    sdfAtlasNeedsInitialBarrier_ = false;
+    sdfTexInitialized_ = false;
+    sdfUploadPending_ = false;
+    sdfAtlasW_ = 0;
+    sdfAtlasH_ = 0;
+    pendingSdfW_ = 0;
+    pendingSdfH_ = 0;
+    pendingSdfPixels_.clear();
     lastVertexCount_ = 0;
     device_ = nullptr;
 }
@@ -506,6 +518,7 @@ rhi::Result DebugHudPass::PrepareFrameVertices(rhi::ResourcePool& resourcePool,
     cpuVertices_.clear();
     cpuVertices_.reserve(3072);
 
+    if (!data.suppressDefaultPanel) {
     const float scale = (fbWidth >= 640 && fbHeight >= 360) ? 2.0f : 1.0f;
     const float pad = 6.0f * scale;
     const float lineStep = 10.0f * scale;
@@ -785,6 +798,7 @@ rhi::Result DebugHudPass::PrepareFrameVertices(rhi::ResourcePool& resourcePool,
                           9.0f * scale, {1.0f, 0.92f, 0.25f, 1.0f});
         }
     }
+    }  // !data.suppressDefaultPanel
 
     if (!extraVertices.empty() && cpuVertices_.size() < kMaxHudVertices) {
         const size_t avail = kMaxHudVertices - cpuVertices_.size();
@@ -818,42 +832,104 @@ rhi::Result DebugHudPass::RecordOverlay(rhi::CommandList& cmd,
                                         rhi::DescriptorCache& descriptorCache,
                                         rhi::Handle<rhi::TextureView> targetView,
                                         uint32_t fbWidth, uint32_t fbHeight,
-                                        rhi::Handle<rhi::Buffer> vertexBuffer) {
+                                        rhi::Handle<rhi::Buffer> vertexBuffer,
+                                        rhi::Handle<rhi::Buffer> sdfStagingBuffer) {
     if (!device_ || !pipeline_.IsValid() || !targetView.IsValid()) {
         return rhi::Result::Failure(rhi::ErrorCode::InvalidState, "DebugHudPass invalid state");
     }
+
+    if (atlasNeedsInitialBarrier_ || sdfAtlasNeedsInitialBarrier_) {
+        if (atlasNeedsInitialBarrier_ && fontAtlasTex_.IsValid()) {
+            rhi::BarrierDesc preBd{};
+            preBd.texture = fontAtlasTex_;
+            preBd.range = {0, 1, 0, 1};
+            preBd.before = rhi::ResourceState::Undefined;
+            preBd.after = rhi::ResourceState::CopyDst;
+            cmd.ResourceBarrier(preBd);
+        }
+        if (sdfAtlasNeedsInitialBarrier_ && sdfAtlasTex_.IsValid()) {
+            rhi::BarrierDesc preSdf{};
+            preSdf.texture = sdfAtlasTex_;
+            preSdf.range = {0, 1, 0, 1};
+            preSdf.before = rhi::ResourceState::Undefined;
+            preSdf.after = rhi::ResourceState::CopyDst;
+            cmd.ResourceBarrier(preSdf);
+        }
+
+        rhi::Result fr = device_->GetUploadManager()->Flush(cmd);
+        if (!fr.ok()) return fr;
+        if (atlasNeedsInitialBarrier_ && fontAtlasTex_.IsValid()) {
+            rhi::BarrierDesc bd{};
+            bd.texture = fontAtlasTex_;
+            bd.range = {0, 1, 0, 1};
+            bd.before = rhi::ResourceState::CopyDst;
+            bd.after = rhi::ResourceState::ShaderRead;
+            cmd.ResourceBarrier(bd);
+            atlasNeedsInitialBarrier_ = false;
+        }
+        if (sdfAtlasNeedsInitialBarrier_ && sdfAtlasTex_.IsValid()) {
+            rhi::BarrierDesc bd{};
+            bd.texture = sdfAtlasTex_;
+            bd.range = {0, 1, 0, 1};
+            bd.before = rhi::ResourceState::CopyDst;
+            bd.after = rhi::ResourceState::ShaderRead;
+            cmd.ResourceBarrier(bd);
+            sdfAtlasNeedsInitialBarrier_ = false;
+            sdfTexInitialized_ = true;
+        }
+    }
+
+    // E12：在 RenderPass 前执行零 WaitIdle 的动态 SDF 字形图集异步上传
+    if (sdfUploadPending_ && sdfStagingBuffer.IsValid() && sdfAtlasTex_.IsValid() &&
+        sdfAtlasW_ > 0 && sdfAtlasH_ > 0) {
+        rhi::BarrierDesc preCopy{};
+        preCopy.texture = sdfAtlasTex_;
+        preCopy.range = {0, 1, 0, 1};
+        preCopy.before =
+            sdfTexInitialized_ ? rhi::ResourceState::ShaderRead : rhi::ResourceState::Undefined;
+        preCopy.after = rhi::ResourceState::CopyDst;
+        cmd.ResourceBarrier(preCopy);
+
+        rhi::CopyBufferTextureDesc copyDesc{};
+        copyDesc.buffer = sdfStagingBuffer;
+        copyDesc.bufferOffset = 0;
+        copyDesc.rowPitch = 0;
+        copyDesc.slicePitch = 0;
+        copyDesc.texture = sdfAtlasTex_;
+        copyDesc.range = {0, 1, 0, 1};
+        copyDesc.textureOffset = {0, 0, 0};
+        copyDesc.aspect = rhi::TextureAspect::All;
+        copyDesc.extent = {sdfAtlasW_, sdfAtlasH_, 1u};
+        cmd.CopyBufferToTexture(copyDesc);
+
+        rhi::BarrierDesc postCopy{};
+        postCopy.texture = sdfAtlasTex_;
+        postCopy.range = {0, 1, 0, 1};
+        postCopy.before = rhi::ResourceState::CopyDst;
+        postCopy.after = rhi::ResourceState::ShaderRead;
+        cmd.ResourceBarrier(postCopy);
+
+        sdfTexInitialized_ = true;
+        sdfUploadPending_ = false;
+    }
+
     if (lastVertexCount_ == 0 || !vertexBuffer.IsValid() || fbWidth == 0 || fbHeight == 0) {
         return rhi::Result::Success();
     }
 
-    if (atlasNeedsInitialBarrier_) {
-        rhi::BarrierDesc preBd{};
-        preBd.texture = fontAtlasTex_;
-        preBd.range = {0, 1, 0, 1};
-        preBd.before = rhi::ResourceState::Undefined;
-        preBd.after = rhi::ResourceState::CopyDst;
-        cmd.ResourceBarrier(preBd);
-
-        rhi::Result fr = device_->GetUploadManager()->Flush(cmd);
-        if (!fr.ok()) return fr;
-        rhi::BarrierDesc bd{};
-        bd.texture = fontAtlasTex_;
-        bd.range = {0, 1, 0, 1};
-        bd.before = rhi::ResourceState::CopyDst;
-        bd.after = rhi::ResourceState::ShaderRead;
-        cmd.ResourceBarrier(bd);
-        atlasNeedsInitialBarrier_ = false;
-    }
-
-    std::array<rhi::BindingItem, 2> bindItems{};
+    std::array<rhi::BindingItem, 4> bindItems{};
     bindItems[0].binding = 0;
     bindItems[0].textureView = fontAtlasView_;
     bindItems[1].binding = 1;
     bindItems[1].sampler = nearestSampler_;
+    bindItems[2].binding = 2;
+    bindItems[2].textureView = sdfAtlasView_;
+    bindItems[3].binding = 3;
+    bindItems[3].sampler = linearSampler_;
     rhi::Handle<rhi::BindingSet> bs{};
     rhi::StageSplitBindingHint hint{rhi::ShaderStageFlags::Fragment, 0, true};
     rhi::Result r =
-        descriptorCache.AcquireStageSplitSet({bindingLayout_, bindItems, "DebugHudBS"}, hint, bs);
+        descriptorCache.AcquireStageSplitSet({bindingLayout_, bindItems, "DebugHudSdfBS"}, hint, bs);
     if (!r.ok()) return r;
 
     rhi::RenderPassAttachment colorAtt{};

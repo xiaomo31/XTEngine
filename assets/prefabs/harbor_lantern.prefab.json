@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "assetType": "prefab",
+  "name": "HarborLantern",
+  "nodes": [
+    {
+      "nodeIndex": 0,
+      "parentNodeIndex": -1,
+      "name": "HarborLanternPost",
+      "components": {
+        "TagComponent": {"name":"HarborLanternPost"},
+        "TransformComponent": {"position":[0,0,0],"rotation":[0,0,0,1],"scale":[0.24,1.95,0.24]},
+        "MeshRendererComponent": {"meshId":2,"materialSlot":1,"color":[0.34,0.26,0.18,1],"visible":true,"meshAssetPath":""},
+        "ColliderComponent": {"shape":0,"halfExtents":[0.22,0.98,0.22],"radius":0.25,"halfHeight":0.8,"isTrigger":false},
+        "RigidBodyComponent": {"motionType":0,"mass":25,"linearDamping":0.05,"angularDamping":0.08,"restitution":0.15,"friction":0.6,"gravityScale":1,"lockRotation":true,"allowSleep":true,"linearVelocity":[0,0,0]}
+      }
+    },
+    {
+      "nodeIndex": 1,
+      "parentNodeIndex": 0,
+      "name": "HarborLanternGlobe",
+      "components": {
+        "TagComponent": {"name":"HarborLanternGlobe"},
+        "TransformComponent": {"position":[0,0.58,0],"rotation":[0,0,0,1],"scale":[1.65,0.22,1.65]},
+        "MeshRendererComponent": {"meshId":1,"materialSlot":2,"color":[1.0,0.82,0.42,1],"visible":true,"meshAssetPath":""},
+        "LightComponent": {"kind":0,"color":[1.0,0.74,0.34],"intensity":10.5,"range":14.0,"innerConeDeg":25,"outerConeDeg":45,"enabled":true},
+        "ParticleEmitterComponent": {"active":true,"spawnRatePerSec":18.0,"minLife":0.65,"maxLife":1.45,"initialVelocity":[0,0.65,0],"velocitySpread":0.35,"spawnHalfExtents":[0.14,0.08,0.14],"gravityScale":-0.18,"drag":0.85,"sizeStart":0.05,"sizeEnd":0.015,"colorStart":[1.0,0.86,0.42,0.92],"colorEnd":[1.0,0.45,0.12,0.0],"softDepthFade":0.25,"stretchScale":1.0,"additiveBlend":true,"velocityStretch":false,"oceanBounce":false,"cameraAnchored":false}
+      }
+    }
+  ]
+}

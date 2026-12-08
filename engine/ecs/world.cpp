@@ -805,6 +805,13 @@ std::string World::SerializeSceneJson() const {
             os << "        \"wingPhase\": " << FmtFloat(bo->wingPhase) << "\n";
             os << "      }";
         }
+        if (const auto* pf = TryGet<PrefabInstanceComponent>(e)) {
+            os << ",\n      \"prefabInstance\": {\n";
+            os << "        \"prefabVfsPath\": \"" << EscapeJson(pf->prefabVfsPath) << "\",\n";
+            os << "        \"prefabNodeIndex\": " << pf->prefabNodeIndex << ",\n";
+            os << "        \"overridesJson\": \"" << EscapeJson(pf->overridesJson) << "\"\n";
+            os << "      }";
+        }
         os << "\n    }" << ((i + 1 < alive.size()) ? "," : "") << "\n";
     }
     os << "  ]\n}\n";
@@ -861,6 +868,8 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
         NavAgentComponent navAgent{};
         bool hasBoidAgent = false;
         BoidAgentComponent boidAgent{};
+        bool hasPrefabInstance = false;
+        PrefabInstanceComponent prefabInstance{};
     };
 
     std::vector<ParsedEntity> parsed;
@@ -1687,6 +1696,40 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
                                             break;
                                         }
                                     }
+                                } else if (ek == "prefabInstance") {
+                                    pe.hasPrefabInstance = true;
+                                    if (!r.Consume('{')) return fail("Expected prefabInstance object");
+                                    if (!r.Consume('}')) {
+                                        while (true) {
+                                            std::string pk;
+                                            if (!r.ReadString(pk) || !r.Consume(':')) {
+                                                return fail("Bad prefabInstance key");
+                                            }
+                                            if (pk == "prefabVfsPath") {
+                                                if (!r.ReadString(pe.prefabInstance.prefabVfsPath)) {
+                                                    return fail("Bad prefabInstance.prefabVfsPath");
+                                                }
+                                            } else if (pk == "prefabNodeIndex") {
+                                                double d = 0.0;
+                                                if (!r.ReadDouble(d)) {
+                                                    return fail("Bad prefabInstance.prefabNodeIndex");
+                                                }
+                                                pe.prefabInstance.prefabNodeIndex =
+                                                    static_cast<uint32_t>(std::max(0.0, d));
+                                            } else if (pk == "overridesJson") {
+                                                if (!r.ReadString(pe.prefabInstance.overridesJson)) {
+                                                    return fail("Bad prefabInstance.overridesJson");
+                                                }
+                                            } else if (!r.SkipValue()) {
+                                                return fail("Bad prefabInstance field");
+                                            }
+                                            if (r.Consume(',')) continue;
+                                            if (!r.Consume('}')) {
+                                                return fail("Unclosed prefabInstance");
+                                            }
+                                            break;
+                                        }
+                                    }
                                 } else if (!r.SkipValue()) {
                                     return fail("Bad entity field");
                                 }
@@ -1757,6 +1800,7 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
         }
         if (pe.hasNavAgent) Emplace<NavAgentComponent>(e, pe.navAgent);
         if (pe.hasBoidAgent) Emplace<BoidAgentComponent>(e, pe.boidAgent);
+        if (pe.hasPrefabInstance) Emplace<PrefabInstanceComponent>(e, pe.prefabInstance);
     }
     for (size_t i = 0; i < parsed.size(); ++i) {
         const int pIdx = parsed[i].parent;

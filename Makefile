@@ -90,6 +90,7 @@ ENGINE_SRCS := \
 	engine/core/reflect.cpp \
 	engine/assets/file_watcher.cpp \
 	engine/assets/asset_manager.cpp \
+	engine/assets/prefab.cpp \
 	engine/ecs/world.cpp \
 	engine/ecs/render_scene_bridge.cpp \
 	engine/physics/dynamic_bvh.cpp \
@@ -114,6 +115,8 @@ ENGINE_SRCS := \
 	engine/ai/behavior_tree.cpp \
 	engine/ai/boids_system.cpp \
 	engine/ai/ai_system.cpp \
+	engine/ui/ttf_sdf_font.cpp \
+	engine/ui/flex_ui.cpp \
 	engine/editor/undo_stack.cpp \
 	engine/editor/gizmo_3d.cpp \
 	engine/editor/editor_context.cpp \
@@ -161,7 +164,8 @@ TEST_BINS := \
 	build/test_e8_playable_demo \
 	build/test_e9_gpu_particles \
 	build/test_e10_terrain_foliage \
-	build/test_e11_navmesh_ai_boids
+	build/test_e11_navmesh_ai_boids \
+	build/test_e12_sdf_ui_prefab
 
 .PHONY: all shaders android-apk test ci clean
 

@@ -145,7 +145,7 @@ private:
                             uint32_t fbW, uint32_t fbH,
                             std::vector<renderer::passes::HudVertex>& outOverlayVertices) const;
     void BuildInspectorPanel(ecs::World& world, renderer::SceneRenderer& renderer,
-                             renderer::ui::DebugUiContext& ui,
+                             const Vfs& vfs, renderer::ui::DebugUiContext& ui,
                              physics::PhysicsWorld* physicsWorld,
                              audio::AudioEngine* audioEngine,
                              script::HotReloadManager* scriptMgr);

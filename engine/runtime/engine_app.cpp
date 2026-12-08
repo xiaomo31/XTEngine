@@ -123,6 +123,7 @@ int EngineApp::Run(const EngineAppConfig& config) {
     }
     clock_ = engine::FixedClock(config_.fixedDeltaSeconds);
     assets_.Initialize(jobs_, vfs_, config_.enableAssetHotReload);
+    (void)sdfFont_.LoadDefaultSystemFonts();
 
     // 2. Platform WindowHost & services
     rhi::platform::WindowDesc winDesc{};
@@ -629,6 +630,25 @@ int EngineApp::Run(const EngineAppConfig& config) {
             debugUi_.EndFrame();
             const auto& uiVerts = debugUi_.GetVertices();
             combinedOverlayVerts_.insert(combinedOverlayVerts_.end(), uiVerts.begin(), uiVerts.end());
+
+            // E12: Evaluate Flex Elastic Game UI + TrueType SDF Chinese/Latin vector text in the same single DrawCall
+            ui::UiPointerState flexPtr{};
+            flexPtr.x = uiIn.mouseX;
+            flexPtr.y = uiIn.mouseY;
+            flexPtr.down = uiIn.mouseDown;
+            flexPtr.justPressed = uiIn.mousePressed;
+            flexPtr.justReleased = uiIn.mouseReleased;
+            if (OnBuildFlexUi(world_, sdfFont_, static_cast<float>(curExtent.width),
+                              static_cast<float>(curExtent.height), flexPtr,
+                              combinedOverlayVerts_)) {
+                uiCapturesMouse = true;
+            }
+            if (sdfFont_.IsDirty()) {
+                sceneRenderer_->UpdateSdfFontAtlas(sdfFont_.GetAtlasSize(),
+                                                   sdfFont_.GetAtlasSize(),
+                                                   sdfFont_.GetPixels());
+                sdfFont_.ClearDirty();
+            }
 
             // Draw translucent bottom-left virtual movement thumbstick guide on Android touchscreen
             if (isAndroidNative) {

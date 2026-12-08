@@ -134,7 +134,12 @@ public:
                          std::string_view compName, std::string_view fieldName,
                          std::string_view val) const;
 
-    // Generic reflected component JSON serialization / deserialization (used by Undo/Redo & tooling)
+    // Generic reflected component JSON serialization / deserialization & diff (Undo/Redo, Prefab overrides)
+    static std::string SerializeFieldJson(const FieldInfo& field, const void* compPtr);
+    static bool FieldsEqual(const FieldInfo& field, const void* aPtr,
+                            const void* bPtr) noexcept;
+    static std::string ComputeComponentDiffJson(const ComponentTypeInfo& comp, const void* basePtr,
+                                                const void* targetPtr);
     static std::string SerializeComponentJson(const ComponentTypeInfo& comp, const void* compPtr);
     static bool DeserializeComponentJson(const ComponentTypeInfo& comp, void* compPtr,
                                          std::string_view json, std::string* outErr = nullptr);
