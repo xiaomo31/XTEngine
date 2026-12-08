@@ -47,6 +47,7 @@ UPPER_ENGINE_SUBDIRS = (
     "script",
     "vfx",
     "terrain",
+    "ai",
     "editor",
     "runtime",
 )

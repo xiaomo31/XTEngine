@@ -54,6 +54,7 @@ bool AudioEngine::Initialize(const AudioEngineConfig& config) {
         (void)RegisterClip(synth::MakeWaterSplash(sr));
         (void)RegisterClip(synth::MakeCrateThud(sr));
         (void)RegisterClip(synth::MakeOrreryAmbientHum(3.0f, sr));
+        (void)RegisterClip(synth::MakeSeagullCallLoop(5.4f, sr));
     }
 
     return true;

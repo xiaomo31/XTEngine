@@ -43,6 +43,7 @@ AudioClipData MakeWoodFootstep(uint32_t sampleRate = 48000u);
 AudioClipData MakeWaterSplash(uint32_t sampleRate = 48000u);
 AudioClipData MakeCrateThud(uint32_t sampleRate = 48000u);
 AudioClipData MakeOrreryAmbientHum(float durationSec = 3.0f, uint32_t sampleRate = 48000u);
+AudioClipData MakeSeagullCallLoop(float durationSec = 5.4f, uint32_t sampleRate = 48000u);
 }  // namespace synth
 
 }  // namespace engine::audio

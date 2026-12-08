@@ -321,6 +321,7 @@ int EngineApp::Run(const EngineAppConfig& config) {
     audio_.ResetWorldBindings();
     particles_.Reset();
     terrain_.Reset(&physics_);
+    ai_.Reset();
     scripts_.SetParticleSystem(&particles_);
     lastOceanFieldGen_ = 0u;
     if (config_.enablePhysics && config_.enableOceanBuoyancyReadback &&
@@ -334,10 +335,14 @@ int EngineApp::Run(const EngineAppConfig& config) {
         audio_.ResetWorldBindings();
         particles_.Reset();
         terrain_.Reset(&physics_);
+        ai_.Reset();
         if (sceneRenderer_) sceneRenderer_->ResetParticles();
         OnWorldRestored(w);
         terrain_.SyncWorld(w, config_.enablePhysics ? &physics_ : nullptr, sceneRenderer_.get());
-        if (config_.enablePhysics) physics_.SyncBroadphase(w);
+        if (config_.enablePhysics) {
+            physics_.SyncBroadphase(w);
+            ai_.BakeNavMesh(w, physics_);
+        }
         animSystem_.Update(w, 0.0f, config_.enablePhysics ? &physics_ : nullptr, nullptr);
     });
     scripts_.SetWorldRestoredCallback([this](ecs::World& w) {
@@ -350,9 +355,13 @@ int EngineApp::Run(const EngineAppConfig& config) {
         audio_.ResetWorldBindings();
         particles_.Reset();
         terrain_.Reset(&physics_);
+        ai_.Reset();
         OnWorldRestored(w);
         terrain_.SyncWorld(w, config_.enablePhysics ? &physics_ : nullptr, sceneRenderer_.get());
-        if (config_.enablePhysics) physics_.SyncBroadphase(w);
+        if (config_.enablePhysics) {
+            physics_.SyncBroadphase(w);
+            ai_.BakeNavMesh(w, physics_);
+        }
         animSystem_.Update(w, 0.0f, config_.enablePhysics ? &physics_ : nullptr, nullptr);
     });
     OnInit(world_);
@@ -372,6 +381,7 @@ int EngineApp::Run(const EngineAppConfig& config) {
     }
     if (config_.enablePhysics) {
         physics_.SyncBroadphase(world_);
+        ai_.BakeNavMesh(world_, physics_);
     }
     animSystem_.Update(world_, 0.0f, config_.enablePhysics ? &physics_ : nullptr, nullptr);
     if (config_.enableEditor && config_.startInPlayMode) {
@@ -607,7 +617,7 @@ int EngineApp::Run(const EngineAppConfig& config) {
                     world_, bridge_, *sceneRenderer_, assets_, vfs_, debugUi_, uiIn,
                     lastBridgeStats_, combinedOverlayVerts_,
                     config_.enablePhysics ? &physics_ : nullptr,
-                    config_.enableAudio ? &audio_ : nullptr, &scripts_);
+                    config_.enableAudio ? &audio_ : nullptr, &scripts_, &ai_);
                 if (editor_.IsInPlayMode()) {
                     OnBuildPlayHud(world_, debugUi_, *sceneRenderer_, lastBridgeStats_);
                     uiCapturesMouse = uiCapturesMouse || debugUi_.WantsCaptureMouse();
@@ -681,6 +691,7 @@ int EngineApp::Run(const EngineAppConfig& config) {
                 world_.SnapshotPreviousTransforms();
                 OnFixedUpdate(world_, fixedDt);
                 scripts_.FixedUpdate(world_, fixedDt, &audio_, &debugUi_);
+                ai_.Update(world_, physics_, fixedDt, &jobs_);
                 if (config_.enablePhysics) {
                     physics_.Step(world_, fixedDt);
                 }

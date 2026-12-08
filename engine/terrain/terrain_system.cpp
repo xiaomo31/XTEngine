@@ -178,10 +178,11 @@ physics::TerrainHeightFieldData TerrainSystem::GenerateHarborArchipelago(
                 }
             }
 
-            // Walkable golden sandy beach causeway off West edge of HarborDeck (x = -4.0 .. -17.5, |z-0.4| < 3.6)
-            // Smooth ~11 deg slope rising from 0.62m at x=-4.0 right up into the West Meadow Peninsula!
+            // Walkable golden sandy beach causeway tucking cleanly under West edge of HarborDeck
+            // (x = -3.64 .. -17.5, |z-0.4| < 3.6): zero water gap so both KCC and E11 NavMesh
+            // walk seamlessly from HarborDeck straight onto the golden sand & West Meadow hills!
             {
-                const float eastFade = SmoothStep(3.7f * scaleRatio, 4.9f * scaleRatio, -rxLocal);
+                const float eastFade = SmoothStep(1.8f * scaleRatio, 2.95f * scaleRatio, -rxLocal);
                 const float westFade = 1.0f - SmoothStep(15.0f * scaleRatio, 19.0f * scaleRatio, -rxLocal);
                 const float sideFade =
                     1.0f - SmoothStep(1.8f * scaleRatio, 4.2f * scaleRatio,
@@ -189,8 +190,8 @@ physics::TerrainHeightFieldData TerrainSystem::GenerateHarborArchipelago(
                 const float cMask = eastFade * westFade * sideFade;
                 if (cMask > 0.001f) {
                     const float tClimb =
-                        std::clamp((-rxLocal - 4.0f * scaleRatio) / (13.0f * scaleRatio), 0.0f, 1.0f);
-                    const float rampTargetY = 0.62f + tClimb * 2.45f + (fine - 0.5f) * 0.05f;
+                        std::clamp((-rxLocal - 3.6f * scaleRatio) / (13.4f * scaleRatio), 0.0f, 1.0f);
+                    const float rampTargetY = 0.64f + tClimb * 2.45f + (fine - 0.5f) * 0.05f;
                     y = std::max(y, y * (1.0f - cMask) + rampTargetY * cMask);
                 }
             }

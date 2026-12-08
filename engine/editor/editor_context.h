@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "engine/ai/ai_system.h"
 #include "engine/assets/asset_manager.h"
 #include "engine/audio/audio_engine.h"
 #include "engine/core/vfs.h"
@@ -67,6 +68,8 @@ public:
 
     Gizmo3D& GetGizmo() noexcept { return gizmo_; }
     const Gizmo3D& GetGizmo() const noexcept { return gizmo_; }
+    void SetShowNavMeshOverlay(bool show) noexcept { showNavMeshOverlay_ = show; }
+    bool GetShowNavMeshOverlay() const noexcept { return showNavMeshOverlay_; }
     UndoStack& GetUndoStack() noexcept { return undoStack_; }
     const UndoStack& GetUndoStack() const noexcept { return undoStack_; }
 
@@ -121,7 +124,8 @@ public:
                                std::vector<renderer::passes::HudVertex>& outOverlayVertices,
                                physics::PhysicsWorld* physicsWorld = nullptr,
                                audio::AudioEngine* audioEngine = nullptr,
-                               script::HotReloadManager* scriptMgr = nullptr);
+                               script::HotReloadManager* scriptMgr = nullptr,
+                               const ai::AiSystem* aiSystem = nullptr);
 
     // Keyboard shortcuts (returns true if consumed)
     bool HandleKeyDown(uint32_t keyCode, bool ctrlHeld, ecs::World& world,
@@ -135,7 +139,11 @@ private:
                              const ecs::BridgeSyncStats& bridgeStats,
                              const physics::PhysicsWorld* physicsWorld,
                              audio::AudioEngine* audioEngine,
-                             script::HotReloadManager* scriptMgr);
+                             script::HotReloadManager* scriptMgr,
+                             const ai::AiSystem* aiSystem);
+    void EmitNavMeshOverlay(const ai::AiSystem& aiSystem, const renderer::scene::FpsCamera& camera,
+                            uint32_t fbW, uint32_t fbH,
+                            std::vector<renderer::passes::HudVertex>& outOverlayVertices) const;
     void BuildInspectorPanel(ecs::World& world, renderer::SceneRenderer& renderer,
                              renderer::ui::DebugUiContext& ui,
                              physics::PhysicsWorld* physicsWorld,
@@ -147,6 +155,7 @@ private:
 
     bool enabled_ = true;
     bool hideEditorPanelsInPlayMode_ = false;
+    bool showNavMeshOverlay_ = false;
     EditorMode mode_ = EditorMode::Edit;
     ecs::EntityId selectedEntity_ = ecs::kInvalidEntity;
     std::string selectedNameBeforePie_;
