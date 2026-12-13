@@ -693,15 +693,18 @@ rhi::Result PostProcessPass::RecordAutoExposure(rhi::CommandList& cmd,
             {aeHistBL_, items, "AutoExpHistSet"}, {rhi::ShaderStageFlags::Compute, 0, true}, set);
         if (!r.ok()) return r;
 
+        // Half-res hardware bilinear 2x2 downsample cuts histogram bandwidth & atomics 4x
+        const uint32_t histW = std::max<uint32_t>(1u, (width + 1u) >> 1u);
+        const uint32_t histH = std::max<uint32_t>(1u, (height + 1u) >> 1u);
         struct HistPc {
             uint32_t width, height;
             float minLogLum, invLogLumRange;
-        } pc{width, height, kMinLogLum, kInvLogLumRange};
+        } pc{histW, histH, kMinLogLum, kInvLogLumRange};
 
         cmd.SetPipeline(aeHistPipeline_);
         cmd.SetBindingSet(0, set);
         cmd.SetPushConstants(0, std::as_bytes(std::span(&pc, 1)));
-        cmd.Dispatch((width + 15u) / 16u, (height + 15u) / 16u, 1u);
+        cmd.Dispatch((histW + 15u) / 16u, (histH + 15u) / 16u, 1u);
     }
 
     // 显式屏障：Histogram 原子写 -> Adapt 读并就地清零

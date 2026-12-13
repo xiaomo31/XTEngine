@@ -83,13 +83,18 @@ float SampleExactHeight(vec2 worldXZ) {
     return h00 + fz * (h01 - h00) + fx * (h11 - h01);
 }
 
-vec3 SampleNormal(vec2 worldXZ) {
+vec3 SampleNormalFast(vec2 worldXZ) {
     float worldSize = max(uTerr.originSizeRes.z, 16.0);
-    float stepW = worldSize / max(uTerr.originSizeRes.w - 1.0, 1.0);
-    float hL = SampleExactHeight(worldXZ - vec2(stepW, 0.0));
-    float hR = SampleExactHeight(worldXZ + vec2(stepW, 0.0));
-    float hD = SampleExactHeight(worldXZ - vec2(0.0, stepW));
-    float hU = SampleExactHeight(worldXZ + vec2(0.0, stepW));
+    int res = max(int(uTerr.originSizeRes.w + 0.5), 2);
+    int resM1 = res - 1;
+    float stepW = worldSize / float(resM1);
+    vec2 norm = (worldXZ - uTerr.originSizeRes.xy) / worldSize + vec2(0.5);
+    ivec2 c = clamp(ivec2(floor(clamp(norm, vec2(0.0), vec2(1.0)) * float(resM1) + 0.5)),
+                    ivec2(1), ivec2(resM1 - 1));
+    float hL = texelFetch(tHeightMap, ivec2(c.x - 1, c.y), 0).r;
+    float hR = texelFetch(tHeightMap, ivec2(c.x + 1, c.y), 0).r;
+    float hD = texelFetch(tHeightMap, ivec2(c.x, c.y - 1), 0).r;
+    float hU = texelFetch(tHeightMap, ivec2(c.x, c.y + 1), 0).r;
     return normalize(vec3(hL - hR, 2.0 * stepW, hD - hU));
 }
 
@@ -133,9 +138,8 @@ void main() {
                 if (dist < 56.0) {
                     float y = SampleExactHeight(wxz);
                     float relH = y - uTerr.heightWaterWind.z;
-                    vec3 N = SampleNormal(wxz);
-                    // Lush meadow biome filter: dry hills above beach, walkable slope
-                    if (relH > 1.35 && relH < 10.6 && N.y > 0.74) {
+                    // Reject underwater/beach/peaks BEFORE frustum & normal texel fetches!
+                    if (relH > 1.35 && relH < 10.6) {
                         vec3 center = vec3(wxz.x, y + 0.35, wxz.y);
                         bool visible = true;
                         for (int i = 0; i < 6; ++i) {
@@ -145,17 +149,20 @@ void main() {
                             }
                         }
                         if (visible) {
-                            float distFade = 1.0 - smoothstep(42.0, 56.0, dist);
-                            float meadowEdge = smoothstep(1.35, 2.25, relH) * (1.0 - smoothstep(9.0, 10.6, relH));
-                            float hScale = (0.38 + 0.44 * (float((h1 >> 16u) & 0xFFFFu) / 65535.0)) *
-                                           distFade * (0.45 + 0.55 * meadowEdge);
-                            if (hScale > 0.08) {
-                                uint ls = atomicAdd(sCount, 1u);
-                                if (ls < 64u) {
-                                    GpuFoliageInst inst;
-                                    inst.posScale = vec4(wxz.x, y - 0.02, wxz.y, hScale);
-                                    inst.normalHash = vec4(N, float((h2 >> 16u) & 0xFFFFu) / 65535.0);
-                                    sLocal[ls] = inst;
+                            vec3 N = SampleNormalFast(wxz);
+                            if (N.y > 0.74) {
+                                float distFade = 1.0 - smoothstep(42.0, 56.0, dist);
+                                float meadowEdge = smoothstep(1.35, 2.25, relH) * (1.0 - smoothstep(9.0, 10.6, relH));
+                                float hScale = (0.38 + 0.44 * (float((h1 >> 16u) & 0xFFFFu) / 65535.0)) *
+                                               distFade * (0.45 + 0.55 * meadowEdge);
+                                if (hScale > 0.08) {
+                                    uint ls = atomicAdd(sCount, 1u);
+                                    if (ls < 64u) {
+                                        GpuFoliageInst inst;
+                                        inst.posScale = vec4(wxz.x, y - 0.02, wxz.y, hScale);
+                                        inst.normalHash = vec4(N, float((h2 >> 16u) & 0xFFFFu) / 65535.0);
+                                        sLocal[ls] = inst;
+                                    }
                                 }
                             }
                         }

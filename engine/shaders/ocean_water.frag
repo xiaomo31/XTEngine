@@ -109,7 +109,9 @@ float EvalCaustics(vec2 xz, float timeSec) {
                    cos(p1.y * 2.3 - cos(p1.x * 1.9 - timeSec * 0.7)));
     float w2 = abs(sin(p2.x * 2.7 - cos(p2.y * 2.2 + timeSec * 1.1)) *
                    cos(p2.y * 2.5 + sin(p2.x * 2.0 - timeSec * 0.9)));
-    float ridge = pow(clamp(1.0 - min(w1, w2), 0.0, 1.0), 4.5);
+    float rBase = clamp(1.0 - min(w1, w2), 0.0, 1.0);
+    float r2 = rBase * rBase;
+    float ridge = r2 * r2 * sqrt(rBase);
     return ridge;
 }
 
@@ -156,11 +158,13 @@ void main() {
     vec2 slope = (n1.xz / max(n1.y, 0.15)) * 1.55 +
                  (n2.xz / max(n2.y, 0.15)) * (0.82 * detailFade);
 
-    // Fine capillary wave perturbation (crisp sparkling wavelets up close)
-    vec2 capUv = inBaseXZ * 2.8 + vec2(timeSec * 0.9, -timeSec * 0.6);
-    float capA = ValueNoise(capUv) - 0.5;
-    float capB = ValueNoise(Rotate37(capUv * 1.7) - vec2(timeSec * 0.7, timeSec * 1.1)) - 0.5;
-    slope += vec2(capA, capB) * (0.16 * detailFade);
+    // Fine capillary wave perturbation (skip on distant horizon where detailFade vanishes)
+    if (detailFade > 0.06) {
+        vec2 capUv = inBaseXZ * 2.8 + vec2(timeSec * 0.9, -timeSec * 0.6);
+        float capA = ValueNoise(capUv) - 0.5;
+        float capB = ValueNoise(Rotate37(capUv * 1.7) - vec2(timeSec * 0.7, timeSec * 1.1)) - 0.5;
+        slope += vec2(capA, capB) * (0.16 * detailFade);
+    }
 
     // Distance normal flattening to eliminate specular horizon shimmering
     float horizonFlatten = exp(-viewDist * 0.0045);
@@ -209,39 +213,47 @@ void main() {
     vec3 physSunCol = uOcean.sunColorAndDay.rgb;
 
     // 4. Screen-Space Refraction + Underwater Caustics + Beer-Lambert Spectral Absorption
-    float refractStrength = clamp(waterDepth * 0.025, 0.0, 0.045) * detailFade;
-    vec2 refrUv = clamp(screenUv + N.xz * refractStrength, vec2(0.002), vec2(0.998));
-    float refrDepth = textureLod(sampler2D(tSceneDepth, sClampLinear), refrUv, 0.0).r;
-    // Reject refraction sample if refracted pixel lies in front of the water surface
-    if (refrDepth < gl_FragCoord.z) {
-        refrUv = screenUv;
-        refrDepth = rawSceneDepth;
-    }
-    vec3 refrColor = textureLod(sampler2D(tOpaqueColor, sClampLinear), refrUv, 0.0).rgb;
-
-    if (hasSubmergedGeo && waterDepth < 14.0) {
-        float caustics = EvalCaustics(underwaterWorld.xz, timeSec);
-        float causticsAtten = exp(-waterDepth * 0.28) * smoothstep(0.0, 0.15, waterDepth) *
-                              (0.25 + 0.75 * dayFactor);
-        refrColor += physSunCol * caustics * causticsAtten * 1.45;
-    }
-
-    // Physical Beer-Lambert absorption (red absorbs quickly, green/blue penetrate deeper)
-    vec3 sigmaA = vec3(0.42, 0.13, 0.055) * turbidity;
-    vec3 transmittance = exp(-waterDepth * sigmaA);
+    // Skip refraction depth/color fetches in open deep ocean where no submerged geometry exists!
     vec3 deepScatter = mix(vec3(0.004, 0.012, 0.026), vec3(0.008, 0.042, 0.072), dayFactor);
-    vec3 shallowTint = mix(vec3(0.012, 0.045, 0.055), vec3(0.025, 0.18, 0.21), dayFactor);
-    vec3 waterBody = mix(deepScatter, shallowTint, exp(-waterDepth * 0.35));
-    vec3 underwaterCol = mix(waterBody, refrColor, transmittance);
+    vec3 underwaterCol = deepScatter;
+    if (hasSubmergedGeo) {
+        float refractStrength = clamp(waterDepth * 0.025, 0.0, 0.045) * detailFade;
+        vec2 refrUv = clamp(screenUv + N.xz * refractStrength, vec2(0.002), vec2(0.998));
+        float refrDepth = textureLod(sampler2D(tSceneDepth, sClampLinear), refrUv, 0.0).r;
+        if (refrDepth < gl_FragCoord.z) {
+            refrUv = screenUv;
+        }
+        vec3 refrColor = textureLod(sampler2D(tOpaqueColor, sClampLinear), refrUv, 0.0).rgb;
+
+        if (waterDepth < 10.0) {
+            float caustics = EvalCaustics(underwaterWorld.xz, timeSec);
+            float causticsAtten = exp(-waterDepth * 0.28) * smoothstep(0.0, 0.15, waterDepth) *
+                                  (0.25 + 0.75 * dayFactor);
+            refrColor += physSunCol * caustics * causticsAtten * 1.45;
+        }
+
+        vec3 sigmaA = vec3(0.42, 0.13, 0.055) * turbidity;
+        vec3 transmittance = exp(-waterDepth * sigmaA);
+        vec3 shallowTint = mix(vec3(0.012, 0.045, 0.055), vec3(0.025, 0.18, 0.21), dayFactor);
+        vec3 waterBody = mix(deepScatter, shallowTint, exp(-waterDepth * 0.35));
+        underwaterCol = mix(waterBody, refrColor, transmittance);
+    }
 
     // 5. Subsurface Wave-Crest Scattering (translucent turquoise glow when sunlight backlights crests)
-    float backScatter = pow(clamp(dot(V, -sunDir + N * 0.45), 0.0, 1.0), 3.0);
+    float bsBase = clamp(dot(V, -sunDir + N * 0.45), 0.0, 1.0);
+    float backScatter = bsBase * bsBase * bsBase;
     float crestHeight = clamp(inWaveHeight * 1.8 + 0.25, 0.0, 1.0);
     vec3 sssCol = vec3(0.02, 0.28, 0.26) * physSunCol * (0.25 + 0.75 * dayFactor) *
                   (backScatter * 0.85 + 0.18) * crestHeight * (1.0 - 0.5 * N.y);
     underwaterCol += sssCol;
 
-    // 6. Physical Reflection: SkyView LUT + Volumetric Clouds + Short Screen-Space Scene Reflection
+    // Physical Water Schlick Fresnel (IOR = 1.333 -> F0 = 0.02), computed before SSR for gating
+    float NdotV = clamp(dot(N, V), 0.0, 1.0);
+    float omv = 1.0 - NdotV;
+    float omv2 = omv * omv;
+    float fresnel = 0.02 + 0.98 * (omv2 * omv2 * sqrt(omv));
+
+    // 6. Physical Reflection: SkyView LUT + Volumetric Clouds + Pre-Projected Clip-Space SSR
     vec3 R = reflect(-V, N);
     if (R.y < 0.01) R = normalize(vec3(R.x, 0.01, R.z));
     vec3 envRefl = SampleSkyReflection(R, sunDir);
@@ -255,18 +267,17 @@ void main() {
                   cSample.rgb * (uOcean.params2.w * 0.75);
     }
 
-    // 10-step lightweight Screen-Space Reflection of 3D scene objects above the water
+    // 6-step Screen-Space Reflection using pre-projected clip-space ray (1.48x stride covers ~30m!)
     vec3 ssrColor = envRefl;
     float ssrConfidence = 0.0;
-    if (viewDist < 90.0) {
-        vec3 rayStep = R * 0.85;
-        vec3 rayPos = inWorldPos + N * 0.08;
-        for (int s = 0; s < 10; ++s) {
-            rayPos += rayStep;
-            rayStep *= 1.28;
-            vec4 clipP = uCam.viewProj * vec4(rayPos, 1.0);
-            if (clipP.w <= 1e-4) break;
-            vec3 ndcP = clipP.xyz / clipP.w;
+    if (viewDist < 68.0 && R.y < 0.45 && fresnel > 0.035) {
+        vec4 clipPos = uCam.viewProj * vec4(inWorldPos + N * 0.08, 1.0);
+        vec4 clipStep = uCam.viewProj * vec4(R * 1.05, 0.0);
+        for (int s = 0; s < 6; ++s) {
+            clipPos += clipStep;
+            clipStep *= 1.48;
+            if (clipPos.w <= 1e-4) break;
+            vec3 ndcP = clipPos.xyz / clipPos.w;
             vec2 hitUv = vec2(ndcP.x * 0.5 + 0.5, 0.5 - ndcP.y * 0.5);
             if (hitUv.x < 0.01 || hitUv.x > 0.99 || hitUv.y < 0.01 || hitUv.y > 0.99) break;
             if (ndcP.z <= 0.0 || ndcP.z >= 0.9995) break;
@@ -282,10 +293,6 @@ void main() {
     }
     vec3 reflColor = mix(envRefl, ssrColor, ssrConfidence);
 
-    // Physical Water Schlick Fresnel (IOR = 1.333 -> F0 = 0.02)
-    float NdotV = clamp(dot(N, V), 0.0, 1.0);
-    float fresnel = 0.02 + 0.98 * pow(1.0 - NdotV, 4.5);
-
     vec3 color = mix(underwaterCol, reflColor, clamp(fresnel, 0.02, 0.84));
 
     // 7. Crisp GGX Sun/Moon Glitter Path across Wavelets
@@ -296,20 +303,23 @@ void main() {
     float spec = EvalGgxSpec(N, V, glitDir, rough);
     color += glitCol * spec * 2.25;
 
-    // 8. Jacobian Whitecap Foam + Shoreline Contact Foam
-    float foamTex = ValueNoise(inBaseXZ * 3.8 + vec2(timeSec * 0.45, -timeSec * 0.35)) * 0.65 +
-                    ValueNoise(inBaseXZ * 9.5 - vec2(timeSec * 0.7, timeSec * 0.5)) * 0.35;
-    float crestMask = smoothstep(0.22, 0.66, jacobianFoam * (0.72 + 0.68 * foamTex));
-    float shoreMask = 0.0;
-    if (hasSubmergedGeo && waterDepth < 0.90) {
-        float waveLap = 0.5 + 0.5 * sin(waterDepth * 14.0 - timeSec * 4.2 + foamTex * 4.0);
-        shoreMask = (1.0 - smoothstep(0.05, 0.85, waterDepth)) *
-                    smoothstep(0.20, 0.75, foamTex * 0.75 + waveLap * 0.45);
+    // 8. Jacobian Whitecap Foam + Shoreline Contact Foam (skip noise in calm deep water!)
+    bool nearShore = hasSubmergedGeo && (waterDepth < 0.90);
+    if (jacobianFoam > 0.14 || nearShore) {
+        float foamTex = ValueNoise(inBaseXZ * 3.8 + vec2(timeSec * 0.45, -timeSec * 0.35)) * 0.65 +
+                        ValueNoise(inBaseXZ * 9.5 - vec2(timeSec * 0.7, timeSec * 0.5)) * 0.35;
+        float crestMask = smoothstep(0.22, 0.66, jacobianFoam * (0.72 + 0.68 * foamTex));
+        float shoreMask = 0.0;
+        if (nearShore) {
+            float waveLap = 0.5 + 0.5 * sin(waterDepth * 14.0 - timeSec * 4.2 + foamTex * 4.0);
+            shoreMask = (1.0 - smoothstep(0.05, 0.85, waterDepth)) *
+                        smoothstep(0.20, 0.75, foamTex * 0.75 + waveLap * 0.45);
+        }
+        float totalFoam = clamp(max(crestMask * 0.86, shoreMask * 0.94), 0.0, 1.0);
+        vec3 foamAlbedo = mix(vec3(0.18, 0.22, 0.30), vec3(0.92, 0.94, 0.96), dayFactor) *
+                          mix(vec3(0.65, 0.75, 0.90), physSunCol, 0.65);
+        color = mix(color, foamAlbedo, totalFoam);
     }
-    float totalFoam = clamp(max(crestMask * 0.86, shoreMask * 0.94), 0.0, 1.0);
-    vec3 foamAlbedo = mix(vec3(0.18, 0.22, 0.30), vec3(0.92, 0.94, 0.96), dayFactor) *
-                      mix(vec3(0.65, 0.75, 0.90), physSunCol, 0.65);
-    color = mix(color, foamAlbedo, totalFoam);
 
     // 9. Atmospheric Aerial Perspective Horizon Blend
     vec3 horizonDir = normalize(vec3(-V.x, 0.025, -V.z));

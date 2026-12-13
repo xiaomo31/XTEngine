@@ -336,7 +336,7 @@ rhi::Result CsmShadowPass::RecordCascadeDepths(
     items[1].binding = 1;
     items[1].buffer = instanceBuf;
     rhi::Handle<rhi::BindingSet> bs{};
-    rhi::StageSplitBindingHint hint{rhi::ShaderStageFlags::Vertex, 0, false};
+    rhi::StageSplitBindingHint hint{rhi::ShaderStageFlags::Vertex, 0, true};
     rhi::Result r = descriptorCache.AcquireStageSplitSet({depthBL_, items, "CsmDepthBS"}, hint, bs);
     if (!r.ok()) return r;
 
@@ -405,7 +405,7 @@ rhi::Result CsmShadowPass::RecordResolve(
     items[7].textureView = outShadowAoView;
 
     rhi::Handle<rhi::BindingSet> bs{};
-    rhi::StageSplitBindingHint hint{rhi::ShaderStageFlags::Compute, 0, false};
+    rhi::StageSplitBindingHint hint{rhi::ShaderStageFlags::Compute, 0, true};
     rhi::Result r =
         descriptorCache.AcquireStageSplitSet({resolveBL_, items, "CsmResolveBS"}, hint, bs);
     if (!r.ok()) return r;

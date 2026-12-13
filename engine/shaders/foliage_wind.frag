@@ -40,7 +40,9 @@ void main() {
 
     vec3 N = normalize(inNormal);
     vec3 L = normalize(uCam.lightDirAndAmbient.xyz);
-    vec3 V = normalize(uCam.cameraPosAndTime.xyz - inWorldPos);
+    vec3 toCam = uCam.cameraPosAndTime.xyz - inWorldPos;
+    float dist = length(toCam);
+    vec3 V = toCam / max(dist, 1e-5);
     float dayF = clamp(uTerr.foliageTimeDebug.w, 0.06, 1.0);
 
     // Rich botanical color gradient: shadowed earthy root -> sunlit emerald -> golden tips
@@ -51,7 +53,8 @@ void main() {
 
     // Wrapped two-sided diffuse + sunset backlit translucent SSS glow through grass blades
     float wrapDiff = clamp((dot(N, L) + 0.45) / 1.45, 0.0, 1.0);
-    float backLit = pow(clamp(dot(-V, L), 0.0, 1.0), 3.0) * (0.35 + 0.65 * tH);
+    float blBase = clamp(dot(-V, L), 0.0, 1.0);
+    float backLit = (blBase * blBase * blBase) * (0.35 + 0.65 * tH);
     vec3 sunCol = uTerr.sunColorWindAngle.rgb * (2.6 * dayF);
     vec3 direct = albedo * sunCol * (wrapDiff + backLit * 0.85);
 
@@ -63,11 +66,12 @@ void main() {
     vec3 color = direct + albedo * skyAmb * ao;
 
     // Distance aerial perspective haze
-    float dist = length(inWorldPos - uCam.cameraPosAndTime.xyz);
-    float fogF = 1.0 - exp(-max(dist - 22.0, 0.0) * 0.0065);
-    vec3 horizonHaze = mix(vec3(0.06, 0.09, 0.16), vec3(0.52, 0.58, 0.68), dayF);
-    horizonHaze = mix(horizonHaze, vec3(0.86, 0.48, 0.26), sunsetBand * 0.65);
-    color = mix(color, horizonHaze, clamp(fogF, 0.0, 0.65));
+    if (dist > 22.0) {
+        float fogF = 1.0 - exp(-(dist - 22.0) * 0.0065);
+        vec3 horizonHaze = mix(vec3(0.06, 0.09, 0.16), vec3(0.52, 0.58, 0.68), dayF);
+        horizonHaze = mix(horizonHaze, vec3(0.86, 0.48, 0.26), sunsetBand * 0.65);
+        color = mix(color, horizonHaze, clamp(fogF, 0.0, 0.65));
+    }
 
     outHdrColor = vec4(color, 1.0);
 }

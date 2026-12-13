@@ -109,7 +109,7 @@ rhi::Result SkinningPass::RecordSkinning(
     items[5].buffer = blasTarget;
 
     rhi::Handle<rhi::BindingSet> bs{};
-    rhi::StageSplitBindingHint hint{rhi::ShaderStageFlags::Compute, 0, false};
+    rhi::StageSplitBindingHint hint{rhi::ShaderStageFlags::Compute, 0, true};
     rhi::Result r =
         descriptorCache.AcquireStageSplitSet({skinBL_, items, "SkinningBS"}, hint, bs);
     if (!r.ok()) return r;

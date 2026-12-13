@@ -34,16 +34,19 @@ void main() {
         return;
     }
 
+    // Scale bilateral filter tap stride to match half-res raw GTAO texels for smooth joint-bilateral upsample
+    ivec2 rawDims = textureSize(sampler2D(tRawGtao, sClamp), 0);
+    vec2 tapStride = (rawDims.x < dims.x) ? (invDims * 1.75) : invDims;
     const float kGauss[3] = float[3](0.25, 0.5, 0.25);
     float aoAccum = 0.0;
     float weightSum = 0.0;
 
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
-            vec2 sampleUv = clamp(centerUv + vec2(float(dx), float(dy)) * invDims,
+            vec2 sampleUv = clamp(centerUv + vec2(float(dx), float(dy)) * tapStride,
                                   vec2(0.0), vec2(1.0));
-            float sampleDepth = texture(sampler2D(tDepth, sClamp), sampleUv).r;
-            float sampleAo = texture(sampler2D(tRawGtao, sClamp), sampleUv).r;
+            float sampleDepth = textureLod(sampler2D(tDepth, sClamp), sampleUv, 0.0).r;
+            float sampleAo = textureLod(sampler2D(tRawGtao, sClamp), sampleUv, 0.0).r;
 
             float spatialW = kGauss[dx + 1] * kGauss[dy + 1];
             float depthDiff = abs(sampleDepth - centerDepth);
