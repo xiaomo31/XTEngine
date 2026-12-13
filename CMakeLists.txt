@@ -32,7 +32,7 @@ add_library(rhi_backends STATIC
     engine/rhi/backends/vulkan/vk_queue_cmd.cpp
     engine/rhi/backends/vulkan/vk_swapchain.cpp
 )
-target_include_directories(rhi_backends PRIVATE third_party)
+target_include_directories(rhi_backends PRIVATE engine/third_party)
 target_link_libraries(rhi_backends PUBLIC rhi_core)
 find_package(Threads REQUIRED)
 target_link_libraries(rhi_backends PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
@@ -46,7 +46,7 @@ add_library(rhi_platform STATIC
     engine/rhi/platform/text_clipboard.cpp
     engine/rhi/platform/power_present.cpp
 )
-target_include_directories(rhi_platform PRIVATE third_party)
+target_include_directories(rhi_platform PRIVATE engine/third_party)
 target_link_libraries(rhi_platform PUBLIC rhi_core ${CMAKE_DL_LIBS})
 
 # 自动探测桌面 GLFW 或 SDL2 窗口库（均未安装时自动回退 Headless）
