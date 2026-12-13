@@ -369,7 +369,7 @@ rhi::Result SsrPass::RecordTrace(
         items[13].textureView = rtInputs->skyEnvView;
 
         rhi::Handle<rhi::BindingSet> bs{};
-        rhi::StageSplitBindingHint hint{rhi::ShaderStageFlags::Compute, 0, false};
+        rhi::StageSplitBindingHint hint{rhi::ShaderStageFlags::Compute, 0, true};
         rhi::Result r =
             descriptorCache.AcquireStageSplitSet({traceRtBL_, items, "SsrTraceRtBS"}, hint, bs);
         if (!r.ok()) return r;
@@ -400,7 +400,7 @@ rhi::Result SsrPass::RecordTrace(
     items[7].textureView = outSsrRawView;
 
     rhi::Handle<rhi::BindingSet> bs{};
-    rhi::StageSplitBindingHint hint{rhi::ShaderStageFlags::Compute, 0, false};
+    rhi::StageSplitBindingHint hint{rhi::ShaderStageFlags::Compute, 0, true};
     rhi::Result r = descriptorCache.AcquireStageSplitSet({traceBL_, items, "SsrTraceBS"}, hint, bs);
     if (!r.ok()) return r;
 
@@ -461,7 +461,8 @@ rhi::Result SsrPass::RecordSvgfDenoise(
     rhi::Handle<rhi::Buffer> cameraUbo, rhi::Handle<rhi::TextureView> ssrRawView,
     rhi::Handle<rhi::TextureView> depthView, rhi::Handle<rhi::TextureView> surfaceView,
     rhi::Handle<rhi::TextureView> velocityView, rhi::Handle<rhi::TextureView> fallbackZeroView,
-    uint32_t prevSlot, uint32_t currSlot, bool historyValid, float temporalBlend) const {
+    uint32_t prevSlot, uint32_t currSlot, bool historyValid, float temporalBlend,
+    float maxRoughness) const {
     if (!supported_ || !svgfPipeline_.IsValid() || !svgfHistory_[currSlot & 1u].view.IsValid() ||
         !svgfMoments_[currSlot & 1u].view.IsValid()) {
         return rhi::Result::Success();
@@ -503,7 +504,8 @@ rhi::Result SsrPass::RecordSvgfDenoise(
     rhi::Result r = descriptorCache.AcquireStageSplitSet({svgfBL_, items, "SsrSvgfBS"}, hint, bs);
     if (!r.ok()) return r;
 
-    const float pc[4] = {historyValid ? 1.0f : 0.0f, hasVel ? 1.0f : 0.0f, temporalBlend, 0.0f};
+    const float pc[4] = {historyValid ? 1.0f : 0.0f, hasVel ? 1.0f : 0.0f, temporalBlend,
+                         maxRoughness};
     cmd.SetPipeline(svgfPipeline_);
     cmd.SetBindingSet(0, bs);
     cmd.SetPushConstants(0, std::as_bytes(std::span(pc)));
@@ -516,7 +518,8 @@ rhi::Result SsrPass::RecordComposite(
     rhi::Handle<rhi::Buffer> cameraUbo, rhi::Handle<rhi::TextureView> hdrSceneView,
     rhi::Handle<rhi::TextureView> ssrRawView, rhi::Handle<rhi::TextureView> surfaceView,
     rhi::Handle<rhi::TextureView> depthView, rhi::Handle<rhi::TextureView> outHdrSsrView,
-    uint32_t width, uint32_t height, float ssrIntensity, bool debugSsrOnly) const {
+    uint32_t width, uint32_t height, float ssrIntensity, bool debugSsrOnly, bool skipSpatialBlur,
+    float maxRoughness) const {
     if (!supported_ || !compPipeline_.IsValid()) {
         return rhi::Result::Failure(rhi::ErrorCode::InvalidState, "SsrPass not initialized");
     }
@@ -538,12 +541,13 @@ rhi::Result SsrPass::RecordComposite(
     items[6].textureView = outHdrSsrView;
 
     rhi::Handle<rhi::BindingSet> bs{};
-    rhi::StageSplitBindingHint hint{rhi::ShaderStageFlags::Compute, 0, false};
+    rhi::StageSplitBindingHint hint{rhi::ShaderStageFlags::Compute, 0, true};
     rhi::Result r =
         descriptorCache.AcquireStageSplitSet({compBL_, items, "SsrCompositeBS"}, hint, bs);
     if (!r.ok()) return r;
 
-    const float pc[4] = {ssrIntensity, debugSsrOnly ? 1.0f : 0.0f, 0.0f, 0.0f};
+    const float pc[4] = {ssrIntensity, debugSsrOnly ? 1.0f : 0.0f,
+                         skipSpatialBlur ? 1.0f : 0.0f, maxRoughness};
     cmd.SetPipeline(compPipeline_);
     cmd.SetBindingSet(0, bs);
     cmd.SetPushConstants(0, std::as_bytes(std::span(pc)));

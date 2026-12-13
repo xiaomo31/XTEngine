@@ -1,7 +1,10 @@
 #include "engine/renderer/graph/render_graph.h"
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <map>
+#include <mutex>
 #include <queue>
 #include <sstream>
 #include <thread>
@@ -90,10 +93,126 @@ rhi::Handle<rhi::AccelerationStructure> RenderGraphPassResources::GetAcceleratio
                                        : rhi::Handle<rhi::AccelerationStructure>{};
 }
 
+struct RenderGraph::RecordWorkerPool {
+    std::vector<std::thread> threads;
+    std::mutex mutex;
+    std::condition_variable cvWork;
+    std::condition_variable cvDone;
+    std::function<void(size_t)> taskFn;
+    uint64_t epoch = 0;
+    size_t activeWorkers = 0;
+    size_t remaining = 0;
+    bool stop = false;
+
+    ~RecordWorkerPool() { Shutdown(); }
+
+    void EnsureThreads(size_t bgThreadCount) {
+        if (threads.size() >= bgThreadCount) return;
+        const size_t oldCount = threads.size();
+        threads.reserve(bgThreadCount);
+        for (size_t idx = oldCount; idx < bgThreadCount; ++idx) {
+            const size_t workerSlice = idx + 1;  // Main thread executes slice 0
+            threads.emplace_back([this, workerSlice]() {
+                uint64_t seenEpoch = 0;
+                for (;;) {
+                    std::function<void(size_t)> fn;
+                    {
+                        std::unique_lock<std::mutex> lk(mutex);
+                        cvWork.wait(lk, [&]() { return stop || epoch > seenEpoch; });
+                        if (stop) return;
+                        seenEpoch = epoch;
+                        if (workerSlice < activeWorkers) {
+                            fn = taskFn;
+                        }
+                    }
+                    if (fn) {
+                        fn(workerSlice);
+                        std::lock_guard<std::mutex> lk(mutex);
+                        if (--remaining == 0) {
+                            cvDone.notify_one();
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    void Run(size_t totalWorkers, const std::function<void(size_t)>& fn) {
+        if (totalWorkers <= 1) {
+            fn(0);
+            return;
+        }
+        EnsureThreads(totalWorkers - 1);
+        {
+            std::lock_guard<std::mutex> lk(mutex);
+            taskFn = fn;
+            activeWorkers = totalWorkers;
+            remaining = totalWorkers - 1;
+            ++epoch;
+        }
+        cvWork.notify_all();
+        // Main thread participates as worker 0 (zero wasted wake-up!)
+        fn(0);
+        {
+            std::unique_lock<std::mutex> lk(mutex);
+            cvDone.wait(lk, [&]() { return remaining == 0; });
+            taskFn = nullptr;
+        }
+    }
+
+    void Shutdown() {
+        if (threads.empty()) return;
+        {
+            std::lock_guard<std::mutex> lk(mutex);
+            stop = true;
+            ++epoch;
+        }
+        cvWork.notify_all();
+        for (auto& t : threads) {
+            if (t.joinable()) t.join();
+        }
+        threads.clear();
+        stop = false;
+    }
+};
+
+void RenderGraph::DestroyCachedDefaultViews(rhi::Device& device) {
+    for (auto& [_, entry] : defaultViewCache_) {
+        if (entry.view.IsValid()) {
+            (void)device.Destroy(entry.view);
+        }
+    }
+    defaultViewCache_.clear();
+}
+
+void RenderGraph::PruneStaleDefaultViews(rhi::Device& device, uint64_t currentFrame) {
+    for (auto it = defaultViewCache_.begin(); it != defaultViewCache_.end();) {
+        const auto& e = it->second;
+        const bool expired = (currentFrame > e.lastUsedFrame + 60ull);
+        const bool dead =
+            expired || (device.GetTextureInfo(e.texture).format == rhi::Format::Undefined);
+        if (dead) {
+            if (e.view.IsValid()) (void)device.Destroy(e.view);
+            it = defaultViewCache_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+RenderGraph::RenderGraph() = default;
+
 RenderGraph::~RenderGraph() {
-    if (boundDevice_ && ownedTransientPool_.IsValid()) {
-        (void)boundDevice_->Destroy(ownedTransientPool_);
-        ownedTransientPool_ = {};
+    if (workerPool_) {
+        workerPool_->Shutdown();
+        workerPool_.reset();
+    }
+    if (boundDevice_) {
+        DestroyCachedDefaultViews(*boundDevice_);
+        if (ownedTransientPool_.IsValid()) {
+            (void)boundDevice_->Destroy(ownedTransientPool_);
+            ownedTransientPool_ = {};
+        }
     }
 }
 
@@ -102,14 +221,18 @@ void RenderGraph::Reset() {
     passes_.clear();
     frameBindlessHeap_ = {};
     isCompiled_ = false;
-    plan_ = CompiledPlan{};
+    activePlan_ = nullptr;
 }
 
 void RenderGraph::Shutdown(rhi::Device& device) {
     Reset();
-    hasCachedPlan_ = false;
-    cachedPlan_ = CompiledPlan{};
+    planCache_.clear();
     lastSubmittedTokens_.clear();
+    DestroyCachedDefaultViews(device);
+    if (workerPool_) {
+        workerPool_->Shutdown();
+        workerPool_.reset();
+    }
     if (ownedTransientPool_.IsValid()) {
         (void)device.Destroy(ownedTransientPool_);
         ownedTransientPool_ = {};
@@ -310,6 +433,11 @@ uint64_t RenderGraph::ComputeTopologySignature() const {
 }
 
 rhi::Result RenderGraph::Compile(rhi::Device& device) {
+    if (boundDevice_ && boundDevice_ != &device) {
+        DestroyCachedDefaultViews(*boundDevice_);
+        planCache_.clear();
+        activePlan_ = nullptr;
+    }
     boundDevice_ = &device;
 
     // 1. 校验资源 ID 与句柄合法性
@@ -376,21 +504,28 @@ rhi::Result RenderGraph::Compile(rhi::Device& device) {
         }
     }
 
-    // 拓扑签名命中时直接复用已编译计划（7.3）
+    // 8-entry LRU topology plan cache (zero-copy hit even on alternating even/odd readback frames!)
     const uint64_t sig = ComputeTopologySignature();
-    if (hasCachedPlan_ && cachedPlan_.signature == sig) {
-        plan_ = cachedPlan_;
-        isCompiled_ = true;
-        stats_.totalPasses = static_cast<uint32_t>(passes_.size());
-        stats_.livePasses = static_cast<uint32_t>(plan_.passes.size());
-        stats_.culledPasses = stats_.totalPasses - stats_.livePasses;
-        stats_.submissionBatches = static_cast<uint32_t>(plan_.batches.size());
-        stats_.crossQueueSyncCount = plan_.crossQueueSyncCount;
-        stats_.asyncOverlapPasses = plan_.asyncOverlapPasses;
-        stats_.emittedBarriers = plan_.emittedBarriers;
-        stats_.redundantBarriersEliminated = plan_.redundantEliminated;
-        stats_.compiledCacheHit = true;
-        return rhi::Result::Success();
+    for (size_t ci = 0; ci < planCache_.size(); ++ci) {
+        if (planCache_[ci] && planCache_[ci]->signature == sig) {
+            if (ci > 0) {
+                auto hit = std::move(planCache_[ci]);
+                planCache_.erase(planCache_.begin() + static_cast<std::ptrdiff_t>(ci));
+                planCache_.insert(planCache_.begin(), std::move(hit));
+            }
+            activePlan_ = planCache_.front().get();
+            isCompiled_ = true;
+            stats_.totalPasses = static_cast<uint32_t>(passes_.size());
+            stats_.livePasses = static_cast<uint32_t>(activePlan_->passes.size());
+            stats_.culledPasses = stats_.totalPasses - stats_.livePasses;
+            stats_.submissionBatches = static_cast<uint32_t>(activePlan_->batches.size());
+            stats_.crossQueueSyncCount = activePlan_->crossQueueSyncCount;
+            stats_.asyncOverlapPasses = activePlan_->asyncOverlapPasses;
+            stats_.emittedBarriers = activePlan_->emittedBarriers;
+            stats_.redundantBarriersEliminated = activePlan_->redundantEliminated;
+            stats_.compiledCacheHit = true;
+            return rhi::Result::Success();
+        }
     }
 
     const uint32_t numPasses = static_cast<uint32_t>(passes_.size());
@@ -794,19 +929,22 @@ rhi::Result RenderGraph::Compile(rhi::Device& device) {
         }
     }
 
-    plan_ = built;
-    cachedPlan_ = std::move(built);
-    hasCachedPlan_ = true;
+    auto planPtr = std::make_unique<CompiledPlan>(std::move(built));
+    activePlan_ = planPtr.get();
+    planCache_.insert(planCache_.begin(), std::move(planPtr));
+    if (planCache_.size() > kMaxCachedPlans) {
+        planCache_.pop_back();
+    }
     isCompiled_ = true;
 
     stats_.totalPasses = numPasses;
-    stats_.livePasses = static_cast<uint32_t>(plan_.passes.size());
+    stats_.livePasses = static_cast<uint32_t>(activePlan_->passes.size());
     stats_.culledPasses = stats_.totalPasses - stats_.livePasses;
-    stats_.submissionBatches = static_cast<uint32_t>(plan_.batches.size());
-    stats_.crossQueueSyncCount = plan_.crossQueueSyncCount;
-    stats_.asyncOverlapPasses = plan_.asyncOverlapPasses;
-    stats_.emittedBarriers = plan_.emittedBarriers;
-    stats_.redundantBarriersEliminated = plan_.redundantEliminated;
+    stats_.submissionBatches = static_cast<uint32_t>(activePlan_->batches.size());
+    stats_.crossQueueSyncCount = activePlan_->crossQueueSyncCount;
+    stats_.asyncOverlapPasses = activePlan_->asyncOverlapPasses;
+    stats_.emittedBarriers = activePlan_->emittedBarriers;
+    stats_.redundantBarriersEliminated = activePlan_->redundantEliminated;
     stats_.compiledCacheHit = false;
     return rhi::Result::Success();
 }
@@ -839,13 +977,18 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
         return rhi::Result::Failure(rhi::ErrorCode::InvalidArgument,
                                     "ExecuteParallel requires at least one valid CommandContext");
     }
-    if (!isCompiled_) {
+    if (!isCompiled_ || !activePlan_) {
         rhi::Result cr = Compile(device);
         if (!cr.ok()) return cr;
     }
+    const CompiledPlan& plan = *activePlan_;
+    const uint64_t execFrame = ++executionFrameCounter_;
+    if (defaultViewCache_.size() > 64u || (execFrame & 63ull) == 0ull) {
+        PruneStaleDefaultViews(device, execFrame);
+    }
 
     const uint32_t numRes = static_cast<uint32_t>(resources_.size());
-    const uint32_t numLivePasses = static_cast<uint32_t>(plan_.passes.size());
+    const uint32_t numLivePasses = static_cast<uint32_t>(plan.passes.size());
 
     bool hasSwapChainPrepare = false;
     for (const auto& rn : resources_) {
@@ -856,7 +999,7 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
     }
 
     // 若没有任何存活 Pass 且也无外部闭合屏障与呈现准备，则无需提交
-    if (numLivePasses == 0 && plan_.epilogueBarriers.empty() && !hasSwapChainPrepare) {
+    if (numLivePasses == 0 && plan.epilogueBarriers.empty() && !hasSwapChainPrepare) {
         if (profiler_) profiler_->EndFrame({});
         return rhi::Result::Success();
     }
@@ -879,7 +1022,7 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
     }
 
     if (transientPool) {
-        transientPool->BeginFrame(++executionFrameCounter_);
+        transientPool->BeginFrame(execFrame);
         rhi::Result dr = transientPool->DeclarePasses(numLivePasses);
         if (!dr.ok()) return dr;
     }
@@ -918,7 +1061,8 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
 
     for (uint32_t rid = 0; rid < numRes; ++rid) {
         const auto& rn = resources_[rid];
-        const auto& lt = plan_.lifetimes[rid];
+        const auto& lt = plan.lifetimes[rid];
+        bool isFallbackTex = false;
         if (rn.kind == ResourceKind::ExternalTexture) {
             passRes.textures_[rid] = rn.externalTex;
         } else if (rn.kind == ResourceKind::ExternalBuffer) {
@@ -941,6 +1085,7 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
                     return ar;
                 }
                 fallbackTextures.push_back(th);
+                isFallbackTex = true;
             }
             passRes.textures_[rid] = th;
         } else if (rn.kind == ResourceKind::TransientBuffer && lt.isLive) {
@@ -963,12 +1108,23 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
             passRes.buffers_[rid] = bh;
         }
 
-        // 为活跃纹理建立默认视图，方便 Pass 直接作为附件或采样视图绑定
+        // Reuse generation-safe cached default TextureView (zero vkCreateImageView/DescriptorCache churn!)
         if (passRes.textures_[rid].IsValid()) {
-            rhi::TextureInfo ti = device.GetTextureInfo(passRes.textures_[rid]);
+            const rhi::Handle<rhi::Texture> th = passRes.textures_[rid];
+            const uint64_t viewKey = (static_cast<uint64_t>(th.index) << 32) |
+                                     static_cast<uint64_t>(th.generation);
+            if (!isFallbackTex) {
+                auto it = defaultViewCache_.find(viewKey);
+                if (it != defaultViewCache_.end() && it->second.view.IsValid()) {
+                    it->second.lastUsedFrame = execFrame;
+                    passRes.textureViews_[rid] = it->second.view;
+                    continue;
+                }
+            }
+            rhi::TextureInfo ti = device.GetTextureInfo(th);
             if (ti.format != rhi::Format::Undefined) {
                 rhi::TextureViewDesc tvd{};
-                tvd.texture = passRes.textures_[rid];
+                tvd.texture = th;
                 tvd.viewType = DefaultViewTypeForTexture(ti.type, ti.arrayLayers);
                 tvd.format = ti.format;
                 tvd.aspect = rhi::TextureAspect::All;
@@ -979,7 +1135,18 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
                 rhi::Handle<rhi::TextureView> vh{};
                 if (device.CreateTextureView(tvd, vh).ok()) {
                     passRes.textureViews_[rid] = vh;
-                    tempViews.push_back(vh);
+                    if (isFallbackTex) {
+                        tempViews.push_back(vh);
+                    } else {
+                        CachedDefaultView entry{};
+                        entry.texture = th;
+                        entry.view = vh;
+                        entry.format = ti.format;
+                        entry.type = ti.type;
+                        entry.arrayLayers = ti.arrayLayers;
+                        entry.lastUsedFrame = execFrame;
+                        defaultViewCache_[viewKey] = entry;
+                    }
                 }
             }
         }
@@ -1003,10 +1170,10 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
             cleanupTempResources();
             return r;
         }
-        if (!plan_.epilogueBarriers.empty()) {
+        if (!plan.epilogueBarriers.empty()) {
             std::vector<rhi::BarrierDesc> bds;
-            bds.reserve(plan_.epilogueBarriers.size());
-            for (const auto& pb : plan_.epilogueBarriers) {
+            bds.reserve(plan.epilogueBarriers.size());
+            for (const auto& pb : plan.epilogueBarriers) {
                 bds.push_back(MaterializeBarrier(pb, passRes));
             }
             cl->ResourceBarriers(bds);
@@ -1044,27 +1211,27 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
         }
     }
 
-    // 2. 录制每个存活 Pass（单上下文顺序录制，或多上下文多线程并行录制）
+    // 2. 录制每个存活 Pass（复用常驻线程池，消除每帧创建/销毁 OS 线程与堆分配开销）
     if (profiler_) {
-        std::vector<std::string> liveNames;
-        std::vector<rhi::QueueType> liveQueues;
-        liveNames.reserve(numLivePasses);
-        liveQueues.reserve(numLivePasses);
+        scratchLiveNames_.clear();
+        scratchLiveQueues_.clear();
+        scratchLiveNames_.reserve(numLivePasses);
+        scratchLiveQueues_.reserve(numLivePasses);
         for (uint32_t i = 0; i < numLivePasses; ++i) {
-            liveNames.push_back(passes_[plan_.passes[i].originalPassIndex].name);
-            liveQueues.push_back(plan_.passes[i].resolvedQueue);
+            scratchLiveNames_.push_back(passes_[plan.passes[i].originalPassIndex].name);
+            scratchLiveQueues_.push_back(plan.passes[i].resolvedQueue);
         }
-        profiler_->PreparePasses(liveNames, liveQueues);
+        profiler_->PreparePasses(scratchLiveNames_, scratchLiveQueues_);
     }
 
-    std::vector<rhi::Handle<rhi::CommandList>> passCmdHandles(numLivePasses);
-    std::vector<rhi::CommandList*> passCmdPtrs(numLivePasses, nullptr);
-    std::vector<size_t> passCtxIndex(numLivePasses, 0);
-    std::vector<rhi::Result> passResults(numLivePasses, rhi::Result::Success());
+    scratchPassCmdHandles_.assign(numLivePasses, rhi::Handle<rhi::CommandList>{});
+    scratchPassCmdPtrs_.assign(numLivePasses, nullptr);
+    scratchPassCtxIndex_.assign(numLivePasses, 0);
+    scratchPassResults_.assign(numLivePasses, rhi::Result::Success());
 
     auto recordSinglePass = [&](uint32_t liveIdx, size_t ctxIdx) {
         rhi::CommandContext* c = contexts[ctxIdx];
-        const auto& cp = plan_.passes[liveIdx];
+        const auto& cp = plan.passes[liveIdx];
         const auto& pn = passes_[cp.originalPassIndex];
 
         rhi::CommandListDesc clDesc{};
@@ -1075,17 +1242,17 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
         rhi::Handle<rhi::CommandList> clH{};
         rhi::Result r = c->AcquireCommandList(clDesc, clH);
         if (!r.ok()) {
-            passResults[liveIdx] = r;
+            scratchPassResults_[liveIdx] = r;
             return;
         }
-        passCmdHandles[liveIdx] = clH;
-        passCtxIndex[liveIdx] = ctxIdx;
+        scratchPassCmdHandles_[liveIdx] = clH;
+        scratchPassCtxIndex_[liveIdx] = ctxIdx;
         rhi::CommandList* cl = device.GetCommandList(clH);
-        passCmdPtrs[liveIdx] = cl;
+        scratchPassCmdPtrs_[liveIdx] = cl;
 
         r = cl->Begin();
         if (!r.ok()) {
-            passResults[liveIdx] = r;
+            scratchPassResults_[liveIdx] = r;
             return;
         }
         cl->BeginDebugLabel(pn.name.c_str());
@@ -1131,10 +1298,10 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
 
         // 若是最后一个 Graphics Pass，顺带合入外部导入资源收尾屏障与 SwapChain 呈现准备
         if (liveIdx + 1 == numLivePasses && cp.resolvedQueue == rhi::QueueType::Graphics) {
-            if (!plan_.epilogueBarriers.empty()) {
+            if (!plan.epilogueBarriers.empty()) {
                 std::vector<rhi::BarrierDesc> ebds;
-                ebds.reserve(plan_.epilogueBarriers.size());
-                for (const auto& pb : plan_.epilogueBarriers) {
+                ebds.reserve(plan.epilogueBarriers.size());
+                for (const auto& pb : plan.epilogueBarriers) {
                     ebds.push_back(MaterializeBarrier(pb, passRes));
                 }
                 cl->ResourceBarriers(ebds);
@@ -1143,7 +1310,7 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
         }
 
         cl->EndDebugLabel();
-        passResults[liveIdx] = cl->End();
+        scratchPassResults_[liveIdx] = cl->End();
     };
 
     if (contexts.size() == 1 || numLivePasses == 1) {
@@ -1152,38 +1319,37 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
         }
     } else {
         const size_t workerCount = std::min<size_t>(contexts.size(), numLivePasses);
-        std::vector<std::thread> workers;
-        workers.reserve(workerCount);
-        for (size_t w = 0; w < workerCount; ++w) {
-            workers.emplace_back([&, w]() {
-                for (uint32_t i = static_cast<uint32_t>(w); i < numLivePasses;
-                     i += static_cast<uint32_t>(workerCount)) {
-                    recordSinglePass(i, w);
-                }
-            });
+        if (!workerPool_) {
+            workerPool_ = std::make_unique<RecordWorkerPool>();
         }
-        for (auto& t : workers) t.join();
+        workerPool_->Run(workerCount, [&](size_t w) {
+            for (uint32_t i = static_cast<uint32_t>(w); i < numLivePasses;
+                 i += static_cast<uint32_t>(workerCount)) {
+                recordSinglePass(i, w);
+            }
+        });
     }
 
     for (uint32_t i = 0; i < numLivePasses; ++i) {
-        if (!passResults[i].ok()) {
+        if (!scratchPassResults_[i].ok()) {
             for (uint32_t j = 0; j < numLivePasses; ++j) {
-                if (passCmdHandles[j].IsValid()) {
-                    (void)contexts[passCtxIndex[j]]->FinalizeAndTrack(passCmdHandles[j], {});
+                if (scratchPassCmdHandles_[j].IsValid()) {
+                    (void)contexts[scratchPassCtxIndex_[j]]->FinalizeAndTrack(
+                        scratchPassCmdHandles_[j], {});
                 }
             }
             if (profiler_) profiler_->EndFrame({});
             cleanupTempResources();
-            return passResults[i];
+            return scratchPassResults_[i];
         }
     }
 
     // 3. 主线程按拓扑批次提交，仅注入真实跨队列依赖 waitBatchIndices 与 SwapChain imageReady（R-01）
-    std::vector<rhi::SubmissionToken> batchTokens(plan_.batches.size());
+    std::vector<rhi::SubmissionToken> batchTokens(plan.batches.size());
     rhi::SubmissionToken finalToken{};
 
-    for (size_t bIdx = 0; bIdx < plan_.batches.size(); ++bIdx) {
-        const auto& batch = plan_.batches[bIdx];
+    for (size_t bIdx = 0; bIdx < plan.batches.size(); ++bIdx) {
+        const auto& batch = plan.batches[bIdx];
         rhi::Queue* q = device.GetQueue(batch.queue);
         if (!q) {
             cleanupTempResources();
@@ -1193,7 +1359,7 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
         std::vector<rhi::CommandList*> cmdPtrs;
         cmdPtrs.reserve(batch.passCount);
         for (uint32_t k = 0; k < batch.passCount; ++k) {
-            cmdPtrs.push_back(passCmdPtrs[batch.firstCompiledPass + k]);
+            cmdPtrs.push_back(scratchPassCmdPtrs_[batch.firstCompiledPass + k]);
         }
 
         std::vector<rhi::SubmissionToken> waits;
@@ -1212,7 +1378,8 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
         rhi::Result sr = q->Submit({cmdPtrs, waits, "RenderGraphBatch"}, &batchTok);
         for (uint32_t k = 0; k < batch.passCount; ++k) {
             uint32_t pIdx = batch.firstCompiledPass + k;
-            (void)contexts[passCtxIndex[pIdx]]->FinalizeAndTrack(passCmdHandles[pIdx], batchTok);
+            (void)contexts[scratchPassCtxIndex_[pIdx]]->FinalizeAndTrack(
+                scratchPassCmdHandles_[pIdx], batchTok);
         }
         if (!sr.ok()) {
             cleanupTempResources();
@@ -1224,8 +1391,8 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
     }
 
     // 若最后一个 Pass 不在 Graphics 队列且仍有外部纹理需在 Graphics 闭合（如 Present），补发收尾批次
-    if ((!plan_.epilogueBarriers.empty() || hasSwapChainPrepare) &&
-        plan_.passes.back().resolvedQueue != rhi::QueueType::Graphics) {
+    if ((!plan.epilogueBarriers.empty() || hasSwapChainPrepare) &&
+        plan.passes.back().resolvedQueue != rhi::QueueType::Graphics) {
         rhi::CommandListDesc clDesc{};
         clDesc.queueType = rhi::QueueType::Graphics;
         clDesc.automaticBarriers = rhi::AutomaticBarrierMode::Disabled;
@@ -1235,9 +1402,9 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
         if (r.ok()) {
             rhi::CommandList* cl = device.GetCommandList(clH);
             if (cl->Begin().ok()) {
-                if (!plan_.epilogueBarriers.empty()) {
+                if (!plan.epilogueBarriers.empty()) {
                     std::vector<rhi::BarrierDesc> ebds;
-                    for (const auto& pb : plan_.epilogueBarriers) {
+                    for (const auto& pb : plan.epilogueBarriers) {
                         ebds.push_back(MaterializeBarrier(pb, passRes));
                     }
                     cl->ResourceBarriers(ebds);
@@ -1248,7 +1415,7 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
                 std::vector<rhi::SubmissionToken> waits;
                 if (finalToken.IsValid()) waits.push_back(finalToken);
                 for (uint32_t rid = 0; rid < numRes; ++rid) {
-                    if (resources_[rid].acquireWaitToken.IsValid() && !plan_.lifetimes[rid].isLive) {
+                    if (resources_[rid].acquireWaitToken.IsValid() && !plan.lifetimes[rid].isLive) {
                         waits.push_back(resources_[rid].acquireWaitToken);
                     }
                 }
@@ -1273,15 +1440,17 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
 }
 
 LifetimeInterval RenderGraph::GetResourceLifetime(uint32_t virtualResourceId) const {
-    if (!isCompiled_ || virtualResourceId >= plan_.lifetimes.size()) return {};
-    return plan_.lifetimes[virtualResourceId];
+    if (!isCompiled_ || !activePlan_ || virtualResourceId >= activePlan_->lifetimes.size()) {
+        return {};
+    }
+    return activePlan_->lifetimes[virtualResourceId];
 }
 
 std::vector<std::string> RenderGraph::GetCompiledPassNames() const {
     std::vector<std::string> names;
-    if (!isCompiled_) return names;
-    names.reserve(plan_.passes.size());
-    for (const auto& cp : plan_.passes) {
+    if (!isCompiled_ || !activePlan_) return names;
+    names.reserve(activePlan_->passes.size());
+    for (const auto& cp : activePlan_->passes) {
         names.push_back(passes_[cp.originalPassIndex].name);
     }
     return names;
@@ -1292,10 +1461,11 @@ std::string RenderGraph::ExportGraphvizDot() const {
     oss << "digraph RenderGraph {\n";
     oss << "  rankdir=LR;\n";
     oss << "  node [shape=box, style=\"rounded,filled\", fontname=\"monospace\", fontsize=10];\n";
-    if (!isCompiled_) {
+    if (!isCompiled_ || !activePlan_) {
         oss << "}\n";
         return oss.str();
     }
+    const CompiledPlan& plan = *activePlan_;
 
     auto queueTag = [](rhi::QueueType q) -> const char* {
         switch (q) {
@@ -1315,14 +1485,14 @@ std::string RenderGraph::ExportGraphvizDot() const {
     };
 
     std::vector<bool> isLiveOrig(passes_.size(), false);
-    for (size_t bIdx = 0; bIdx < plan_.batches.size(); ++bIdx) {
-        const auto& batch = plan_.batches[bIdx];
+    for (size_t bIdx = 0; bIdx < plan.batches.size(); ++bIdx) {
+        const auto& batch = plan.batches[bIdx];
         oss << "  subgraph cluster_batch_" << bIdx << " {\n";
         oss << "    label=\"Batch " << bIdx << " [" << queueTag(batch.queue) << "]\";\n";
         oss << "    style=dashed; color=\"#8899aa\";\n";
         for (uint32_t k = 0; k < batch.passCount; ++k) {
             const uint32_t liveIdx = batch.firstCompiledPass + k;
-            const auto& cp = plan_.passes[liveIdx];
+            const auto& cp = plan.passes[liveIdx];
             isLiveOrig[cp.originalPassIndex] = true;
             const auto& pn = passes_[cp.originalPassIndex];
             oss << "    p" << liveIdx << " [label=\"#" << liveIdx << " " << pn.name << "\\n("
@@ -1340,8 +1510,8 @@ std::string RenderGraph::ExportGraphvizDot() const {
         }
     }
 
-    for (const auto& [src, dst] : plan_.liveEdges) {
-        const bool crossQ = (plan_.passes[src].resolvedQueue != plan_.passes[dst].resolvedQueue);
+    for (const auto& [src, dst] : plan.liveEdges) {
+        const bool crossQ = (plan.passes[src].resolvedQueue != plan.passes[dst].resolvedQueue);
         oss << "  p" << src << " -> p" << dst;
         if (crossQ) {
             oss << " [color=\"#d9534f\", penwidth=1.8, label=\"sync\"]";
@@ -1355,7 +1525,8 @@ std::string RenderGraph::ExportGraphvizDot() const {
 std::string RenderGraph::ExportMermaid() const {
     std::ostringstream oss;
     oss << "flowchart LR\n";
-    if (!isCompiled_) return oss.str();
+    if (!isCompiled_ || !activePlan_) return oss.str();
+    const CompiledPlan& plan = *activePlan_;
 
     auto queueTag = [](rhi::QueueType q) -> const char* {
         switch (q) {
@@ -1366,13 +1537,13 @@ std::string RenderGraph::ExportMermaid() const {
         return "GFX";
     };
 
-    for (size_t i = 0; i < plan_.passes.size(); ++i) {
-        const auto& cp = plan_.passes[i];
+    for (size_t i = 0; i < plan.passes.size(); ++i) {
+        const auto& cp = plan.passes[i];
         const auto& pn = passes_[cp.originalPassIndex];
         oss << "  P" << i << "[\"" << pn.name << " (" << queueTag(cp.resolvedQueue) << ")\"]\n";
     }
-    for (const auto& [src, dst] : plan_.liveEdges) {
-        const bool crossQ = (plan_.passes[src].resolvedQueue != plan_.passes[dst].resolvedQueue);
+    for (const auto& [src, dst] : plan.liveEdges) {
+        const bool crossQ = (plan.passes[src].resolvedQueue != plan.passes[dst].resolvedQueue);
         if (crossQ) {
             oss << "  P" << src << " -. sync .-> P" << dst << "\n";
         } else {

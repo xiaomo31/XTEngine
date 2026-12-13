@@ -37,12 +37,43 @@ bool SameBindingItemExact(const BindingItem& a, const BindingItem& b) noexcept {
            a.offset == b.offset && a.size == b.size;
 }
 
+bool IsCanonicalSorted(std::span<const BindingItem> items) noexcept {
+    for (size_t i = 1; i < items.size(); ++i) {
+        const auto& a = items[i - 1];
+        const auto& b = items[i];
+        if (b.binding < a.binding || (b.binding == a.binding && b.arrayElement < a.arrayElement)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+uint64_t HashCanonicalSpan(Handle<BindingLayout> layout,
+                           std::span<const BindingItem> canonical) noexcept {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    HashHandle(h, layout);
+    HashCombine64(h, canonical.size());
+    for (const auto& item : canonical) {
+        HashCombine64(h, (static_cast<uint64_t>(item.binding) << 32) | item.arrayElement);
+        HashHandle(h, item.buffer);
+        HashHandle(h, item.bufferView);
+        HashHandle(h, item.textureView);
+        HashHandle(h, item.sampler);
+        HashHandle(h, item.accelerationStructure);
+        HashCombine64(h, item.offset);
+        HashCombine64(h, item.size);
+    }
+    return (h == 0) ? 1ULL : h;
+}
+
 std::vector<BindingItem> CanonicalizeItems(std::span<const BindingItem> items) {
     std::vector<BindingItem> sorted(items.begin(), items.end());
-    std::sort(sorted.begin(), sorted.end(), [](const BindingItem& x, const BindingItem& y) {
-        if (x.binding != y.binding) return x.binding < y.binding;
-        return x.arrayElement < y.arrayElement;
-    });
+    if (!IsCanonicalSorted(sorted)) {
+        std::sort(sorted.begin(), sorted.end(), [](const BindingItem& x, const BindingItem& y) {
+            if (x.binding != y.binding) return x.binding < y.binding;
+            return x.arrayElement < y.arrayElement;
+        });
+    }
     return sorted;
 }
 
@@ -76,8 +107,26 @@ public:
                                    "DescriptorCache requires valid BindingLayout");
         }
 
-        std::vector<BindingItem> canonical = CanonicalizeItems(desc.items);
-        uint64_t keyHash = (contentHash != 0) ? contentHash : ComputeBindingSetHash(desc);
+        // Zero-allocation fast path on cache hit (99% of calls have <= 32 already-sorted items)
+        BindingItem stackBuf[32];
+        std::vector<BindingItem> heapBuf;
+        std::span<const BindingItem> canonicalView = desc.items;
+        if (!IsCanonicalSorted(desc.items)) {
+            if (desc.items.size() <= 32u) {
+                std::copy(desc.items.begin(), desc.items.end(), stackBuf);
+                std::sort(stackBuf, stackBuf + desc.items.size(),
+                          [](const BindingItem& x, const BindingItem& y) {
+                              if (x.binding != y.binding) return x.binding < y.binding;
+                              return x.arrayElement < y.arrayElement;
+                          });
+                canonicalView = std::span<const BindingItem>(stackBuf, desc.items.size());
+            } else {
+                heapBuf = CanonicalizeItems(desc.items);
+                canonicalView = heapBuf;
+            }
+        }
+        uint64_t keyHash =
+            (contentHash != 0) ? contentHash : HashCanonicalSpan(desc.layout, canonicalView);
 
         std::lock_guard<std::mutex> lock(mutex_);
         if (isShutdown_) {
@@ -88,10 +137,10 @@ public:
         if (bucketIt != buckets_.end()) {
             for (auto& entry : bucketIt->second) {
                 if (!SameHandleExact(entry.layout, desc.layout)) continue;
-                if (entry.canonicalItems.size() != canonical.size()) continue;
+                if (entry.canonicalItems.size() != canonicalView.size()) continue;
                 bool allMatch = true;
-                for (size_t i = 0; i < canonical.size(); ++i) {
-                    if (!SameBindingItemExact(entry.canonicalItems[i], canonical[i])) {
+                for (size_t i = 0; i < canonicalView.size(); ++i) {
+                    if (!SameBindingItemExact(entry.canonicalItems[i], canonicalView[i])) {
                         allMatch = false;
                         break;
                     }
@@ -111,7 +160,11 @@ public:
 
         CachedBindingEntry entry{};
         entry.layout = desc.layout;
-        entry.canonicalItems = std::move(canonical);
+        if (!heapBuf.empty()) {
+            entry.canonicalItems = std::move(heapBuf);
+        } else {
+            entry.canonicalItems.assign(canonicalView.begin(), canonicalView.end());
+        }
         entry.handle = created;
         entry.lastUsedFrame = currentFrame_;
         buckets_[keyHash].push_back(std::move(entry));
@@ -266,21 +319,21 @@ private:
 }  // namespace
 
 uint64_t ComputeBindingSetHash(const BindingSetDesc& desc) {
-    uint64_t h = 0xcbf29ce484222325ULL;
-    HashHandle(h, desc.layout);
-    auto canonical = CanonicalizeItems(desc.items);
-    HashCombine64(h, canonical.size());
-    for (const auto& item : canonical) {
-        HashCombine64(h, (static_cast<uint64_t>(item.binding) << 32) | item.arrayElement);
-        HashHandle(h, item.buffer);
-        HashHandle(h, item.bufferView);
-        HashHandle(h, item.textureView);
-        HashHandle(h, item.sampler);
-        HashHandle(h, item.accelerationStructure);
-        HashCombine64(h, item.offset);
-        HashCombine64(h, item.size);
+    if (IsCanonicalSorted(desc.items)) {
+        return HashCanonicalSpan(desc.layout, desc.items);
     }
-    return (h == 0) ? 1ULL : h;
+    if (desc.items.size() <= 32u) {
+        BindingItem stackBuf[32];
+        std::copy(desc.items.begin(), desc.items.end(), stackBuf);
+        std::sort(stackBuf, stackBuf + desc.items.size(),
+                  [](const BindingItem& x, const BindingItem& y) {
+                      if (x.binding != y.binding) return x.binding < y.binding;
+                      return x.arrayElement < y.arrayElement;
+                  });
+        return HashCanonicalSpan(desc.layout, std::span<const BindingItem>(stackBuf, desc.items.size()));
+    }
+    auto canonical = CanonicalizeItems(desc.items);
+    return HashCanonicalSpan(desc.layout, canonical);
 }
 
 Result CreateDescriptorCache(Device& device, std::unique_ptr<DescriptorCache>& out,

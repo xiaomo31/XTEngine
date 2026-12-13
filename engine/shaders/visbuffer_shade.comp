@@ -128,11 +128,15 @@ float GeometrySmith(vec3 N, vec3 V, vec3 L, float roughness) {
 }
 
 vec3 FresnelSchlick(float cosTheta, vec3 F0) {
-    return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+    float f1 = clamp(1.0 - cosTheta, 0.0, 1.0);
+    float f2 = f1 * f1;
+    return F0 + (1.0 - F0) * (f2 * f2 * f1);
 }
 
 vec3 FresnelSchlickRoughness(float cosTheta, vec3 F0, float roughness) {
-    return F0 + (max(vec3(1.0 - roughness), F0) - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+    float f1 = clamp(1.0 - cosTheta, 0.0, 1.0);
+    float f2 = f1 * f1;
+    return F0 + (max(vec3(1.0 - roughness), F0) - F0) * (f2 * f2 * f1);
 }
 
 vec2 DirToEquirectUv(vec3 d) {
@@ -307,7 +311,7 @@ vec3 ClusterHeatmapColor(float t) {
 
 void WriteOutputs(ivec2 px, vec4 hdrColor, vec3 N, float roughness, float metallic) {
     imageStore(uHdrOut, px, hdrColor);
-    if (uVis.screenAndFlags.w != 0u) {
+    if ((uVis.screenAndFlags.w & 1u) != 0u) {
         imageStore(uSurfaceOut, px, vec4(OctEncode(N), roughness, metallic));
     }
 }
@@ -320,9 +324,11 @@ void main() {
 
     uvec2 vis = texelFetch(usampler2D(tVisBuffer, sLinear), px, 0).rg;
     if (vis.x == 0u) {
-        // Sky / empty background pixel (early exit: zero material shading work!)
-        imageStore(uHdrOut, px, vec4(0.04, 0.07, 0.14, 1.0));
-        if (uVis.screenAndFlags.w != 0u) {
+        // Sky / empty background pixel (skip uHdrOut write when SkyboxPass overwrites sky!)
+        if ((uVis.screenAndFlags.w & 2u) == 0u) {
+            imageStore(uHdrOut, px, vec4(0.04, 0.07, 0.14, 1.0));
+        }
+        if ((uVis.screenAndFlags.w & 1u) != 0u) {
             imageStore(uSurfaceOut, px, vec4(0.0, 0.0, 1.0, 0.0));
         }
         return;
@@ -570,18 +576,22 @@ void main() {
     vec3 sheenColor = max(mat.sheenColorAndRough.rgb, vec3(0.0));
     float sheenRough = clamp(mat.sheenColorAndRough.w, 0.07, 1.0);
 
-    vec3 baseT = interpTangent.xyz - N * dot(N, interpTangent.xyz);
-    if (dot(baseT, baseT) < 1e-5) {
-        vec3 upRef = (abs(N.y) < 0.99) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
-        baseT = normalize(cross(upRef, N));
-    } else {
-        baseT = normalize(baseT);
+    vec3 Ta = vec3(1.0, 0.0, 0.0);
+    vec3 Ba = vec3(0.0, 1.0, 0.0);
+    if (anisoStrength > 0.01) {
+        vec3 baseT = interpTangent.xyz - N * dot(N, interpTangent.xyz);
+        if (dot(baseT, baseT) < 1e-5) {
+            vec3 upRef = (abs(N.y) < 0.99) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+            baseT = normalize(cross(upRef, N));
+        } else {
+            baseT = normalize(baseT);
+        }
+        vec3 baseB = normalize(cross(N, baseT)) * interpTangent.w;
+        float ca = cos(anisoRot);
+        float sa = sin(anisoRot);
+        Ta = normalize(baseT * ca + baseB * sa);
+        Ba = normalize(cross(N, Ta));
     }
-    vec3 baseB = normalize(cross(N, baseT)) * interpTangent.w;
-    float ca = cos(anisoRot);
-    float sa = sin(anisoRot);
-    vec3 Ta = normalize(baseT * ca + baseB * sa);
-    vec3 Ba = normalize(cross(N, Ta));
 
     // 1. Direct sun light
     vec3 sunRadiance = vec3(3.15, 2.95, 2.65);
@@ -611,16 +621,11 @@ void main() {
         }
     }
 
-    // 2.5. Clustered Forward+ 256 lights + Local light shadows
+    // 2.5. Clustered Forward+ 256 lights + Local light shadows (lazy shadow mask fetch!)
     uint clusterLightSlot = uint(uCam.reserved[1].x + 0.5);
     uint clusterGridSlot = uint(uCam.reserved[1].y + 0.5);
     uint clusterIndexSlot = uint(uCam.reserved[1].z + 0.5);
     uint localShadowSlot = uint(uCam.reserved[0].w + 0.5);
-    vec4 localShadowMask = (localShadowSlot != 0u)
-                               ? textureLod(sampler2D(uBindlessTex[nonuniformEXT(localShadowSlot)],
-                                                      sLinear),
-                                            screenUv, 0.0)
-                               : vec4(1.0);
     if (clusterLightSlot != 0u && clusterGridSlot != 0u && clusterIndexSlot != 0u) {
         uint gx = max(uint(uCam.reserved[2].z + 0.5), 1u);
         uint gy = max(uint(uCam.reserved[2].w + 0.5), 1u);
@@ -637,6 +642,11 @@ void main() {
         uvec2 cell = uBindlessClusterGrid[nonuniformEXT(clusterGridSlot)].cells[cellIdx];
         uint offset = cell.x;
         uint count = min(cell.y, 64u);
+        vec4 localShadowMask =
+            (count > 0u && localShadowSlot != 0u)
+                ? textureLod(sampler2D(uBindlessTex[nonuniformEXT(localShadowSlot)], sLinear),
+                             screenUv, 0.0)
+                : vec4(1.0);
         for (uint k = 0u; k < count; ++k) {
             uint lightId =
                 uBindlessClusterIndices[nonuniformEXT(clusterIndexSlot)].indices[offset + k];

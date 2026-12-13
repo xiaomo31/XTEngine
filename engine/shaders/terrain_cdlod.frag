@@ -49,36 +49,46 @@ float ValueNoise(vec2 p) {
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
+// Analytical value noise + exact spatial derivatives (replaces 5 separate ValueNoise calls!)
+vec3 ValueNoiseDeriv(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    vec2 du = 6.0 * f * (1.0 - f);
+    float a = Hash21(i);
+    float b = Hash21(i + vec2(1.0, 0.0));
+    float c = Hash21(i + vec2(0.0, 1.0));
+    float d = Hash21(i + vec2(1.0, 1.0));
+    float k1 = b - a;
+    float k2 = c - a;
+    float k3 = a - b - c + d;
+    float val = a + k1 * u.x + k2 * u.y + k3 * u.x * u.y;
+    vec2 deriv = du * vec2(k1 + k3 * u.y, k2 + k3 * u.x);
+    return vec3(val, deriv);
+}
+
 float FbmDetail(vec2 p) {
-    float s = 0.0;
-    float a = 0.5;
-    for (int i = 0; i < 3; ++i) {
-        s += a * ValueNoise(p);
-        p = p * 2.07 + vec2(13.7, 7.3);
-        a *= 0.5;
-    }
+    float s = 0.65 * ValueNoise(p);
+    s += 0.35 * ValueNoise(p * 2.07 + vec2(13.7, 7.3));
     return s;
 }
 
 void main() {
     vec3 N = normalize(inWorldNormal);
-    vec3 V = normalize(uCam.cameraPosAndTime.xyz - inWorldPos);
+    vec3 toCam = uCam.cameraPosAndTime.xyz - inWorldPos;
+    float dist = length(toCam);
+    vec3 V = toCam / max(dist, 1e-5);
     vec3 L = normalize(uCam.lightDirAndAmbient.xyz);
     float waterY = uTerr.heightWaterWind.z;
     float relH = inWorldPos.y - waterY;
 
-    // Multi-scale procedural micro-detail for sand ripples, grassy loam & volcanic basalt strata
+    // Multi-scale procedural micro-detail + analytical normal relief (3 noise evals vs 9!)
     float nCoarse = FbmDetail(inWorldPos.xz * 0.14);
-    float nFine = ValueNoise(inWorldPos.xz * 1.85);
-    float rockStrata = ValueNoise(vec2(inWorldPos.x * 0.25 + inWorldPos.z * 0.25, inWorldPos.y * 1.4));
+    vec3 fineNd = ValueNoiseDeriv(inWorldPos.xz * 2.1);
+    float nFine = fineNd.x;
 
-    // Perturb shading normal slightly for tactile rocky/sandy relief
-    vec3 dN = vec3(
-        (ValueNoise(inWorldPos.xz * 2.4 + vec2(0.15, 0.0)) - ValueNoise(inWorldPos.xz * 2.4 - vec2(0.15, 0.0))),
-        0.0,
-        (ValueNoise(inWorldPos.xz * 2.4 + vec2(0.0, 0.15)) - ValueNoise(inWorldPos.xz * 2.4 - vec2(0.0, 0.15)))
-    );
-    N = normalize(N + dN * 0.35);
+    // Perturb shading normal analytically for tactile rocky/sandy relief
+    N = normalize(N + vec3(fineNd.y, 0.0, fineNd.z) * 0.24);
 
     // 4-Layer Altitude & Slope Splatting Weights:
     //  Layer 0: Wet coastal sand (darkened glossy shoreline band linked to OceanComponent::waterLevel)
@@ -113,11 +123,15 @@ void main() {
         return;
     }
 
-    // Physical linear PBR albedo & roughness per terrain biome
+    // Physical linear PBR albedo & roughness per terrain biome (lazy rock strata eval)
     vec3 wetSandCol = mix(vec3(0.19, 0.15, 0.10), vec3(0.26, 0.21, 0.14), nFine);
     vec3 drySandCol = mix(vec3(0.66, 0.55, 0.37), vec3(0.76, 0.64, 0.44), nCoarse * 0.7 + nFine * 0.3);
     vec3 grassCol = mix(vec3(0.11, 0.27, 0.08), vec3(0.24, 0.40, 0.12), nCoarse * 0.65 + nFine * 0.35);
-    vec3 rockCol = mix(vec3(0.16, 0.15, 0.14), vec3(0.32, 0.28, 0.24), rockStrata * 0.75 + nFine * 0.25);
+    vec3 rockCol = vec3(0.22, 0.20, 0.18);
+    if (wRock > 0.01) {
+        float rockStrata = ValueNoise(vec2(inWorldPos.x * 0.25 + inWorldPos.z * 0.25, inWorldPos.y * 1.4));
+        rockCol = mix(vec3(0.16, 0.15, 0.14), vec3(0.32, 0.28, 0.24), rockStrata * 0.75 + nFine * 0.25);
+    }
 
     vec3 albedo = wWet * wetSandCol + wSand * drySandCol + wGrass * grassCol + wRock * rockCol;
     float roughness = wWet * 0.20 + wSand * 0.86 + wGrass * 0.88 + wRock * 0.78;
@@ -134,7 +148,9 @@ void main() {
     float a2 = a * a;
     float dDenom = NdotH * NdotH * (a2 - 1.0) + 1.0;
     float D = a2 / max(kPi * dDenom * dDenom, 1e-5);
-    float F = f0 + (1.0 - f0) * pow(1.0 - VdotH, 5.0);
+    float omvh = clamp(1.0 - VdotH, 0.0, 1.0);
+    float omvh2 = omvh * omvh;
+    float F = f0 + (1.0 - f0) * (omvh2 * omvh2 * omvh);
     float k = (roughness + 1.0) * (roughness + 1.0) * 0.125;
     float G = (NdotV / (NdotV * (1.0 - k) + k)) * (NdotL / (NdotL * (1.0 - k) + k));
     vec3 spec = vec3((D * F * G) / max(4.0 * NdotV * NdotL, 1e-4));
@@ -158,11 +174,12 @@ void main() {
     }
 
     // Distance aerial perspective haze matching Hillaire sunset atmosphere
-    float dist = length(inWorldPos - uCam.cameraPosAndTime.xyz);
-    float fogF = 1.0 - exp(-max(dist - 22.0, 0.0) * 0.0065);
-    vec3 horizonHaze = mix(vec3(0.06, 0.09, 0.16), vec3(0.52, 0.58, 0.68), dayF);
-    horizonHaze = mix(horizonHaze, vec3(0.86, 0.48, 0.26), sunsetBand * 0.65);
-    color = mix(color, horizonHaze, clamp(fogF, 0.0, 0.65));
+    if (dist > 22.0) {
+        float fogF = 1.0 - exp(-(dist - 22.0) * 0.0065);
+        vec3 horizonHaze = mix(vec3(0.06, 0.09, 0.16), vec3(0.52, 0.58, 0.68), dayF);
+        horizonHaze = mix(horizonHaze, vec3(0.86, 0.48, 0.26), sunsetBand * 0.65);
+        color = mix(color, horizonHaze, clamp(fogF, 0.0, 0.65));
+    }
 
     outHdrColor = vec4(color, 1.0);
 }

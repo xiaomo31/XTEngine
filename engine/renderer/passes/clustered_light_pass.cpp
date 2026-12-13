@@ -133,7 +133,7 @@ rhi::Result ClusteredLightPass::RecordCull(rhi::CommandList& cmd,
     items[3].buffer = clusterIndexBuffer_;
 
     rhi::Handle<rhi::BindingSet> bs{};
-    rhi::StageSplitBindingHint hint{rhi::ShaderStageFlags::Compute, 0, false};
+    rhi::StageSplitBindingHint hint{rhi::ShaderStageFlags::Compute, 0, true};
     rhi::Result r =
         descriptorCache.AcquireStageSplitSet({cullBL_, items, "ClusterLightCullBS"}, hint, bs);
     if (!r.ok()) return r;

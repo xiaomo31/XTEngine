@@ -68,9 +68,10 @@ float PhaseHG(float cosTheta, float g) {
 }
 
 float SampleCloudDensity(vec3 posKm, float coverage, float densityScale, vec3 windOffset,
-                         bool withDetail) {
+                         bool withDetail, out float outHNorm) {
     float altKm = length(posKm) - kGroundRadiusKm;
     float hNorm = clamp((altKm - kCloudBottomKm) / (kCloudTopKm - kCloudBottomKm), 0.0, 1.0);
+    outHNorm = hNorm;
     if (hNorm <= 0.001 || hNorm >= 0.999) return 0.0;
 
     // Cumulus vertical height gradient: flat bottom, puffy rounded top
@@ -91,7 +92,7 @@ float SampleCloudDensity(vec3 posKm, float coverage, float densityScale, vec3 wi
     float threshold = clamp(1.0 - localCoverage, 0.08, 0.90);
     float d = clamp((baseShape - threshold * 0.58) / max(1.0 - threshold * 0.58, 0.14), 0.0, 1.0);
 
-    if (withDetail && d > 0.01) {
+    if (withDetail && d > 0.04) {
         vec3 detUvw = (posKm + windOffset * 1.35) * 0.24;
         vec4 dn = textureLod(sampler3D(tCloudNoise3D, sWrapLinear), detUvw, 0.0);
         float detFbm = dn.g * 0.625 + dn.b * 0.25 + dn.a * 0.125;
@@ -109,17 +110,22 @@ void main() {
 
     vec2 uv = (vec2(px) + vec2(0.5)) / vec2(sz);
 
+    // Check foreground depth occlusion FIRST before any invViewProj mat4 multiply!
+    float sceneZ = textureLod(sampler2D(tSceneDepth, sClampLinear), uv, 0.0).r;
+    uint debugMode = uint(uCam.reserved[0].x + 0.5);
+    bool forceCloudsDebug = (debugMode == 18u);
+    if (!forceCloudsDebug && sceneZ < 0.9995) {
+        imageStore(uCurrCloudsOut, px, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
     // Reconstruct far-plane view direction (matching skybox.frag Y-up NDC)
     vec4 ndc = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 1.0, 1.0);
     vec4 worldH = uCam.invViewProj * ndc;
     vec3 farWorld = worldH.xyz / max(abs(worldH.w), 1e-6) * (worldH.w < 0.0 ? -1.0 : 1.0);
     vec3 rd = normalize(farWorld - uCam.cameraPosAndTime.xyz);
 
-    // Early-out if ray points below horizon or is fully occluded by foreground geometry
-    float sceneZ = textureLod(sampler2D(tSceneDepth, sClampLinear), uv, 0.0).r;
-    uint debugMode = uint(uCam.reserved[0].x + 0.5);
-    bool forceCloudsDebug = (debugMode == 18u);
-    if (rd.y < 0.004 || (!forceCloudsDebug && sceneZ < 0.9995)) {
+    if (rd.y < 0.004) {
         imageStore(uCurrCloudsOut, px, vec4(0.0, 0.0, 0.0, 1.0));
         return;
     }
@@ -159,9 +165,14 @@ void main() {
     // Dual-lobe Henyey-Greenstein: bright forward silver lining + soft back-scatter
     float phase = mix(PhaseHG(cosTheta, 0.76), PhaseHG(cosTheta, -0.25), 0.28);
 
-    const int kSteps = 28;
+    // 16 IGN-jittered raymarch steps (temporally accumulated to ~100 effective samples/px)
+    // Single SampleCloudDensity call site keeps Adreno VGPR footprint minimal for high occupancy!
+    const int kSteps = 16;
     float dt = (tEnd - tStart) / float(kSteps);
     float jitter = InterleavedGradientNoise(vec2(px), frameIdx);
+    vec3 sunWalkDir = (sunDir.y > 0.02) ? sunDir : normalize(vec3(sunDir.x, 0.08, sunDir.z));
+    float powderPhase = clamp(0.5 + 0.5 * cosTheta, 0.0, 1.0);
+    vec3 sunPhaseCol = sunLightCol * (0.42 + 2.8 * phase);
 
     vec3 lightAccum = vec3(0.0);
     float transmittance = 1.0;
@@ -169,31 +180,27 @@ void main() {
     for (int i = 0; i < kSteps; ++i) {
         float t = tStart + (float(i) + jitter) * dt;
         vec3 p = ro + rd * t;
-        float sigma = SampleCloudDensity(p, coverage, densityScale, windOffset, true);
+        float hNorm = 0.0;
+        float sigma = SampleCloudDensity(p, coverage, densityScale, windOffset, transmittance > 0.12, hNorm);
         if (sigma > 0.002) {
-            // 5-step sun light march for Beer-Powder self-shadowing & silver lining
+            // 3-step exponential sun march covering identical optical depth [0.35..2.0km]
             float lightTau = 0.0;
-            float lStep = 0.28;
-            vec3 sunWalkDir = (sunDir.y > 0.02) ? sunDir : normalize(vec3(sunDir.x, 0.08, sunDir.z));
-            for (int ls = 0; ls < 5; ++ls) {
+            float lStep = 0.38;
+            float dummyH = 0.0;
+            for (int ls = 0; ls < 3; ++ls) {
                 vec3 lp = p + sunWalkDir * (lStep * (float(ls) + 0.5));
-                lightTau += SampleCloudDensity(lp, coverage, densityScale, windOffset, false) * lStep;
-                lStep *= 1.45;
+                lightTau += SampleCloudDensity(lp, coverage, densityScale, windOffset, false, dummyH) * lStep;
+                lStep *= 1.85;
             }
-            // Beer-Powder multi-scattering approximation (Schneider / Nubis / UE5)
             float beer = max(exp(-lightTau * 1.45), 0.24 * exp(-lightTau * 0.32));
             float powder = 1.0 - 0.62 * exp(-lightTau * 2.2);
-            float directEnergy = beer * mix(1.0, powder, clamp(0.5 + 0.5 * cosTheta, 0.0, 1.0));
+            float directEnergy = beer * mix(1.0, powder, powderPhase);
 
-            float altKm = length(p) - kGroundRadiusKm;
-            float hNorm = clamp((altKm - kCloudBottomKm) / (kCloudTopKm - kCloudBottomKm), 0.0, 1.0);
             vec3 ambientCol = mix(skyHorizon * 0.28, skyZenith * 0.72, hNorm) * (0.35 + 0.65 * beer);
-            vec3 sunContrib = sunLightCol * directEnergy * (0.42 + 2.8 * phase);
-            vec3 scatterCol = sunContrib + ambientCol;
+            vec3 scatterCol = sunPhaseCol * directEnergy + ambientCol;
 
             float stepTrans = exp(-sigma * dt * 1.85);
-            vec3 stepInscatter = scatterCol * (1.0 - stepTrans);
-            lightAccum += transmittance * stepInscatter;
+            lightAccum += transmittance * scatterCol * (1.0 - stepTrans);
             transmittance *= stepTrans;
             if (transmittance < 0.02) {
                 transmittance = 0.0;

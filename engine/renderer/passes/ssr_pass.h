@@ -66,7 +66,7 @@ public:
         rhi::Handle<rhi::TextureView> depthView, rhi::Handle<rhi::TextureView> surfaceView,
         rhi::Handle<rhi::TextureView> velocityView, rhi::Handle<rhi::TextureView> fallbackZeroView,
         uint32_t prevSlot, uint32_t currSlot, bool historyValid,
-        float temporalBlend = 0.84f) const;
+        float temporalBlend = 0.84f, float maxRoughness = 0.65f) const;
 
     [[nodiscard]] rhi::Result RecordTrace(
         rhi::CommandList& cmd, rhi::DescriptorCache& descriptorCache,
@@ -83,7 +83,8 @@ public:
         rhi::Handle<rhi::TextureView> ssrRawView, rhi::Handle<rhi::TextureView> surfaceView,
         rhi::Handle<rhi::TextureView> depthView, rhi::Handle<rhi::TextureView> outHdrSsrView,
         uint32_t width, uint32_t height, float ssrIntensity = 0.85f,
-        bool debugSsrOnly = false) const;
+        bool debugSsrOnly = false, bool skipSpatialBlur = false,
+        float maxRoughness = 0.65f) const;
 
 private:
     struct SvgfSlot {

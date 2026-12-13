@@ -242,13 +242,13 @@ void main() {
     vec2 invDims = 1.0 / vec2(dims);
     vec2 uv = (vec2(gid) + vec2(0.5)) * invDims;
 
-    float depth = texture(sampler2D(tDepth, sPoint), uv).r;
+    float depth = textureLod(sampler2D(tDepth, sPoint), uv, 0.0).r;
     if (depth >= 0.9998) {
         imageStore(uOutSsrRaw, gid, vec4(0.0));
         return;
     }
 
-    vec4 surf = texture(sampler2D(tSurface, sPoint), uv);
+    vec4 surf = textureLod(sampler2D(tSurface, sPoint), uv, 0.0);
     float roughness = surf.b;
     if (roughness > pc.maxRoughness || (abs(surf.r) + abs(surf.g) < 1e-5 && roughness < 1e-4)) {
         imageStore(uOutSsrRaw, gid, vec4(0.0));
@@ -263,12 +263,14 @@ void main() {
 
     float nearP = max(uCam.reserved[0].y, 1e-3);
     float farP = max(uCam.reserved[0].z, 1.0);
+    float nf = nearP * farP;
+    float fMn = farP - nearP;
     float maxDist = max(pc.maxDistance, 2.0);
     float roughFade = smoothstep(pc.maxRoughness, 0.06, roughness);
 
     vec3 rayStart = worldPos + N * 0.045 + R * 0.03;
 
-    // 1. Fast screen-space Hi-Z raymarch (skipped if ray shoots directly behind camera)
+    // 1. Fast screen-space Hi-Z raymarch using pre-projected clip-space ray (2 mat4 muls vs 36!)
     bool hit = false;
     vec2 hitUv = vec2(0.0);
     float hitT = maxDist;
@@ -276,6 +278,8 @@ void main() {
     vec3 ssrColor = vec3(0.0);
 
     if (viewFacing >= -0.35) {
+        vec4 clipStart = uCam.viewProj * vec4(rayStart, 1.0);
+        vec4 clipDir = uCam.viewProj * vec4(R, 0.0);
         float jitter = InterleavedGradientNoise(vec2(gid));
         int maxMip = int(pc.hizMaxMip + 0.5);
         bool useHiZ = (maxMip > 0);
@@ -289,9 +293,10 @@ void main() {
         for (int i = 0; i < kMaxSteps; ++i) {
             if (tCurr > maxDist) break;
 
-            vec3 sampleWorld = rayStart + R * tCurr;
-            vec3 scr;
-            if (!ProjectToScreen(sampleWorld, scr)) break;
+            vec4 clip = clipStart + clipDir * tCurr;
+            if (clip.w <= 1e-4) break;
+            vec3 ndc = clip.xyz / clip.w;
+            vec3 scr = vec3(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5, ndc.z);
             if (scr.x <= 0.001 || scr.x >= 0.999 || scr.y <= 0.001 || scr.y >= 0.999 ||
                 scr.z <= 0.0 || scr.z >= 1.0) {
                 break;
@@ -299,10 +304,10 @@ void main() {
 
             float sceneD = (mip > 0)
                                ? textureLod(sampler2D(tHiZ, sPoint), scr.xy, float(mip)).r
-                               : texture(sampler2D(tDepth, sPoint), scr.xy).r;
+                               : textureLod(sampler2D(tDepth, sPoint), scr.xy, 0.0).r;
 
-            float rayLin = LinearizeDepth(scr.z, nearP, farP);
-            float sceneLin = LinearizeDepth(sceneD, nearP, farP);
+            float rayLin = nf / max(farP - scr.z * fMn, 1e-5);
+            float sceneLin = nf / max(farP - sceneD * fMn, 1e-5);
             float delta = rayLin - sceneLin;
 
             if (sceneD < 0.9998 && delta > 0.0) {
@@ -317,13 +322,15 @@ void main() {
                     vec2 bestUv = scr.xy;
                     for (int b = 0; b < 4; ++b) {
                         float mid = 0.5 * (lo + hi);
-                        vec3 mScr;
-                        if (!ProjectToScreen(rayStart + R * mid, mScr)) break;
-                        float mSceneD = texture(sampler2D(tDepth, sPoint), mScr.xy).r;
-                        float mDelta = LinearizeDepth(mScr.z, nearP, farP) -
-                                       LinearizeDepth(mSceneD, nearP, farP);
+                        vec4 mClip = clipStart + clipDir * mid;
+                        if (mClip.w <= 1e-4) break;
+                        vec3 mNdc = mClip.xyz / mClip.w;
+                        vec3 mScr = vec3(mNdc.x * 0.5 + 0.5, 0.5 - mNdc.y * 0.5, mNdc.z);
+                        float mSceneD = textureLod(sampler2D(tDepth, sPoint), mScr.xy, 0.0).r;
+                        float mRayLin = nf / max(farP - mScr.z * fMn, 1e-5);
+                        float mDelta = mRayLin - (nf / max(farP - mSceneD * fMn, 1e-5));
                         if (mSceneD < 0.9998 && mDelta > 0.0 &&
-                            mDelta < pc.thickness * (1.0 + LinearizeDepth(mScr.z, nearP, farP) * 0.08)) {
+                            mDelta < pc.thickness * (1.0 + mRayLin * 0.08)) {
                             hi = mid;
                             bestUv = mScr.xy;
                         } else {
@@ -343,7 +350,7 @@ void main() {
         }
 
         if (hit) {
-            ssrColor = min(texture(sampler2D(tHdrScene, sLinear), hitUv).rgb, vec3(12.0));
+            ssrColor = min(textureLod(sampler2D(tHdrScene, sLinear), hitUv, 0.0).rgb, vec3(12.0));
             vec2 edgeDist = min(hitUv, vec2(1.0) - hitUv);
             float edgeFade = smoothstep(0.0, 0.10, min(edgeDist.x, edgeDist.y));
             float distFade = 1.0 - smoothstep(maxDist * 0.65, maxDist, hitT);

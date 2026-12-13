@@ -4094,9 +4094,13 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             giHistoryValid_ = false;
         }
     }
+    const uint32_t ssrW = (width >= 320u) ? ((width + 1u) >> 1u) : width;
+    const uint32_t ssrH = (height >= 240u) ? ((height + 1u) >> 1u) : height;
+    const uint32_t gtaoW = (width >= 320u) ? ((width + 1u) >> 1u) : width;
+    const uint32_t gtaoH = (height >= 240u) ? ((height + 1u) >> 1u) : height;
     if (ssrActive_ && svgfActive_ && ssrPass_.IsSvgfSupported()) {
         bool ssrSvgfResized = false;
-        r = ssrPass_.EnsureSvgfTargets(width, height, ssrSvgfResized);
+        r = ssrPass_.EnsureSvgfTargets(ssrW, ssrH, ssrSvgfResized);
         if (!r.ok()) return r;
         if (ssrSvgfResized) {
             ssrSvgfHistoryValid_ = false;
@@ -4498,7 +4502,8 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             camUbo.reserved[11] = static_cast<float>(passes::ClusteredLightPass::kGridY);
         }
         camUbo.reserved[12] = runSsrThisFrame ? 1.0f : 0.0f;
-        camUbo.reserved[13] = useCsmShadowSource ? 1.0f : 0.0f;
+        // Negative sentinel (-1.0) signals RayQueryShadowPass to skip 4 redundant RT AO rays when GTAO is active
+        camUbo.reserved[13] = useCsmShadowSource ? 1.0f : (gtaoActive_ ? -1.0f : 0.0f);
         camUbo.reserved[14] = config_.ssrIntensity;
         camUbo.reserved[15] = static_cast<float>(passes::ClusteredLightPass::kGridZ);
 
@@ -5137,7 +5142,9 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         vsu.screenAndFlags[0] = width;
         vsu.screenAndFlags[1] = height;
         vsu.screenAndFlags[2] = (lodActive_ && lodGeometryBuilt_) ? 1u : 0u;
-        vsu.screenAndFlags[3] = useSurfaceMrt_ ? 1u : 0u;
+        // bit 0: write Surface MRT; bit 1: SkyboxPass will overwrite all empty sky pixels in uHdrOut
+        vsu.screenAndFlags[3] =
+            (useSurfaceMrt_ ? 1u : 0u) | (skyboxActive_ ? 2u : 0u);
         void* mapped = nullptr;
         r = device_.MapBuffer(pooledVisShadeUbo, &mapped);
         if (!r.ok()) {
@@ -5180,7 +5187,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         rhi::TextureDesc ssrRawDesc{};
         ssrRawDesc.type = rhi::TextureType::Texture2D;
         ssrRawDesc.format = rhi::Format::RGBA16Float;
-        ssrRawDesc.extent = {width, height, 1};
+        ssrRawDesc.extent = {ssrW, ssrH, 1};
         ssrRawDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled;
         ssrRawDesc.memory = rhi::MemoryType::GpuOnly;
         ssrRawDesc.debugName = "PooledSsrRawTex";
@@ -5496,7 +5503,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         rhi::TextureDesc gDesc{};
         gDesc.type = rhi::TextureType::Texture2D;
         gDesc.format = rhi::Format::RGBA8Unorm;
-        gDesc.extent = {width, height, 1};
+        gDesc.extent = {gtaoW, gtaoH, 1};
         gDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled;
         gDesc.memory = rhi::MemoryType::GpuOnly;
         gDesc.debugName = "PooledRawGtaoTex";
@@ -5513,6 +5520,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                                         "Failed to create raw GTAO view");
         }
 
+        gDesc.extent = {width, height, 1};
         gDesc.debugName = "PooledCombinedShadowGtaoTex";
         r = resourcePool_->AcquireTexture(gDesc, pooledCombinedShadowTex);
         if (!r.ok()) {
@@ -7553,11 +7561,11 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         }};
         renderGraph_.AddPass(
             "GtaoPass", rhi::QueueType::Graphics, gtaoUsages,
-            [this, pooledCameraUbo, pooledDepthView, pooledRawGtaoView, width, height,
+            [this, pooledCameraUbo, pooledDepthView, pooledRawGtaoView, gtaoW, gtaoH,
              &postRecordErr](rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
                 rhi::Result gr = gtaoPass_.RecordGtao(
                     cl, *descriptorCache_, pooledCameraUbo, pooledDepthView, pooledRawGtaoView,
-                    width, height, config_.gtaoRadius, config_.gtaoIntensity, 0.04f);
+                    gtaoW, gtaoH, config_.gtaoRadius, config_.gtaoIntensity, 0.04f);
                 if (!gr.ok() && postRecordErr.ok()) postRecordErr = gr;
             });
 
@@ -8154,11 +8162,11 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             useRtReflThisFrame ? "SsrRtTracePass" : "SsrTracePass", rhi::QueueType::Graphics,
             ssrTraceUsages,
             [this, pooledCameraUbo, pooledHdrView, pooledDepthView, ssrHiZView, pooledSurfaceView,
-             pooledSsrRawView, width, height, ssrHiZMaxMip, ssrRtIn, &postRecordErr](
+             pooledSsrRawView, ssrW, ssrH, ssrHiZMaxMip, ssrRtIn, &postRecordErr](
                 rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
                 rhi::Result sr = ssrPass_.RecordTrace(
                     cl, *descriptorCache_, pooledCameraUbo, pooledHdrView, pooledDepthView,
-                    ssrHiZView, pooledSurfaceView, pooledSsrRawView, width, height,
+                    ssrHiZView, pooledSurfaceView, pooledSsrRawView, ssrW, ssrH,
                     config_.ssrMaxDistance, config_.ssrMaxRoughness, config_.ssrThickness,
                     ssrHiZMaxMip, &ssrRtIn);
                 if (!sr.ok() && postRecordErr.ok()) postRecordErr = sr;
@@ -8190,7 +8198,8 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                     rhi::Result sr = ssrPass_.RecordSvgfDenoise(
                         cl, *descriptorCache_, pooledCameraUbo, pooledSsrRawView, pooledDepthView,
                         pooledSurfaceView, pooledVelocityView, postPass_.GetFallbackBlackView(),
-                        prevSsrSvgfIdx, currSsrSvgfIdx, usePrevSsrSvgf, 0.84f);
+                        prevSsrSvgfIdx, currSsrSvgfIdx, usePrevSsrSvgf, 0.84f,
+                        config_.ssrMaxRoughness);
                     if (!sr.ok() && postRecordErr.ok()) postRecordErr = sr;
                 });
         }
@@ -8209,12 +8218,14 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         renderGraph_.AddPass(
             "SsrCompositePass", rhi::QueueType::Graphics, ssrCompUsages,
             [this, pooledCameraUbo, pooledHdrView, ssrCompInputView, pooledSurfaceView,
-             pooledDepthView, pooledHdrSsrView, width, height, debugSsrOnly, &postRecordErr](
+             pooledDepthView, pooledHdrSsrView, width, height, debugSsrOnly, runSsrSvgfThisFrame,
+             &postRecordErr](
                 rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
                 rhi::Result sr = ssrPass_.RecordComposite(
                     cl, *descriptorCache_, pooledCameraUbo, pooledHdrView, ssrCompInputView,
                     pooledSurfaceView, pooledDepthView, pooledHdrSsrView, width, height,
-                    config_.ssrIntensity, debugSsrOnly);
+                    config_.ssrIntensity, debugSsrOnly, runSsrSvgfThisFrame,
+                    config_.ssrMaxRoughness);
                 if (!sr.ok() && postRecordErr.ok()) postRecordErr = sr;
             });
     }

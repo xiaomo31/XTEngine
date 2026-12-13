@@ -2,8 +2,10 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -108,7 +110,7 @@ public:
 
 class RenderGraph final : public RenderGraphBuilder {
 public:
-    RenderGraph() = default;
+    RenderGraph();
     ~RenderGraph() override;
 
     // 清空当前帧声明的虚拟资源与 Pass，但保留拓扑编译缓存与内部瞬态池
@@ -243,10 +245,23 @@ private:
         uint64_t redundantEliminated = 0;
     };
 
+    struct CachedDefaultView {
+        rhi::Handle<rhi::Texture> texture{};
+        rhi::Handle<rhi::TextureView> view{};
+        rhi::Format format = rhi::Format::Undefined;
+        rhi::TextureType type = rhi::TextureType::Texture2D;
+        uint32_t arrayLayers = 1;
+        uint64_t lastUsedFrame = 0;
+    };
+
+    struct RecordWorkerPool;
+
     uint64_t ComputeTopologySignature() const;
     static std::pair<rhi::ResourceState, bool> MapAccess(ResourceAccess access);
     static rhi::BarrierDesc MaterializeBarrier(const PlannedBarrier& pb,
                                                const RenderGraphPassResources& res);
+    void DestroyCachedDefaultViews(rhi::Device& device);
+    void PruneStaleDefaultViews(rhi::Device& device, uint64_t currentFrame);
 
     rhi::Device* boundDevice_ = nullptr;
     rhi::Handle<rhi::TransientResourcePool> ownedTransientPool_{};
@@ -259,9 +274,20 @@ private:
     std::vector<PassNode> passes_;
 
     bool isCompiled_ = false;
-    CompiledPlan plan_{};
-    bool hasCachedPlan_ = false;
-    CompiledPlan cachedPlan_{};
+    static constexpr size_t kMaxCachedPlans = 8;
+    std::vector<std::unique_ptr<CompiledPlan>> planCache_;
+    const CompiledPlan* activePlan_ = nullptr;
+    std::unordered_map<uint64_t, CachedDefaultView> defaultViewCache_;
+    std::unique_ptr<RecordWorkerPool> workerPool_;
+
+    // Reusable per-frame scratch buffers (eliminate steady-state heap churn in ExecuteParallel)
+    std::vector<std::string> scratchLiveNames_;
+    std::vector<rhi::QueueType> scratchLiveQueues_;
+    std::vector<rhi::Handle<rhi::CommandList>> scratchPassCmdHandles_;
+    std::vector<rhi::CommandList*> scratchPassCmdPtrs_;
+    std::vector<size_t> scratchPassCtxIndex_;
+    std::vector<rhi::Result> scratchPassResults_;
+
     std::vector<rhi::SubmissionToken> lastSubmittedTokens_;
     RenderGraphStats stats_{};
 };
