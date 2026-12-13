@@ -15,7 +15,7 @@ NATIVE_BANNED_PATTERNS = [
     (r"\bVk[A-Z]\w*", "Vulkan native type"),
     (r"\bID3D12\w*", "D3D12 native type"),
     (r"\bMTL[A-Z]\w*", "Metal native type"),
-    (r"#include\s*<vulkan", "Vulkan header include"),
+    (r'#include\s*["<](?:engine/third_party/)?vulkan', "Vulkan header include"),
     (r"#include\s*<d3d12", "D3D12 header include"),
     (r"#include\s*<Metal", "Metal header include"),
 ]

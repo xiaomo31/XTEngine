@@ -143,7 +143,7 @@ ANDROID_CXXFLAGS=(
     -MMD -MP
     -DRHI_USE_ANDROID_NATIVE=1
     -I"$ROOT_DIR"
-    -I"$ROOT_DIR/third_party"
+    -I"$ROOT_DIR/engine/third_party"
 )
 
 # Compile changed translation units in parallel (tracks all included .h headers via .d depfiles)
