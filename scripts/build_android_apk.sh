@@ -95,6 +95,7 @@ SRCS=(
     engine/renderer/passes/visbuffer_pass.cpp
     engine/renderer/passes/volumetric_fog_pass.cpp
     engine/renderer/passes/gi_pass.cpp
+    engine/renderer/passes/restir_di_pass.cpp
     engine/renderer/passes/cinematic_post_pass.cpp
     engine/renderer/passes/post_process_pass.cpp
     engine/renderer/passes/meshlet_pass.cpp
@@ -144,6 +145,10 @@ SRCS=(
     engine/editor/editor_context.cpp
     engine/streaming/world_partition.cpp
     engine/streaming/save_game.cpp
+    engine/net/udp_transport.cpp
+    engine/net/loopback_transport.cpp
+    engine/net/reliability.cpp
+    engine/net/replication.cpp
     engine/runtime/mobile_polish.cpp
     engine/runtime/engine_app.cpp
     android/jni/android_main.cpp

@@ -86,7 +86,7 @@ void main() {
     vec3 aabbMax = max(max(max(p0, p1), max(p2, p3)), max(max(p4, p5), max(p6, p7)));
 
     uint maxPerCluster = max(uint(uCluster.depthParams.z + 0.5), 1u);
-    uint lightCount = min(uCluster.gridDimsAndLightCount.w, 256u);
+    uint lightCount = min(uCluster.gridDimsAndLightCount.w, 1024u);
     uint baseOffset = cid * maxPerCluster;
     uint hitCount = 0u;
 

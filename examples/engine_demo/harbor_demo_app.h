@@ -60,6 +60,8 @@ protected:
         cfg.enableCsmShadows = true;
         cfg.enableRayTracedShadows = true;
         cfg.enableClusteredLighting = true;
+        cfg.enableRestirDi = true;
+        cfg.restirIntensity = 1.0f;
         cfg.enablePointLights = true;
         cfg.enableGtao = true;
         cfg.enableSsr = true;
@@ -1095,6 +1097,38 @@ protected:
             prefabRow.AddChild(std::move(bSync));
             menu.AddChild(std::move(prefabRow));
 
+            // E18 / M28: 128-Lantern ReSTIR DI Night Festival + Zero-Dependency LAN Multiplayer Host
+            auto e18Row = ui::UiCanvas::MakePanel("menu_e18_row", ui::FlexDirection::Row,
+                                                  {0.0f, 0.0f, 0.0f, 0.0f}, 0.0f, 0.0f, 8.0f);
+            e18Row.style.borderWidth = 0.0f;
+            auto bFest = ui::UiCanvas::MakeButton(
+                "menu_lantern_festival",
+                chineseUi_
+                    ? (lanternFestivalActive_ ? "百灯港夜: 开启" : "百灯港夜 (M28)")
+                    : (lanternFestivalActive_ ? "128 LANTERNS: ON" : "128 LANTERNS (M28)"),
+                14.5f,
+                lanternFestivalActive_ ? ui::UiColor{0.58f, 0.36f, 0.10f, 0.96f}
+                                       : ui::UiColor{0.26f, 0.24f, 0.36f, 0.95f});
+            bFest.style.flexGrow = 1.0f;
+            const auto netSt = GetNetSession().GetStats();
+            char lanLbl[64]{};
+            if (netSt.role == net::NetRole::Host) {
+                std::snprintf(lanLbl, sizeof(lanLbl),
+                              chineseUi_ ? "联机房主 (%u人)" : "LAN HOST (%uP)",
+                              netSt.connectedPeerCount + 1u);
+            } else {
+                std::snprintf(lanLbl, sizeof(lanLbl), "%s",
+                              chineseUi_ ? "局域网开房 :7777" : "LAN HOST :7777");
+            }
+            auto bLan = ui::UiCanvas::MakeButton(
+                "menu_lan_host", lanLbl, 14.5f,
+                netSt.role == net::NetRole::Host ? ui::UiColor{0.14f, 0.44f, 0.32f, 0.96f}
+                                                 : ui::UiColor{0.20f, 0.28f, 0.42f, 0.95f});
+            bLan.style.flexGrow = 1.0f;
+            e18Row.AddChild(std::move(bFest));
+            e18Row.AddChild(std::move(bLan));
+            menu.AddChild(std::move(e18Row));
+
             auto bottomRow = ui::UiCanvas::MakePanel("menu_bottom_row", ui::FlexDirection::Row,
                                                      {0.0f, 0.0f, 0.0f, 0.0f}, 0.0f, 0.0f, 8.0f);
             bottomRow.style.borderWidth = 0.0f;
@@ -1168,9 +1202,90 @@ protected:
                 SpawnHarborLanternPrefab(world);
             } else if (cid == "menu_sync_proto") {
                 SyncHarborLanternPrototype(world);
+            } else if (cid == "menu_lantern_festival") {
+                ToggleLanternFestival(world);
+                (void)TriggerHaptic(HapticPattern::LightTap);
+            } else if (cid == "menu_lan_host") {
+                ToggleLanHost(world);
+                (void)TriggerHaptic(HapticPattern::LightTap);
             }
         }
         return captured;
+    }
+
+    void ToggleLanternFestival(World& world) {
+        if (lanternFestivalActive_) {
+            for (EntityId eid : festivalLanterns_) {
+                if (world.IsAlive(eid)) world.DestroyEntity(eid);
+            }
+            festivalLanterns_.clear();
+            lanternFestivalActive_ = false;
+            ApplyWeatherPreset(world, 0u);  // Back to Golden Sunset
+            GetDebugUi().ShowToast("128-LANTERN FESTIVAL: OFF", 2.0f, false);
+            return;
+        }
+        // Spawn 116 festive golden/amber/cyan lanterns around pier, shoreline & harbor arches (128+ total lights!)
+        festivalLanterns_.clear();
+        festivalLanterns_.reserve(116u);
+        for (uint32_t i = 0u; i < 116u; ++i) {
+            const float ring = static_cast<float>(i % 4u);
+            const float ang = static_cast<float>(i) * (6.2831853f / 29.0f) + ring * 0.21f;
+            const float rad = 5.5f + ring * 4.2f + 1.1f * std::sin(ang * 3.0f);
+            const float lx = std::cos(ang) * rad;
+            const float lz = std::sin(ang) * rad;
+            const float ly = 1.65f + 0.65f * std::fmod(static_cast<float>(i) * 0.37f, 2.2f);
+            const EntityId le = world.CreateEntity("FestivalLantern_" + std::to_string(i));
+            auto& lTr = world.Emplace<TransformComponent>(le);
+            lTr.SetPosition({lx, ly, lz});
+            lTr.SetUniformScale(1.0f);
+            auto& lt = world.Emplace<LightComponent>(le);
+            lt.kind = LightComponent::Kind::Point;
+            if (i % 5u == 0u) {
+                lt.color[0] = 0.25f; lt.color[1] = 0.88f; lt.color[2] = 1.0f;
+            } else if (i % 3u == 0u) {
+                lt.color[0] = 1.0f; lt.color[1] = 0.45f; lt.color[2] = 0.20f;
+            } else {
+                lt.color[0] = 1.0f; lt.color[1] = 0.78f; lt.color[2] = 0.36f;
+            }
+            lt.intensity = 6.2f;
+            lt.range = 8.5f;
+            lt.enabled = true;
+            festivalLanterns_.push_back(le);
+        }
+        lanternFestivalActive_ = true;
+        // Shift atmosphere to starry Harbor Night so M28 ReSTIR DI multi-lantern soft shadows shine!
+        if (auto* atmo = world.TryGet<AtmosphereComponent>(atmosphereEntity_)) {
+            atmo->sunElevationDeg = -4.0f;
+            atmo->dirty = true;
+        }
+        const bool rtActive = GetRenderer() && GetRenderer()->IsRestirDiActive();
+        GetDebugUi().ShowToast(rtActive ? "M28 RESTIR DI: 128-LANTERN NIGHT ACTIVE"
+                                        : "128-LANTERN NIGHT (CLUSTERED FALLBACK)",
+                               2.6f, false);
+    }
+
+    void ToggleLanHost(World& world) {
+        if (GetNetSession().IsActive()) {
+            GetNetSession().Stop(&world);
+            GetDebugUi().ShowToast("LAN MULTIPLAYER STOPPED", 2.0f, false);
+            return;
+        }
+        net::NetSessionConfig cfg{};
+        cfg.maxClients = 4u;
+        cfg.snapshotRateHz = 20.0f;
+        cfg.localPlayerName = "HarborHost";
+        auto udp = std::make_unique<net::PosixUdpTransport>();
+        if (GetNetSession().StartHost(std::move(udp), 7777u, cfg)) {
+            if (world.IsAlive(playerEntity_)) {
+                GetNetSession().RegisterReplicatedEntity(world, playerEntity_, 0u, "player");
+            }
+            if (world.IsAlive(boatEntity_)) {
+                GetNetSession().RegisterReplicatedEntity(world, boatEntity_, 0u, "boat");
+            }
+            GetDebugUi().ShowToast("LAN HOST READY ON UDP :7777 (2-4 PLAYERS)", 2.6f, false);
+        } else {
+            GetDebugUi().ShowToast("FAILED TO BIND UDP :7777", 2.4f, true);
+        }
     }
 
     void SpawnHarborLanternPrefab(World& world) {
@@ -1690,6 +1805,10 @@ private:
             anim.enableLookAtIk = true;
             anim.lookAtWeight = 0.78f;
             anim.lookAtTarget = {6.6f, 5.5f, 13.6f};
+            auto& pNet = world.Emplace<NetworkIdentityComponent>(playerEntity_);
+            pNet.netId = 1u;
+            pNet.ownerPeerId = 0u;
+            pNet.archetypeTag = "player";
 
             struct LimbPart {
                 const char* name;
@@ -1793,6 +1912,10 @@ private:
             auto& bTr = world.Emplace<TransformComponent>(boat);
             bTr.SetPosition({3.65f, -0.22f, 6.75f});
             bTr.SetUniformScale(1.0f);
+            auto& bNet = world.Emplace<NetworkIdentityComponent>(boat);
+            bNet.netId = 2u;
+            bNet.ownerPeerId = 0u;
+            bNet.archetypeTag = "boat";
             auto& rb = world.Emplace<RigidBodyComponent>(boat);
             rb.motionType = BodyMotionType::Dynamic;
             rb.mass = 760.0f;
@@ -2781,6 +2904,8 @@ private:
     uint32_t spawnedLanternCount_ = 0u;
     uint32_t lastCollectedBeacons_ = 0u;
     uint32_t selectedSaveSlot_ = 1u;
+    bool lanternFestivalActive_ = false;
+    std::vector<EntityId> festivalLanterns_;
 };
 
 }  // namespace xtengine_demo

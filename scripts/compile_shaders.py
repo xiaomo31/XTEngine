@@ -107,6 +107,9 @@ SHADER_SPECS = [
     ("eco_prop_wind.frag", "kEcoPropWindFragSpv", "Fragment", "vulkan1.2"),
     ("decal_project.vert", "kDecalProjectVertSpv", "Vertex", "vulkan1.2"),
     ("decal_project.frag", "kDecalProjectFragSpv", "Fragment", "vulkan1.2"),
+    ("restir_di_initial.comp", "kRestirDiInitialCompSpv", "Compute", "vulkan1.2"),
+    ("restir_di_reuse.comp", "kRestirDiReuseCompSpv", "Compute", "vulkan1.2"),
+    ("restir_di_resolve.comp", "kRestirDiResolveCompSpv", "Compute", "vulkan1.2"),
 ]
 
 

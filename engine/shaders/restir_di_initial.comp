@@ -1,0 +1,240 @@
+#version 460
+#extension GL_EXT_ray_query : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform CameraUBO {
+    mat4 viewProj;
+    vec4 cameraPosAndTime;
+    vec4 lightDirAndAmbient;
+    mat4 invViewProj;
+    vec4 invViewportAndFlags;
+    uvec4 bindlessSlots;
+    mat4 prevViewProj;
+    vec4 hizParams;
+    vec4 jitterAndPrevJitter;
+    uvec4 extraSlots;
+    vec4 lightingParams;
+    vec4 reserved[4];
+} uCam;
+
+struct ClusterLightGpu {
+    vec4 posAndRadius;       // xyz = world pos, w = radius
+    vec4 colorAndIntensity;  // rgb = linear color, w = intensity
+    vec4 dirAndInnerCos;     // xyz = spot dir (world, normalized), w = cos(innerAngle)
+    vec4 outerCosAndType;    // x = cos(outerAngle), y = type (0=Point, 1=Spot)
+};
+
+// M28 compact 32-byte Reservoir (std430)
+struct RestirReservoir {
+    uint lightIndex;         // Selected light index in ClusterLightBuf (0xFFFFFFFFu = none)
+    float weightSum;         // Running RIS weight sum
+    float W;                 // Final unbiased estimate weight
+    uint M;                  // Number of merged samples (clamped <= 20)
+    vec4 hitLightPosAndPdf;  // xyz = sampled light world position, w = target PDF (pHat)
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer ClusterLightBuf {
+    ClusterLightGpu lights[];
+} bLights;
+
+layout(set = 0, binding = 2) uniform texture2D tDepth;
+layout(set = 0, binding = 3) uniform texture2D tSurface;
+layout(set = 0, binding = 4) uniform sampler sPoint;
+
+layout(std430, set = 0, binding = 5) writeonly buffer ReservoirOutBuf {
+    RestirReservoir reservoirs[];
+} bOutInitial;
+
+layout(set = 0, binding = 6) uniform accelerationStructureEXT uSceneTlas;
+
+layout(push_constant) uniform RestirInitialPC {
+    uint halfWidth;
+    uint halfHeight;
+    uint lightCount;
+    uint frameIndex;
+} pc;
+
+const float kPi = 3.14159265359;
+const uint kInvalidLight = 0xFFFFFFFFu;
+
+uint PcgHash(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float Rand01(inout uint rng) {
+    rng = PcgHash(rng);
+    return float(rng & 0x00FFFFFFu) * (1.0 / 16777216.0);
+}
+
+vec3 OctDecode(vec2 e) {
+    vec3 v = vec3(e.xy, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0) {
+        vec2 signNotZero = vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+        v.xy = (1.0 - abs(v.yx)) * signNotZero;
+    }
+    return normalize(v);
+}
+
+vec3 ReconstructWorldPos(vec2 uv, float depth) {
+    vec4 ndc = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    vec4 wp = uCam.invViewProj * ndc;
+    return wp.xyz / max(abs(wp.w), 1e-6) * (wp.w < 0.0 ? -1.0 : 1.0);
+}
+
+void DecodeSurfaceOrDepthNormal(vec2 uv, float d, vec3 worldPos, vec2 invFullDims,
+                                out vec3 N, out float roughness, out float metallic) {
+    vec4 surf = texture(sampler2D(tSurface, sPoint), uv);
+    bool unsetSurface = (dot(surf.rg, surf.rg) < 1e-6 && surf.b > 0.999 && surf.a < 1e-4);
+    if (!unsetSurface) {
+        N = OctDecode(surf.rg);
+        roughness = clamp(surf.b, 0.04, 1.0);
+        metallic = clamp(surf.a, 0.0, 1.0);
+        return;
+    }
+    // Fallback normal from depth finite differences (e.g. CDLOD terrain pixels)
+    vec2 uvR = min(uv + vec2(invFullDims.x * 2.0, 0.0), vec2(0.999));
+    vec2 uvD = min(uv + vec2(0.0, invFullDims.y * 2.0), vec2(0.999));
+    float dR = texture(sampler2D(tDepth, sPoint), uvR).r;
+    float dD = texture(sampler2D(tDepth, sPoint), uvD).r;
+    vec3 pR = ReconstructWorldPos(uvR, (dR < 0.9997) ? dR : d);
+    vec3 pD = ReconstructWorldPos(uvD, (dD < 0.9997) ? dD : d);
+    vec3 geoN = cross(pD - worldPos, pR - worldPos);
+    float lenSq = dot(geoN, geoN);
+    N = (lenSq > 1e-10) ? (geoN * inversesqrt(lenSq)) : vec3(0.0, 1.0, 0.0);
+    vec3 V = normalize(uCam.cameraPosAndTime.xyz - worldPos);
+    if (dot(N, V) < 0.0) N = -N;
+    roughness = 0.85;
+    metallic = 0.0;
+}
+
+float EvaluateTargetPdf(ClusterLightGpu cl, vec3 worldPos, vec3 N, vec3 V,
+                        float roughness, float metallic) {
+    vec3 toLight = cl.posAndRadius.xyz - worldPos;
+    float distSq = dot(toLight, toLight);
+    float radius = max(cl.posAndRadius.w, 0.01);
+    if (distSq >= radius * radius) return 0.0;
+
+    float dist = sqrt(max(distSq, 1e-4));
+    vec3 L = toLight / dist;
+    float NdotL = max(dot(N, L), 0.0);
+    if (NdotL <= 1e-4) return 0.0;
+
+    float ratio = dist / radius;
+    float r2 = ratio * ratio;
+    float smoothWin = clamp(1.0 - r2 * r2, 0.0, 1.0);
+    float atten = (smoothWin * smoothWin) / (distSq + 0.25);
+
+    if (cl.outerCosAndType.y > 0.5) {
+        float cosTheta = dot(-L, normalize(cl.dirAndInnerCos.xyz));
+        float outerC = cl.outerCosAndType.x;
+        float innerC = max(cl.dirAndInnerCos.w, outerC + 0.005);
+        float spotFade = clamp((cosTheta - outerC) / (innerC - outerC), 0.0, 1.0);
+        atten *= spotFade * spotFade;
+    }
+    if (atten <= 1e-5) return 0.0;
+
+    vec3 H = normalize(V + L);
+    float NdotH = max(dot(N, H), 0.0);
+    float a = roughness * roughness;
+    float a2 = max(a * a, 0.002);
+    float denom = (NdotH * NdotH * (a2 - 1.0) + 1.0);
+    float specPeak = a2 / max(kPi * denom * denom, 1e-4);
+    float brdfScalar = mix(0.72 / kPi, 0.10 / kPi, metallic) + min(specPeak, 8.0) * 0.25;
+
+    vec3 rad = cl.colorAndIntensity.rgb * max(cl.colorAndIntensity.w, 0.0) * atten;
+    float lum = dot(rad, vec3(0.2126, 0.7152, 0.0722));
+    return max(lum * NdotL * brdfScalar, 0.0);
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= int(pc.halfWidth) || gid.y >= int(pc.halfHeight)) return;
+    uint outIdx = uint(gid.y) * pc.halfWidth + uint(gid.x);
+
+    RestirReservoir emptyR;
+    emptyR.lightIndex = kInvalidLight;
+    emptyR.weightSum = 0.0;
+    emptyR.W = 0.0;
+    emptyR.M = 0u;
+    emptyR.hitLightPosAndPdf = vec4(0.0);
+
+    uint lightCount = min(pc.lightCount, 1024u);
+    if (lightCount == 0u) {
+        bOutInitial.reservoirs[outIdx] = emptyR;
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + vec2(0.5)) / vec2(float(pc.halfWidth), float(pc.halfHeight));
+    float d = texture(sampler2D(tDepth, sPoint), uv).r;
+    if (d >= 0.9997) {
+        bOutInitial.reservoirs[outIdx] = emptyR;
+        return;
+    }
+
+    vec3 worldPos = ReconstructWorldPos(uv, d);
+    vec3 N;
+    float roughness, metallic;
+    DecodeSurfaceOrDepthNormal(uv, d, worldPos, uCam.invViewportAndFlags.xy, N, roughness, metallic);
+    vec3 V = normalize(uCam.cameraPosAndTime.xyz - worldPos);
+
+    uint rng = uint(gid.x) * 1973u ^ uint(gid.y) * 9277u ^ (pc.frameIndex * 26699u + 911u);
+    rng = PcgHash(rng);
+
+    // Stratified 8-candidate RIS (Resampled Importance Sampling) across all active lights
+    const uint kCandidates = 8u;
+    uint evalCount = min(lightCount, kCandidates);
+    float invSourcePdf = float(lightCount);
+
+    RestirReservoir r = emptyR;
+    for (uint c = 0u; c < evalCount; ++c) {
+        uint candIdx = c;
+        if (lightCount > kCandidates) {
+            uint bucketStart = (c * lightCount) / kCandidates;
+            uint bucketEnd = ((c + 1u) * lightCount) / kCandidates;
+            uint bucketSpan = max(bucketEnd - bucketStart, 1u);
+            candIdx = min(bucketStart + uint(Rand01(rng) * float(bucketSpan)), lightCount - 1u);
+        }
+
+        ClusterLightGpu cl = bLights.lights[candIdx];
+        float pHat = EvaluateTargetPdf(cl, worldPos, N, V, roughness, metallic);
+        float w = pHat * invSourcePdf;
+        r.weightSum += w;
+        r.M += 1u;
+        if (w > 0.0 && (Rand01(rng) * r.weightSum <= w)) {
+            r.lightIndex = candIdx;
+            r.hitLightPosAndPdf = vec4(cl.posAndRadius.xyz, pHat);
+        }
+    }
+
+    if (r.lightIndex != kInvalidLight && r.hitLightPosAndPdf.w > 1e-6 && r.M > 0u) {
+        r.W = r.weightSum / max(float(r.M) * r.hitLightPosAndPdf.w, 1e-6);
+
+        // Initial hardware RayQuery visibility cull to discard occluded candidates before spatiotemporal reuse
+        vec3 toLight = r.hitLightPosAndPdf.xyz - worldPos;
+        float dist = length(toLight);
+        if (dist > 0.08) {
+            vec3 L = toLight / dist;
+            vec3 rayOrigin = worldPos + N * 0.035 + L * 0.015;
+            float tMax = max(dist - 0.12, 0.02);
+            rayQueryEXT rq;
+            rayQueryInitializeEXT(rq, uSceneTlas,
+                                  gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+                                  0xFFu, rayOrigin, 0.015, L, tMax);
+            while (rayQueryProceedEXT(rq)) {}
+            if (rayQueryGetIntersectionTypeEXT(rq, true) !=
+                gl_RayQueryCommittedIntersectionNoneEXT) {
+                r.W = 0.0;
+                r.weightSum = 0.0;
+            }
+        }
+    } else {
+        r.W = 0.0;
+    }
+
+    // Treat the RIS-selected initial reservoir as 1 effective pixel sample for temporal clamping
+    r.M = 1u;
+    bOutInitial.reservoirs[outIdx] = r;
+}

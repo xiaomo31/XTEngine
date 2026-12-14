@@ -60,14 +60,14 @@ struct alignas(16) ClusterCullUniformBlock {
 };
 static_assert(sizeof(ClusterCullUniformBlock) == 160, "ClusterCullUniformBlock must match std140");
 
-// M12：Clustered Forward+ 3D 视锥分簇光源剔除通道（16×9×24 = 3456 簇，最多 256 盏点光源/聚光灯）
+// M12 + M28：Clustered Forward+ 3D 视锥分簇光源剔除通道（16×9×24 = 3456 簇，最多 1024 盏点光源/聚光灯）
 class ClusteredLightPass {
 public:
     static constexpr uint32_t kGridX = 16;
     static constexpr uint32_t kGridY = 9;
     static constexpr uint32_t kGridZ = 24;
     static constexpr uint32_t kTotalClusters = kGridX * kGridY * kGridZ;  // 3456
-    static constexpr uint32_t kMaxLights = 256;
+    static constexpr uint32_t kMaxLights = 1024;
     static constexpr uint32_t kMaxLightsPerCluster = 64;
 
     ClusteredLightPass() = default;

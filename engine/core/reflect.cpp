@@ -1114,6 +1114,16 @@ void ReflectionRegistry::RegisterBuiltinComponents() {
             static_cast<ClothComponent*>(ptr)->dirty = true;
         })
     ENG_REFLECT_COMPONENT_END(*this);
+
+    ENG_REFLECT_COMPONENT_BEGIN(NetworkIdentityComponent, "NETWORK IDENTITY", "Networking")
+        ENG_REFLECT_FIELD(netId, "NET ID", FieldType::UInt32, kFieldPersistentState)
+        ENG_REFLECT_FIELD(ownerPeerId, "OWNER PEER", FieldType::UInt32, kFieldDefault)
+        ENG_REFLECT_RANGE(replicateRateHz, "RATE HZ", FieldType::UInt32, 1.0f, 60.0f, 1.0f, kFieldDefault)
+        ENG_REFLECT_FIELD(interpolateRemote, "INTERPOLATE", FieldType::Bool, kFieldDefault)
+        ENG_REFLECT_FIELD(replicateTransform, "SYNC XFORM", FieldType::Bool, kFieldDefault)
+        ENG_REFLECT_FIELD(replicateReflected, "SYNC REFLECT", FieldType::Bool, kFieldDefault)
+        ENG_REFLECT_FIELD(archetypeTag, "ARCHETYPE", FieldType::String, kFieldDefault)
+    ENG_REFLECT_COMPONENT_END(*this);
 }
 
 }  // namespace engine::reflect

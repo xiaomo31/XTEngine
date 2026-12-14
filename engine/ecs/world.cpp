@@ -901,6 +901,20 @@ std::string World::SerializeSceneJson(
                << ", " << FmtFloat(cl->color[2]) << ", " << FmtFloat(cl->color[3]) << "]\n";
             os << "      }";
         }
+        if (const auto* ni = TryGet<NetworkIdentityComponent>(e)) {
+            os << ",\n      \"networkIdentity\": {\n";
+            os << "        \"netId\": " << ni->netId << ",\n";
+            os << "        \"ownerPeerId\": " << ni->ownerPeerId << ",\n";
+            os << "        \"replicateRateHz\": " << ni->replicateRateHz << ",\n";
+            os << "        \"interpolateRemote\": " << (ni->interpolateRemote ? "true" : "false")
+               << ",\n";
+            os << "        \"replicateTransform\": " << (ni->replicateTransform ? "true" : "false")
+               << ",\n";
+            os << "        \"replicateReflected\": " << (ni->replicateReflected ? "true" : "false")
+               << ",\n";
+            os << "        \"archetypeTag\": \"" << EscapeJson(ni->archetypeTag) << "\"\n";
+            os << "      }";
+        }
         os << "\n    }" << ((i + 1 < alive.size()) ? "," : "") << "\n";
     }
     os << "  ]\n}\n";
@@ -967,6 +981,8 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
         JointComponent joint{};
         bool hasCloth = false;
         ClothComponent cloth{};
+        bool hasNetworkIdentity = false;
+        NetworkIdentityComponent networkIdentity{};
     };
 
     std::vector<ParsedEntity> parsed;
@@ -2094,6 +2110,46 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
                                             break;
                                         }
                                     }
+                                } else if (ek == "networkIdentity") {
+                                    pe.hasNetworkIdentity = true;
+                                    if (!r.Consume('{')) return fail("Expected networkIdentity");
+                                    if (!r.Consume('}')) {
+                                        while (true) {
+                                            std::string nk;
+                                            if (!r.ReadString(nk) || !r.Consume(':')) {
+                                                return fail("Bad networkIdentity key");
+                                            }
+                                            if (nk == "netId") {
+                                                if (!r.ReadUint(pe.networkIdentity.netId))
+                                                    return fail("Bad networkIdentity.netId");
+                                            } else if (nk == "ownerPeerId") {
+                                                if (!r.ReadUint(pe.networkIdentity.ownerPeerId))
+                                                    return fail("Bad networkIdentity.ownerPeerId");
+                                            } else if (nk == "replicateRateHz") {
+                                                if (!r.ReadUint(pe.networkIdentity.replicateRateHz))
+                                                    return fail("Bad networkIdentity.replicateRateHz");
+                                                pe.networkIdentity.replicateRateHz = std::clamp(
+                                                    pe.networkIdentity.replicateRateHz, 1u, 60u);
+                                            } else if (nk == "interpolateRemote") {
+                                                if (!r.ReadBool(pe.networkIdentity.interpolateRemote))
+                                                    return fail("Bad networkIdentity.interpolateRemote");
+                                            } else if (nk == "replicateTransform") {
+                                                if (!r.ReadBool(pe.networkIdentity.replicateTransform))
+                                                    return fail("Bad networkIdentity.replicateTransform");
+                                            } else if (nk == "replicateReflected") {
+                                                if (!r.ReadBool(pe.networkIdentity.replicateReflected))
+                                                    return fail("Bad networkIdentity.replicateReflected");
+                                            } else if (nk == "archetypeTag") {
+                                                if (!r.ReadString(pe.networkIdentity.archetypeTag))
+                                                    return fail("Bad networkIdentity.archetypeTag");
+                                            } else if (!r.SkipValue()) {
+                                                return fail("Bad networkIdentity field");
+                                            }
+                                            if (r.Consume(',')) continue;
+                                            if (!r.Consume('}')) return fail("Unclosed networkIdentity");
+                                            break;
+                                        }
+                                    }
                                 } else if (!r.SkipValue()) {
                                     return fail("Bad entity field");
                                 }
@@ -2173,6 +2229,7 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
             cl.dirty = true;
             Emplace<ClothComponent>(e, cl);
         }
+        if (pe.hasNetworkIdentity) Emplace<NetworkIdentityComponent>(e, pe.networkIdentity);
     }
     for (size_t i = 0; i < parsed.size(); ++i) {
         const int pIdx = parsed[i].parent;

@@ -1,0 +1,290 @@
+#version 460
+#extension GL_EXT_ray_query : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform CameraUBO {
+    mat4 viewProj;
+    vec4 cameraPosAndTime;
+    vec4 lightDirAndAmbient;
+    mat4 invViewProj;
+    vec4 invViewportAndFlags;
+    uvec4 bindlessSlots;
+    mat4 prevViewProj;
+    vec4 hizParams;
+    vec4 jitterAndPrevJitter;
+    uvec4 extraSlots;
+    vec4 lightingParams;
+    vec4 reserved[4];
+} uCam;
+
+struct ClusterLightGpu {
+    vec4 posAndRadius;
+    vec4 colorAndIntensity;
+    vec4 dirAndInnerCos;
+    vec4 outerCosAndType;
+};
+
+struct RestirReservoir {
+    uint lightIndex;
+    float weightSum;
+    float W;
+    uint M;
+    vec4 hitLightPosAndPdf;
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer ClusterLightBuf {
+    ClusterLightGpu lights[];
+} bLights;
+
+layout(std430, set = 0, binding = 2) readonly buffer HistoryReservoirBuf {
+    RestirReservoir reservoirs[];
+} bHistory;
+
+layout(set = 0, binding = 3) uniform texture2D tLitHdr;
+layout(set = 0, binding = 4) uniform texture2D tDepth;
+layout(set = 0, binding = 5) uniform texture2D tSurface;
+layout(set = 0, binding = 6) uniform sampler sPoint;
+layout(set = 0, binding = 7, rgba16f) uniform writeonly image2D uOutHdr;
+layout(set = 0, binding = 8) uniform accelerationStructureEXT uSceneTlas;
+
+layout(push_constant) uniform RestirResolvePC {
+    uint halfWidth;
+    uint halfHeight;
+    uint lightCount;
+    uint frameIndex;
+    float intensity;
+    uint debugMode;      // 0 = composite onto litHdr, 1 = RESTIR #24 diagnostic heatmap
+    float softDiskScale; // Light source disk fraction for soft penumbra
+    float maxFirefly;    // Firefly luminance clamp
+} pc;
+
+const float kPi = 3.14159265359;
+const uint kInvalidLight = 0xFFFFFFFFu;
+
+float InterleavedGradientNoise(vec2 pixel) {
+    return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))));
+}
+
+vec3 OctDecode(vec2 e) {
+    vec3 v = vec3(e.xy, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0) {
+        vec2 signNotZero = vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+        v.xy = (1.0 - abs(v.yx)) * signNotZero;
+    }
+    return normalize(v);
+}
+
+vec3 ReconstructWorldPos(vec2 uv, float depth) {
+    vec4 ndc = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    vec4 wp = uCam.invViewProj * ndc;
+    return wp.xyz / max(abs(wp.w), 1e-6) * (wp.w < 0.0 ? -1.0 : 1.0);
+}
+
+float LinearizeDepth(float d) {
+    float nearP = max(uCam.reserved[0].y, 1e-3);
+    float farP = max(uCam.reserved[0].z, 1.0);
+    return (nearP * farP) / max(farP - d * (farP - nearP), 1e-5);
+}
+
+void DecodeSurfaceOrDepthNormal(vec2 uv, float d, vec3 worldPos, vec2 invFullDims,
+                                out vec3 N, out float roughness, out float metallic) {
+    vec4 surf = texture(sampler2D(tSurface, sPoint), uv);
+    bool unsetSurface = (dot(surf.rg, surf.rg) < 1e-6 && surf.b > 0.999 && surf.a < 1e-4);
+    if (!unsetSurface) {
+        N = OctDecode(surf.rg);
+        roughness = clamp(surf.b, 0.04, 1.0);
+        metallic = clamp(surf.a, 0.0, 1.0);
+        return;
+    }
+    vec2 uvR = min(uv + vec2(invFullDims.x, 0.0), vec2(0.999));
+    vec2 uvD = min(uv + vec2(0.0, invFullDims.y), vec2(0.999));
+    float dR = texture(sampler2D(tDepth, sPoint), uvR).r;
+    float dD = texture(sampler2D(tDepth, sPoint), uvD).r;
+    vec3 pR = ReconstructWorldPos(uvR, (dR < 0.9997) ? dR : d);
+    vec3 pD = ReconstructWorldPos(uvD, (dD < 0.9997) ? dD : d);
+    vec3 geoN = cross(pD - worldPos, pR - worldPos);
+    float lenSq = dot(geoN, geoN);
+    N = (lenSq > 1e-10) ? (geoN * inversesqrt(lenSq)) : vec3(0.0, 1.0, 0.0);
+    vec3 V = normalize(uCam.cameraPosAndTime.xyz - worldPos);
+    if (dot(N, V) < 0.0) N = -N;
+    roughness = 0.85;
+    metallic = 0.0;
+}
+
+vec3 EvaluatePbrDirect(ClusterLightGpu cl, vec3 worldPos, vec3 N, vec3 V,
+                       float roughness, float metallic) {
+    vec3 toLight = cl.posAndRadius.xyz - worldPos;
+    float distSq = dot(toLight, toLight);
+    float radius = max(cl.posAndRadius.w, 0.01);
+    if (distSq >= radius * radius) return vec3(0.0);
+
+    float dist = sqrt(max(distSq, 1e-4));
+    vec3 L = toLight / dist;
+    float NdotL = max(dot(N, L), 0.0);
+    if (NdotL <= 1e-4) return vec3(0.0);
+
+    float ratio = dist / radius;
+    float r2 = ratio * ratio;
+    float smoothWin = clamp(1.0 - r2 * r2, 0.0, 1.0);
+    float atten = (smoothWin * smoothWin) / (distSq + 0.25);
+
+    if (cl.outerCosAndType.y > 0.5) {
+        float cosTheta = dot(-L, normalize(cl.dirAndInnerCos.xyz));
+        float outerC = cl.outerCosAndType.x;
+        float innerC = max(cl.dirAndInnerCos.w, outerC + 0.005);
+        float spotFade = clamp((cosTheta - outerC) / (innerC - outerC), 0.0, 1.0);
+        atten *= spotFade * spotFade;
+    }
+    if (atten <= 1e-5) return vec3(0.0);
+
+    vec3 H = normalize(V + L);
+    float NdotV = max(dot(N, V), 0.001);
+    float NdotH = max(dot(N, H), 0.0);
+    float VdotH = max(dot(V, H), 0.0);
+
+    vec3 baseDiffuse = mix(vec3(0.74), vec3(0.08), metallic);
+    vec3 F0 = mix(vec3(0.04), vec3(0.82), metallic);
+    vec3 F = F0 + (vec3(1.0) - F0) * pow(1.0 - VdotH, 5.0);
+
+    float a = roughness * roughness;
+    float a2 = max(a * a, 0.002);
+    float dDenom = NdotH * NdotH * (a2 - 1.0) + 1.0;
+    float D = a2 / max(kPi * dDenom * dDenom, 1e-4);
+
+    float k = ((roughness + 1.0) * (roughness + 1.0)) * 0.125;
+    float gV = NdotV / (NdotV * (1.0 - k) + k);
+    float gL = NdotL / (NdotL * (1.0 - k) + k);
+    vec3 spec = (D * gV * gL * F) / max(4.0 * NdotV * NdotL, 1e-4);
+    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+    vec3 diff = kD * baseDiffuse / kPi;
+
+    vec3 radiance = cl.colorAndIntensity.rgb * max(cl.colorAndIntensity.w, 0.0) * atten;
+    return (diff + spec) * radiance * NdotL;
+}
+
+vec3 RestirHeatmap(float t) {
+    t = clamp(t, 0.0, 1.0);
+    if (t < 0.25) return mix(vec3(0.04, 0.05, 0.16), vec3(0.08, 0.45, 0.78), t * 4.0);
+    if (t < 0.55) return mix(vec3(0.08, 0.45, 0.78), vec3(0.18, 0.86, 0.56), (t - 0.25) / 0.30);
+    if (t < 0.80) return mix(vec3(0.18, 0.86, 0.56), vec3(0.99, 0.78, 0.16), (t - 0.55) / 0.25);
+    return mix(vec3(0.99, 0.78, 0.16), vec3(1.0, 0.32, 0.12), (t - 0.80) / 0.20);
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dims = imageSize(uOutHdr);
+    if (gid.x >= dims.x || gid.y >= dims.y) return;
+
+    vec2 invDims = 1.0 / vec2(dims);
+    vec2 uv = (vec2(gid) + vec2(0.5)) * invDims;
+    vec3 lit = texture(sampler2D(tLitHdr, sPoint), uv).rgb;
+    float d = texture(sampler2D(tDepth, sPoint), uv).r;
+
+    if (d >= 0.9997) {
+        if (pc.debugMode > 0u) {
+            imageStore(uOutHdr, gid, vec4(0.015, 0.02, 0.045, 1.0));
+        } else {
+            imageStore(uOutHdr, gid, vec4(lit, 1.0));
+        }
+        return;
+    }
+
+    uint lightCount = min(pc.lightCount, 1024u);
+    if (lightCount == 0u) {
+        imageStore(uOutHdr, gid, vec4(pc.debugMode > 0u ? vec3(0.03, 0.04, 0.08) : lit, 1.0));
+        return;
+    }
+
+    vec3 worldPos = ReconstructWorldPos(uv, d);
+    float linZ = LinearizeDepth(d);
+    vec3 N;
+    float roughness, metallic;
+    DecodeSurfaceOrDepthNormal(uv, d, worldPos, invDims, N, roughness, metallic);
+    vec3 V = normalize(uCam.cameraPosAndTime.xyz - worldPos);
+
+    // Depth-aware nearest tap from 2x2 half-res reservoir neighborhood to keep crisp silhouettes
+    vec2 halfDims = vec2(float(pc.halfWidth), float(pc.halfHeight));
+    vec2 halfCoord = uv * halfDims - vec2(0.5);
+    ivec2 baseHalf = clamp(ivec2(floor(halfCoord)), ivec2(0),
+                           ivec2(int(pc.halfWidth) - 1, int(pc.halfHeight) - 1));
+
+    RestirReservoir bestR = bHistory.reservoirs[uint(baseHalf.y) * pc.halfWidth + uint(baseHalf.x)];
+    float bestScore = 1e9;
+    for (int dy = 0; dy <= 1; ++dy) {
+        for (int dx = 0; dx <= 1; ++dx) {
+            ivec2 hGid = clamp(baseHalf + ivec2(dx, dy), ivec2(0),
+                               ivec2(int(pc.halfWidth) - 1, int(pc.halfHeight) - 1));
+            vec2 hUv = (vec2(hGid) + vec2(0.5)) / halfDims;
+            float hD = texture(sampler2D(tDepth, sPoint), hUv).r;
+            if (hD >= 0.9997) continue;
+            float hLinZ = LinearizeDepth(hD);
+            float score = abs(hLinZ - linZ);
+            if (score < bestScore) {
+                bestScore = score;
+                bestR = bHistory.reservoirs[uint(hGid.y) * pc.halfWidth + uint(hGid.x)];
+            }
+        }
+    }
+
+    vec3 restirDirect = vec3(0.0);
+    float vis = 0.0;
+    if (bestR.lightIndex < lightCount && bestR.W > 1e-6) {
+        ClusterLightGpu cl = bLights.lights[bestR.lightIndex];
+        vec3 unshadowed = EvaluatePbrDirect(cl, worldPos, N, V, roughness, metallic);
+        if (dot(unshadowed, vec3(1.0)) > 1e-5) {
+            // Final high-precision soft-shadow hardware RayQuery with IGN-rotated light disk jitter
+            vec3 toLight = cl.posAndRadius.xyz - worldPos;
+            float dist = length(toLight);
+            if (dist > 0.08) {
+                vec3 L = toLight / dist;
+                vec3 up = (abs(L.y) < 0.95) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+                vec3 T = normalize(cross(up, L));
+                vec3 B = cross(L, T);
+                float ign = InterleavedGradientNoise(
+                    vec2(gid) + vec2(float(pc.frameIndex & 63u) * 5.588238, 11.31));
+                float ang = ign * 6.2831853;
+                float diskRad = min(0.11, dist * max(pc.softDiskScale, 0.01));
+                vec3 targetPos = cl.posAndRadius.xyz + (T * cos(ang) + B * sin(ang)) * diskRad;
+                vec3 rayOrigin = worldPos + N * 0.035 + L * 0.015;
+                vec3 sVec = targetPos - rayOrigin;
+                float sDist = length(sVec);
+                vec3 sDir = sVec / max(sDist, 1e-4);
+                rayQueryEXT rq;
+                rayQueryInitializeEXT(rq, uSceneTlas,
+                                      gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+                                      0xFFu, rayOrigin, 0.015, sDir, max(sDist - 0.10, 0.02));
+                while (rayQueryProceedEXT(rq)) {}
+                vis = (rayQueryGetIntersectionTypeEXT(rq, true) ==
+                       gl_RayQueryCommittedIntersectionNoneEXT)
+                          ? 1.0
+                          : 0.0;
+            } else {
+                vis = 1.0;
+            }
+
+            restirDirect = unshadowed * (bestR.W * vis * pc.intensity);
+            float lum = dot(restirDirect, vec3(0.2126, 0.7152, 0.0722));
+            float cap = max(pc.maxFirefly, 1.0);
+            if (lum > cap) {
+                restirDirect *= (cap / lum);
+            }
+        }
+    }
+
+    if (pc.debugMode > 0u) {
+        // 24th Debug View (M28 RESTIR): reservoir effective contribution + soft shadow silhouette heatmap
+        float effLum = dot(restirDirect, vec3(0.2126, 0.7152, 0.0722));
+        float mFrac = float(min(bestR.M, 20u)) / 20.0;
+        float heat = clamp(log2(1.0 + effLum * 3.5) * 0.48, 0.0, 1.0);
+        vec3 diag = mix(RestirHeatmap(heat), restirDirect / (vec3(1.0) + restirDirect), 0.35);
+        // Subtle blue-violet tint on shadowed / empty reservoir pixels scaled by sample count M
+        if (effLum < 1e-4) {
+            diag = vec3(0.03, 0.04 + 0.08 * mFrac, 0.10 + 0.16 * mFrac);
+        }
+        imageStore(uOutHdr, gid, vec4(diag, 1.0));
+        return;
+    }
+
+    imageStore(uOutHdr, gid, vec4(max(lit + restirDirect, vec3(0.0)), 1.0));
+}

@@ -711,11 +711,12 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
                               config_.enableNormalMapping || config_.enablePointLights ||
                               config_.enableClusteredLighting || config_.enableSsr ||
                               config_.enableCompressedTextures || config_.enableStressScene ||
-                              config_.enableVisBuffer;
+                              config_.enableVisBuffer || config_.enableRestirDi;
     anyHighEndRequested_ = wantBindless || config_.enableRayTracedShadows ||
                            config_.enableMeshletPipeline || config_.enableGtao ||
                            config_.enableCsmShadows || config_.enableLod ||
                            config_.enableStressScene || config_.enableVisBuffer ||
+                           config_.enableRestirDi ||
                            (config_.debugView != DebugViewMode::Final);
     currentDebugView_ = config_.debugView;
     showProfilerHud_ = config_.showProfilerHud;
@@ -731,8 +732,8 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         rhi::Has(depthSup, rhi::FormatSupport::DepthStencil | rhi::FormatSupport::Sampled);
     // 10,000+ 实例压力场景自动绕过逐实例 CPU TLAS 构建，转由 3 级 CSM 级联阴影承接实时阴影
     rayTracedShadowsActive_ =
-        !highInstanceStress && config_.enableRayTracedShadows && caps.rayQuery &&
-        caps.computeShader &&
+        !highInstanceStress && (config_.enableRayTracedShadows || config_.enableRestirDi) &&
+        caps.rayQuery && caps.computeShader &&
         rhi::Has(rgba8Sup, rhi::FormatSupport::Storage | rhi::FormatSupport::Sampled) &&
         depthSampledOk;
 
@@ -797,7 +798,7 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     r = localShadowPass_.Initialize(device_, depthFormat_);
     if (!r.ok()) return r;
 
-    if (config_.enableClusteredLighting && bindlessActive_) {
+    if ((config_.enableClusteredLighting || config_.enableRestirDi) && bindlessActive_) {
         r = clusteredLightPass_.Initialize(device_);
         if (!r.ok()) return r;
     }
@@ -881,6 +882,11 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         if (!r.ok()) return r;
     }
 
+    if ((config_.enableRestirDi || config_.enableClusteredLighting) && bindlessActive_) {
+        r = restirDiPass_.Initialize(device_);
+        if (!r.ok()) return r;
+    }
+
     const auto r32Sup = device_.QueryFormatSupport(rhi::Format::R32Float);
     const bool hizFormatsOk =
         rhi::Has(r32Sup, rhi::FormatSupport::Storage | rhi::FormatSupport::Sampled) &&
@@ -908,15 +914,20 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
     externalHdrEnvActive_ = hasExtHdr && iblBaker_.UsesExternalHdr();
     csmShadowsActive_ = canActivateCsm && csmPass_.IsSupported();
     clusteredLightingActive_ =
-        config_.enableClusteredLighting && bindlessActive_ && clusteredLightPass_.IsSupported();
+        (config_.enableClusteredLighting || config_.enableRestirDi) && bindlessActive_ &&
+        clusteredLightPass_.IsSupported();
     ssrActive_ = config_.enableSsr && bindlessActive_ && ssrPass_.IsSupported();
     rtReflectionsActive_ = config_.enableRtReflections && ssrActive_ &&
                            ssrPass_.IsRtReflectionSupported() && rayTracedShadowsActive_;
     localLightShadowsActive_ = config_.enableLocalLightShadows && clusteredLightingActive_ &&
                                bindlessActive_ && localShadowPass_.IsSupported() && depthSampledOk;
     giActive_ = config_.enableGi && bindlessActive_ && giPass_.IsSupported() && depthSampledOk;
+    restirDiActive_ = config_.enableRestirDi && bindlessActive_ && rayTracedShadowsActive_ &&
+                      restirDiPass_.IsSupported() && depthSampledOk;
+    restirHistoryValid_ = false;
+    currRestirSlot_ = 0u;
     svgfActive_ = config_.enableSvgf;
-    useSurfaceMrt_ = ssrActive_ || giActive_;
+    useSurfaceMrt_ = ssrActive_ || giActive_ || restirDiActive_;
     motionBlurActive_ =
         config_.enableMotionBlur && cinematicPass_.IsMotionBlurSupported() && depthSampledOk;
     dofActive_ = config_.enableDof && cinematicPass_.IsDofSupported() && depthSampledOk;
@@ -3237,6 +3248,9 @@ void SceneRenderer::SetPointLights(std::span<const PointLightGpu> lights) {
 
 void SceneRenderer::SetClusterLights(std::span<const passes::ClusterLightGpu> lights) {
     const size_t n = std::min<size_t>(lights.size(), passes::ClusteredLightPass::kMaxLights);
+    if (n != cpuClusterLights_.size()) {
+        restirHistoryValid_ = false;
+    }
     cpuClusterLights_.assign(lights.begin(), lights.begin() + static_cast<std::ptrdiff_t>(n));
     clusterLightsDirty_ = true;
 }
@@ -3314,6 +3328,25 @@ bool SceneRenderer::SetVolumetricFogEnabled(bool enabled) noexcept {
     volFogHistoryValid_ = false;
     taaHistoryValid_ = false;
     return true;
+}
+
+bool SceneRenderer::SetRestirDiEnabled(bool enabled) noexcept {
+    if (!initialized_) return false;
+    if (enabled == restirDiActive_) return true;
+    if (enabled && (!restirDiPass_.IsSupported() || !bindlessActive_ || !useSurfaceMrt_ ||
+                    !rayTracedShadowsActive_)) {
+        config_.enableRestirDi = true;
+        return false;
+    }
+    restirDiActive_ = enabled;
+    config_.enableRestirDi = enabled;
+    restirHistoryValid_ = false;
+    taaHistoryValid_ = false;
+    return true;
+}
+
+void SceneRenderer::SetRestirIntensity(float intensity) noexcept {
+    config_.restirIntensity = std::clamp(intensity, 0.0f, 4.0f);
 }
 
 bool SceneRenderer::SetMotionBlurEnabled(bool enabled) noexcept {
@@ -3943,6 +3976,7 @@ void SceneRenderer::OnResize(uint32_t /*width*/, uint32_t /*height*/) {
     taaHistoryValid_ = false;
     volFogHistoryValid_ = false;
     giHistoryValid_ = false;
+    restirHistoryValid_ = false;
     ssrSvgfHistoryValid_ = false;
     if (resourcePool_) {
         resourcePool_->TrimUnused(0);
@@ -4119,7 +4153,9 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     const bool runCloudsThisFrame =
         volumetricCloudsActive_ && runAtmosphereThisFrame;
     const bool runOceanThisFrame =
-        oceanActive_ && oceanPass_.IsSupported() && (currentDebugView_ != DebugViewMode::Terrain);
+        oceanActive_ && oceanPass_.IsSupported() &&
+        (currentDebugView_ != DebugViewMode::Terrain &&
+         currentDebugView_ != DebugViewMode::RestirDi);
     const bool runParticlesThisFrame =
         particlesActive_ && particlePass_.IsSupported() &&
         (currentDebugView_ == DebugViewMode::Final ||
@@ -4199,6 +4235,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     const bool wantDofDebug = (currentDebugView_ == DebugViewMode::DepthOfField);
     const bool wantRtReflDebug = (currentDebugView_ == DebugViewMode::RtReflections);
     const bool wantVarianceDebug = (currentDebugView_ == DebugViewMode::SvgfVariance);
+    const bool wantRestirDebug = (currentDebugView_ == DebugViewMode::RestirDi);
     const bool runMotionBlurThisFrame =
         motionBlurActive_ && (currentDebugView_ == DebugViewMode::Final);
     const bool runDofThisFrame = (dofActive_ && currentDebugView_ == DebugViewMode::Final) ||
@@ -4228,6 +4265,14 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         if (!r.ok()) return r;
         if (giResized) {
             giHistoryValid_ = false;
+        }
+    }
+    if (restirDiActive_ && restirDiPass_.IsSupported()) {
+        bool restirResized = false;
+        r = restirDiPass_.EnsureTargets(width, height, restirResized);
+        if (!r.ok()) return r;
+        if (restirResized) {
+            restirHistoryValid_ = false;
         }
     }
     const uint32_t ssrW = (width >= 320u) ? ((width + 1u) >> 1u) : width;
@@ -4377,10 +4422,19 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     const uint32_t prevGiIdx = currGiIdx ^ 1u;
     const bool usePrevGi = runGiThisFrame && giHistoryValid_ &&
                            giPass_.IsHistorySlotInitialized(prevGiIdx);
+    const bool runRestirDiThisFrame =
+        restirDiActive_ && restirDiPass_.IsSupported() && useRtShadowSource &&
+        sceneTlas_.IsValid() && useSurfaceMrt_ && clusteredLightingActive_ &&
+        (currentDebugView_ == DebugViewMode::Final || wantRestirDebug) &&
+        (!cpuClusterLights_.empty() || wantRestirDebug);
+    const uint32_t currRestirIdx = currRestirSlot_ & 1u;
+    const uint32_t prevRestirIdx = currRestirIdx ^ 1u;
+    const bool usePrevRestir = runRestirDiThisFrame && restirHistoryValid_ &&
+                               restirDiPass_.IsHistorySlotInitialized(prevRestirIdx);
     const bool runTransmissionCopy =
         (hasTransmissiveMaterials_ && !transparentInstances_.empty() && useHighEndShading_ &&
          currentDebugView_ != DebugViewMode::Ssr && !wantRtReflDebug && !wantGiDebug &&
-         !wantVarianceDebug) ||
+         !wantVarianceDebug && !wantRestirDebug) ||
         runOceanThisFrame;
     const bool runVolFogThisFrame =
         volumetricFogActive_ &&
@@ -4458,6 +4512,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     rhi::Handle<rhi::Texture> pooledSsrRawTex{};
     rhi::Handle<rhi::Texture> pooledHdrSsrTex{};
     rhi::Handle<rhi::Texture> pooledHdrGiTex{};
+    rhi::Handle<rhi::Texture> pooledHdrRestirTex{};
     rhi::Handle<rhi::Texture> pooledOpaqueBgTex{};
     rhi::Handle<rhi::Texture> pooledOceanDepthCopyTex{};
     rhi::Handle<rhi::Texture> pooledVelocityTex{};
@@ -4506,6 +4561,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         if (pooledDepthTex.IsValid()) resourcePool_->ReleaseTexture(pooledDepthTex, toks);
         if (pooledHdrSsrTex.IsValid()) resourcePool_->ReleaseTexture(pooledHdrSsrTex, toks);
         if (pooledHdrGiTex.IsValid()) resourcePool_->ReleaseTexture(pooledHdrGiTex, toks);
+        if (pooledHdrRestirTex.IsValid()) resourcePool_->ReleaseTexture(pooledHdrRestirTex, toks);
         if (pooledOpaqueBgTex.IsValid()) resourcePool_->ReleaseTexture(pooledOpaqueBgTex, toks);
         if (pooledOceanDepthCopyTex.IsValid()) {
             resourcePool_->ReleaseTexture(pooledOceanDepthCopyTex, toks);
@@ -4629,8 +4685,9 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         camUbo.extraSlots[0] = iblActive_ ? bindlessIblPrefilterSlot_ : 0u;
         camUbo.extraSlots[1] = iblActive_ ? bindlessIblBrdfSlot_ : 0u;
         camUbo.extraSlots[2] = pointLightsActive_ ? bindlessPointLightBufSlot_ : 0u;
-        camUbo.extraSlots[3] =
-            pointLightsActive_ ? static_cast<uint32_t>(cpuPointLights_.size()) : 0u;
+        camUbo.extraSlots[3] = (pointLightsActive_ && !runRestirDiThisFrame)
+                                   ? static_cast<uint32_t>(cpuPointLights_.size())
+                                   : 0u;
         camUbo.lightingParams[0] = iblActive_ ? 1.0f : 0.0f;
         camUbo.lightingParams[1] = normalMappingActive_ ? 1.0f : 0.0f;
         camUbo.lightingParams[2] =
@@ -4648,7 +4705,10 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             passes::ClusteredLightPass::ComputeLogZSliceParams(camera_.GetNearZ(),
                                                                camera_.GetFarZ(), logZScale,
                                                                logZBias);
-            camUbo.reserved[4] = static_cast<float>(bindlessClusterLightSlot_);
+            const bool suppressClusteredShade =
+                runRestirDiThisFrame && (currentDebugView_ != DebugViewMode::LightClusterHeatmap);
+            camUbo.reserved[4] =
+                suppressClusteredShade ? 0.0f : static_cast<float>(bindlessClusterLightSlot_);
             camUbo.reserved[5] = static_cast<float>(bindlessClusterGridSlot_);
             camUbo.reserved[6] = static_cast<float>(bindlessClusterIndexSlot_);
             camUbo.reserved[7] = static_cast<float>(cpuClusterLights_.size());
@@ -5321,6 +5381,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     rhi::Handle<rhi::TextureView> pooledSsrRawView{};
     rhi::Handle<rhi::TextureView> pooledHdrSsrView{};
     rhi::Handle<rhi::TextureView> pooledHdrGiView{};
+    rhi::Handle<rhi::TextureView> pooledHdrRestirView{};
     rhi::Handle<rhi::TextureView> pooledOpaqueBgView{};
     if (useSurfaceMrt_) {
         rhi::TextureDesc surfDesc{};
@@ -5411,6 +5472,30 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             releaseFramePooled({});
             return rhi::Result::Failure(rhi::ErrorCode::InternalError,
                                         "Failed to create HDR GI view");
+        }
+    }
+    if (runRestirDiThisFrame) {
+        rhi::TextureDesc hdrRestirDesc{};
+        hdrRestirDesc.type = rhi::TextureType::Texture2D;
+        hdrRestirDesc.format = hdrFormat_;
+        hdrRestirDesc.extent = {width, height, 1};
+        hdrRestirDesc.usage =
+            rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled |
+            rhi::TextureUsage::ColorAttachment |
+            (runTransmissionCopy ? rhi::TextureUsage::CopySrc : rhi::TextureUsage::None);
+        hdrRestirDesc.memory = rhi::MemoryType::GpuOnly;
+        hdrRestirDesc.debugName = "PooledSceneHdrRestir";
+        r = resourcePool_->AcquireTexture(hdrRestirDesc, pooledHdrRestirTex);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        pooledHdrRestirView = GetOrCreatePooledView(
+            pooledHdrRestirViews_, pooledHdrRestirTex, hdrFormat_, "PooledSceneHdrRestirView");
+        if (!pooledHdrRestirView.IsValid()) {
+            releaseFramePooled({});
+            return rhi::Result::Failure(rhi::ErrorCode::InternalError,
+                                        "Failed to create HDR ReSTIR view");
         }
     }
     if (runTransmissionCopy) {
@@ -6360,8 +6445,10 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
 
     const rhi::Handle<rhi::TextureView> preGiHdrView =
         runSsrThisFrame ? pooledHdrSsrView : pooledHdrView;
-    const rhi::Handle<rhi::TextureView> litHdrView =
+    const rhi::Handle<rhi::TextureView> preRestirHdrView =
         runGiThisFrame ? pooledHdrGiView : preGiHdrView;
+    const rhi::Handle<rhi::TextureView> litHdrView =
+        runRestirDiThisFrame ? pooledHdrRestirView : preRestirHdrView;
     const rhi::Handle<rhi::TextureView> postVolHdrView =
         runVolFogThisFrame ? pooledHdrVolView : litHdrView;
     const rhi::Handle<rhi::TextureView> postTaaHdrView =
@@ -6815,6 +6902,12 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     uint32_t vCurrGiMoments = 0;
     uint32_t vGiAtrous = 0;
     uint32_t vHdrGi = 0;
+    uint32_t vRestirInitBuf = 0;
+    uint32_t vRestirPrevBuf = 0;
+    uint32_t vRestirCurrBuf = 0;
+    uint32_t vRestirPrevGeo = 0;
+    uint32_t vRestirCurrGeo = 0;
+    uint32_t vHdrRestir = 0;
     uint32_t vOpaqueBg = 0;
     if (useSurfaceMrt_) {
         vSsrSurface = renderGraph_.ImportExternalTexture(
@@ -6873,6 +6966,35 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         }
         vHdrGi = renderGraph_.ImportExternalTexture(
             pooledHdrGiTex, rhi::ResourceState::Undefined, rhi::ResourceState::ShaderRead);
+    }
+    if (runRestirDiThisFrame) {
+        vRestirInitBuf = renderGraph_.ImportExternalBuffer(
+            restirDiPass_.GetInitialReservoirBuffer(), rhi::ResourceState::Undefined,
+            rhi::ResourceState::StorageRead);
+        const rhi::ResourceState currBufInit =
+            restirDiPass_.IsHistorySlotInitialized(currRestirIdx)
+                ? rhi::ResourceState::StorageRead
+                : rhi::ResourceState::Undefined;
+        const rhi::ResourceState currGeoInit =
+            restirDiPass_.IsHistorySlotInitialized(currRestirIdx)
+                ? rhi::ResourceState::ShaderRead
+                : rhi::ResourceState::Undefined;
+        vRestirCurrBuf = renderGraph_.ImportExternalBuffer(
+            restirDiPass_.GetHistoryReservoirBuffer(currRestirIdx), currBufInit,
+            rhi::ResourceState::StorageRead);
+        vRestirCurrGeo = renderGraph_.ImportExternalTexture(
+            restirDiPass_.GetGeoHistoryTexture(currRestirIdx), currGeoInit,
+            rhi::ResourceState::ShaderRead);
+        if (usePrevRestir) {
+            vRestirPrevBuf = renderGraph_.ImportExternalBuffer(
+                restirDiPass_.GetHistoryReservoirBuffer(prevRestirIdx),
+                rhi::ResourceState::StorageRead, rhi::ResourceState::StorageRead);
+            vRestirPrevGeo = renderGraph_.ImportExternalTexture(
+                restirDiPass_.GetGeoHistoryTexture(prevRestirIdx),
+                rhi::ResourceState::ShaderRead, rhi::ResourceState::ShaderRead);
+        }
+        vHdrRestir = renderGraph_.ImportExternalTexture(
+            pooledHdrRestirTex, rhi::ResourceState::Undefined, rhi::ResourceState::ShaderRead);
     }
     if (runTransmissionCopy) {
         vOpaqueBg = renderGraph_.ImportExternalTexture(
@@ -8723,7 +8845,92 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             });
     }
 
-    const uint32_t vLitHdr = runGiThisFrame ? vHdrGi : vPreGiHdr;
+    const uint32_t vPreRestirHdr = runGiThisFrame ? vHdrGi : vPreGiHdr;
+
+    // Pass 3A-1.6 (M28 / E18): 硬件光追 ReSTIR DI 多光源时空蓄水池重采样（支持 1,024 动态光源与软阴影）
+    if (runRestirDiThisFrame) {
+        const uint32_t restirLightCount = static_cast<uint32_t>(cpuClusterLights_.size());
+        constexpr uint64_t kClusterLightBufBytes =
+            static_cast<uint64_t>(passes::ClusteredLightPass::kMaxLights) *
+            sizeof(passes::ClusterLightGpu);
+
+        std::array<graph::PassResourceUsage, 5> restirInitUsages{{
+            {vClusterLightBuf, graph::ResourceAccess::ReadStorage, {}},
+            {vSceneDepth, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vSsrSurface, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vSceneTlas, graph::ResourceAccess::ReadAccelerationStructure, {}},
+            {vRestirInitBuf, graph::ResourceAccess::WriteStorage, {}},
+        }};
+        renderGraph_.AddPass(
+            "RestirInitialPass", rhi::QueueType::Graphics, restirInitUsages,
+            [this, pooledCameraUbo, pooledDepthView, pooledSurfaceView,
+             restirLightCount, frameIndex, &postRecordErr](
+                rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
+                rhi::Result rr = restirDiPass_.RecordInitial(
+                    cl, *descriptorCache_, pooledCameraUbo, clusteredLightPass_.GetLightBuffer(),
+                    kClusterLightBufBytes, pooledDepthView, pooledSurfaceView, sceneTlas_,
+                    restirLightCount, static_cast<uint32_t>(frameIndex & 0xFFFFFFFFull));
+                if (!rr.ok() && postRecordErr.ok()) postRecordErr = rr;
+            });
+
+        std::vector<graph::PassResourceUsage> restirReuseUsages{
+            {vClusterLightBuf, graph::ResourceAccess::ReadStorage, {}},
+            {vRestirInitBuf, graph::ResourceAccess::ReadStorage, {}},
+            {vSceneDepth, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vSsrSurface, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vRestirCurrBuf, graph::ResourceAccess::WriteStorage, {}},
+            {vRestirCurrGeo, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
+        };
+        if (usePrevRestir) {
+            restirReuseUsages.push_back({vRestirPrevBuf, graph::ResourceAccess::ReadStorage, {}});
+            restirReuseUsages.push_back(
+                {vRestirPrevGeo, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+        }
+        if (runVelocityThisFrame) {
+            restirReuseUsages.push_back(
+                {vVelocityTex, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+        }
+        renderGraph_.AddPass(
+            "RestirTemporalSpatialPass", rhi::QueueType::Graphics, restirReuseUsages,
+            [this, pooledCameraUbo, pooledDepthView, pooledSurfaceView,
+             pooledVelocityView, prevRestirIdx, currRestirIdx, usePrevRestir, restirLightCount,
+             frameIndex, &postRecordErr](rhi::CommandList& cl,
+                                         const graph::RenderGraphPassResources&) {
+                rhi::Result rr = restirDiPass_.RecordTemporalSpatial(
+                    cl, *descriptorCache_, pooledCameraUbo, clusteredLightPass_.GetLightBuffer(),
+                    kClusterLightBufBytes, pooledDepthView, pooledSurfaceView, pooledVelocityView,
+                    postPass_.GetFallbackBlackView(), prevRestirIdx, currRestirIdx, usePrevRestir,
+                    restirLightCount, static_cast<uint32_t>(frameIndex & 0xFFFFFFFFull));
+                if (!rr.ok() && postRecordErr.ok()) postRecordErr = rr;
+            });
+
+        std::array<graph::PassResourceUsage, 7> restirResolveUsages{{
+            {vClusterLightBuf, graph::ResourceAccess::ReadStorage, {}},
+            {vRestirCurrBuf, graph::ResourceAccess::ReadStorage, {}},
+            {vPreRestirHdr, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vSceneDepth, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vSsrSurface, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+            {vSceneTlas, graph::ResourceAccess::ReadAccelerationStructure, {}},
+            {vHdrRestir, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
+        }};
+        const uint32_t restirDebugMode = wantRestirDebug ? 1u : 0u;
+        renderGraph_.AddPass(
+            "RestirResolvePass", rhi::QueueType::Graphics, restirResolveUsages,
+            [this, pooledCameraUbo, preRestirHdrView, pooledDepthView,
+             pooledSurfaceView, pooledHdrRestirView, currRestirIdx, width, height, restirLightCount,
+             frameIndex, restirDebugMode, &postRecordErr](
+                rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
+                rhi::Result rr = restirDiPass_.RecordResolve(
+                    cl, *descriptorCache_, pooledCameraUbo, clusteredLightPass_.GetLightBuffer(),
+                    kClusterLightBufBytes, preRestirHdrView, pooledDepthView, pooledSurfaceView,
+                    pooledHdrRestirView, sceneTlas_, currRestirIdx, width, height, restirLightCount,
+                    static_cast<uint32_t>(frameIndex & 0xFFFFFFFFull), config_.restirIntensity,
+                    restirDebugMode);
+                if (!rr.ok() && postRecordErr.ok()) postRecordErr = rr;
+            });
+    }
+
+    const uint32_t vLitHdr = runRestirDiThisFrame ? vHdrRestir : vPreRestirHdr;
 
     // Pass 3A-1.75 (M27 / E14): Scene Depth Snapshot (shared by DecalPass & OceanRenderPass) + Projected Decals
     rhi::Result oceanRecordErr = rhi::Result::Success();
@@ -9526,6 +9733,11 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         giHistoryValid_ = true;
         currGiSlot_ ^= 1u;
     }
+    if (runRestirDiThisFrame) {
+        restirDiPass_.MarkHistorySlotInitialized(currRestirIdx);
+        restirHistoryValid_ = true;
+        currRestirSlot_ ^= 1u;
+    }
     if (runTaaOrVelDebug) {
         postPass_.MarkTaaHistoryInitialized(currTaaIdx);
         if (taaActive_ && !wantVelocityDebug) {
@@ -9700,6 +9912,13 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         runWaterWakeThisFrame ? static_cast<uint32_t>(frameWakeSources_.size()) : 0u;
     lastStats_.activeEcoProps = runEcoPropsThisFrame ? ecoPropPass_.GetPropCount() : 0u;
     lastStats_.activeDecals = activeDecalCountThisFrame;
+    lastStats_.restirDiActive = runRestirDiThisFrame;
+    lastStats_.restirFallbackClustered =
+        config_.enableRestirDi && !runRestirDiThisFrame && clusteredLightingActive_;
+    lastStats_.restirLightCount =
+        (runRestirDiThisFrame || clusteredLightingActive_)
+            ? static_cast<uint32_t>(cpuClusterLights_.size())
+            : 0u;
     lastStats_.dynamicEntityPoolActive = dynamicEntityPoolActive_;
     lastStats_.dynamicEntityCapacity =
         dynamicEntityPoolActive_ ? static_cast<uint32_t>(cpuInstances_.size()) : 0u;
@@ -9758,6 +9977,7 @@ void SceneRenderer::ShutdownResources() {
     hudPass_.Shutdown();
     postPass_.Shutdown();
     cinematicPass_.Shutdown();
+    restirDiPass_.Shutdown();
     giPass_.Shutdown();
     visBufferPass_.Shutdown();
     atmospherePass_.Shutdown();
@@ -9807,6 +10027,7 @@ void SceneRenderer::ShutdownResources() {
     destroyCachedViews(pooledVelocityViews_);
     destroyCachedViews(pooledHdrVolViews_);
     destroyCachedViews(pooledHdrGiViews_);
+    destroyCachedViews(pooledHdrRestirViews_);
     destroyCachedViews(pooledOpaqueBgViews_);
     destroyCachedViews(pooledOceanDepthCopyViews_);
     destroyCachedViews(pooledHdrMotionBlurViews_);
@@ -9959,6 +10180,9 @@ void SceneRenderer::ShutdownResources() {
     motionVectorsActive_ = false;
     volumetricFogActive_ = false;
     giActive_ = false;
+    restirDiActive_ = false;
+    restirHistoryValid_ = false;
+    currRestirSlot_ = 0u;
     motionBlurActive_ = false;
     dofActive_ = false;
     rtReflectionsActive_ = false;

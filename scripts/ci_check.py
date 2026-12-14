@@ -52,6 +52,7 @@ UPPER_ENGINE_SUBDIRS = (
     "editor",
     "streaming",
     "gameplay",
+    "net",
     "runtime",
 )
 
@@ -73,6 +74,12 @@ RENDERER_REVERSE_DEP_PATTERNS = [
 UPPER_ENGINE_BACKEND_LEAK_PATTERNS = [
     (r'#include\s*["<]engine/rhi/backends/',
      "Upper engine runtime must depend only on engine/rhi/core & platform, not concrete RHI backends"),
+]
+
+POSIX_SOCKET_HEADER_LEAK_PATTERNS = [
+    (r"#include\s*<sys/socket\.h>", "POSIX socket header must stay isolated inside engine/net/udp_transport.cpp"),
+    (r"#include\s*<netinet/", "POSIX netinet header must stay isolated inside engine/net/udp_transport.cpp"),
+    (r"#include\s*<arpa/inet\.h>", "POSIX arpa/inet header must stay isolated inside engine/net/udp_transport.cpp"),
 ]
 
 
@@ -136,6 +143,11 @@ def main():
 
     # 4. 上层 engine 运行时子模块: 零原生图形/窗口类型、零受控泄漏、零 WaitIdle、禁止直连 RHI 后端
     for sub in UPPER_ENGINE_SUBDIRS:
+        net_excludes = (
+            {pat: {"udp_transport.cpp"} for pat, _ in POSIX_SOCKET_HEADER_LEAK_PATTERNS}
+            if sub == "net"
+            else {}
+        )
         violations.extend(
             scan_dir(
                 os.path.join(engine_root, sub),
@@ -143,7 +155,9 @@ def main():
                 + WINDOW_BANNED_PATTERNS
                 + CONTROLLED_LEAK_PATTERNS
                 + WAITIDLE_BANNED_PATTERNS
-                + UPPER_ENGINE_BACKEND_LEAK_PATTERNS,
+                + UPPER_ENGINE_BACKEND_LEAK_PATTERNS
+                + POSIX_SOCKET_HEADER_LEAK_PATTERNS,
+                exclude_for_patterns=net_excludes,
             )
         )
 
