@@ -51,6 +51,7 @@ UPPER_ENGINE_SUBDIRS = (
     "ui",
     "editor",
     "streaming",
+    "gameplay",
     "runtime",
 )
 

@@ -1,0 +1,129 @@
+{
+  "id": "harbor_keeper",
+  "entry": "intro",
+  "nodes": [
+    {
+      "id": "intro",
+      "speakerZh": "港口守望者 · 老海伦",
+      "speakerEn": "Harbor Warden · Old Helen",
+      "textZh": "欢迎来到日落港，航海者！\n今晚风暴云正在海平线上聚拢，海域里还有几座导航信标等待点亮。\n你愿意驾船出海帮我收集 3 枚海上信标吗？",
+      "textEn": "Welcome to Sunset Harbor, voyager!\nStorm clouds are gathering on the horizon and the sea beacons need calibration.\nWill you sail out and gather 3 Sea Beacons for the lighthouse?",
+      "choices": [
+        {
+          "textZh": "没问题！接下「守望者的灯塔委托」",
+          "textEn": "Count me in! Accept the Lighthouse Commission",
+          "next": "accepted",
+          "conditionQuestId": "lighthouse_commission",
+          "conditionState": "NotStarted",
+          "actionModule": "harbor_keeper",
+          "actionFn": "onAcceptQuest",
+          "actionArg": "lighthouse_commission"
+        },
+        {
+          "textZh": "打听日落港与外岛哨站的情报",
+          "textEn": "Ask about Sunset Harbor & the outer outposts",
+          "next": "lore"
+        },
+        {
+          "textZh": "稍后再聊",
+          "textEn": "Maybe later",
+          "next": ""
+        }
+      ]
+    },
+    {
+      "id": "accepted",
+      "speakerZh": "港口守望者 · 老海伦",
+      "speakerEn": "Harbor Warden · Old Helen",
+      "textZh": "太好了！码头边停着一艘木帆船（靠近按 E 即可登船起航）。\n点亮 3 枚闪耀的海上信标后，记得回到码头找我点亮庆典灯笼！",
+      "textEn": "Splendid! A wooden sailboat is moored at the pier (press E to board and sail).\nOnce you gather 3 glowing Sea Beacons, return here to light our celebration lantern!",
+      "choices": [
+        {
+          "textZh": "立刻启程！",
+          "textEn": "Setting sail right away!",
+          "next": ""
+        }
+      ]
+    },
+    {
+      "id": "lore",
+      "speakerZh": "港口守望者 · 老海伦",
+      "speakerEn": "Harbor Warden · Old Helen",
+      "textZh": "日落港四周分布着东、西、南、北四座外岛哨站（World Partition 流式分区）。\n随着你靠近远海，哨站的远景地标会无缝切换为完整实景灯塔！",
+      "textEn": "Four archipelago outposts surround Sunset Harbor via World Partition streaming.\nAs you sail closer, their distant HLOD landmarks seamlessly stream into full detail!",
+      "choices": [
+        {
+          "textZh": "返回上一级对话",
+          "textEn": "Back to previous topic",
+          "next": "intro"
+        },
+        {
+          "textZh": "感谢告知，我这就去探索",
+          "textEn": "Thanks, I will explore now",
+          "next": ""
+        }
+      ]
+    },
+    {
+      "id": "in_progress",
+      "speakerZh": "港口守望者 · 老海伦",
+      "speakerEn": "Harbor Warden · Old Helen",
+      "textZh": "海风正劲！继续沿着闪光信标航行吧，收集满 3 枚海上信标后回来复命。",
+      "textEn": "The sea breeze is strong! Keep following the glowing Sea Beacons and return once you have 3.",
+      "choices": [
+        {
+          "textZh": "在码头放置一盏指引灯笼助兴",
+          "textEn": "Place a guiding harbor lantern nearby",
+          "next": "",
+          "actionModule": "harbor_keeper",
+          "actionFn": "onGiftLantern",
+          "actionArg": "pier_guide"
+        },
+        {
+          "textZh": "继续探索海域",
+          "textEn": "Keep exploring",
+          "next": ""
+        }
+      ]
+    },
+    {
+      "id": "ready_turnin",
+      "speakerZh": "港口守望者 · 老海伦",
+      "speakerEn": "Harbor Warden · Old Helen",
+      "textZh": "干得太漂亮了！3 枚海上导航信标全部点亮，整座港湾的航道已重现光明！\n请收下守望者的谢意——让我们在码头点亮庆典灯笼与星尘烟火！",
+      "textEn": "Outstanding work! All 3 Sea Beacons are lit and the harbor channel shines bright!\nAccept my gratitude — let us light the celebration lantern and harbor fireworks!",
+      "choices": [
+        {
+          "textZh": "交付委托并点亮庆典灯笼与烟火！",
+          "textEn": "Complete Commission & launch celebration fireworks!",
+          "next": "completed",
+          "actionModule": "harbor_keeper",
+          "actionFn": "onClaimReward",
+          "actionArg": "lighthouse_commission"
+        }
+      ]
+    },
+    {
+      "id": "completed",
+      "speakerZh": "港口守望者 · 老海伦",
+      "speakerEn": "Harbor Warden · Old Helen",
+      "textZh": "日落港的灯火因你而璀璨！愿顺风永远伴随你的航程。\n随时可以找我再放一场港口星尘烟火。",
+      "textEn": "Sunset Harbor shines brighter thanks to you! Fair winds on all your voyages.\nCome talk to me anytime for another burst of harbor fireworks.",
+      "choices": [
+        {
+          "textZh": "燃放港口庆典星尘烟火！",
+          "textEn": "Launch Harbor Celebration Fireworks!",
+          "next": "",
+          "actionModule": "harbor_keeper",
+          "actionFn": "onFireworks",
+          "actionArg": "celebrate"
+        },
+        {
+          "textZh": "再会，老海伦",
+          "textEn": "Farewell, Old Helen",
+          "next": ""
+        }
+      ]
+    }
+  ]
+}

@@ -132,6 +132,8 @@ protected:
         // E15: Register outer archipelago WorldPartition streaming cells & inspect SaveGame slots
         RegisterArchipelagoPartitionCells();
         (void)GetSaveGame().InspectAllSlots(GetVfs());
+        // E16: Register Harbor Warden quest, dialogue tree & hot-reloadable XTScript module
+        InitHarborQuestAndScript(world);
     }
 
     void OnWorldRestored(World& world) override {
@@ -236,6 +238,25 @@ protected:
     }
 
     void OnKeyDown(uint32_t keyCode) override {
+        // E16: Keyboard 1..4 selects active branching dialogue choice; X toggles Warden dialogue
+        if (GetDialogue().IsOpen()) {
+            if (keyCode >= '1' && keyCode <= '4') {
+                const size_t choiceIdx = static_cast<size_t>(keyCode - '1');
+                (void)GetDialogue().SelectChoice(
+                    choiceIdx, &GetQuests(),
+                    [this](const gameplay::DialogueActionEvent& ev) {
+                        InvokeDialogueScriptAction(ev);
+                    });
+                return;
+            }
+            if (keyCode == 'X' || keyCode == 'x') {
+                GetDialogue().Close();
+                return;
+            }
+        } else if (keyCode == 'X' || keyCode == 'x') {
+            OpenWardenDialogue(GetWorld());
+            return;
+        }
         if (keyCode == '=' || keyCode == '+') {
             SpawnDynamicProp(GetWorld());
         } else if (keyCode == '-') {
@@ -478,6 +499,16 @@ protected:
             // In Editor Edit mode, yield camera freely to mouse/WASD editing unless user toggles orbit
             SetFreeCameraKeyboardEnabled(true);
             return;
+        }
+        // E16: Tick Harbor Warden XTScript module (zero-compile, sandboxed instruction quota)
+        if (GetXtScript().HasFunction("harbor_keeper", "onTick")) {
+            const std::vector<script::XtValue> tickArgs = {
+                script::XtValue::Number(
+                    wardenEntity_.IsValid() ? static_cast<double>(wardenEntity_.Pack()) : 0.0),
+                script::XtValue::Number(static_cast<double>(dtSeconds)),
+                script::XtValue::Number(static_cast<double>(lastCollectedBeacons_)),
+            };
+            (void)GetXtScript().CallFunction("harbor_keeper", "onTick", tickArgs);
         }
         SetFreeCameraKeyboardEnabled(!playerControlCam && !sailingBoat);
         // E13: Smooth two-finger pinch-to-zoom / mouse-wheel camera distance zoom
@@ -825,6 +856,10 @@ protected:
 
         auto btnLang = ui::UiCanvas::MakeButton("btn_lang", chineseUi_ ? "EN" : "中文", 15.0f,
                                                 {0.16f, 0.28f, 0.44f, 0.92f});
+        auto btnTalk = ui::UiCanvas::MakeButton(
+            "btn_talk_warden", chineseUi_ ? "对话" : "TALK", 15.0f,
+            GetDialogue().IsOpen() ? ui::UiColor{0.52f, 0.36f, 0.14f, 0.96f}
+                                   : ui::UiColor{0.28f, 0.34f, 0.16f, 0.94f});
         auto btnSpawn = ui::UiCanvas::MakeButton(
             "btn_prefab_spawn", chineseUi_ ? "+灯笼" : "+PREFAB", 15.0f,
             {0.22f, 0.34f, 0.24f, 0.94f});
@@ -833,6 +868,7 @@ protected:
         auto btnMenu = ui::UiCanvas::MakeButton("btn_pause_menu", chineseUi_ ? "菜单" : "MENU",
                                                 15.0f, {0.34f, 0.22f, 0.16f, 0.94f});
         topRow.AddChild(std::move(btnLang));
+        topRow.AddChild(std::move(btnTalk));
         topRow.AddChild(std::move(btnSpawn));
         topRow.AddChild(std::move(btnClean));
         topRow.AddChild(std::move(btnMenu));
@@ -846,6 +882,55 @@ protected:
 
         ui::UiCanvas::EvaluateAndEmit(bar, font, viewportW, viewportH, safe, pointer,
                                       outOverlayVerts, &clicked, &captured);
+
+        // 1b. E16: 右上/顶部轻量化任务追踪徽章（显示当前主线委托进度，单 DrawCall 合批）
+        if (const auto* q = GetQuests().GetTrackedQuest()) {
+            auto qPanel = ui::UiCanvas::MakePanel("e16_quest_tracker", ui::FlexDirection::Column,
+                                                  {0.05f, 0.09f, 0.16f, 0.80f}, 12.0f, 8.0f, 4.0f);
+            qPanel.interactive = false;
+            qPanel.style.anchor = ui::FlexAnchor::TopRight;
+            qPanel.style.minWidth = 260.0f;
+            qPanel.style.borderColor = (q->state == gameplay::QuestState::Completed)
+                                           ? ui::UiColor{0.34f, 0.92f, 0.54f, 0.85f}
+                                           : ui::UiColor{0.98f, 0.78f, 0.32f, 0.82f};
+            const std::string qTitle =
+                (chineseUi_ ? "委托: " : "QUEST: ") +
+                (chineseUi_ ? q->def.titleZh : q->def.titleEn);
+            qPanel.AddChild(ui::UiCanvas::MakeLabel("qt_title", qTitle, 14.5f,
+                                                    {1.0f, 0.90f, 0.56f, 1.0f}));
+            char qSub[192];
+            if (q->state == gameplay::QuestState::NotStarted) {
+                std::snprintf(qSub, sizeof(qSub), "%s",
+                              chineseUi_ ? "点击「对话」或按 X 与港口守望者交谈"
+                                         : "Click TALK or press X to speak with Warden");
+            } else if (q->state == gameplay::QuestState::Completed) {
+                std::snprintf(qSub, sizeof(qSub), "%s",
+                              chineseUi_ ? "已完成！日落港航道已重现光明"
+                                         : "COMPLETED! Sunset Harbor shines bright");
+            } else if (const auto* st = q->GetCurrentStage(); st && !st->objectives.empty()) {
+                const auto& ob = st->objectives.front();
+                std::snprintf(qSub, sizeof(qSub), "%s (%d/%d)",
+                              (chineseUi_ ? ob.titleZh : ob.titleEn).c_str(), ob.currentCount,
+                              ob.targetCount);
+            } else {
+                std::snprintf(qSub, sizeof(qSub), "%s", chineseUi_ ? "进行中" : "In Progress");
+            }
+            qPanel.AddChild(ui::UiCanvas::MakeLabel("qt_obj", qSub, 13.5f,
+                                                    {0.76f, 0.94f, 0.98f, 1.0f}));
+            bool qCap = false;
+            ui::UiCanvas::EvaluateAndEmit(qPanel, font, viewportW, viewportH, safe, pointer,
+                                          outOverlayVerts, nullptr, &qCap);
+        }
+
+        // 1c. E16: 中英分支 NPC 对话气泡（位于底部 HUD 上方，支持触屏点选与键盘 1..4）
+        if (GetDialogue().IsOpen() && !pauseMenuOpen_) {
+            const bool dlgCap = GetDialogue().BuildFlexUi(
+                font, viewportW, viewportH, pointer, chineseUi_, &GetQuests(), outOverlayVerts,
+                [this](const gameplay::DialogueActionEvent& ev) {
+                    InvokeDialogueScriptAction(ev);
+                });
+            captured = captured || dlgCap;
+        }
 
         // 2. 居中双语暂停、多槽位原子存档、预制体工坊与 E13/E15 实机调优面板（Flex 弹性列布局）
         if (pauseMenuOpen_) {
@@ -1034,6 +1119,14 @@ protected:
         for (const auto& cid : clicked) {
             if (cid == "btn_lang" || cid == "menu_toggle_lang") {
                 chineseUi_ = !chineseUi_;
+                (void)TriggerHaptic(HapticPattern::LightTap);
+            } else if (cid == "btn_talk_warden") {
+                if (GetDialogue().IsOpen()) {
+                    GetDialogue().Close();
+                } else {
+                    pauseMenuOpen_ = false;
+                    OpenWardenDialogue(world);
+                }
                 (void)TriggerHaptic(HapticPattern::LightTap);
             } else if (cid == "btn_pause_menu" || cid == "menu_resume") {
                 pauseMenuOpen_ = !pauseMenuOpen_;
@@ -2205,6 +2298,8 @@ private:
                 playerEntity_ = eid;
             } else if (tag.name == "BuoyantBoat") {
                 boatEntity_ = eid;
+            } else if (tag.name == "HarborWarden") {
+                wardenEntity_ = eid;
             } else if (tag.name == "HarborWeatherRain") {
                 weatherRainEntity_ = eid;
             } else if (tag.name.rfind("OrbitalArm_", 0) == 0) {
@@ -2359,6 +2454,62 @@ private:
         }
     }
 
+    void InitHarborQuestAndScript(World& world) {
+        auto& qs = GetQuests();
+        qs.ClearAll();
+        gameplay::QuestDef q{};
+        q.id = "lighthouse_commission";
+        q.titleZh = "守望者的灯塔委托";
+        q.titleEn = "Warden's Lighthouse Commission";
+        q.descriptionZh = "收集日落港海域的 3 枚海上导航信标，再回到码头向老海伦复命。";
+        q.descriptionEn = "Gather 3 Sea Beacons around Sunset Harbor, then report back to Old Helen.";
+        q.rewardTextZh = "港口庆典灯笼与星尘烟火";
+        q.rewardTextEn = "Harbor Celebration Lantern & Fireworks";
+
+        gameplay::QuestStage st0{};
+        st0.id = "gather_beacons";
+        st0.summaryZh = "驾船或涉水收集 3 枚海上导航信标";
+        st0.summaryEn = "Collect 3 glowing Sea Beacons";
+        st0.objectives.push_back(
+            {"collect_beacons", "收集海上信标", "Collect Sea Beacons", 0, 3});
+        q.stages.push_back(std::move(st0));
+
+        gameplay::QuestStage st1{};
+        st1.id = "return_warden";
+        st1.summaryZh = "返回码头向港口守望者复命";
+        st1.summaryEn = "Return to the Harbor Warden";
+        st1.objectives.push_back(
+            {"report_warden", "与守望者对话交付委托", "Talk to Warden to complete", 0, 1});
+        q.stages.push_back(std::move(st1));
+        qs.RegisterQuest(std::move(q));
+
+        std::string err;
+        (void)GetDialogue().LoadTreeFromVfs(
+            GetVfs(), "assets://assets/dialogues/harbor_keeper.dialogue.json", &err);
+        if (GetXtScript().LoadFromVfs(GetVfs(), "harbor_keeper",
+                                      "assets://assets/scripts/harbor_keeper.xts", &err, true)) {
+            (void)GetXtScript().CallHook("harbor_keeper", "onInit", world, wardenEntity_, 0.0f);
+        }
+    }
+
+    void OpenWardenDialogue(World& world) {
+        if (GetXtScript().HasFunction("harbor_keeper", "onTalk")) {
+            (void)GetXtScript().CallHook("harbor_keeper", "onTalk", world, wardenEntity_, 0.0f);
+        } else {
+            (void)GetDialogue().StartDialogue("harbor_keeper", "intro", &GetQuests());
+        }
+    }
+
+    void InvokeDialogueScriptAction(const gameplay::DialogueActionEvent& ev) {
+        if (ev.scriptModule.empty() || ev.scriptFn.empty()) return;
+        const std::vector<script::XtValue> args = {
+            script::XtValue::Number(
+                wardenEntity_.IsValid() ? static_cast<double>(wardenEntity_.Pack()) : 0.0),
+            script::XtValue::String(ev.arg),
+        };
+        (void)GetXtScript().CallFunction(ev.scriptModule, ev.scriptFn, args);
+    }
+
     void SaveGameToSlot(const World& world, uint32_t slotIndex, bool silentAuto) {
         static const char* kWeatherNames[4] = {"SUNSET", "STORM", "DAWN", "NOON"};
         streaming::SaveSlotMetadata meta{};
@@ -2382,10 +2533,12 @@ private:
                       "\"collectedBeacons\":%u}",
                       weatherPreset % 4u, sailingBoat ? 1 : 0, playerControlCam ? 1 : 0,
                       orbitCamera ? 1 : 0, simTime_, spawnedLanternCount_, lastCollectedBeacons_);
+        const std::string gpCombined =
+            std::string(gpBuf) + "\n" + GetQuests().SerializeStateJson();
 
         std::string err;
-        if (GetSaveGame().SaveSlot(GetVfs(), slotIndex, world, meta, gpBuf, &GetWorldPartition(),
-                                   &err)) {
+        if (GetSaveGame().SaveSlot(GetVfs(), slotIndex, world, meta, gpCombined,
+                                   &GetWorldPartition(), &err)) {
             if (!silentAuto) {
                 (void)TriggerHaptic(HapticPattern::LightTap);
                 char msg[96];
@@ -2412,6 +2565,8 @@ private:
         simTime_ = meta.playTimeSeconds;
         lastCollectedBeacons_ = meta.collectedBeacons;
         if (!gpJson.empty()) {
+            const size_t nl = gpJson.find('\n');
+            const std::string line0 = (nl == std::string::npos) ? gpJson : gpJson.substr(0u, nl);
             uint32_t wIdx = weatherPreset;
             int sb = sailingBoat ? 1 : 0;
             int pcc = playerControlCam ? 1 : 0;
@@ -2419,7 +2574,7 @@ private:
             float st = simTime_;
             uint32_t lanterns = spawnedLanternCount_;
             uint32_t beacons = lastCollectedBeacons_;
-            if (std::sscanf(gpJson.c_str(),
+            if (std::sscanf(line0.c_str(),
                             "{\"weatherPreset\":%u,\"sailingBoat\":%d,\"playerControlCam\":%d,"
                             "\"orbitCamera\":%d,\"simTime\":%f,\"spawnedLanterns\":%u,"
                             "\"collectedBeacons\":%u}",
@@ -2431,6 +2586,9 @@ private:
                 simTime_ = st;
                 spawnedLanternCount_ = lanterns;
                 lastCollectedBeacons_ = beacons;
+            }
+            if (nl != std::string::npos && nl + 1u < gpJson.size()) {
+                (void)GetQuests().DeserializeStateJson(gpJson.substr(nl + 1u));
             }
         }
         hasChaseCam_ = false;
@@ -2476,6 +2634,7 @@ private:
     EntityId orreryRoot_ = kInvalidEntity;
     EntityId playerEntity_ = kInvalidEntity;
     EntityId boatEntity_ = kInvalidEntity;
+    EntityId wardenEntity_ = kInvalidEntity;
     EntityId weatherRainEntity_ = kInvalidEntity;
     assets::AssetHandle<assets::EnvironmentAsset> envHandle_{};
     std::vector<EntityId> armRoots_;
