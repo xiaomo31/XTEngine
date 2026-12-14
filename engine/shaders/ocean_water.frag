@@ -20,6 +20,7 @@ layout(set = 0, binding = 1) uniform OceanUBO {
     vec4 params1;        // x = waterLevel, y = turbidity, z = windDirX, w = windDirZ
     vec4 params2;        // x = patchSizeL, y = detailPatchSizeL, z = skyMode, w = cloudBlend
     vec4 sunColorAndDay; // rgb = physical sun color, w = dayFactor
+    vec4 wakeParams;     // x = wakeOriginX, y = wakeOriginZ, z = wakeWorldSize, w = wakeEnabled
 } uOcean;
 
 layout(set = 0, binding = 2) uniform texture2D tDisplacement;
@@ -30,6 +31,7 @@ layout(set = 0, binding = 6) uniform texture2D tSceneDepth;
 layout(set = 0, binding = 7) uniform texture2D tSkyEnv;
 layout(set = 0, binding = 8) uniform texture2D tVolClouds;
 layout(set = 0, binding = 9) uniform sampler sClampLinear;
+layout(set = 0, binding = 10) uniform texture2D tWaterWake;
 
 layout(location = 0) in vec3 inWorldPos;
 layout(location = 1) in vec2 inBaseXZ;
@@ -166,6 +168,30 @@ void main() {
         slope += vec2(capA, capB) * (0.16 * detailFade);
     }
 
+    // M27 / E14: Sample rolling-center 256x256 shallow-water wake normal gradient & trailing foam
+    float wakeHeight = 0.0;
+    float wakeFoam = 0.0;
+    float wakeMask = 0.0;
+    bool inWakeBox = false;
+    vec2 wakeUv = vec2(-1.0);
+    if (uOcean.wakeParams.w > 0.5) {
+        float wakeSize = max(uOcean.wakeParams.z, 8.0);
+        wakeUv = (inBaseXZ - uOcean.wakeParams.xy) / wakeSize + vec2(0.5);
+        if (wakeUv.x > 0.005 && wakeUv.x < 0.995 && wakeUv.y > 0.005 && wakeUv.y < 0.995) {
+            inWakeBox = true;
+            vec2 edge = smoothstep(vec2(0.01), vec2(0.11), wakeUv) *
+                        smoothstep(vec2(0.01), vec2(0.11), vec2(1.0) - wakeUv);
+            wakeMask = edge.x * edge.y;
+            const float kWakeTx = 1.0 / 256.0;
+            vec3 wc = textureLod(sampler2D(tWaterWake, sClampLinear), wakeUv, 0.0).rgb;
+            float wR = textureLod(sampler2D(tWaterWake, sClampLinear), wakeUv + vec2(kWakeTx, 0.0), 0.0).r;
+            float wU = textureLod(sampler2D(tWaterWake, sClampLinear), wakeUv + vec2(0.0, kWakeTx), 0.0).r;
+            wakeHeight = wc.r * wakeMask;
+            wakeFoam = clamp(wc.b * wakeMask, 0.0, 1.0);
+            slope += vec2(-(wR - wc.r), -(wU - wc.r)) * (wakeMask * 5.5);
+        }
+    }
+
     // Distance normal flattening to eliminate specular horizon shimmering
     float horizonFlatten = exp(-viewDist * 0.0045);
     vec3 N = normalize(vec3(slope.x * horizonFlatten, 1.0, slope.y * horizonFlatten));
@@ -197,6 +223,25 @@ void main() {
         float shoreBand = hasSubmergedGeo ? (1.0 - smoothstep(0.0, 0.85, waterDepth)) : 0.0;
         vis = mix(vis, vec3(0.18, 1.0, 0.65), shoreBand * 0.8);
         outHdrColor = vec4(clamp(vis, 0.0, 1.0), 1.0);
+        return;
+    }
+
+    // 3B. 23rd Debug View (M27 / E14): WAKE interactive wave-field & rolling window visualization
+    if (debugMode == 22u) {
+        vec3 baseWater = vec3(0.03, 0.07, 0.15);
+        if (inWakeBox) {
+            float posCrest = clamp(wakeHeight * 3.8, 0.0, 1.0);
+            float negTrough = clamp(-wakeHeight * 3.8, 0.0, 1.0);
+            baseWater = vec3(0.05, 0.14, 0.24);
+            baseWater += vec3(0.10, 0.88, 1.00) * posCrest;
+            baseWater += vec3(1.00, 0.42, 0.14) * negTrough;
+            baseWater = mix(baseWater, vec3(1.0, 0.98, 0.94), wakeFoam * 0.92);
+            // Crisp cyan frame around rolling 64m simulation window
+            float borderDist = min(min(wakeUv.x, 1.0 - wakeUv.x), min(wakeUv.y, 1.0 - wakeUv.y));
+            float borderLine = 1.0 - smoothstep(0.004, 0.012, borderDist);
+            baseWater = mix(baseWater, vec3(0.20, 0.95, 0.90), borderLine * 0.65);
+        }
+        outHdrColor = vec4(clamp(baseWater, 0.0, 1.0), 1.0);
         return;
     }
 
@@ -303,9 +348,9 @@ void main() {
     float spec = EvalGgxSpec(N, V, glitDir, rough);
     color += glitCol * spec * 2.25;
 
-    // 8. Jacobian Whitecap Foam + Shoreline Contact Foam (skip noise in calm deep water!)
+    // 8. Jacobian Whitecap Foam + Shoreline Contact Foam + Kelvin Wake Trail Foam
     bool nearShore = hasSubmergedGeo && (waterDepth < 0.90);
-    if (jacobianFoam > 0.14 || nearShore) {
+    if (jacobianFoam > 0.14 || nearShore || wakeFoam > 0.03) {
         float foamTex = ValueNoise(inBaseXZ * 3.8 + vec2(timeSec * 0.45, -timeSec * 0.35)) * 0.65 +
                         ValueNoise(inBaseXZ * 9.5 - vec2(timeSec * 0.7, timeSec * 0.5)) * 0.35;
         float crestMask = smoothstep(0.22, 0.66, jacobianFoam * (0.72 + 0.68 * foamTex));
@@ -315,7 +360,9 @@ void main() {
             shoreMask = (1.0 - smoothstep(0.05, 0.85, waterDepth)) *
                         smoothstep(0.20, 0.75, foamTex * 0.75 + waveLap * 0.45);
         }
-        float totalFoam = clamp(max(crestMask * 0.86, shoreMask * 0.94), 0.0, 1.0);
+        float wakeMaskFoam = smoothstep(0.04, 0.62, wakeFoam * (0.75 + 0.55 * foamTex));
+        float totalFoam = clamp(max(max(crestMask * 0.86, shoreMask * 0.94), wakeMaskFoam * 0.92),
+                                0.0, 1.0);
         vec3 foamAlbedo = mix(vec3(0.18, 0.22, 0.30), vec3(0.92, 0.94, 0.96), dayFactor) *
                           mix(vec3(0.65, 0.75, 0.90), physSunCol, 0.65);
         color = mix(color, foamAlbedo, totalFoam);

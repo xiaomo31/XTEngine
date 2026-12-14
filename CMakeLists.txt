@@ -85,6 +85,9 @@ add_library(minimal_renderer STATIC
     engine/renderer/passes/ocean_pass.cpp
     engine/renderer/passes/particle_pass.cpp
     engine/renderer/passes/terrain_foliage_pass.cpp
+    engine/renderer/passes/water_wake_pass.cpp
+    engine/renderer/passes/eco_prop_pass.cpp
+    engine/renderer/passes/decal_pass.cpp
     engine/renderer/passes/skybox_pass.cpp
     engine/renderer/passes/skinning_pass.cpp
     engine/renderer/passes/velocity_pass.cpp
@@ -203,7 +206,8 @@ foreach(eng_test_name
     test_e10_terrain_foliage
     test_e11_navmesh_ai_boids
     test_e12_sdf_ui_prefab
-    test_e13_mobile_polish)
+    test_e13_mobile_polish
+    test_e14_wake_ecology_decals)
     add_executable(${eng_test_name} tests/${eng_test_name}.cpp)
     target_link_libraries(${eng_test_name} PRIVATE xtengine)
     add_test(NAME ${eng_test_name} COMMAND ${eng_test_name} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

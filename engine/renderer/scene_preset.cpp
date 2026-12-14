@@ -90,6 +90,7 @@ const char* DebugViewToJsonName(DebugViewMode m) noexcept {
         case DebugViewMode::Water: return "water";
         case DebugViewMode::Particles: return "particles";
         case DebugViewMode::Terrain: return "terrain";
+        case DebugViewMode::WakeDecal: return "wake";
         case DebugViewMode::Final:
         case DebugViewMode::Count: break;
     }
@@ -118,6 +119,7 @@ DebugViewMode DebugViewFromJsonName(const std::string& s) noexcept {
     if (s == "water" || s == "ocean") return DebugViewMode::Water;
     if (s == "particles" || s == "vfx") return DebugViewMode::Particles;
     if (s == "terrain" || s == "foliage") return DebugViewMode::Terrain;
+    if (s == "wake" || s == "decal" || s == "ecoprop") return DebugViewMode::WakeDecal;
     return DebugViewMode::Final;
 }
 

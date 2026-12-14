@@ -69,7 +69,8 @@ public:
     rhi::Result RecordDraw(rhi::CommandList& cl, rhi::DescriptorCache& descCache,
                            rhi::Handle<rhi::Buffer> cameraUbo,
                            rhi::Handle<rhi::Buffer> terrainUbo,
-                           uint32_t viewportWidth, uint32_t viewportHeight, bool drawFoliage);
+                           uint32_t viewportWidth, uint32_t viewportHeight, bool drawFoliage,
+                           rhi::Handle<rhi::TextureView> shadowAoView = {});
 
 private:
     rhi::Result EnsureHeightMapTexture(uint32_t res);
@@ -92,6 +93,7 @@ private:
 
     rhi::Handle<rhi::Texture> heightMapTex_{};
     rhi::Handle<rhi::TextureView> heightMapView_{};
+    rhi::Handle<rhi::Sampler> clampLinearSampler_{};
 
     rhi::Handle<rhi::Buffer> visiblePatchesBuf_{};
     rhi::Handle<rhi::Buffer> terrainIndirectBuf_{};

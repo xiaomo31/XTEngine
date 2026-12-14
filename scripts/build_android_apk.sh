@@ -86,6 +86,9 @@ SRCS=(
     engine/renderer/passes/ocean_pass.cpp
     engine/renderer/passes/particle_pass.cpp
     engine/renderer/passes/terrain_foliage_pass.cpp
+    engine/renderer/passes/water_wake_pass.cpp
+    engine/renderer/passes/eco_prop_pass.cpp
+    engine/renderer/passes/decal_pass.cpp
     engine/renderer/passes/skybox_pass.cpp
     engine/renderer/passes/skinning_pass.cpp
     engine/renderer/passes/velocity_pass.cpp

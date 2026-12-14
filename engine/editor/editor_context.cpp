@@ -1050,6 +1050,41 @@ void EditorContext::BuildInspectorPanel(ecs::World& world, renderer::SceneRender
             }
         }
 
+        // E14: Interactive Water Wake, Island Ecology Instancing & Projected Decals Inspector
+        if (ui.Section("ins_e14", "WAKE / ECO / DECALS (E14)",
+                       world.Has<ecs::WaterWakeSourceComponent>(selectedEntity_) ||
+                           world.Has<ecs::DecalComponent>(selectedEntity_))) {
+            const auto st = renderer.GetLastFrameStats();
+            char e14Buf[128];
+            std::snprintf(e14Buf, sizeof(e14Buf), "WAKE:%u  ECO:%u  DECALS:%u",
+                          st.activeWakeSources, st.activeEcoProps, st.activeDecals);
+            ui.Label(e14Buf, {0.42f, 0.94f, 0.88f, 1.0f});
+            bool wakeOn = renderer.IsWaterWakeActive();
+            if (ui.Checkbox("e14_wake", "WATER WAKE SIM", &wakeOn)) {
+                (void)renderer.SetWaterWakeEnabled(wakeOn);
+            }
+            bool ecoOn = renderer.IsEcoPropsActive();
+            if (ui.Checkbox("e14_eco", "ISLAND TREES/ROCKS", &ecoOn)) {
+                (void)renderer.SetEcoPropsEnabled(ecoOn);
+            }
+            bool decOn = renderer.IsDecalsActive();
+            if (ui.Checkbox("e14_dec", "PROJECTED DECALS", &decOn)) {
+                (void)renderer.SetDecalsEnabled(decOn);
+            }
+            if (auto* wk = world.TryGet<ecs::WaterWakeSourceComponent>(selectedEntity_)) {
+                ui.Checkbox("wk_act", "SOURCE ACTIVE", &wk->active);
+                ui.SliderFloat("wk_rad", "WAKE RADIUS", &wk->radius, 0.2f, 6.0f, "%.2fm");
+                ui.SliderFloat("wk_str", "WAKE STRENGTH", &wk->strength, 0.0f, 3.5f, "%.2f");
+                ui.SliderFloat("wk_fm", "WAKE FOAM", &wk->foamIntensity, 0.0f, 2.0f, "%.2f");
+            }
+            if (auto* dc = world.TryGet<ecs::DecalComponent>(selectedEntity_)) {
+                ui.Checkbox("dc_act", "DECAL ACTIVE", &dc->active);
+                ui.SliderFloat("dc_op", "OPACITY", &dc->tintColor[3], 0.0f, 1.0f, "%.2f");
+                ui.SliderFloat("dc_rg", "ROUGHNESS", &dc->roughnessOverride, 0.04f, 1.0f, "%.2f");
+                ui.SliderFloat("dc_lt", "LIFETIME (0=PERM)", &dc->lifetimeSec, 0.0f, 60.0f, "%.1fs");
+            }
+        }
+
         // E7: Reflected Component Metadata Summary (auto-discovered via ReflectionRegistry)
         const auto reflectedComps = reg.GetEntityComponents(world, selectedEntity_);
         if (ui.Section("ins_refl", "REFLECTION METADATA", false)) {

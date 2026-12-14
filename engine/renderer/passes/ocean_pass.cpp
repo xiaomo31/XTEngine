@@ -211,7 +211,7 @@ rhi::Result OceanPass::Initialize(rhi::Device& device, rhi::Format hdrFormat,
     {
         const rhi::ShaderStageFlags vsFs =
             rhi::ShaderStageFlags::Vertex | rhi::ShaderStageFlags::Fragment;
-        std::array<rhi::BindingLayoutItem, 10> items{{
+        std::array<rhi::BindingLayoutItem, 11> items{{
             {0, rhi::BindingType::UniformBuffer, 1, vsFs, false, {}},
             {1, rhi::BindingType::UniformBuffer, 1, vsFs, false, {}},
             {2, rhi::BindingType::SampledTexture, 1, vsFs, false, {}},
@@ -221,7 +221,8 @@ rhi::Result OceanPass::Initialize(rhi::Device& device, rhi::Format hdrFormat,
             {6, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Fragment, false, {}},
             {7, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Fragment, false, {}},
             {8, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Fragment, false, {}},
-            {9, rhi::BindingType::Sampler, 1, rhi::ShaderStageFlags::Fragment, false, {}},
+            {9, rhi::BindingType::Sampler, 1, vsFs, false, {}},
+            {10, rhi::BindingType::SampledTexture, 1, vsFs, false, {}},
         }};
         r = device.CreateBindingLayout({items, "OceanWaterBL"}, waterBL_);
         if (!r.ok()) return r;
@@ -443,15 +444,18 @@ rhi::Result OceanPass::RecordOceanDraw(rhi::CommandList& cl, rhi::DescriptorCach
                                        rhi::Handle<rhi::TextureView> sceneDepthCopyView,
                                        rhi::Handle<rhi::TextureView> skyEnvView,
                                        rhi::Handle<rhi::TextureView> volCloudsView,
-                                       uint32_t viewportWidth, uint32_t viewportHeight) {
+                                       uint32_t viewportWidth, uint32_t viewportHeight,
+                                       rhi::Handle<rhi::TextureView> waterWakeView) {
     if (!supported_ || !waterPso_.IsValid()) return rhi::Result::Success();
 
     const rhi::Handle<rhi::TextureView> safeSkyView =
         skyEnvView.IsValid() ? skyEnvView : displacementView_;
     const rhi::Handle<rhi::TextureView> safeCloudView =
         volCloudsView.IsValid() ? volCloudsView : displacementView_;
+    const rhi::Handle<rhi::TextureView> safeWakeView =
+        waterWakeView.IsValid() ? waterWakeView : displacementView_;
 
-    std::array<rhi::BindingItem, 10> items{};
+    std::array<rhi::BindingItem, 11> items{};
     items[0].binding = 0;
     items[0].buffer = cameraUbo;
     items[1].binding = 1;
@@ -473,6 +477,8 @@ rhi::Result OceanPass::RecordOceanDraw(rhi::CommandList& cl, rhi::DescriptorCach
     items[8].textureView = safeCloudView;
     items[9].binding = 9;
     items[9].sampler = clampLinearSampler_;
+    items[10].binding = 10;
+    items[10].textureView = safeWakeView;
 
     rhi::Handle<rhi::BindingSet> bs{};
     rhi::Result r = descCache.AcquireOrUpdateSet({waterBL_, items, "OceanWaterBS"}, 0, bs);

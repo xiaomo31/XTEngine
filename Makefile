@@ -71,6 +71,9 @@ RENDERER_SRCS := \
 	engine/renderer/passes/ocean_pass.cpp \
 	engine/renderer/passes/particle_pass.cpp \
 	engine/renderer/passes/terrain_foliage_pass.cpp \
+	engine/renderer/passes/water_wake_pass.cpp \
+	engine/renderer/passes/eco_prop_pass.cpp \
+	engine/renderer/passes/decal_pass.cpp \
 	engine/renderer/passes/skybox_pass.cpp \
 	engine/renderer/passes/skinning_pass.cpp \
 	engine/renderer/passes/velocity_pass.cpp \
@@ -167,7 +170,8 @@ TEST_BINS := \
 	build/test_e10_terrain_foliage \
 	build/test_e11_navmesh_ai_boids \
 	build/test_e12_sdf_ui_prefab \
-	build/test_e13_mobile_polish
+	build/test_e13_mobile_polish \
+	build/test_e14_wake_ecology_decals
 
 .PHONY: all shaders android-apk test ci clean
 

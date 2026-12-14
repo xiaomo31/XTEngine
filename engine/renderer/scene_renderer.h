@@ -30,6 +30,9 @@
 #include "engine/renderer/passes/skybox_pass.h"
 #include "engine/renderer/passes/ssr_pass.h"
 #include "engine/renderer/passes/terrain_foliage_pass.h"
+#include "engine/renderer/passes/water_wake_pass.h"
+#include "engine/renderer/passes/eco_prop_pass.h"
+#include "engine/renderer/passes/decal_pass.h"
 #include "engine/renderer/passes/velocity_pass.h"
 #include "engine/renderer/passes/visbuffer_pass.h"
 #include "engine/renderer/passes/volumetric_fog_pass.h"
@@ -68,7 +71,8 @@ enum class DebugViewMode : uint32_t {
     Water = 19,
     Particles = 20,
     Terrain = 21,
-    Count = 22,
+    WakeDecal = 22,
+    Count = 23,
 };
 
 inline const char* DebugViewModeName(DebugViewMode mode) noexcept {
@@ -95,6 +99,7 @@ inline const char* DebugViewModeName(DebugViewMode mode) noexcept {
         case DebugViewMode::Water: return "WATER";
         case DebugViewMode::Particles: return "PARTICLES";
         case DebugViewMode::Terrain: return "TERRAIN";
+        case DebugViewMode::WakeDecal: return "WAKE";
         case DebugViewMode::Count: break;
     }
     return "FINAL";
@@ -257,6 +262,11 @@ struct SceneRendererConfig {
     bool enableTerrain = false;
     float terrainFoliageDensity = 0.65f;
 
+    // M27 / E14：GPU 浅水波互动尾迹 + 海岛风动树木/礁石 Instancing + 深度重建投影贴花
+    bool enableWaterWake = false;
+    bool enableEcoProps = false;
+    bool enableDecals = false;
+
     // XTEngine E1/E2：零重建动态实体池与流式网格 Mega-Buffer（预构建 Cube/Sphere/Cylinder/Plane 4 图元 + 4 BLAS，
     // 支持运行期 RegisterDynamicMesh / UnregisterDynamicMesh 与 SyncDynamicInstance 零 WaitIdle 异步流式注册 glTF 网格）
     bool enableDynamicEntityPool = false;
@@ -413,6 +423,13 @@ struct SceneRendererStats {
     // M25 / E10：CDLOD 岛屿地形与 GPU 植被状态
     bool terrainActive = false;
     uint32_t terrainHeightRes = 0;
+    // M27 / E14：互动水波尾迹、海岛生态 Instancing 与投影贴花状态
+    bool waterWakeActive = false;
+    bool ecoPropsActive = false;
+    bool decalsActive = false;
+    uint32_t activeWakeSources = 0;
+    uint32_t activeEcoProps = 0;
+    uint32_t activeDecals = 0;
     // XTEngine E1：动态实体池运行态
     bool dynamicEntityPoolActive = false;
     uint32_t dynamicEntityCapacity = 0;
@@ -660,6 +677,28 @@ public:
     void SetTerrainFoliageDensity(float density) noexcept;
     float GetTerrainFoliageDensity() const noexcept { return config_.terrainFoliageDensity; }
 
+    // M27 / E14：运行期零重建控制互动浅水波尾迹、海岛生态 Instancing 与深度投影贴花（零 WaitIdle）
+    bool SetWaterWakeEnabled(bool enabled) noexcept;
+    bool IsWaterWakeActive() const noexcept { return waterWakeActive_; }
+    bool IsWaterWakeSupported() const noexcept { return waterWakePass_.IsSupported(); }
+    void SetWaterWakeSources(std::span<const passes::WaterWakeSourceGpu> sources, float centerX,
+                             float centerZ);
+    void ResetWaterWake() noexcept;
+
+    bool SetEcoPropsEnabled(bool enabled) noexcept;
+    bool IsEcoPropsActive() const noexcept { return ecoPropsActive_; }
+    bool IsEcoPropsSupported() const noexcept { return ecoPropPass_.IsSupported(); }
+    void SetEcoProps(std::span<const passes::EcoPropInstanceGpu> props);
+    uint32_t GetEcoPropCount() const noexcept { return ecoPropPass_.GetPropCount(); }
+
+    bool SetDecalsEnabled(bool enabled) noexcept;
+    bool IsDecalsActive() const noexcept { return decalsActive_; }
+    bool IsDecalsSupported() const noexcept { return decalPass_.IsSupported(); }
+    void SetDecals(std::span<const passes::DecalInstanceGpu> decals);
+    uint32_t GetDecalCount() const noexcept {
+        return static_cast<uint32_t>(frameDecals_.size());
+    }
+
     // XTEngine E4：非阻塞异步回读 M23 FFT 海洋位移场（默认关闭，开启后每 N 帧通过 ReadbackManager 回读）
     void SetOceanHeightReadbackEnabled(bool enabled, uint32_t frameInterval = 2u) noexcept;
     bool IsOceanHeightReadbackEnabled() const noexcept { return oceanHeightReadbackEnabled_; }
@@ -863,6 +902,14 @@ private:
     bool oceanActive_ = false;
     bool particlesActive_ = false;
     bool terrainActive_ = false;
+    bool waterWakeActive_ = false;
+    bool ecoPropsActive_ = false;
+    bool decalsActive_ = false;
+    float wakeCenterX_ = 0.0f;
+    float wakeCenterZ_ = 0.0f;
+    bool hasCustomWakeCenter_ = false;
+    std::vector<passes::WaterWakeSourceGpu> frameWakeSources_;
+    std::vector<passes::DecalInstanceGpu> frameDecals_;
     uint32_t particleFrameSeed_ = 1u;
     std::vector<passes::ParticleEmitterInput> frameParticleEmitters_;
     std::vector<passes::ParticleEmitterInput> queuedParticleBursts_;
@@ -943,6 +990,9 @@ private:
     passes::OceanPass oceanPass_;
     passes::ParticlePass particlePass_;
     passes::TerrainFoliagePass terrainFoliagePass_;
+    passes::WaterWakePass waterWakePass_;
+    passes::EcoPropPass ecoPropPass_;
+    passes::DecalPass decalPass_;
     passes::SkyboxPass skyboxPass_;
     passes::SkinningPass skinningPass_;
     passes::VelocityPass velocityPass_;

@@ -812,6 +812,30 @@ std::string World::SerializeSceneJson() const {
             os << "        \"overridesJson\": \"" << EscapeJson(pf->overridesJson) << "\"\n";
             os << "      }";
         }
+        if (const auto* wk = TryGet<WaterWakeSourceComponent>(e)) {
+            os << ",\n      \"waterWakeSource\": {\n";
+            os << "        \"active\": " << (wk->active ? "true" : "false") << ",\n";
+            os << "        \"radius\": " << FmtFloat(wk->radius) << ",\n";
+            os << "        \"strength\": " << FmtFloat(wk->strength) << ",\n";
+            os << "        \"foamIntensity\": " << FmtFloat(wk->foamIntensity) << ",\n";
+            os << "        \"minSpeedThreshold\": " << FmtFloat(wk->minSpeedThreshold) << "\n";
+            os << "      }";
+        }
+        if (const auto* dc = TryGet<DecalComponent>(e)) {
+            os << ",\n      \"decal\": {\n";
+            os << "        \"active\": " << (dc->active ? "true" : "false") << ",\n";
+            os << "        \"type\": " << static_cast<uint32_t>(dc->type) << ",\n";
+            os << "        \"extents\": [" << FmtFloat(dc->extents.x) << ", "
+               << FmtFloat(dc->extents.y) << ", " << FmtFloat(dc->extents.z) << "],\n";
+            os << "        \"tintColor\": [" << FmtFloat(dc->tintColor[0]) << ", "
+               << FmtFloat(dc->tintColor[1]) << ", " << FmtFloat(dc->tintColor[2]) << ", "
+               << FmtFloat(dc->tintColor[3]) << "],\n";
+            os << "        \"lifetimeSec\": " << FmtFloat(dc->lifetimeSec) << ",\n";
+            os << "        \"fadeOutSec\": " << FmtFloat(dc->fadeOutSec) << ",\n";
+            os << "        \"roughnessOverride\": " << FmtFloat(dc->roughnessOverride) << ",\n";
+            os << "        \"ageSec\": " << FmtFloat(dc->ageSec) << "\n";
+            os << "      }";
+        }
         os << "\n    }" << ((i + 1 < alive.size()) ? "," : "") << "\n";
     }
     os << "  ]\n}\n";
@@ -870,6 +894,10 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
         BoidAgentComponent boidAgent{};
         bool hasPrefabInstance = false;
         PrefabInstanceComponent prefabInstance{};
+        bool hasWaterWakeSource = false;
+        WaterWakeSourceComponent waterWakeSource{};
+        bool hasDecal = false;
+        DecalComponent decal{};
     };
 
     std::vector<ParsedEntity> parsed;
@@ -1730,6 +1758,90 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
                                             break;
                                         }
                                     }
+                                } else if (ek == "waterWakeSource") {
+                                    pe.hasWaterWakeSource = true;
+                                    if (!r.Consume('{')) return fail("Expected waterWakeSource object");
+                                    if (!r.Consume('}')) {
+                                        while (true) {
+                                            std::string wk;
+                                            if (!r.ReadString(wk) || !r.Consume(':')) {
+                                                return fail("Bad waterWakeSource key");
+                                            }
+                                            if (wk == "active") {
+                                                if (!r.ReadBool(pe.waterWakeSource.active)) {
+                                                    return fail("Bad waterWakeSource.active");
+                                                }
+                                            } else if (wk == "radius") {
+                                                double d = 1.2;
+                                                if (!r.ReadDouble(d)) return fail("Bad waterWakeSource.radius");
+                                                pe.waterWakeSource.radius = static_cast<float>(d);
+                                            } else if (wk == "strength") {
+                                                double d = 1.0;
+                                                if (!r.ReadDouble(d)) return fail("Bad waterWakeSource.strength");
+                                                pe.waterWakeSource.strength = static_cast<float>(d);
+                                            } else if (wk == "foamIntensity") {
+                                                double d = 0.85;
+                                                if (!r.ReadDouble(d)) return fail("Bad waterWakeSource.foamIntensity");
+                                                pe.waterWakeSource.foamIntensity = static_cast<float>(d);
+                                            } else if (wk == "minSpeedThreshold") {
+                                                double d = 0.25;
+                                                if (!r.ReadDouble(d)) return fail("Bad waterWakeSource.minSpeedThreshold");
+                                                pe.waterWakeSource.minSpeedThreshold = static_cast<float>(d);
+                                            } else if (!r.SkipValue()) {
+                                                return fail("Bad waterWakeSource field");
+                                            }
+                                            if (r.Consume(',')) continue;
+                                            if (!r.Consume('}')) return fail("Unclosed waterWakeSource");
+                                            break;
+                                        }
+                                    }
+                                } else if (ek == "decal") {
+                                    pe.hasDecal = true;
+                                    if (!r.Consume('{')) return fail("Expected decal object");
+                                    if (!r.Consume('}')) {
+                                        while (true) {
+                                            std::string dk;
+                                            if (!r.ReadString(dk) || !r.Consume(':')) {
+                                                return fail("Bad decal key");
+                                            }
+                                            if (dk == "active") {
+                                                if (!r.ReadBool(pe.decal.active)) return fail("Bad decal.active");
+                                            } else if (dk == "type") {
+                                                int iv = 0;
+                                                if (!r.ReadInt(iv)) return fail("Bad decal.type");
+                                                pe.decal.type = static_cast<DecalType>(std::clamp(iv, 0, 3));
+                                            } else if (dk == "extents") {
+                                                float arr[3] = {};
+                                                if (!r.ReadFloatArray(arr, 3)) return fail("Bad decal.extents");
+                                                pe.decal.extents = {arr[0], arr[1], arr[2]};
+                                            } else if (dk == "tintColor") {
+                                                if (!r.ReadFloatArray(pe.decal.tintColor, 4)) {
+                                                    return fail("Bad decal.tintColor");
+                                                }
+                                            } else if (dk == "lifetimeSec") {
+                                                double d = 18.0;
+                                                if (!r.ReadDouble(d)) return fail("Bad decal.lifetimeSec");
+                                                pe.decal.lifetimeSec = static_cast<float>(d);
+                                            } else if (dk == "fadeOutSec") {
+                                                double d = 3.0;
+                                                if (!r.ReadDouble(d)) return fail("Bad decal.fadeOutSec");
+                                                pe.decal.fadeOutSec = static_cast<float>(d);
+                                            } else if (dk == "roughnessOverride") {
+                                                double d = 0.22;
+                                                if (!r.ReadDouble(d)) return fail("Bad decal.roughnessOverride");
+                                                pe.decal.roughnessOverride = static_cast<float>(d);
+                                            } else if (dk == "ageSec") {
+                                                double d = 0.0;
+                                                if (!r.ReadDouble(d)) return fail("Bad decal.ageSec");
+                                                pe.decal.ageSec = static_cast<float>(d);
+                                            } else if (!r.SkipValue()) {
+                                                return fail("Bad decal field");
+                                            }
+                                            if (r.Consume(',')) continue;
+                                            if (!r.Consume('}')) return fail("Unclosed decal");
+                                            break;
+                                        }
+                                    }
                                 } else if (!r.SkipValue()) {
                                     return fail("Bad entity field");
                                 }
@@ -1801,6 +1913,8 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
         if (pe.hasNavAgent) Emplace<NavAgentComponent>(e, pe.navAgent);
         if (pe.hasBoidAgent) Emplace<BoidAgentComponent>(e, pe.boidAgent);
         if (pe.hasPrefabInstance) Emplace<PrefabInstanceComponent>(e, pe.prefabInstance);
+        if (pe.hasWaterWakeSource) Emplace<WaterWakeSourceComponent>(e, pe.waterWakeSource);
+        if (pe.hasDecal) Emplace<DecalComponent>(e, pe.decal);
     }
     for (size_t i = 0; i < parsed.size(); ++i) {
         const int pIdx = parsed[i].parent;

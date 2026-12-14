@@ -12,6 +12,7 @@ struct alignas(16) OceanUniformBlock {
     float params1[4] = {-0.35f, 1.0f, 0.80f, 0.60f};    // waterLevel, turbidity, windDirX, windDirZ
     float params2[4] = {28.0f, 7.5f, 0.0f, 0.0f};       // patchL1, patchL2, skyMode, cloudBlend
     float sunColorAndDay[4] = {1.0f, 0.96f, 0.88f, 1.0f};
+    float wakeParams[4] = {0.0f, 0.0f, 64.0f, 0.0f};    // wakeOriginX, wakeOriginZ, wakeWorldSize, wakeEnabled
 };
 
 // M23: GPU Compute 2D Radix-2 FFT Physical Ocean & Water Rendering Pass
@@ -47,7 +48,8 @@ public:
                                 rhi::Handle<rhi::TextureView> sceneDepthCopyView,
                                 rhi::Handle<rhi::TextureView> skyEnvView,
                                 rhi::Handle<rhi::TextureView> volCloudsView,
-                                uint32_t viewportWidth, uint32_t viewportHeight);
+                                uint32_t viewportWidth, uint32_t viewportHeight,
+                                rhi::Handle<rhi::TextureView> waterWakeView = {});
 
     rhi::Handle<rhi::Texture> GetDisplacementTexture() const noexcept { return displacementTex_; }
     rhi::Handle<rhi::TextureView> GetDisplacementView() const noexcept { return displacementView_; }

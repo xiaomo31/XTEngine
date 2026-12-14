@@ -20,10 +20,13 @@ layout(set = 0, binding = 1) uniform OceanUBO {
     vec4 params1;        // x = waterLevel, y = turbidity, z = windDirX, w = windDirZ
     vec4 params2;        // x = patchSizeL, y = detailPatchSizeL, z = skyMode, w = cloudBlend
     vec4 sunColorAndDay; // rgb = physical sun color, w = dayFactor
+    vec4 wakeParams;     // x = wakeOriginX, y = wakeOriginZ, z = wakeWorldSize, w = wakeEnabled
 } uOcean;
 
 layout(set = 0, binding = 2) uniform texture2D tDisplacement;
 layout(set = 0, binding = 3) uniform sampler sWrapLinear;
+layout(set = 0, binding = 9) uniform sampler sClampLinear;
+layout(set = 0, binding = 10) uniform texture2D tWaterWake;
 
 layout(location = 0) out vec3 outWorldPos;
 layout(location = 1) out vec2 outBaseXZ;
@@ -68,6 +71,17 @@ void main() {
     vec3 disp1 = textureLod(sampler2D(tDisplacement, sWrapLinear), uv1, 0.0).xyz;
     vec3 disp2 = textureLod(sampler2D(tDisplacement, sWrapLinear), uv2, 0.0).xyz * 0.32;
     vec3 totalDisp = (disp1 + disp2) * distAtten;
+
+    // M27 / E14: Superimpose rolling-center 256x256 shallow-water Kelvin wake & ripple height
+    if (uOcean.wakeParams.w > 0.5) {
+        vec2 wakeUv = (worldXZ - uOcean.wakeParams.xy) / max(uOcean.wakeParams.z, 8.0) + vec2(0.5);
+        if (wakeUv.x > 0.01 && wakeUv.x < 0.99 && wakeUv.y > 0.01 && wakeUv.y < 0.99) {
+            vec2 edge = smoothstep(vec2(0.01), vec2(0.11), wakeUv) *
+                        smoothstep(vec2(0.01), vec2(0.11), vec2(1.0) - wakeUv);
+            float wakeH = textureLod(sampler2D(tWaterWake, sClampLinear), wakeUv, 0.0).r;
+            totalDisp.y += wakeH * (edge.x * edge.y * 0.85);
+        }
+    }
 
     vec3 worldPos = vec3(worldXZ.x + totalDisp.x,
                          uOcean.params1.x + totalDisp.y,
