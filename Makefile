@@ -1,4 +1,5 @@
 CXX ?= g++
+GAME ?= sunset_harbor
 CXXFLAGS ?= -std=c++20 -Wall -Wextra -Wno-missing-field-initializers -O2 -pthread -I. -Iengine/third_party
 LDFLAGS ?= -ldl -pthread
 
@@ -190,15 +191,23 @@ TEST_BINS := \
 	build/test_e17_joints_xpbd_cloth \
 	build/test_e18_restir_lan_replication
 
-.PHONY: all shaders android-apk test ci clean
+.PHONY: all shaders android-apk package package-android package-linux test ci clean distclean
 
 all: $(TEST_BINS) build/libharbor_gameplay.so build/xtcook build/window_app build/sunset_harbor
 
 shaders:
 	python3 scripts/compile_shaders.py
 
-android-apk:
-	bash scripts/build_android_apk.sh
+android-apk: package-android
+
+package-android:
+	bash scripts/package_android.sh --game $(GAME)
+
+package-linux:
+	USE_GLFW=$(USE_GLFW) USE_SDL2=$(USE_SDL2) bash scripts/package_linux.sh --game $(GAME)
+
+package:
+	USE_GLFW=$(USE_GLFW) USE_SDL2=$(USE_SDL2) bash scripts/package.sh --game $(GAME) --platform all
 
 build/%.o: %.cpp
 	@mkdir -p $(dir $@)
@@ -248,7 +257,8 @@ SUNSET_HARBOR_SRCS := \
 	games/sunset_harbor/src/harbor_game_world.cpp \
 	games/sunset_harbor/src/harbor_game_update.cpp \
 	games/sunset_harbor/src/harbor_game_ui.cpp \
-	games/sunset_harbor/src/main.cpp
+	games/sunset_harbor/src/game_entry.cpp \
+	engine/runtime/entry/desktop_main.cpp
 SUNSET_HARBOR_OBJS := $(patsubst %.cpp,build/%.o,$(SUNSET_HARBOR_SRCS))
 
 build/sunset_harbor: $(SUNSET_HARBOR_OBJS) build/libxtengine.a build/librhi.a build/libharbor_gameplay.so
@@ -274,3 +284,6 @@ ci:
 
 clean:
 	rm -rf build
+
+distclean:
+	rm -rf build dist

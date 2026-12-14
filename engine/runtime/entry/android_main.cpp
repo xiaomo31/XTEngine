@@ -7,12 +7,13 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "engine/rhi/platform/android_window_host.h"
-#include "games/sunset_harbor/src/harbor_game.h"
+#include "engine/runtime/app_entry.h"
 
 namespace {
 
@@ -126,17 +127,29 @@ void OnDestroy(ANativeActivity* activity) {
 
 void RunEngineThread(AndroidActivityState* state) {
     auto& bridge = rhi::platform::AndroidNativeBridge::Instance();
+    engine::runtime::GameEntryHooks hooks = engine::runtime::CreateGameEntry();
+    const engine::runtime::GameDescriptor& desc = hooks.descriptor;
+
     rhi::platform::AndroidNativeBridge::LogInfo(
-        "XTEngine", ("Engine thread starting | data=" + state->internalDataPath +
-                     " | libs=" + state->nativeLibDir)
+        "XTEngine", ("Engine thread starting | game=" + desc.id +
+                     " | data=" + state->internalDataPath + " | libs=" + state->nativeLibDir)
                         .c_str());
 
-    // E15: Prefer zero-extraction direct mount of single-file assets/harbor.xtpak from APK!
-    // Falls back to legacy ExtractAssetDirectory only if harbor.xtpak is absent.
+    if (!hooks.createApp) {
+        rhi::platform::AndroidNativeBridge::LogError(
+            "XTEngine", "CreateGameEntry() did not provide a createApp factory");
+        state->engineFinished.store(true, std::memory_order_release);
+        return;
+    }
+
+    // E15: Prefer zero-extraction direct mount of single-file assets/<pakFileName> from APK.
+    // Falls back to legacy ExtractAssetDirectory only if the pak archive is absent.
+    const std::string pakName =
+        desc.pakFileName.empty() ? std::string("game.xtpak") : desc.pakFileName;
     std::vector<uint8_t> apkPakBytes;
     if (state->activity && state->activity->assetManager) {
         AAsset* pakAsset =
-            AAssetManager_open(state->activity->assetManager, "harbor.xtpak", AASSET_MODE_BUFFER);
+            AAssetManager_open(state->activity->assetManager, pakName.c_str(), AASSET_MODE_BUFFER);
         if (pakAsset) {
             const off_t pakLen = AAsset_getLength(pakAsset);
             if (pakLen > 0) {
@@ -152,19 +165,21 @@ void RunEngineThread(AndroidActivityState* state) {
         if (!apkPakBytes.empty()) {
             rhi::platform::AndroidNativeBridge::LogInfo(
                 "XTEngine",
-                ("E15: Direct-mounted harbor.xtpak from APK (" +
+                ("E15: Direct-mounted " + pakName + " from APK (" +
                  std::to_string(apkPakBytes.size() / 1024u) + " KB, zero loose-file extraction)")
                     .c_str());
         } else {
             const std::filesystem::path dataRoot(state->internalDataPath);
-            ExtractAssetDirectory(state->activity->assetManager, "env", dataRoot);
-            ExtractAssetDirectory(state->activity->assetManager, "models", dataRoot);
-            ExtractAssetDirectory(state->activity->assetManager, "prefabs", dataRoot);
+            for (const std::string& subDir : desc.fallbackAssetDirs) {
+                ExtractAssetDirectory(state->activity->assetManager, subDir.c_str(), dataRoot);
+            }
         }
     }
 
     engine::runtime::EngineAppConfig cfg{};
-    cfg.title = "XTEngine E18 — Sunset Harbor (Android Native)";
+    cfg.title = !desc.androidTitle.empty()
+                    ? desc.androidTitle
+                    : (!desc.title.empty() ? desc.title : std::string("XTEngine (Android)"));
     cfg.width = 1280u;
     cfg.height = 720u;
     cfg.dynamicEntityCapacity = 256u;
@@ -174,8 +189,14 @@ void RunEngineThread(AndroidActivityState* state) {
     cfg.enablePhysics = true;
     cfg.enableOceanBuoyancyReadback = true;
     cfg.enableAudio = true;
+
+    if (hooks.configureApp) {
+        hooks.configureApp(cfg);
+    }
+
+    // Apply Android-specific runtime invariants (W^X safe dlopen, pipeline cache, DRS, APK mounts).
     cfg.enableAssetHotReload = false;
-    cfg.enableGameplayHotReload = false;  // Direct dlopen from nativeLibraryDir (W^X safe)
+    cfg.enableGameplayHotReload = false;
     cfg.enablePipelineCache = true;
     cfg.pipelineCacheVfsPath = "user://vk_pipeline_cache.bin";
     cfg.enableDynamicResolution = true;
@@ -185,12 +206,16 @@ void RunEngineThread(AndroidActivityState* state) {
     cfg.gameContentRoot = state->internalDataPath;
     cfg.userMountRoot = state->internalDataPath;
     cfg.autoMountPakBytes = std::move(apkPakBytes);
-    if (!state->nativeLibDir.empty()) {
-        cfg.gameplayModulePath = state->nativeLibDir + "/libharbor_gameplay.so";
+    cfg.autoMountPakLabel = "apk://" + pakName;
+    if (!state->nativeLibDir.empty() && !desc.gameplayModuleName.empty()) {
+        cfg.gameplayModulePath = state->nativeLibDir + "/" + desc.gameplayModuleName;
     }
 
-    sunset_harbor::HarborGame demo;
-    const int rc = demo.Run(cfg);
+    std::unique_ptr<engine::runtime::EngineApp> app = hooks.createApp();
+    if (app && hooks.onAfterConfigure) {
+        hooks.onAfterConfigure(*app, cfg);
+    }
+    const int rc = app ? app->Run(cfg) : 1;
     rhi::platform::AndroidNativeBridge::LogInfo(
         "XTEngine", ("Engine thread finished with code " + std::to_string(rc)).c_str());
 

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=XTEngine — Sunset Harbor
+Comment=Playable 3D coastal adventure built on XTEngine (Vulkan + ECS)
+Exec=./run.sh
+Terminal=false
+Categories=Game;AdventureGame;
+StartupNotify=true

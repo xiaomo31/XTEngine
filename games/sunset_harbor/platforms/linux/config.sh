@@ -1,0 +1,11 @@
+# Sunset Harbor — Linux desktop platform packaging configuration
+GAME_ID="sunset_harbor"
+GAME_DISPLAY_NAME="XTEngine — Sunset Harbor"
+GAME_VERSION="1.0.0"
+GAME_BIN_NAME="sunset_harbor"
+GAME_PAK_NAME="harbor.xtpak"
+GAME_CONTENT_DIR="games/sunset_harbor/content"
+GAME_MODULE_SO="libharbor_gameplay.so"
+GAME_MAKE_TARGET="build/sunset_harbor"
+GAME_MODULE_TARGET="build/libharbor_gameplay.so"
+GAME_DESKTOP_FILE="sunset_harbor.desktop"

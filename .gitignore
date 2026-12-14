@@ -38,10 +38,11 @@
 *.out
 *.app
 
-# Build directories
+# Build & distribution package directories
 [Bb]uild/
 [Bb]uild-*/
 cmake-build-*/
+[Dd]ist/
 
 # CMake generated files
 CMakeFiles/
