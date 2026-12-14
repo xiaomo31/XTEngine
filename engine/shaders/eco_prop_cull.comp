@@ -1,0 +1,166 @@
+#version 450
+
+// M27 / E14: GPU-Driven Island Ecology Props Culler (Palms, Coastal Pines & Volcanic Basalt Rocks)
+// - 6-plane frustum culling + distance 2-level LOD selection + optional Hi-Z occlusion culling
+// - Workgroup shared-memory compaction into 6 indirect draw buckets (3 prop kinds x 2 LOD levels)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform EcoPropUBO {
+    vec4 frustumPlanes[6];
+    vec4 camPosAndCounts;        // xyz = camPos, w = totalPropCount
+    vec4 lodAndWind;             // x = lod0MaxDist, y = cullMaxDist, z = windSpeed, w = timeSec
+    vec4 windSunDebug;           // x = windAngleRad, y = dayFactor, z = debugMode, w = hizEnabled
+    vec4 sunColorAndWater;       // rgb = sunColor, w = waterLevel
+    uvec4 bucketIndexCounts[2];  // 6 bucket indexCounts: [0..3] in [0], [4..5] in [1].xy
+    uvec4 bucketFirstIndices[2]; // 6 bucket firstIndex
+    ivec4 bucketVertexOffsets[2];// 6 bucket vertexOffset
+    mat4 viewProj;
+    vec4 hizParams;              // x = hizW, y = hizH, z = hizMips, w = hizBias
+} uEco;
+
+struct EcoPropGpu {
+    vec4 posAndScale;            // xyz = worldPos, w = uniformScale
+    vec4 yawKindPhaseRadius;     // x = yawRad, y = kind (0=Palm,1=Pine,2=Rock), z = phase, w = boundRadius
+};
+
+struct DrawIndexedIndirectCmd {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int vertexOffset;
+    uint firstInstance;
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer EcoPropInputBuf {
+    EcoPropGpu props[];
+} bInput;
+
+layout(std430, set = 0, binding = 2) writeonly buffer EcoPropVisibleBuf {
+    EcoPropGpu props[];
+} bVisible;
+
+layout(std430, set = 0, binding = 3) buffer EcoIndirectBuf {
+    DrawIndexedIndirectCmd cmds[6];
+} bIndirect;
+
+layout(set = 0, binding = 4) uniform texture2D tHiZ;
+layout(set = 0, binding = 5) uniform sampler sClamp;
+
+const uint kBucketCapacity = 2048u;
+
+shared uint sLocalCount[6];
+shared uint sGlobalBase[6];
+
+uint GetBucketIndexCount(uint b) {
+    if (b == 0u) return uEco.bucketIndexCounts[0].x;
+    if (b == 1u) return uEco.bucketIndexCounts[0].y;
+    if (b == 2u) return uEco.bucketIndexCounts[0].z;
+    if (b == 3u) return uEco.bucketIndexCounts[0].w;
+    if (b == 4u) return uEco.bucketIndexCounts[1].x;
+    return uEco.bucketIndexCounts[1].y;
+}
+
+uint GetBucketFirstIndex(uint b) {
+    if (b == 0u) return uEco.bucketFirstIndices[0].x;
+    if (b == 1u) return uEco.bucketFirstIndices[0].y;
+    if (b == 2u) return uEco.bucketFirstIndices[0].z;
+    if (b == 3u) return uEco.bucketFirstIndices[0].w;
+    if (b == 4u) return uEco.bucketFirstIndices[1].x;
+    return uEco.bucketFirstIndices[1].y;
+}
+
+int GetBucketVertexOffset(uint b) {
+    if (b == 0u) return uEco.bucketVertexOffsets[0].x;
+    if (b == 1u) return uEco.bucketVertexOffsets[0].y;
+    if (b == 2u) return uEco.bucketVertexOffsets[0].z;
+    if (b == 3u) return uEco.bucketVertexOffsets[0].w;
+    if (b == 4u) return uEco.bucketVertexOffsets[1].x;
+    return uEco.bucketVertexOffsets[1].y;
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    if (lid < 6u) {
+        sLocalCount[lid] = 0u;
+        sGlobalBase[lid] = 0u;
+    }
+    if (gl_GlobalInvocationID.x < 6u) {
+        uint b = gl_GlobalInvocationID.x;
+        bIndirect.cmds[b].indexCount = GetBucketIndexCount(b);
+        bIndirect.cmds[b].firstIndex = GetBucketFirstIndex(b);
+        bIndirect.cmds[b].vertexOffset = GetBucketVertexOffset(b);
+        bIndirect.cmds[b].firstInstance = b * kBucketCapacity;
+    }
+    barrier();
+
+    uint totalProps = uint(uEco.camPosAndCounts.w + 0.5);
+    uint idx = gl_GlobalInvocationID.x;
+    bool visible = false;
+    uint bucket = 0u;
+    uint localSlot = 0u;
+    EcoPropGpu outProp;
+
+    if (idx < totalProps) {
+        EcoPropGpu p = bInput.props[idx];
+        float scale = max(p.posAndScale.w, 0.1);
+        float radius = max(p.yawKindPhaseRadius.w, 1.0) * scale;
+        vec3 center = p.posAndScale.xyz + vec3(0.0, radius * 0.65, 0.0);
+
+        float dist = length(center - uEco.camPosAndCounts.xyz);
+        if (dist <= uEco.lodAndWind.y + radius) {
+            bool inFrustum = true;
+            for (int f = 0; f < 6; ++f) {
+                vec4 pl = uEco.frustumPlanes[f];
+                if (dot(pl.xyz, center) + pl.w < -radius * 1.15) {
+                    inFrustum = false;
+                    break;
+                }
+            }
+
+            // Conservative Hi-Z occlusion check when Hi-Z pyramid is active & prop is beyond near zone
+            if (inFrustum && uEco.windSunDebug.w > 0.5 && dist > radius * 3.5) {
+                vec4 clip = uEco.viewProj * vec4(center, 1.0);
+                if (clip.w > 0.5) {
+                    vec3 ndc = clip.xyz / clip.w;
+                    vec2 uv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+                    if (uv.x > 0.04 && uv.x < 0.96 && uv.y > 0.04 && uv.y < 0.96) {
+                        float projRadPx = (radius / max(clip.w, 0.5)) * max(uEco.hizParams.x, 1.0);
+                        float mip = clamp(ceil(log2(max(projRadPx, 1.0))), 0.0,
+                                          max(uEco.hizParams.z - 1.0, 0.0));
+                        float hizDepth = textureLod(sampler2D(tHiZ, sClamp), uv, mip).r;
+                        // Pull nearest depth point forward conservatively by sphere radius
+                        vec4 nearClip = uEco.viewProj * vec4(center - normalize(center - uEco.camPosAndCounts.xyz) * radius, 1.0);
+                        float nearZ = (nearClip.w > 0.1) ? (nearClip.z / nearClip.w) : 0.0;
+                        if (nearZ > hizDepth + uEco.hizParams.w) {
+                            inFrustum = false;
+                        }
+                    }
+                }
+            }
+
+            if (inFrustum) {
+                uint kind = clamp(uint(p.yawKindPhaseRadius.y + 0.5), 0u, 2u);
+                uint lod = (dist > uEco.lodAndWind.x) ? 1u : 0u;
+                bucket = kind * 2u + lod;
+                localSlot = atomicAdd(sLocalCount[bucket], 1u);
+                outProp = p;
+                // Store chosen LOD level in w (fragment shader reads it for WAKE/LOD diagnostics)
+                outProp.yawKindPhaseRadius.w = float(lod);
+                visible = true;
+            }
+        }
+    }
+
+    barrier();
+    if (lid < 6u && sLocalCount[lid] > 0u) {
+        sGlobalBase[lid] = atomicAdd(bIndirect.cmds[lid].instanceCount, sLocalCount[lid]);
+    }
+    barrier();
+
+    if (visible) {
+        uint slot = sGlobalBase[bucket] + localSlot;
+        if (slot < kBucketCapacity) {
+            bVisible.props[bucket * kBucketCapacity + slot] = outProp;
+        }
+    }
+}

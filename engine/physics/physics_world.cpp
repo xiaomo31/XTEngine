@@ -129,6 +129,50 @@ bool PhysicsWorld::SampleTerrainHeight(float worldX, float worldZ, float& outY,
     return false;
 }
 
+void PhysicsWorld::RegisterStaticObstacles(ecs::EntityId ownerEntity,
+                                           std::vector<StaticObstacleCollider> obstacles) {
+    if (obstacles.empty()) {
+        staticObstacles_.erase(ownerEntity.Pack());
+        return;
+    }
+    staticObstacles_[ownerEntity.Pack()] = std::move(obstacles);
+}
+
+void PhysicsWorld::UnregisterStaticObstacles(ecs::EntityId ownerEntity) {
+    staticObstacles_.erase(ownerEntity.Pack());
+}
+
+uint32_t PhysicsWorld::GetStaticObstacleCount() const noexcept {
+    uint32_t total = 0u;
+    for (const auto& [id, list] : staticObstacles_) {
+        total += static_cast<uint32_t>(list.size());
+    }
+    return total;
+}
+
+bool PhysicsWorld::HasStaticObstacleOverlap(const Vec3& center, float radius,
+                                            uint32_t layerMask) const {
+    if (bodies_.empty() || radius <= 0.0f) return false;
+    WorldShape sphere{};
+    sphere.type = ecs::ColliderShape::Sphere;
+    sphere.center = center;
+    sphere.radius = radius;
+    const Aabb query = ComputeWorldAabb(sphere);
+    bool overlapped = false;
+    bvh_.QueryAabb(query, [&](int32_t, uint32_t bodyIdx) -> bool {
+        const SimBody& b = bodies_[bodyIdx];
+        if (!b.isStaticObstacle || b.isTrigger) return true;
+        if ((b.collisionLayer & layerMask) == 0u) return true;
+        ContactManifold m{};
+        if (CollideShapes(sphere, b.shape, m) && m.count > 0u) {
+            overlapped = true;
+            return false;
+        }
+        return true;
+    });
+    return overlapped;
+}
+
 void PhysicsWorld::ResetRuntimeState() {
     bvh_.Clear();
     bodies_.clear();
@@ -271,6 +315,42 @@ void PhysicsWorld::RebuildBodiesAndBvh(ecs::World& world) {
         const uint32_t bodyIdx = static_cast<uint32_t>(bodies_.size());
         sb.bvhProxy = bvh_.InsertProxy(sb.aabb, bodyIdx);
         bodies_.push_back(sb);
+    }
+
+    // Append registered static ecological obstacle colliders (trees/boulders) in deterministic order
+    if (!staticObstacles_.empty()) {
+        std::vector<uint64_t> ownerKeys;
+        ownerKeys.reserve(staticObstacles_.size());
+        for (const auto& [key, list] : staticObstacles_) {
+            if (!list.empty()) ownerKeys.push_back(key);
+        }
+        std::sort(ownerKeys.begin(), ownerKeys.end());
+        for (uint64_t key : ownerKeys) {
+            const ecs::EntityId owner{static_cast<uint32_t>(key & 0xFFFFFFFFull),
+                                      static_cast<uint32_t>(key >> 32u)};
+            const auto& list = staticObstacles_[key];
+            for (const auto& obs : list) {
+                SimBody sb{};
+                sb.entity = owner;
+                sb.motionType = ecs::BodyMotionType::Static;
+                sb.isStaticObstacle = true;
+                sb.collisionLayer = obs.collisionLayer;
+                sb.collisionMask = 0xFFFFFFFFu;
+                sb.position = obs.center;
+                sb.shape.type = (obs.shape == ecs::ColliderShape::Sphere)
+                                    ? ecs::ColliderShape::Sphere
+                                    : ecs::ColliderShape::Capsule;
+                sb.shape.center = obs.center;
+                sb.shape.radius = std::max(obs.radius, 0.05f);
+                sb.shape.halfHeight = std::max(obs.halfHeight, 0.0f);
+                sb.shape.rotation = Quat::Identity();
+                sb.shape.rotMat = Mat3::Identity();
+                sb.aabb = ComputeWorldAabb(sb.shape);
+                const uint32_t bodyIdx = static_cast<uint32_t>(bodies_.size());
+                sb.bvhProxy = bvh_.InsertProxy(sb.aabb, bodyIdx);
+                bodies_.push_back(sb);
+            }
+        }
     }
 }
 
@@ -1029,6 +1109,7 @@ RayHit PhysicsWorld::Raycast(const Vec3& origin, const Vec3& dir, float maxDist,
                          t < closestDist) {
                          closestDist = t;
                          best.hit = true;
+                         best.isStaticObstacle = b.isStaticObstacle;
                          best.entity = b.entity;
                          best.distance = t;
                          best.point = origin + unitDir * t;

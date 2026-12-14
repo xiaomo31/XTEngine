@@ -16,10 +16,21 @@ namespace engine::physics {
 
 struct RayHit {
     bool hit = false;
+    bool isStaticObstacle = false;
     ecs::EntityId entity = ecs::kInvalidEntity;
     float distance = 0.0f;
     Vec3 point{};
     Vec3 normal{0.0f, 1.0f, 0.0f};
+};
+
+// E14: Lightweight world-space static obstacle collider (tree trunks, coastal basalt boulders)
+// shared 1:1 between PhysicsWorld collision/raycasts and NavWorld obstacle baking (ENG-C-16).
+struct StaticObstacleCollider {
+    ecs::ColliderShape shape = ecs::ColliderShape::Capsule;  // Capsule or Sphere
+    Vec3 center{0.0f, 0.0f, 0.0f};
+    float radius = 0.32f;
+    float halfHeight = 1.6f;
+    uint32_t collisionLayer = 1u;
 };
 
 struct ContactEvent {
@@ -93,6 +104,14 @@ public:
     void UnregisterHeightField(ecs::EntityId entity);
     bool SampleTerrainHeight(float worldX, float worldZ, float& outY, Vec3& outNormal) const;
 
+    // E14: Registers static ecological obstacle colliders (trees/rocks) shared 1:1 with NavWorld (ENG-C-16)
+    void RegisterStaticObstacles(ecs::EntityId ownerEntity,
+                                 std::vector<StaticObstacleCollider> obstacles);
+    void UnregisterStaticObstacles(ecs::EntityId ownerEntity);
+    bool HasStaticObstacleOverlap(const Vec3& center, float radius,
+                                  uint32_t layerMask = 0xFFFFFFFFu) const;
+    uint32_t GetStaticObstacleCount() const noexcept;
+
     void Step(ecs::World& world, float fixedDt) override;
     void SyncBroadphase(ecs::World& world) override;
 
@@ -122,6 +141,7 @@ private:
         ecs::BodyMotionType motionType = ecs::BodyMotionType::Static;
         bool hasRigidBody = false;
         bool isTrigger = false;
+        bool isStaticObstacle = false;
         bool lockRotation = false;
         bool allowSleep = true;
         bool sleeping = false;
@@ -181,6 +201,7 @@ private:
     std::vector<ContactEvent> contactEvents_;
     std::unordered_map<uint64_t, std::vector<Triangle>> staticMeshes_;
     std::unordered_map<uint64_t, TerrainHeightFieldData> heightFields_;
+    std::unordered_map<uint64_t, std::vector<StaticObstacleCollider>> staticObstacles_;
 };
 
 }  // namespace engine::physics

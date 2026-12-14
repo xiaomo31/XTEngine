@@ -341,20 +341,74 @@ int EngineApp::Run(const EngineAppConfig& config) {
     }
     logInf(initSummary);
 
-    // Wire E5 Animation Event -> E6 3D Spatial Audio one-shots automatically
+    // Wire E5 Animation Event -> E6 3D Spatial Audio one-shots + E14 Wet Beach Footprint Decals
     events_.Subscribe<animation::AnimationEventNotification>(
         [this](const animation::AnimationEventNotification& n) {
-            if (!audio_.IsInitialized()) return;
             Vec3 pos{};
+            Quat rot = Quat::Identity();
             if (const auto* tr = world_.TryGet<ecs::TransformComponent>(n.entity)) {
                 pos = tr->worldMatrix.ExtractTranslation();
+                rot = tr->rotation;
             }
             if (n.event.eventName == "FootstepL" || n.event.eventName == "FootstepR") {
-                const float pitch = (n.event.eventName == "FootstepL") ? 0.96f : 1.05f;
-                (void)audio_.PlayOneShot3D("FootstepWood", pos, 0.72f, pitch,
-                                           audio::AudioBus::Sfx);
+                if (audio_.IsInitialized()) {
+                    const float pitch = (n.event.eventName == "FootstepL") ? 0.96f : 1.05f;
+                    (void)audio_.PlayOneShot3D("FootstepWood", pos, 0.72f, pitch,
+                                               audio::AudioBus::Sfx);
+                }
+                // E14: Spawn timed wet beach footprint decal when stepping on sandy island shoreline
+                if (config_.enablePhysics && sceneRenderer_ && sceneRenderer_->IsDecalsActive()) {
+                    float groundY = 0.0f;
+                    Vec3 groundN{0.0f, 1.0f, 0.0f};
+                    if (physics_.SampleTerrainHeight(pos.x, pos.z, groundY, groundN)) {
+                        const float waterY = sceneRenderer_->GetConfig().oceanWaterLevel;
+                        const float relH = groundY - waterY;
+                        if (relH > -0.15f && relH < 3.4f && std::fabs(pos.y - groundY) < 1.35f) {
+                            // Cap rolling footprint decals to 48 to prevent unbounded entity growth
+                            ecs::EntityId oldestFp = ecs::kInvalidEntity;
+                            float oldestAge = -1.0f;
+                            uint32_t fpCount = 0u;
+                            world_.ForEach<ecs::DecalComponent>(
+                                [&](ecs::EntityId de, const ecs::DecalComponent& dc) {
+                                    if (dc.type == ecs::DecalType::WetFootprint &&
+                                        dc.lifetimeSec > 0.0f) {
+                                        ++fpCount;
+                                        if (dc.ageSec > oldestAge) {
+                                            oldestAge = dc.ageSec;
+                                            oldestFp = de;
+                                        }
+                                    }
+                                });
+                            if (fpCount >= 48u && oldestFp != ecs::kInvalidEntity) {
+                                world_.DestroyEntity(oldestFp);
+                            }
+
+                            const float sideSign = (n.event.eventName == "FootstepL") ? -0.14f : 0.14f;
+                            const Mat3 rMat = Mat3::FromQuat(rot);
+                            const Vec3 right = rMat.MultiplyVec({1.0f, 0.0f, 0.0f});
+                            const Vec3 fpPos = {pos.x + right.x * sideSign, groundY + 0.02f,
+                                                pos.z + right.z * sideSign};
+                            const ecs::EntityId fpEnt = world_.CreateEntity("WetFootprint");
+                            auto& fTr = world_.Emplace<ecs::TransformComponent>(fpEnt);
+                            fTr.SetPosition(fpPos);
+                            fTr.SetRotation(rot);
+                            auto& fDec = world_.Emplace<ecs::DecalComponent>(fpEnt);
+                            fDec.type = ecs::DecalType::WetFootprint;
+                            fDec.extents = {0.16f, 0.22f, 0.26f};
+                            fDec.tintColor[0] = 0.14f;
+                            fDec.tintColor[1] = 0.11f;
+                            fDec.tintColor[2] = 0.08f;
+                            fDec.tintColor[3] = 0.78f;
+                            fDec.lifetimeSec = 18.0f;
+                            fDec.fadeOutSec = 3.5f;
+                            fDec.roughnessOverride = 0.18f;
+                        }
+                    }
+                }
             } else if (n.event.eventName == "SwimStroke") {
-                (void)audio_.PlayOneShot3D("WaterSplash", pos, 0.58f, 1.0f, audio::AudioBus::Sfx);
+                if (audio_.IsInitialized()) {
+                    (void)audio_.PlayOneShot3D("WaterSplash", pos, 0.58f, 1.0f, audio::AudioBus::Sfx);
+                }
             }
         });
 
@@ -379,7 +433,10 @@ int EngineApp::Run(const EngineAppConfig& config) {
         particles_.Reset();
         terrain_.Reset(&physics_);
         ai_.Reset();
-        if (sceneRenderer_) sceneRenderer_->ResetParticles();
+        if (sceneRenderer_) {
+            sceneRenderer_->ResetParticles();
+            sceneRenderer_->ResetWaterWake();
+        }
         OnWorldRestored(w);
         terrain_.SyncWorld(w, config_.enablePhysics ? &physics_ : nullptr, sceneRenderer_.get());
         if (config_.enablePhysics) {
@@ -392,6 +449,7 @@ int EngineApp::Run(const EngineAppConfig& config) {
         if (sceneRenderer_) {
             bridge_.Reset(sceneRenderer_.get(), &assets_);
             sceneRenderer_->ResetParticles();
+            sceneRenderer_->ResetWaterWake();
         }
         physics_.ResetRuntimeState();
         animSystem_.Reset();

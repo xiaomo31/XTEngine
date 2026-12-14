@@ -23,6 +23,10 @@ layout(set = 0, binding = 1) uniform TerrainUBO {
     vec4 frustumPlanes[6];
 } uTerr;
 
+layout(set = 0, binding = 2) uniform texture2D tHeightMap;
+layout(set = 0, binding = 4) uniform texture2D tShadowAo;
+layout(set = 0, binding = 5) uniform sampler sClampLinear;
+
 layout(location = 0) in vec3 inWorldPos;
 layout(location = 1) in vec3 inWorldNormal;
 layout(location = 2) in vec2 inTerrainUv;
@@ -108,6 +112,7 @@ void main() {
     wRock /= wSum;
 
     // DebugViewMode::Terrain (#22): topographic contour lines + 4-layer biome tint + LOD indicator
+    uint camDebugMode = uint(uCam.reserved[0].x + 0.5);
     if (uTerr.foliageTimeDebug.z > 0.5) {
         vec3 splatCol = wWet * vec3(0.08, 0.42, 0.72) +
                         wSand * vec3(0.95, 0.82, 0.38) +
@@ -120,6 +125,14 @@ void main() {
         vec3 dbg = mix(splatCol, lodTint, 0.22);
         dbg = mix(dbg, vec3(0.04, 0.06, 0.08), lineMask * 0.65);
         outHdrColor = vec4(dbg, 1.0);
+        return;
+    }
+    if (camDebugMode == 22u) {
+        // M27 WAKE diagnostic view: muted contour slate so bright wake/ecoprop/decals stand out
+        float contour = abs(fract(inWorldPos.y * 0.5) - 0.5);
+        float lineMask = 1.0 - smoothstep(0.02, 0.06, contour);
+        vec3 slate = mix(vec3(0.08, 0.10, 0.13), vec3(0.16, 0.20, 0.25), lineMask * 0.65);
+        outHdrColor = vec4(slate, 1.0);
         return;
     }
 
@@ -156,8 +169,41 @@ void main() {
     vec3 spec = vec3((D * F * G) / max(4.0 * NdotV * NdotL, 1e-4));
 
     float dayF = clamp(uTerr.foliageTimeDebug.w, 0.06, 1.0);
+
+    // M27 / E14: CDLOD Terrain Shadow Fusion (6-step analytical heightfield horizon self-shadow + CSM/RT shadow)
+    float sunVis = 1.0;
+    if (NdotL > 0.01 && L.y > 0.02 && relH > -0.30) {
+        float xzLen = length(L.xz);
+        if (xzLen > 1e-4) {
+            vec2 sunStepDir = L.xz / xzLen;
+            float sunSlope = L.y / xzLen;
+            float worldSize = max(uTerr.originSizeRes.z, 1.0);
+            float invWorldSize = 1.0 / worldSize;
+            int hRes = max(int(uTerr.originSizeRes.w + 0.5), 2);
+            float hMaxIdx = float(hRes - 1);
+            float maxOcc = 0.0;
+            const float kSteps[6] = float[6](1.8, 4.2, 7.8, 13.0, 20.0, 30.0);
+            for (int si = 0; si < 6; ++si) {
+                float dStep = kSteps[si];
+                vec2 sUv = inTerrainUv + sunStepDir * (dStep * invWorldSize);
+                if (sUv.x < 0.005 || sUv.x > 0.995 || sUv.y < 0.005 || sUv.y > 0.995) break;
+                ivec2 hc = clamp(ivec2(sUv * hMaxIdx + vec2(0.5)), ivec2(0), ivec2(hRes - 1));
+                float hSample = texelFetch(sampler2D(tHeightMap, sClampLinear), hc, 0).r;
+                float rayY = inWorldPos.y + dStep * sunSlope + 0.08;
+                float occ = clamp((hSample - rayY) / max(dStep * 0.14, 0.35), 0.0, 1.0);
+                maxOcc = max(maxOcc, occ);
+            }
+            sunVis *= mix(1.0, 0.16, maxOcc);
+        }
+    }
+    if (uCam.invViewportAndFlags.w > 0.5) {
+        vec2 screenUv = gl_FragCoord.xy * uCam.invViewportAndFlags.xy;
+        float extShadow = textureLod(sampler2D(tShadowAo, sClampLinear), screenUv, 0.0).r;
+        sunVis = min(sunVis, mix(0.22, 1.0, extShadow));
+    }
+
     vec3 sunRadiance = uTerr.sunColorWindAngle.rgb * (3.1 * dayF);
-    vec3 direct = ((1.0 - F) * albedo / kPi + spec) * sunRadiance * NdotL;
+    vec3 direct = ((1.0 - F) * albedo / kPi + spec) * sunRadiance * (NdotL * sunVis);
 
     // Sky/ground hemisphere ambient with subtle sunset warmth
     float sunsetBand = clamp(1.0 - abs(L.y - 0.14) * 3.8, 0.0, 1.0);

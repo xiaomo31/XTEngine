@@ -1,0 +1,131 @@
+#version 450
+
+// M27 / E14: Rolling-center 256x256 2D Shallow-Water Wake & Ripple Compute Simulator
+// - Channels: R = wave height h (meters), G = vertical velocity v (m/s), B = decaying wake foam [0..1]
+// - Strictly enforces CFL numerical stability (k <= 0.42 < 1/sqrt(2)), 16-texel border sponge layer,
+//   hard clamping, and NaN/Inf sanitization to guarantee ENG-C-16 zero-NaN stability across 300+ frames.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform WaterWakeUBO {
+    vec4 originSizeDt;            // x = originX, y = originZ, z = worldSize (64m), w = dt (<= 1/60s)
+    vec4 shiftWaveDamp;           // x = texelShiftX, y = texelShiftZ, z = waveSpeed, w = damping
+    vec4 foamDecayCount;          // x = foamDecay, y = sourceCount, z = resetFlag, w = timeSec
+    vec4 sourcesPosRadius[32];    // x = worldX, y = worldZ, z = radius, w = strength
+    vec4 sourcesVelFoam[32];      // x = velX, y = velZ, z = foamIntensity, w = minSpeedThreshold
+} uWake;
+
+layout(set = 0, binding = 1) uniform texture2D tPrevWake;
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D uCurrWake;
+layout(set = 0, binding = 3) uniform sampler sClamp;
+
+const int kGridSize = 256;
+
+vec3 FetchPrev(ivec2 coord) {
+    if (coord.x < 0 || coord.y < 0 || coord.x >= kGridSize || coord.y >= kGridSize) {
+        return vec3(0.0);
+    }
+    vec3 v = texelFetch(sampler2D(tPrevWake, sClamp), coord, 0).rgb;
+    if (any(isnan(v)) || any(isinf(v))) {
+        return vec3(0.0);
+    }
+    return v;
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= kGridSize || gid.y >= kGridSize) {
+        return;
+    }
+
+    if (uWake.foamDecayCount.z > 0.5) {
+        imageStore(uCurrWake, gid, vec4(0.0));
+        return;
+    }
+
+    ivec2 shift = ivec2(int(round(uWake.shiftWaveDamp.x)), int(round(uWake.shiftWaveDamp.y)));
+    ivec2 prevCoord = gid + shift;
+
+    vec3 center = FetchPrev(prevCoord);
+    float hC = center.r;
+    float vC = center.g;
+    float foamC = center.b;
+
+    float hL = FetchPrev(prevCoord + ivec2(-1, 0)).r;
+    float hR = FetchPrev(prevCoord + ivec2( 1, 0)).r;
+    float hD = FetchPrev(prevCoord + ivec2( 0,-1)).r;
+    float hU = FetchPrev(prevCoord + ivec2( 0, 1)).r;
+
+    float worldSize = max(uWake.originSizeDt.z, 8.0);
+    float dx = worldSize / float(kGridSize);
+    float dt = clamp(uWake.originSizeDt.w, 0.0, 1.0 / 60.0);
+    float waveSpeed = clamp(uWake.shiftWaveDamp.z, 0.5, 8.0);
+    float damping = clamp(uWake.shiftWaveDamp.w, 0.1, 8.0);
+    float foamDecay = clamp(uWake.foamDecayCount.x, 0.05, 5.0);
+
+    // Unconditionally CFL-safe semi-implicit 2D shallow-water step (k <= 0.42 << 0.7071)
+    float k = clamp((waveSpeed * dt) / max(dx, 1e-4), 0.0, 0.42);
+    float laplacian = (hL + hR + hD + hU) - 4.0 * hC;
+    float accelDt = (dt > 1e-6) ? ((k * k / dt) * laplacian) : 0.0;
+    float dampExp = exp(-damping * dt);
+    float vNext = (vC + accelDt) * dampExp;
+    float hNext = hC + vNext * dt;
+    float foamNext = foamC * exp(-foamDecay * dt);
+
+    // Inject active Kelvin wakes, wading ripples & bobbing wave impulses
+    vec2 uv = (vec2(gid) + vec2(0.5)) / float(kGridSize);
+    vec2 worldXZ = uWake.originSizeDt.xy + (uv - vec2(0.5)) * worldSize;
+    int srcCount = clamp(int(uWake.foamDecayCount.y + 0.5), 0, 32);
+    float timeSec = uWake.foamDecayCount.w;
+
+    for (int i = 0; i < srcCount; ++i) {
+        vec4 pr = uWake.sourcesPosRadius[i];
+        vec4 vf = uWake.sourcesVelFoam[i];
+        vec2 d = worldXZ - pr.xy;
+        float r = max(pr.z, 0.25);
+        float maxRange = r * 2.4;
+        float dist2 = dot(d, d);
+        if (dist2 < maxRange * maxRange) {
+            float invR = 1.0 / r;
+            float normD2 = dist2 * invR * invR;
+            float gauss = exp(-normD2 * 1.85);
+            float strength = clamp(pr.w, 0.0, 4.0);
+            float foamInt = clamp(vf.z, 0.0, 2.5);
+            float minSpeed = max(vf.w, 0.05);
+            float speed = length(vf.xy);
+
+            if (speed >= minSpeed) {
+                vec2 dir = vf.xy / max(speed, 1e-4);
+                float along = dot(d, dir) * invR;
+                float speedScale = clamp(speed / 3.2, 0.25, 1.85);
+                // Bow wave crest ahead + hull trough & diverging Kelvin shoulders behind
+                float dipole = clamp(along * 2.6 - 0.55, -1.6, 1.8);
+                vNext += gauss * strength * speedScale * dipole * dt * 16.0;
+                hNext += gauss * strength * speedScale * (along * 0.14 - 0.06) * dt * 8.0;
+                float trailMask = clamp(0.42 + 0.65 * clamp(-along + 0.45, 0.0, 1.0), 0.0, 1.0);
+                foamNext = max(foamNext, gauss * foamInt * speedScale * trailMask);
+            } else {
+                // Gentle circular bobbing ripple for floating buoys / wading idle
+                float bob = sin(timeSec * 4.2 + float(i) * 1.9) * 0.26;
+                vNext += gauss * strength * bob * dt * 6.5;
+                foamNext = max(foamNext, gauss * foamInt * 0.12);
+            }
+        }
+    }
+
+    // 16-texel cosine sponge absorption layer along all 4 boundaries (zero artificial echo!)
+    float edgeX = float(min(gid.x, kGridSize - 1 - gid.x));
+    float edgeY = float(min(gid.y, kGridSize - 1 - gid.y));
+    float edgeDist = min(edgeX, edgeY);
+    float sponge = smoothstep(0.0, 16.0, edgeDist);
+    float borderDamp = mix(0.80, 1.0, sponge);
+    hNext = clamp(hNext * borderDamp, -0.75, 0.75);
+    vNext = clamp(vNext * borderDamp, -3.0, 3.0);
+    foamNext = clamp(foamNext * mix(0.84, 1.0, sponge), 0.0, 1.0);
+
+    // Final ENG-C-16 NaN/Inf safety guard
+    if (isnan(hNext) || isinf(hNext)) hNext = 0.0;
+    if (isnan(vNext) || isinf(vNext)) vNext = 0.0;
+    if (isnan(foamNext) || isinf(foamNext)) foamNext = 0.0;
+
+    imageStore(uCurrWake, gid, vec4(hNext, vNext, foamNext, 1.0));
+}

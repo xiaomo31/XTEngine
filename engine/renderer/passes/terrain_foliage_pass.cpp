@@ -107,7 +107,19 @@ rhi::Result TerrainFoliagePass::Initialize(rhi::Device& device, rhi::Format hdrF
         if (!r.ok()) return r;
     }
 
-    // 3. CDLOD Terrain Graphics PSO (4-layer biome splatting + depth write)
+    // 3. CDLOD Terrain Graphics PSO (4-layer biome splatting + depth write + M27 shadow fusion)
+    {
+        rhi::SamplerDesc sd{};
+        sd.minFilter = rhi::Filter::Linear;
+        sd.magFilter = rhi::Filter::Linear;
+        sd.mipFilter = rhi::Filter::Nearest;
+        sd.addressU = rhi::AddressMode::ClampToEdge;
+        sd.addressV = rhi::AddressMode::ClampToEdge;
+        sd.addressW = rhi::AddressMode::ClampToEdge;
+        sd.debugName = "TerrainClampLinearSampler";
+        r = device.CreateSampler(sd, clampLinearSampler_);
+        if (!r.ok()) return r;
+    }
     r = device.CreateShader(
         {rhi::ShaderStage::Vertex, lang,
          compiled_shaders::SpvBytes(compiled_shaders::kTerrainCdlodVertSpv), "main",
@@ -123,11 +135,13 @@ rhi::Result TerrainFoliagePass::Initialize(rhi::Device& device, rhi::Format hdrF
     {
         const rhi::ShaderStageFlags vsFs =
             rhi::ShaderStageFlags::Vertex | rhi::ShaderStageFlags::Fragment;
-        std::array<rhi::BindingLayoutItem, 4> items{{
+        std::array<rhi::BindingLayoutItem, 6> items{{
             {0, rhi::BindingType::UniformBuffer, 1, vsFs, false, {}},
             {1, rhi::BindingType::UniformBuffer, 1, vsFs, false, {}},
-            {2, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Vertex, false, {}},
+            {2, rhi::BindingType::SampledTexture, 1, vsFs, false, {}},
             {3, rhi::BindingType::ReadOnlyStorageBuffer, 1, rhi::ShaderStageFlags::Vertex, false, {}},
+            {4, rhi::BindingType::SampledTexture, 1, rhi::ShaderStageFlags::Fragment, false, {}},
+            {5, rhi::BindingType::Sampler, 1, rhi::ShaderStageFlags::Fragment, false, {}},
         }};
         r = device.CreateBindingLayout({items, "TerrainDrawBL"}, terrainDrawBL_);
         if (!r.ok()) return r;
@@ -238,6 +252,7 @@ void TerrainFoliagePass::Shutdown() {
     destroyH(visiblePatchesBuf_);
     destroyH(heightMapView_);
     destroyH(heightMapTex_);
+    destroyH(clampLinearSampler_);
     pendingHeights_.clear();
     heightRes_ = 0u;
     heightTexRes_ = 0u;
@@ -477,7 +492,8 @@ rhi::Result TerrainFoliagePass::RecordDraw(rhi::CommandList& cl, rhi::Descriptor
                                            rhi::Handle<rhi::Buffer> cameraUbo,
                                            rhi::Handle<rhi::Buffer> terrainUbo,
                                            uint32_t viewportWidth, uint32_t viewportHeight,
-                                           bool drawFoliage) {
+                                           bool drawFoliage,
+                                           rhi::Handle<rhi::TextureView> shadowAoView) {
     if (!supported_ || !device_ || !heightTexInitialized_ || !heightMapView_.IsValid()) {
         return rhi::Result::Success();
     }
@@ -500,7 +516,9 @@ rhi::Result TerrainFoliagePass::RecordDraw(rhi::CommandList& cl, rhi::Descriptor
 
     // 1. Draw CDLOD Island Terrain via DrawIndirect
     {
-        std::array<rhi::BindingItem, 4> items{};
+        const rhi::Handle<rhi::TextureView> safeShadowView =
+            shadowAoView.IsValid() ? shadowAoView : heightMapView_;
+        std::array<rhi::BindingItem, 6> items{};
         items[0].binding = 0;
         items[0].buffer = cameraUbo;
         items[1].binding = 1;
@@ -511,6 +529,10 @@ rhi::Result TerrainFoliagePass::RecordDraw(rhi::CommandList& cl, rhi::Descriptor
         items[3].binding = 3;
         items[3].buffer = visiblePatchesBuf_;
         items[3].size = uint64_t{kMaxTerrainPatches} * 32u;
+        items[4].binding = 4;
+        items[4].textureView = safeShadowView;
+        items[5].binding = 5;
+        items[5].sampler = clampLinearSampler_;
 
         rhi::Handle<rhi::BindingSet> bs{};
         rhi::Result r =

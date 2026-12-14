@@ -90,8 +90,15 @@ void NavWorld::BakeFromPhysics(const physics::PhysicsWorld& physics, const NavBu
             const physics::RayHit hit =
                 physics.Raycast({wx, cfg_.probeTopY, wz}, {0.0f, -1.0f, 0.0f}, probeDist);
             if (!hit.hit) continue;
+            if (hit.isStaticObstacle) continue;
             if (hit.point.y < minSafeY) continue;
             if (hit.normal.y < minWalkableNormalY) continue;
+
+            // E14 (ENG-C-16): Reject cells overlapping static tree trunks or basalt rocks
+            if (physics.HasStaticObstacleOverlap(
+                    {wx, hit.point.y + cfg_.agentRadius + 0.15f, wz}, cfg_.agentRadius)) {
+                continue;
+            }
 
             // Headroom check: ensure no solid obstacle ceiling/pillar immediately overhead
             const physics::RayHit ceilHit =

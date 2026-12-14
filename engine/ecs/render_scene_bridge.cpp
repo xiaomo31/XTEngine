@@ -280,6 +280,144 @@ BridgeSyncStats RenderSceneBridge::Sync(World& world, float interpAlpha,
         stats.particleSpawnsThisFrame = pStats.totalSpawnsLastFrame;
     }
 
+    // 5B. E14: Interactive Shallow-Water Wake Sources sync (zero WaitIdle)
+    if (renderer.IsWaterWakeSupported()) {
+        float waterLevel = renderer.GetConfig().oceanWaterLevel;
+        world.ForEach<OceanComponent>([&](EntityId, const OceanComponent& oc) {
+            if (oc.enabled) waterLevel = oc.waterLevel;
+        });
+
+        scratchWakeSources_.clear();
+        const float safeDt = std::max(dtSeconds, 1.0e-4f);
+        float focusX = renderer.GetCamera().GetPosition().x;
+        float focusZ = renderer.GetCamera().GetPosition().z;
+        float bestFocusScore = -1.0f;
+
+        world.ForEach<TransformComponent, WaterWakeSourceComponent>(
+            [&](EntityId e, const TransformComponent& tr, WaterWakeSourceComponent& wk) {
+                if (!wk.active) return;
+                const Vec3 currPos = tr.worldMatrix.ExtractTranslation();
+                Vec3 vel{0.0f, 0.0f, 0.0f};
+                if (const auto* rb = world.TryGet<RigidBodyComponent>(e)) {
+                    vel = rb->linearVelocity;
+                } else if (const auto* kcc = world.TryGet<CharacterControllerComponent>(e)) {
+                    vel = kcc->velocity;
+                } else if (wk.hasPrevPos) {
+                    vel = (currPos - wk.prevWorldPos) * (1.0f / safeDt);
+                }
+                wk.prevWorldPos = currPos;
+                wk.hasPrevPos = true;
+
+                // Only disturb water when source is close to or submerged at ocean surface
+                const float vertClearance = std::max(wk.radius * 2.2f, 1.35f);
+                if (std::fabs(currPos.y - waterLevel) > vertClearance) return;
+
+                if (scratchWakeSources_.size() < renderer::passes::WaterWakePass::kMaxSources) {
+                    renderer::passes::WaterWakeSourceGpu gpu{};
+                    gpu.worldX = currPos.x;
+                    gpu.worldZ = currPos.z;
+                    gpu.radius = wk.radius;
+                    gpu.strength = wk.strength;
+                    gpu.velX = std::clamp(vel.x, -24.0f, 24.0f);
+                    gpu.velZ = std::clamp(vel.z, -24.0f, 24.0f);
+                    gpu.foamIntensity = wk.foamIntensity;
+                    gpu.minSpeedThreshold = wk.minSpeedThreshold;
+                    scratchWakeSources_.push_back(gpu);
+
+                    const float speedSq = gpu.velX * gpu.velX + gpu.velZ * gpu.velZ;
+                    const float score = speedSq * 2.0f + wk.strength * wk.radius;
+                    if (score > bestFocusScore) {
+                        bestFocusScore = score;
+                        focusX = currPos.x;
+                        focusZ = currPos.z;
+                    }
+                }
+            });
+
+        renderer.SetWaterWakeSources(scratchWakeSources_, focusX, focusZ);
+        stats.activeWakeSources = static_cast<uint32_t>(scratchWakeSources_.size());
+    }
+
+    // 5C. E14: Screen-Space Depth-Projected OBB Decals sync & temporary lifetime expiration
+    if (renderer.IsDecalsSupported()) {
+        scratchDecals_.clear();
+        scratchExpiredDecals_.clear();
+        const float safeDt = std::max(dtSeconds, 0.0f);
+
+        world.ForEach<TransformComponent, DecalComponent>(
+            [&](EntityId e, const TransformComponent& tr, DecalComponent& dc) {
+                if (!dc.active) return;
+                if (dc.lifetimeSec > 0.0f) {
+                    dc.ageSec += safeDt;
+                    if (dc.ageSec >= dc.lifetimeSec) {
+                        scratchExpiredDecals_.push_back(e);
+                        return;
+                    }
+                }
+                if (scratchDecals_.size() >= renderer::passes::DecalPass::kMaxDecals) return;
+
+                float fadeAlpha = 1.0f;
+                if (dc.lifetimeSec > 0.0f && dc.fadeOutSec > 1e-4f) {
+                    const float remaining = dc.lifetimeSec - dc.ageSec;
+                    if (remaining < dc.fadeOutSec) {
+                        fadeAlpha = std::clamp(remaining / dc.fadeOutSec, 0.0f, 1.0f);
+                    }
+                }
+
+                // Extract world translation & orthonormal basis from TransformComponent
+                const Vec3 pos = tr.worldMatrix.ExtractTranslation();
+                Vec3 rx{tr.worldMatrix.m[0], tr.worldMatrix.m[1], tr.worldMatrix.m[2]};
+                Vec3 ry{tr.worldMatrix.m[4], tr.worldMatrix.m[5], tr.worldMatrix.m[6]};
+                Vec3 rz{tr.worldMatrix.m[8], tr.worldMatrix.m[9], tr.worldMatrix.m[10]};
+                const float lx = std::max(Length(rx), 1e-4f);
+                const float ly = std::max(Length(ry), 1e-4f);
+                const float lz = std::max(Length(rz), 1e-4f);
+                rx = rx * (1.0f / lx);
+                ry = ry * (1.0f / ly);
+                rz = rz * (1.0f / lz);
+
+                // Full OBB cube size = 2 * extents (unit cube is [-0.5, 0.5]^3)
+                const float sx = std::max(dc.extents.x * 2.0f * lx, 0.04f);
+                const float sy = std::max(dc.extents.y * 2.0f * ly, 0.04f);
+                const float sz = std::max(dc.extents.z * 2.0f * lz, 0.04f);
+                const float invSx = 1.0f / sx;
+                const float invSy = 1.0f / sy;
+                const float invSz = 1.0f / sz;
+
+                renderer::passes::DecalInstanceGpu gpu{};
+                // Column-major Model = T * R * S
+                gpu.model[0] = rx.x * sx; gpu.model[1] = rx.y * sx; gpu.model[2] = rx.z * sx; gpu.model[3] = 0.0f;
+                gpu.model[4] = ry.x * sy; gpu.model[5] = ry.y * sy; gpu.model[6] = ry.z * sy; gpu.model[7] = 0.0f;
+                gpu.model[8] = rz.x * sz; gpu.model[9] = rz.y * sz; gpu.model[10] = rz.z * sz; gpu.model[11] = 0.0f;
+                gpu.model[12] = pos.x;    gpu.model[13] = pos.y;    gpu.model[14] = pos.z;     gpu.model[15] = 1.0f;
+
+                // Exact analytical InvModel = S^-1 * R^T * T^-1
+                gpu.invModel[0] = rx.x * invSx; gpu.invModel[1] = ry.x * invSy; gpu.invModel[2] = rz.x * invSz; gpu.invModel[3] = 0.0f;
+                gpu.invModel[4] = rx.y * invSx; gpu.invModel[5] = ry.y * invSy; gpu.invModel[6] = rz.y * invSz; gpu.invModel[7] = 0.0f;
+                gpu.invModel[8] = rx.z * invSx; gpu.invModel[9] = ry.z * invSy; gpu.invModel[10] = rz.z * invSz; gpu.invModel[11] = 0.0f;
+                gpu.invModel[12] = -Dot(rx, pos) * invSx;
+                gpu.invModel[13] = -Dot(ry, pos) * invSy;
+                gpu.invModel[14] = -Dot(rz, pos) * invSz;
+                gpu.invModel[15] = 1.0f;
+
+                gpu.tintAndAlpha[0] = dc.tintColor[0];
+                gpu.tintAndAlpha[1] = dc.tintColor[1];
+                gpu.tintAndAlpha[2] = dc.tintColor[2];
+                gpu.tintAndAlpha[3] = std::clamp(dc.tintColor[3] * fadeAlpha, 0.0f, 1.0f);
+                gpu.typeFadeRough[0] = static_cast<float>(static_cast<uint8_t>(dc.type));
+                gpu.typeFadeRough[1] = std::clamp(dc.roughnessOverride, 0.04f, 1.0f);
+                gpu.typeFadeRough[2] = dc.ageSec;
+                gpu.typeFadeRough[3] = 0.0f;
+                scratchDecals_.push_back(gpu);
+            });
+
+        for (EntityId expired : scratchExpiredDecals_) {
+            world.DestroyEntity(expired);
+        }
+        renderer.SetDecals(scratchDecals_);
+        stats.activeDecals = static_cast<uint32_t>(scratchDecals_.size());
+    }
+
     // 6. Optional primary ECS camera sync
     if (syncPrimaryCamera) {
         bool applied = false;

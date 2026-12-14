@@ -414,4 +414,38 @@ struct PrefabInstanceComponent {
     std::string overridesJson = "{}"; // Minimal JSON diff: {"ComponentName":{"field":value,...}}
 };
 
+// --- E14 / M27: Interactive Shallow-Water Wake Sources & Screen-Space Projected Decals ---
+
+struct WaterWakeSourceComponent {
+    float radius = 1.2f;              // World-space wake disturbance radius (meters)
+    float strength = 1.0f;            // Wave impulse strength
+    float foamIntensity = 0.85f;      // Wake foam trail weight
+    float minSpeedThreshold = 0.25f;  // Minimum horizontal speed (m/s) before full Kelvin wake
+    bool active = true;
+
+    // Runtime-only velocity estimator for kinematic/animated entities (not serialized)
+    Vec3 prevWorldPos{0.0f, 0.0f, 0.0f};
+    bool hasPrevPos = false;
+};
+
+enum class DecalType : uint8_t {
+    WetFootprint = 0u,
+    DockPuddle = 1u,
+    RockMoss = 2u,
+    GlowingRune = 3u,
+};
+
+struct DecalComponent {
+    DecalType type = DecalType::WetFootprint;
+    Vec3 extents{0.35f, 0.25f, 0.45f};               // OBB projection half-extents (meters)
+    float tintColor[4] = {0.15f, 0.12f, 0.10f, 0.72f};  // RGBA tint & base opacity
+    float lifetimeSec = 18.0f;                       // <= 0 means permanent decal
+    float fadeOutSec = 3.0f;                         // Smooth fade duration before expiry
+    float roughnessOverride = 0.22f;                 // Glossy wet-sand / puddle look
+    bool active = true;
+
+    // Persistent runtime age (serialized for lossless PIE snapshots)
+    float ageSec = 0.0f;
+};
+
 }  // namespace engine::ecs

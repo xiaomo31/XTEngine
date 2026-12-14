@@ -101,6 +101,12 @@ SHADER_SPECS = [
     ("foliage_wind.frag", "kFoliageWindFragSpv", "Fragment", "vulkan1.2"),
     ("hud_sdf.vert", "kHudSdfVertSpv", "Vertex", "vulkan1.2"),
     ("hud_sdf.frag", "kHudSdfFragSpv", "Fragment", "vulkan1.2"),
+    ("water_wake_sim.comp", "kWaterWakeSimCompSpv", "Compute", "vulkan1.2"),
+    ("eco_prop_cull.comp", "kEcoPropCullCompSpv", "Compute", "vulkan1.2"),
+    ("eco_prop_wind.vert", "kEcoPropWindVertSpv", "Vertex", "vulkan1.2"),
+    ("eco_prop_wind.frag", "kEcoPropWindFragSpv", "Fragment", "vulkan1.2"),
+    ("decal_project.vert", "kDecalProjectVertSpv", "Vertex", "vulkan1.2"),
+    ("decal_project.frag", "kDecalProjectFragSpv", "Fragment", "vulkan1.2"),
 ]
 
 

@@ -852,10 +852,21 @@ rhi::Result SceneRenderer::Initialize(rhi::Format offscreenTargetFormat) {
         if (!r.ok()) return r;
         r = terrainFoliagePass_.Initialize(device_, hdrFormat_, depthFormat_);
         if (!r.ok()) return r;
+        r = ecoPropPass_.Initialize(device_, hdrFormat_, depthFormat_);
+        if (!r.ok()) return r;
     }
+    if (device_.GetCaps().computeShader) {
+        r = waterWakePass_.Initialize(device_);
+        if (!r.ok()) return r;
+    }
+    r = decalPass_.Initialize(device_, hdrFormat_);
+    if (!r.ok()) return r;
     particlesActive_ = config_.enableParticles && particlePass_.IsSupported();
     particleFrameSeed_ = 1u;
     terrainActive_ = config_.enableTerrain && terrainFoliagePass_.IsSupported();
+    waterWakeActive_ = config_.enableWaterWake && waterWakePass_.IsSupported();
+    ecoPropsActive_ = config_.enableEcoProps && ecoPropPass_.IsSupported();
+    decalsActive_ = config_.enableDecals && decalPass_.IsSupported();
 
     r = velocityPass_.Initialize(device_, depthFormat_);
     if (!r.ok()) return r;
@@ -3599,6 +3610,64 @@ void SceneRenderer::SetTerrainFoliageDensity(float density) noexcept {
     config_.terrainFoliageDensity = std::clamp(density, 0.0f, 1.0f);
 }
 
+bool SceneRenderer::SetWaterWakeEnabled(bool enabled) noexcept {
+    config_.enableWaterWake = enabled;
+    if (!waterWakePass_.IsSupported()) {
+        waterWakeActive_ = false;
+        return !enabled;
+    }
+    if (enabled && !waterWakeActive_) {
+        waterWakePass_.RequestReset();
+    }
+    waterWakeActive_ = enabled;
+    return true;
+}
+
+void SceneRenderer::SetWaterWakeSources(std::span<const passes::WaterWakeSourceGpu> sources,
+                                        float centerX, float centerZ) {
+    const size_t n =
+        std::min(sources.size(), static_cast<size_t>(passes::WaterWakePass::kMaxSources));
+    frameWakeSources_.assign(sources.begin(), sources.begin() + static_cast<std::ptrdiff_t>(n));
+    wakeCenterX_ = centerX;
+    wakeCenterZ_ = centerZ;
+    hasCustomWakeCenter_ = true;
+}
+
+void SceneRenderer::ResetWaterWake() noexcept {
+    frameWakeSources_.clear();
+    hasCustomWakeCenter_ = false;
+    waterWakePass_.RequestReset();
+}
+
+bool SceneRenderer::SetEcoPropsEnabled(bool enabled) noexcept {
+    config_.enableEcoProps = enabled;
+    if (!ecoPropPass_.IsSupported()) {
+        ecoPropsActive_ = false;
+        return !enabled;
+    }
+    ecoPropsActive_ = enabled;
+    return true;
+}
+
+void SceneRenderer::SetEcoProps(std::span<const passes::EcoPropInstanceGpu> props) {
+    ecoPropPass_.SetProps(props);
+}
+
+bool SceneRenderer::SetDecalsEnabled(bool enabled) noexcept {
+    config_.enableDecals = enabled;
+    if (!decalPass_.IsSupported()) {
+        decalsActive_ = false;
+        return !enabled;
+    }
+    decalsActive_ = enabled;
+    return true;
+}
+
+void SceneRenderer::SetDecals(std::span<const passes::DecalInstanceGpu> decals) {
+    const size_t n = std::min(decals.size(), static_cast<size_t>(passes::DecalPass::kMaxDecals));
+    frameDecals_.assign(decals.begin(), decals.begin() + static_cast<std::ptrdiff_t>(n));
+}
+
 void SceneRenderer::ApplyLivePresetConfig(const SceneRendererConfig& preset) noexcept {
     SetSunAngles(preset.sunAzimuthDeg, preset.sunElevationDeg);
     SetIblIntensity(preset.iblIntensity);
@@ -3625,6 +3694,9 @@ void SceneRenderer::ApplyLivePresetConfig(const SceneRendererConfig& preset) noe
     (void)SetParticlesEnabled(preset.enableParticles);
     (void)SetTerrainEnabled(preset.enableTerrain);
     SetTerrainFoliageDensity(preset.terrainFoliageDensity);
+    (void)SetWaterWakeEnabled(preset.enableWaterWake);
+    (void)SetEcoPropsEnabled(preset.enableEcoProps);
+    (void)SetDecalsEnabled(preset.enableDecals);
     (void)SetVolumetricFogEnabled(preset.enableVolumetricFog);
     SetVolumetricFogParams(preset.volumetricFogDensity, preset.volumetricFogAnisotropy,
                            preset.volumetricFogStrength);
@@ -4006,7 +4078,20 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         terrainFoliagePass_.HasHeightField() &&
         (currentDebugView_ == DebugViewMode::Final ||
          currentDebugView_ == DebugViewMode::Terrain ||
-         currentDebugView_ == DebugViewMode::Water);
+         currentDebugView_ == DebugViewMode::Water ||
+         currentDebugView_ == DebugViewMode::WakeDecal);
+    const bool runEcoPropsThisFrame =
+        ecoPropsActive_ && ecoPropPass_.IsSupported() && ecoPropPass_.GetPropCount() > 0u &&
+        (currentDebugView_ == DebugViewMode::Final ||
+         currentDebugView_ == DebugViewMode::Water ||
+         currentDebugView_ == DebugViewMode::WakeDecal);
+    const bool runWaterWakeThisFrame =
+        waterWakeActive_ && waterWakePass_.IsSupported() && runOceanThisFrame;
+    const bool runDecalsThisFrame =
+        decalsActive_ && decalPass_.IsSupported() && !frameDecals_.empty() &&
+        (currentDebugView_ == DebugViewMode::Final ||
+         currentDebugView_ == DebugViewMode::WakeDecal);
+    const bool needSceneDepthCopy = runOceanThisFrame || runDecalsThisFrame;
     const bool runSkyboxThisFrame =
         (skyboxActive_ || runAtmosphereThisFrame) && skyboxPass_.IsInitialized() &&
         (currentDebugView_ != DebugViewMode::Terrain);
@@ -4310,6 +4395,11 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     rhi::Handle<rhi::Buffer> pooledParticleEmitterBuf{};
     rhi::Handle<rhi::Buffer> pooledTerrainUbo{};
     rhi::Handle<rhi::Buffer> pooledTerrainHeightStaging{};
+    rhi::Handle<rhi::Buffer> pooledWakeUbo{};
+    rhi::Handle<rhi::Buffer> pooledEcoUbo{};
+    rhi::Handle<rhi::Buffer> pooledEcoPropStaging{};
+    rhi::Handle<rhi::Buffer> pooledDecalUbo{};
+    rhi::Handle<rhi::Buffer> pooledDecalBuf{};
     rhi::Handle<rhi::Buffer> pooledVisShadeUbo{};
     rhi::Handle<rhi::Texture> pooledVisBufferTex{};
     rhi::Handle<rhi::Texture> pooledHdrTex{};
@@ -4393,6 +4483,21 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         }
         if (pooledTerrainHeightStaging.IsValid()) {
             resourcePool_->ReleaseBuffer(pooledTerrainHeightStaging, toks);
+        }
+        if (pooledWakeUbo.IsValid()) {
+            resourcePool_->ReleaseBuffer(pooledWakeUbo, toks);
+        }
+        if (pooledEcoUbo.IsValid()) {
+            resourcePool_->ReleaseBuffer(pooledEcoUbo, toks);
+        }
+        if (pooledEcoPropStaging.IsValid()) {
+            resourcePool_->ReleaseBuffer(pooledEcoPropStaging, toks);
+        }
+        if (pooledDecalUbo.IsValid()) {
+            resourcePool_->ReleaseBuffer(pooledDecalUbo, toks);
+        }
+        if (pooledDecalBuf.IsValid()) {
+            resourcePool_->ReleaseBuffer(pooledDecalBuf, toks);
         }
         if (pooledPostGradingUbo.IsValid()) {
             resourcePool_->ReleaseBuffer(pooledPostGradingUbo, toks);
@@ -5274,7 +5379,7 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     }
 
     rhi::Handle<rhi::TextureView> pooledOceanDepthCopyView{};
-    if (runOceanThisFrame) {
+    if (needSceneDepthCopy) {
         rhi::TextureDesc odDesc{};
         odDesc.type = rhi::TextureType::Texture2D;
         odDesc.format = depthFormat_;
@@ -5437,14 +5542,14 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                                   gtaoActive_ || ssrActive_ || giActive_ || runVelocityThisFrame ||
                                   runVolFogThisFrame || runMotionBlurThisFrame || runDofThisFrame ||
                                   runLocalShadowsThisFrame || runCloudsThisFrame ||
-                                  runOceanThisFrame;
+                                  needSceneDepthCopy;
     if (needSampledDepth) {
         rhi::TextureDesc dDesc{};
         dDesc.type = rhi::TextureType::Texture2D;
         dDesc.format = depthFormat_;
         dDesc.extent = {width, height, 1};
         dDesc.usage = rhi::TextureUsage::DepthStencil | rhi::TextureUsage::Sampled |
-                      (runOceanThisFrame ? rhi::TextureUsage::CopySrc : rhi::TextureUsage::None);
+                      (needSceneDepthCopy ? rhi::TextureUsage::CopySrc : rhi::TextureUsage::None);
         dDesc.memory = rhi::MemoryType::GpuOnly;
         dDesc.debugName = "PooledSceneSampledDepth";
         r = resourcePool_->AcquireTexture(dDesc, pooledDepthTex);
@@ -5582,6 +5687,35 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         device_.UnmapBuffer(pooledAtmoUbo);
     }
 
+    uint32_t wakeWriteSlot = 0u;
+    bool wakeSlotWasInitialized = false;
+    if (runWaterWakeThisFrame) {
+        const float wCx = hasCustomWakeCenter_ ? wakeCenterX_ : camPos.x;
+        const float wCz = hasCustomWakeCenter_ ? wakeCenterZ_ : camPos.z;
+        const passes::WaterWakeSimUniformBlock wakeUbo = waterWakePass_.PrepareFrameStep(
+            wCx, wCz, dtSeconds, oceanTimeSec_, frameWakeSources_, wakeWriteSlot);
+        wakeSlotWasInitialized = waterWakePass_.IsSlotInitialized(wakeWriteSlot);
+
+        rhi::BufferDesc wDesc{};
+        wDesc.size = sizeof(passes::WaterWakeSimUniformBlock);
+        wDesc.usage = rhi::BufferUsage::Uniform;
+        wDesc.memory = rhi::MemoryType::Upload;
+        wDesc.debugName = "PooledWaterWakeUBO";
+        r = resourcePool_->AcquireBuffer(wDesc, pooledWakeUbo);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        void* mappedW = nullptr;
+        r = device_.MapBuffer(pooledWakeUbo, &mappedW);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        std::memcpy(mappedW, &wakeUbo, sizeof(wakeUbo));
+        device_.UnmapBuffer(pooledWakeUbo);
+    }
+
     if (runOceanThisFrame) {
         rhi::BufferDesc ocDesc{};
         ocDesc.size = sizeof(passes::OceanUniformBlock);
@@ -5612,6 +5746,10 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         ou.sunColorAndDay[1] = physSunColor[1];
         ou.sunColorAndDay[2] = physSunColor[2];
         ou.sunColorAndDay[3] = physDayFactor;
+        ou.wakeParams[0] = waterWakePass_.GetOriginX();
+        ou.wakeParams[1] = waterWakePass_.GetOriginZ();
+        ou.wakeParams[2] = waterWakePass_.GetWorldSize();
+        ou.wakeParams[3] = runWaterWakeThisFrame ? 1.0f : 0.0f;
         void* mapped = nullptr;
         r = device_.MapBuffer(pooledOceanUbo, &mapped);
         if (!r.ok()) {
@@ -5760,6 +5898,126 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             terrainFoliagePass_.CopyPendingHeightDataToStaging(mappedStg);
             device_.UnmapBuffer(pooledTerrainHeightStaging);
         }
+    }
+
+    if (runEcoPropsThisFrame) {
+        rhi::BufferDesc eUboDesc{};
+        eUboDesc.size = sizeof(passes::EcoPropUniformBlock);
+        eUboDesc.usage = rhi::BufferUsage::Uniform;
+        eUboDesc.memory = rhi::MemoryType::Upload;
+        eUboDesc.debugName = "PooledEcoPropUBO";
+        r = resourcePool_->AcquireBuffer(eUboDesc, pooledEcoUbo);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        passes::EcoPropUniformBlock eu{};
+        std::memcpy(eu.frustumPlanes, frustum.planes, sizeof(eu.frustumPlanes));
+        eu.camPosAndCounts[0] = camPos.x;
+        eu.camPosAndCounts[1] = camPos.y;
+        eu.camPosAndCounts[2] = camPos.z;
+        eu.camPosAndCounts[3] = static_cast<float>(ecoPropPass_.GetPropCount());
+        eu.lodAndWind[0] = 52.0f;
+        eu.lodAndWind[1] = 165.0f;
+        eu.lodAndWind[2] = config_.oceanWindSpeed;
+        eu.lodAndWind[3] = oceanTimeSec_;
+        eu.windSunDebug[0] = 0.55f;
+        eu.windSunDebug[1] = physDayFactor;
+        eu.windSunDebug[2] = static_cast<float>(static_cast<uint32_t>(currentDebugView_));
+        eu.windSunDebug[3] = usePrevHiZ ? 1.0f : 0.0f;
+        eu.sunColorAndWater[0] = physSunColor[0];
+        eu.sunColorAndWater[1] = physSunColor[1];
+        eu.sunColorAndWater[2] = physSunColor[2];
+        eu.sunColorAndWater[3] = config_.oceanWaterLevel;
+        ecoPropPass_.FillBucketMetadata(eu);
+        std::memcpy(eu.viewProj, unjitteredViewProj.m, sizeof(eu.viewProj));
+        eu.hizParams[0] = static_cast<float>(hizPass_.GetWidth());
+        eu.hizParams[1] = static_cast<float>(hizPass_.GetHeight());
+        eu.hizParams[2] = static_cast<float>(hizPass_.GetMipCount());
+        eu.hizParams[3] = 0.0025f;
+
+        void* mappedEu = nullptr;
+        r = device_.MapBuffer(pooledEcoUbo, &mappedEu);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        std::memcpy(mappedEu, &eu, sizeof(eu));
+        device_.UnmapBuffer(pooledEcoUbo);
+
+        if (ecoPropPass_.HasPendingUpload()) {
+            rhi::BufferDesc stgDesc{};
+            stgDesc.size = ecoPropPass_.GetPendingUploadBytes();
+            stgDesc.usage = rhi::BufferUsage::CopySrc;
+            stgDesc.memory = rhi::MemoryType::Upload;
+            stgDesc.debugName = "PooledEcoPropStaging";
+            r = resourcePool_->AcquireBuffer(stgDesc, pooledEcoPropStaging);
+            if (!r.ok()) {
+                releaseFramePooled({});
+                return r;
+            }
+            void* mappedStg = nullptr;
+            r = device_.MapBuffer(pooledEcoPropStaging, &mappedStg);
+            if (!r.ok()) {
+                releaseFramePooled({});
+                return r;
+            }
+            ecoPropPass_.CopyPendingPropsToStaging(mappedStg);
+            device_.UnmapBuffer(pooledEcoPropStaging);
+        }
+    }
+
+    const uint32_t activeDecalCountThisFrame =
+        runDecalsThisFrame
+            ? std::min(static_cast<uint32_t>(frameDecals_.size()), passes::DecalPass::kMaxDecals)
+            : 0u;
+    if (runDecalsThisFrame && activeDecalCountThisFrame > 0u) {
+        rhi::BufferDesc dUboDesc{};
+        dUboDesc.size = sizeof(passes::DecalUniformBlock);
+        dUboDesc.usage = rhi::BufferUsage::Uniform;
+        dUboDesc.memory = rhi::MemoryType::Upload;
+        dUboDesc.debugName = "PooledDecalUBO";
+        r = resourcePool_->AcquireBuffer(dUboDesc, pooledDecalUbo);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        passes::DecalUniformBlock du{};
+        du.params[0] = static_cast<float>(activeDecalCountThisFrame);
+        du.params[1] = oceanTimeSec_;
+        du.params[2] = static_cast<float>(static_cast<uint32_t>(currentDebugView_));
+        du.params[3] = physDayFactor;
+        du.sunColor[0] = physSunColor[0];
+        du.sunColor[1] = physSunColor[1];
+        du.sunColor[2] = physSunColor[2];
+        du.sunColor[3] = 0.0f;
+        void* mappedDu = nullptr;
+        r = device_.MapBuffer(pooledDecalUbo, &mappedDu);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        std::memcpy(mappedDu, &du, sizeof(du));
+        device_.UnmapBuffer(pooledDecalUbo);
+
+        rhi::BufferDesc dBufDesc{};
+        dBufDesc.size = uint64_t{activeDecalCountThisFrame} * sizeof(passes::DecalInstanceGpu);
+        dBufDesc.usage = rhi::BufferUsage::Storage;
+        dBufDesc.memory = rhi::MemoryType::Upload;
+        dBufDesc.debugName = "PooledDecalSSBO";
+        r = resourcePool_->AcquireBuffer(dBufDesc, pooledDecalBuf);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        void* mappedDb = nullptr;
+        r = device_.MapBuffer(pooledDecalBuf, &mappedDb);
+        if (!r.ok()) {
+            releaseFramePooled({});
+            return r;
+        }
+        std::memcpy(mappedDb, frameDecals_.data(), static_cast<size_t>(dBufDesc.size));
+        device_.UnmapBuffer(pooledDecalBuf);
     }
 
     if (config_.enableHudOverlay) {
@@ -6566,18 +6824,29 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     uint32_t vOceanDepthCopy = 0;
     uint32_t vOceanNormFoam = 0;
     uint32_t vOceanHeightStaging = 0;
+    uint32_t vCurrWake = 0;
     const bool runOceanHeightReadback =
         runOceanThisFrame && oceanHeightReadbackEnabled_ &&
         slot.oceanHeightReadbackBuf.IsValid() && !slot.oceanHeightReadbackPending &&
         ((frameIndex % std::max<uint32_t>(1u, oceanHeightReadbackInterval_)) == 0u);
-    if (runOceanThisFrame) {
+    if (needSceneDepthCopy) {
         vOceanDepthCopy = renderGraph_.ImportExternalTexture(
             pooledOceanDepthCopyTex, rhi::ResourceState::Undefined, rhi::ResourceState::ShaderRead);
+    }
+    if (runOceanThisFrame) {
         const rhi::ResourceState nfInit = oceanPass_.IsFftInitialized()
                                               ? rhi::ResourceState::ShaderRead
                                               : rhi::ResourceState::Undefined;
         vOceanNormFoam = renderGraph_.ImportExternalTexture(
             oceanPass_.GetNormalFoamTexture(), nfInit, rhi::ResourceState::ShaderRead);
+        if (runWaterWakeThisFrame) {
+            const rhi::ResourceState wakeInit = wakeSlotWasInitialized
+                                                    ? rhi::ResourceState::ShaderRead
+                                                    : rhi::ResourceState::Undefined;
+            vCurrWake = renderGraph_.ImportExternalTexture(
+                waterWakePass_.GetWakeTexture(wakeWriteSlot), wakeInit,
+                rhi::ResourceState::ShaderRead);
+        }
         if (runOceanHeightReadback) {
             vOceanHeightStaging = renderGraph_.ImportExternalBuffer(
                 slot.oceanHeightReadbackBuf, rhi::ResourceState::Common,
@@ -7967,23 +8236,37 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         });
     }
 
-    // Pass 3T (M25 / E10): CDLOD Island Terrain + GPU Compute Wind-Swaying Foliage
-    // Placed right after Opaque/VisBuffer and BEFORE Clouds/Skybox/Ocean/Particles so that
-    // sky occlusion, FFT ocean shoreline depth & foam, and soft depth particles work automatically.
+    // Pass 3T (M25 / E10 + M27 Terrain Shadow Fusion): CDLOD Island Terrain + GPU Wind-Swaying Foliage
     rhi::Result terrainRecordErr = rhi::Result::Success();
     if (runTerrainThisFrame) {
-        std::array<graph::PassResourceUsage, 2> terrUsages{{
+        std::vector<graph::PassResourceUsage> terrUsages{
             {vSceneHdr, graph::ResourceAccess::WriteRenderTarget, {0, 1, 0, 1}},
             {vSceneDepth, graph::ResourceAccess::WriteDepthStencil, {0, 1, 0, 1}},
-        }};
+        };
+        if (gtaoActive_) {
+            terrUsages.push_back(
+                {vCombinedShadowAo, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+        } else if (hasDynamicShadows) {
+            const uint32_t activeShadowRes =
+                (useRtShadowSource && softShadowsActive_) ? vDenoisedShadowAo : vShadowAoMask;
+            terrUsages.push_back(
+                {activeShadowRes, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+        }
+        const rhi::Handle<rhi::TextureView> terrainShadowAoView =
+            gtaoActive_ ? pooledCombinedShadowView
+                        : (hasDynamicShadows
+                               ? ((useRtShadowSource && softShadowsActive_)
+                                      ? pooledDenoisedShadowView
+                                      : pooledShadowAoView)
+                               : defaultShadowAoView_);
         const bool terrainDebugOnly = (currentDebugView_ == DebugViewMode::Terrain);
         const bool drawFoliage = (config_.terrainFoliageDensity > 0.01f);
         renderGraph_.AddPass(
             "TerrainFoliagePass", rhi::QueueType::Graphics, terrUsages,
             [this, vSceneDepth, pooledHdrView, pooledDepthView, pooledCameraUbo, pooledTerrainUbo,
-             pooledTerrainHeightStaging, width, height, terrainDebugOnly, drawFoliage,
-             &terrainRecordErr](rhi::CommandList& cl,
-                                const graph::RenderGraphPassResources& res) {
+             pooledTerrainHeightStaging, terrainShadowAoView, width, height, terrainDebugOnly,
+             drawFoliage, &terrainRecordErr](rhi::CommandList& cl,
+                                            const graph::RenderGraphPassResources& res) {
                 rhi::Result ur = terrainFoliagePass_.RecordUploadAndCull(
                     cl, *descriptorCache_, pooledCameraUbo, pooledTerrainUbo,
                     pooledTerrainHeightStaging, drawFoliage);
@@ -8013,7 +8296,57 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                 cl.BeginRenderPass(rp);
                 rhi::Result dr = terrainFoliagePass_.RecordDraw(
                     cl, *descriptorCache_, pooledCameraUbo, pooledTerrainUbo, width, height,
-                    drawFoliage);
+                    drawFoliage, terrainShadowAoView);
+                if (!dr.ok() && terrainRecordErr.ok()) terrainRecordErr = dr;
+                cl.EndRenderPass();
+            });
+    }
+
+    // Pass 3E (M27 / E14): GPU-Driven Island Ecology Props (Wind-Swaying Palm/Pine Trees & Basalt Rocks)
+    if (runEcoPropsThisFrame) {
+        std::vector<graph::PassResourceUsage> ecoUsages{
+            {vSceneHdr, graph::ResourceAccess::WriteRenderTarget, {0, 1, 0, 1}},
+            {vSceneDepth, graph::ResourceAccess::WriteDepthStencil, {0, 1, 0, 1}},
+        };
+        if (usePrevHiZ && vPrevHiZ != 0) {
+            ecoUsages.push_back(
+                {vPrevHiZ, graph::ResourceAccess::ReadSampled, {0, hizPass_.GetMipCount(), 0, 1}});
+        }
+        const rhi::Handle<rhi::TextureView> ecoHizView =
+            usePrevHiZ ? hizPass_.GetPyramidSampledView(prevHiZIdx)
+                       : rhi::Handle<rhi::TextureView>{};
+        renderGraph_.AddPass(
+            "EcoPropPass", rhi::QueueType::Graphics, ecoUsages,
+            [this, vSceneDepth, pooledHdrView, pooledDepthView, pooledCameraUbo, pooledEcoUbo,
+             pooledEcoPropStaging, ecoHizView, width, height,
+             &terrainRecordErr](rhi::CommandList& cl,
+                                const graph::RenderGraphPassResources& res) {
+                rhi::Result cr = ecoPropPass_.RecordUploadAndCull(
+                    cl, *descriptorCache_, pooledEcoUbo, pooledEcoPropStaging, ecoHizView);
+                if (!cr.ok() && terrainRecordErr.ok()) terrainRecordErr = cr;
+
+                rhi::RenderPassAttachment colorAtt{};
+                colorAtt.view = pooledHdrView;
+                colorAtt.loadOp = rhi::LoadOp::Load;
+                colorAtt.storeOp = rhi::StoreOp::Store;
+                std::array<rhi::RenderPassAttachment, 1> colors{colorAtt};
+
+                rhi::RenderPassAttachment depthAtt{};
+                depthAtt.view =
+                    pooledDepthView.IsValid() ? pooledDepthView : res.GetTextureView(vSceneDepth);
+                depthAtt.loadOp = rhi::LoadOp::Load;
+                depthAtt.storeOp = rhi::StoreOp::Store;
+                depthAtt.readOnly = false;
+
+                rhi::RenderPassDesc rp{};
+                rp.colorAttachments = colors;
+                rp.depthStencil = depthAtt;
+                rp.hasDepthStencil = true;
+                rp.renderArea = {0, 0, width, height};
+                rp.debugName = "EcoPropRP";
+                cl.BeginRenderPass(rp);
+                rhi::Result dr = ecoPropPass_.RecordDraw(
+                    cl, *descriptorCache_, pooledCameraUbo, pooledEcoUbo, width, height);
                 if (!dr.ok() && terrainRecordErr.ok()) terrainRecordErr = dr;
                 cl.EndRenderPass();
             });
@@ -8329,7 +8662,57 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
 
     const uint32_t vLitHdr = runGiThisFrame ? vHdrGi : vPreGiHdr;
 
-    // Pass 3A-1.8 (M15 KHR_materials_transmission / M23 Ocean): 拷贝不透明+SSR+GI HDR 背景供物理折射与水面反射采样
+    // Pass 3A-1.75 (M27 / E14): Scene Depth Snapshot (shared by DecalPass & OceanRenderPass) + Projected Decals
+    rhi::Result oceanRecordErr = rhi::Result::Success();
+    if (needSceneDepthCopy) {
+        std::array<graph::PassResourceUsage, 2> copyDepthUsages{{
+            {vSceneDepth, graph::ResourceAccess::CopySrc, {0, 1, 0, 1}},
+            {vOceanDepthCopy, graph::ResourceAccess::CopyDst, {0, 1, 0, 1}},
+        }};
+        renderGraph_.AddPass(
+            "CopyOceanDepthPass", rhi::QueueType::Graphics, copyDepthUsages,
+            [vSceneDepth, vOceanDepthCopy, width, height](
+                rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
+                rhi::CopyTextureDesc cd{};
+                cd.dst = res.GetTexture(vOceanDepthCopy);
+                cd.src = res.GetTexture(vSceneDepth);
+                cd.aspect = rhi::TextureAspect::DepthOnly;
+                cd.extent = {width, height, 1};
+                cl.CopyTexture(cd);
+            });
+    }
+
+    if (runDecalsThisFrame && activeDecalCountThisFrame > 0u) {
+        std::array<graph::PassResourceUsage, 2> decalUsages{{
+            {vLitHdr, graph::ResourceAccess::WriteRenderTarget, {0, 1, 0, 1}},
+            {vOceanDepthCopy, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
+        }};
+        renderGraph_.AddPass(
+            "DecalPass", rhi::QueueType::Graphics, decalUsages,
+            [this, litHdrView, pooledCameraUbo, pooledDecalUbo, pooledDecalBuf,
+             activeDecalCountThisFrame, pooledOceanDepthCopyView, width, height,
+             &oceanRecordErr](rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
+                rhi::RenderPassAttachment colorAtt{};
+                colorAtt.view = litHdrView;
+                colorAtt.loadOp = rhi::LoadOp::Load;
+                colorAtt.storeOp = rhi::StoreOp::Store;
+                std::array<rhi::RenderPassAttachment, 1> colors{colorAtt};
+
+                rhi::RenderPassDesc rp{};
+                rp.colorAttachments = colors;
+                rp.hasDepthStencil = false;
+                rp.renderArea = {0, 0, width, height};
+                rp.debugName = "DecalProjectRP";
+                cl.BeginRenderPass(rp);
+                rhi::Result dr = decalPass_.RecordDraw(
+                    cl, *descriptorCache_, pooledCameraUbo, pooledDecalUbo, pooledDecalBuf,
+                    activeDecalCountThisFrame, pooledOceanDepthCopyView, width, height);
+                if (!dr.ok() && oceanRecordErr.ok()) oceanRecordErr = dr;
+                cl.EndRenderPass();
+            });
+    }
+
+    // Pass 3A-1.8 (M15 KHR_materials_transmission / M23 Ocean): 拷贝不透明+SSR+GI+Decals HDR 背景供折射/反射采样
     if (runTransmissionCopy) {
         std::array<graph::PassResourceUsage, 2> copyBgUsages{{
             {vLitHdr, graph::ResourceAccess::CopySrc, {0, 1, 0, 1}},
@@ -8347,25 +8730,23 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             });
     }
 
-    // Pass 3A-1.9 (M23 GPU Compute FFT 物理海洋): 深度快照 -> Compute 2D Radix-2 FFT + Normal/Foam -> 海洋水面绘制
-    rhi::Result oceanRecordErr = rhi::Result::Success();
-    if (runOceanThisFrame) {
-        std::array<graph::PassResourceUsage, 2> copyDepthUsages{{
-            {vSceneDepth, graph::ResourceAccess::CopySrc, {0, 1, 0, 1}},
-            {vOceanDepthCopy, graph::ResourceAccess::CopyDst, {0, 1, 0, 1}},
+    // Pass 3A-1.85 (M27 / E14): Rolling-center 256x256 GPU Compute 2D Shallow-Water Wake Simulator
+    if (runWaterWakeThisFrame && vCurrWake != 0) {
+        std::array<graph::PassResourceUsage, 1> wakeUsages{{
+            {vCurrWake, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
         }};
         renderGraph_.AddPass(
-            "CopyOceanDepthPass", rhi::QueueType::Graphics, copyDepthUsages,
-            [vSceneDepth, vOceanDepthCopy, width, height](
-                rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
-                rhi::CopyTextureDesc cd{};
-                cd.dst = res.GetTexture(vOceanDepthCopy);
-                cd.src = res.GetTexture(vSceneDepth);
-                cd.aspect = rhi::TextureAspect::DepthOnly;
-                cd.extent = {width, height, 1};
-                cl.CopyTexture(cd);
+            "WaterWakeSimPass", rhi::QueueType::Graphics, wakeUsages,
+            [this, pooledWakeUbo, wakeWriteSlot, &oceanRecordErr](
+                rhi::CommandList& cl, const graph::RenderGraphPassResources&) {
+                rhi::Result wr = waterWakePass_.RecordSimulate(cl, *descriptorCache_,
+                                                               pooledWakeUbo, wakeWriteSlot);
+                if (!wr.ok() && oceanRecordErr.ok()) oceanRecordErr = wr;
             });
+    }
 
+    // Pass 3A-1.9 (M23 GPU Compute FFT 物理海洋 + M27 Kelvin Wake 耦合): Compute FFT -> 海洋水面绘制
+    if (runOceanThisFrame) {
         std::array<graph::PassResourceUsage, 1> fftUsages{{
             {vOceanNormFoam, graph::ResourceAccess::WriteStorage, {0, 1, 0, 1}},
         }};
@@ -8387,6 +8768,9 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             {vOceanDepthCopy, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
             {vOceanNormFoam, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}},
         };
+        if (runWaterWakeThisFrame && vCurrWake != 0) {
+            oceanUsages.push_back({vCurrWake, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
+        }
         if (runAtmosphereThisFrame) {
             oceanUsages.push_back({vAtmoSkyView, graph::ResourceAccess::ReadSampled, {0, 1, 0, 1}});
         }
@@ -8401,13 +8785,16 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
         const rhi::Handle<rhi::TextureView> oceanCloudView =
             runCloudsThisFrame ? atmospherePass_.GetCloudView(currCloudIdx)
                                : rhi::Handle<rhi::TextureView>{};
+        const rhi::Handle<rhi::TextureView> oceanWakeView =
+            runWaterWakeThisFrame ? waterWakePass_.GetWakeView(wakeWriteSlot)
+                                  : rhi::Handle<rhi::TextureView>{};
 
         renderGraph_.AddPass(
             "OceanRenderPass", rhi::QueueType::Graphics, oceanUsages,
             [this, vSceneDepth, litHdrView, pooledDepthView, pooledCameraUbo, pooledOceanUbo,
-             pooledOpaqueBgView, pooledOceanDepthCopyView, oceanSkyView, oceanCloudView, width,
-             height, &oceanRecordErr](rhi::CommandList& cl,
-                                      const graph::RenderGraphPassResources& res) {
+             pooledOpaqueBgView, pooledOceanDepthCopyView, oceanSkyView, oceanCloudView,
+             oceanWakeView, width, height, &oceanRecordErr](
+                rhi::CommandList& cl, const graph::RenderGraphPassResources& res) {
                 rhi::RenderPassAttachment colorAtt{};
                 colorAtt.view = litHdrView;
                 colorAtt.loadOp = rhi::LoadOp::Load;
@@ -8430,7 +8817,8 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                 cl.BeginRenderPass(rp);
                 rhi::Result dr = oceanPass_.RecordOceanDraw(
                     cl, *descriptorCache_, pooledCameraUbo, pooledOceanUbo, pooledOpaqueBgView,
-                    pooledOceanDepthCopyView, oceanSkyView, oceanCloudView, width, height);
+                    pooledOceanDepthCopyView, oceanSkyView, oceanCloudView, width, height,
+                    oceanWakeView);
                 if (!dr.ok() && oceanRecordErr.ok()) oceanRecordErr = dr;
                 cl.EndRenderPass();
             });
@@ -9242,6 +9630,13 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
     lastStats_.terrainActive = runTerrainThisFrame;
     lastStats_.terrainHeightRes =
         runTerrainThisFrame ? terrainFoliagePass_.GetHeightResolution() : 0u;
+    lastStats_.waterWakeActive = runWaterWakeThisFrame;
+    lastStats_.ecoPropsActive = runEcoPropsThisFrame;
+    lastStats_.decalsActive = runDecalsThisFrame;
+    lastStats_.activeWakeSources =
+        runWaterWakeThisFrame ? static_cast<uint32_t>(frameWakeSources_.size()) : 0u;
+    lastStats_.activeEcoProps = runEcoPropsThisFrame ? ecoPropPass_.GetPropCount() : 0u;
+    lastStats_.activeDecals = activeDecalCountThisFrame;
     lastStats_.dynamicEntityPoolActive = dynamicEntityPoolActive_;
     lastStats_.dynamicEntityCapacity =
         dynamicEntityPoolActive_ ? static_cast<uint32_t>(cpuInstances_.size()) : 0u;
@@ -9306,6 +9701,9 @@ void SceneRenderer::ShutdownResources() {
     oceanPass_.Shutdown();
     particlePass_.Shutdown();
     terrainFoliagePass_.Shutdown();
+    decalPass_.Shutdown();
+    ecoPropPass_.Shutdown();
+    waterWakePass_.Shutdown();
     volumetricFogPass_.Shutdown();
     velocityPass_.Shutdown();
     skinningPass_.Shutdown();

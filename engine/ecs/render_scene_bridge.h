@@ -26,6 +26,9 @@ struct BridgeSyncStats {
     // E9: GPU Compute particle telemetry
     uint32_t activeParticleEmitters = 0;
     uint32_t particleSpawnsThisFrame = 0;
+    // E14: Interactive water wake & projected decal telemetry
+    uint32_t activeWakeSources = 0;
+    uint32_t activeDecals = 0;
 };
 
 // E1/E2: Zero-WaitIdle incremental ECS World -> SceneRenderer bridge (ENG-C-01 / ENG-C-02 / ENG-C-06).
@@ -81,6 +84,9 @@ private:
     std::vector<renderer::passes::ClusterLightGpu> scratchClusterLights_;
     std::vector<renderer::PointLightGpu> scratchPointLights_;
     std::vector<renderer::passes::ParticleEmitterInput> scratchParticles_;
+    std::vector<renderer::passes::WaterWakeSourceGpu> scratchWakeSources_;
+    std::vector<renderer::passes::DecalInstanceGpu> scratchDecals_;
+    std::vector<EntityId> scratchExpiredDecals_;
 };
 
 }  // namespace engine::ecs

@@ -204,9 +204,110 @@ physics::TerrainHeightFieldData TerrainSystem::GenerateHarborArchipelago(
     return hf;
 }
 
+std::vector<EcoPropPlacement> TerrainSystem::GenerateIslandEcology(
+    const physics::TerrainHeightFieldData& hf, uint32_t seed, float waterLevel) {
+    std::vector<EcoPropPlacement> out;
+    if (!hf.IsValid()) return out;
+
+    const float halfSize = hf.worldSizeXZ * 0.46f;
+    const float cellStep = 3.4f;
+    const int32_t gridHalf = static_cast<int32_t>(std::floor(halfSize / cellStep));
+    const float scaleRatio = hf.worldSizeXZ / 160.0f;
+
+    auto rand01 = [&](int32_t gx, int32_t gz, uint32_t salt) -> float {
+        return static_cast<float>(Hash2D(gx, gz, seed ^ salt) & 0xFFFFu) / 65535.0f;
+    };
+
+    out.reserve(320);
+    for (int32_t gz = -gridHalf; gz <= gridHalf; ++gz) {
+        for (int32_t gx = -gridHalf; gx <= gridHalf; ++gx) {
+            const float jx = (rand01(gx, gz, 0x11A3u) - 0.5f) * cellStep * 0.78f;
+            const float jz = (rand01(gx, gz, 0x29B7u) - 0.5f) * cellStep * 0.78f;
+            const float wx = hf.originX + static_cast<float>(gx) * cellStep + jx;
+            const float wz = hf.originZ + static_cast<float>(gz) * cellStep + jz;
+            const float rx = wx - hf.originX;
+            const float rz = wz - hf.originZ;
+
+            // Keep central HarborDeck lagoon, sailing channel, and West sandy beach causeway clear
+            const float rCenter = std::sqrt(rx * rx + rz * rz);
+            if (rCenter < 12.8f * scaleRatio) continue;
+            if (rx > -19.0f * scaleRatio && rx < -2.2f * scaleRatio &&
+                std::fabs(rz - 0.4f * scaleRatio) < 4.8f * scaleRatio) {
+                continue;
+            }
+
+            float wy = 0.0f;
+            Vec3 normal{0.0f, 1.0f, 0.0f};
+            if (!hf.SampleHeightAndNormal(wx, wz, wy, normal)) continue;
+            const float relH = wy - waterLevel;
+            if (relH < 0.05f) continue;
+
+            const float chance = rand01(gx, gz, 0x51F1u);
+            EcoPropPlacement p{};
+            bool chosen = false;
+
+            // 1. Coastal Tropical Palms on warm sand & lower island terraces
+            if (relH >= 0.65f && relH <= 4.40f && normal.y >= 0.80f && chance < 0.52f) {
+                p.kind = renderer::passes::EcoPropKind::PalmTree;
+                p.scale = 0.82f + rand01(gx, gz, 0x62C3u) * 0.44f;
+                p.boundRadius = 3.2f;
+                p.colliderRadius = 0.34f * p.scale;
+                p.colliderHeight = 3.4f * p.scale;
+                chosen = true;
+            }
+            // 2. Coastal Pines on lush emerald island hills & ridges
+            else if (relH > 2.90f && relH <= 10.20f && normal.y >= 0.76f && chance < 0.58f) {
+                p.kind = renderer::passes::EcoPropKind::PineTree;
+                p.scale = 0.85f + rand01(gx, gz, 0x73D5u) * 0.48f;
+                p.boundRadius = 3.4f;
+                p.colliderRadius = 0.38f * p.scale;
+                p.colliderHeight = 3.6f * p.scale;
+                chosen = true;
+            }
+            // 3. Volcanic Basalt Coastal Boulders on shorelines, rocky cliffs & outcrops
+            else if (relH >= 0.06f && relH <= 9.80f &&
+                     ((relH < 1.45f && chance < 0.32f) ||
+                      (normal.y < 0.84f && chance < 0.36f) ||
+                      chance < 0.14f)) {
+                p.kind = renderer::passes::EcoPropKind::BasaltRock;
+                p.scale = 0.72f + rand01(gx, gz, 0x84E7u) * 0.65f;
+                p.boundRadius = 1.85f;
+                p.colliderRadius = 0.92f * p.scale;
+                p.colliderHeight = 0.65f * p.scale;
+                chosen = true;
+            }
+
+            if (!chosen) continue;
+
+            // Enforce minimum horizontal clearance between props to prevent overlap
+            bool tooClose = false;
+            const float minSpacing = (p.kind == renderer::passes::EcoPropKind::BasaltRock) ? 2.4f : 2.9f;
+            for (const auto& existing : out) {
+                const float dx = wx - existing.position.x;
+                const float dz = wz - existing.position.z;
+                if (dx * dx + dz * dz < minSpacing * minSpacing) {
+                    tooClose = true;
+                    break;
+                }
+            }
+            if (tooClose) continue;
+
+            p.position = {wx, wy - 0.08f, wz};
+            p.yawRad = rand01(gx, gz, 0x95F9u) * 6.2831853f;
+            p.windPhase = rand01(gx, gz, 0xA60Bu) * 6.2831853f;
+            out.push_back(p);
+            if (out.size() >= renderer::passes::EcoPropPass::kMaxProps) break;
+        }
+        if (out.size() >= renderer::passes::EcoPropPass::kMaxProps) break;
+    }
+
+    return out;
+}
+
 void TerrainSystem::Reset(physics::PhysicsWorld* physics) {
     if (physics && activeEntity_ != ecs::kInvalidEntity) {
         physics->UnregisterHeightField(activeEntity_);
+        physics->UnregisterStaticObstacles(activeEntity_);
     }
     activeEntity_ = ecs::kInvalidEntity;
     lastSeed_ = 0u;
@@ -218,6 +319,7 @@ void TerrainSystem::Reset(physics::PhysicsWorld* physics) {
     lastColliderEnabled_ = false;
     hasUploadedToRenderer_ = false;
     cachedHeightField_ = {};
+    cachedEcoProps_.clear();
     stats_ = {};
 }
 
@@ -241,12 +343,19 @@ void TerrainSystem::SyncWorld(ecs::World& world, physics::PhysicsWorld* physics,
     if (foundEntity == ecs::kInvalidEntity || !foundTerrain || !foundTerrain->enabled) {
         if (physics && activeEntity_ != ecs::kInvalidEntity) {
             physics->UnregisterHeightField(activeEntity_);
+            physics->UnregisterStaticObstacles(activeEntity_);
             activeEntity_ = ecs::kInvalidEntity;
         }
         if (renderer) {
             (void)renderer->SetTerrainEnabled(false);
+            renderer->SetEcoProps({});
         }
+        cachedEcoProps_.clear();
         stats_.active = false;
+        stats_.ecoPropCount = 0u;
+        stats_.palmCount = 0u;
+        stats_.pineCount = 0u;
+        stats_.rockCount = 0u;
         return;
     }
 
@@ -272,11 +381,13 @@ void TerrainSystem::SyncWorld(ecs::World& world, physics::PhysicsWorld* physics,
 
     if (entityChanged && physics && activeEntity_ != ecs::kInvalidEntity) {
         physics->UnregisterHeightField(activeEntity_);
+        physics->UnregisterStaticObstacles(activeEntity_);
     }
 
     if (paramsChanged) {
         cachedHeightField_ = GenerateHarborArchipelago(foundTerrain->seed, clampedRes, clampedSize,
                                                        clampedHeight, originX, originZ, waterLevel);
+        cachedEcoProps_ = GenerateIslandEcology(cachedHeightField_, foundTerrain->seed, waterLevel);
         activeEntity_ = foundEntity;
         lastSeed_ = foundTerrain->seed;
         lastRes_ = clampedRes;
@@ -302,8 +413,31 @@ void TerrainSystem::SyncWorld(ecs::World& world, physics::PhysicsWorld* physics,
             col->shape = ecs::ColliderShape::HeightField;
             col->isTrigger = false;
             physics->RegisterHeightField(foundEntity, cachedHeightField_);
+
+            // E14 (ENG-C-16): Register exact trunk capsules & boulder spheres in PhysicsWorld
+            std::vector<physics::StaticObstacleCollider> obstacles;
+            obstacles.reserve(cachedEcoProps_.size());
+            for (const auto& ep : cachedEcoProps_) {
+                physics::StaticObstacleCollider obs{};
+                if (ep.kind == renderer::passes::EcoPropKind::BasaltRock) {
+                    obs.shape = ecs::ColliderShape::Sphere;
+                    obs.radius = ep.colliderRadius;
+                    obs.halfHeight = 0.0f;
+                    obs.center = {ep.position.x, ep.position.y + ep.colliderRadius * 0.55f,
+                                  ep.position.z};
+                } else {
+                    obs.shape = ecs::ColliderShape::Capsule;
+                    obs.radius = ep.colliderRadius;
+                    obs.halfHeight = std::max(0.4f, ep.colliderHeight * 0.5f - ep.colliderRadius);
+                    obs.center = {ep.position.x, ep.position.y + ep.colliderHeight * 0.5f,
+                                  ep.position.z};
+                }
+                obstacles.push_back(obs);
+            }
+            physics->RegisterStaticObstacles(foundEntity, std::move(obstacles));
         } else {
             physics->UnregisterHeightField(foundEntity);
+            physics->UnregisterStaticObstacles(foundEntity);
         }
         lastColliderEnabled_ = foundTerrain->generateCollider;
     }
@@ -319,17 +453,43 @@ void TerrainSystem::SyncWorld(ecs::World& world, physics::PhysicsWorld* physics,
             up.maxY = cachedHeightField_.maxY;
             up.heights = cachedHeightField_.heights;
             renderer->SetTerrainHeightField(up);
+
+            std::vector<renderer::passes::EcoPropInstanceGpu> gpuProps;
+            gpuProps.reserve(cachedEcoProps_.size());
+            for (const auto& ep : cachedEcoProps_) {
+                renderer::passes::EcoPropInstanceGpu gp{};
+                gp.posAndScale[0] = ep.position.x;
+                gp.posAndScale[1] = ep.position.y;
+                gp.posAndScale[2] = ep.position.z;
+                gp.posAndScale[3] = ep.scale;
+                gp.yawKindPhaseRadius[0] = ep.yawRad;
+                gp.yawKindPhaseRadius[1] = static_cast<float>(static_cast<uint8_t>(ep.kind));
+                gp.yawKindPhaseRadius[2] = ep.windPhase;
+                gp.yawKindPhaseRadius[3] = ep.boundRadius;
+                gpuProps.push_back(gp);
+            }
+            renderer->SetEcoProps(gpuProps);
             hasUploadedToRenderer_ = true;
         }
         renderer->SetTerrainFoliageDensity(clampedDensity);
         (void)renderer->SetTerrainEnabled(true);
     }
 
+    uint32_t palms = 0u, pines = 0u, rocks = 0u;
+    for (const auto& ep : cachedEcoProps_) {
+        if (ep.kind == renderer::passes::EcoPropKind::PalmTree) ++palms;
+        else if (ep.kind == renderer::passes::EcoPropKind::PineTree) ++pines;
+        else ++rocks;
+    }
     stats_.active = true;
     stats_.resolution = cachedHeightField_.resolution;
     stats_.worldSizeXZ = cachedHeightField_.worldSizeXZ;
     stats_.minY = cachedHeightField_.minY;
     stats_.maxY = cachedHeightField_.maxY;
+    stats_.ecoPropCount = static_cast<uint32_t>(cachedEcoProps_.size());
+    stats_.palmCount = palms;
+    stats_.pineCount = pines;
+    stats_.rockCount = rocks;
 }
 
 }  // namespace engine::terrain

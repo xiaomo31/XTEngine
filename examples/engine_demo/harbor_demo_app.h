@@ -54,6 +54,9 @@ protected:
         cfg.enableOcean = true;
         cfg.enableParticles = true;
         cfg.enableTerrain = true;
+        cfg.enableWaterWake = true;
+        cfg.enableEcoProps = true;
+        cfg.enableDecals = true;
         cfg.enableCsmShadows = true;
         cfg.enableRayTracedShadows = true;
         cfg.enableClusteredLighting = true;
@@ -1463,6 +1466,11 @@ private:
             kcc.stepHeight = 0.38f;
             kcc.moveSpeed = 4.8f;
             kcc.jumpSpeed = 6.4f;
+            auto& pWake = world.Emplace<WaterWakeSourceComponent>(playerEntity_);
+            pWake.radius = 0.65f;
+            pWake.strength = 0.95f;
+            pWake.foamIntensity = 0.72f;
+            pWake.minSpeedThreshold = 0.20f;
 
             auto& anim = world.Emplace<AnimatorComponent>(playerEntity_);
             anim.enabled = true;
@@ -1609,6 +1617,22 @@ private:
             bAud.dopplerScale = 1.0f;
             world.Emplace<ParticleEmitterComponent>(boat,
                                                     vfx::ParticleSystem::MakeOceanSprayPreset());
+            auto& bowWake = world.Emplace<WaterWakeSourceComponent>(boat);
+            bowWake.radius = 1.65f;
+            bowWake.strength = 1.45f;
+            bowWake.foamIntensity = 1.15f;
+            bowWake.minSpeedThreshold = 0.25f;
+
+            // E14: Stern wake emitter child for trailing Kelvin V-wake froth
+            const EntityId sternWake = world.CreateEntity("BoatSternWake");
+            auto& swTr = world.Emplace<TransformComponent>(sternWake);
+            swTr.SetPosition({0.0f, -0.15f, -1.65f});
+            auto& swWk = world.Emplace<WaterWakeSourceComponent>(sternWake);
+            swWk.radius = 1.15f;
+            swWk.strength = 1.10f;
+            swWk.foamIntensity = 1.35f;
+            swWk.minSpeedThreshold = 0.25f;
+            world.SetParent(sternWake, boat);
 
             // 3 uniform-scale mahogany hull sections -> visually pitches & rolls with boat quaternion!
             struct HullPart {
@@ -1810,6 +1834,68 @@ private:
             bu.waterDensity = 1025.0f;
             bu.volumeScale = 1.15f;
             bu.angularWaterDrag = 4.2f;
+            auto& bWake = world.Emplace<WaterWakeSourceComponent>(buoy);
+            bWake.radius = 0.85f;
+            bWake.strength = 0.55f;
+            bWake.foamIntensity = 0.35f;
+            bWake.minSpeedThreshold = 0.35f;
+        }
+
+        // 5g-2. E14 Scenic Screen-Space Projected Decals (Harbor Compass Rune, Dock Puddles, Rock Moss & Beach Footprints)
+        {
+            const EntityId runeEnt = world.CreateEntity("HarborCompassRune");
+            auto& rTr = world.Emplace<TransformComponent>(runeEnt);
+            rTr.SetPosition({0.0f, 0.74f, 0.2f});
+            auto& rDec = world.Emplace<DecalComponent>(runeEnt);
+            rDec.type = DecalType::GlowingRune;
+            rDec.extents = {1.45f, 0.35f, 1.45f};
+            rDec.tintColor[0] = 0.26f;
+            rDec.tintColor[1] = 0.86f;
+            rDec.tintColor[2] = 1.00f;
+            rDec.tintColor[3] = 0.84f;
+            rDec.lifetimeSec = 0.0f;  // Permanent harbor centerpiece rune
+            rDec.roughnessOverride = 0.16f;
+
+            const Vec3 puddleCoords[3] = {
+                {-2.35f, 0.74f, 2.15f},
+                {1.75f, 0.74f, 4.35f},
+                {-0.65f, 0.74f, 6.10f},
+            };
+            for (int pi = 0; pi < 3; ++pi) {
+                const EntityId pEnt = world.CreateEntity("DockPuddle_" + std::to_string(pi));
+                auto& pTr = world.Emplace<TransformComponent>(pEnt);
+                pTr.SetPosition(puddleCoords[pi]);
+                pTr.SetRotation(Quat::FromAxisAngle({0.0f, 1.0f, 0.0f}, static_cast<float>(pi) * 1.1f));
+                auto& pDec = world.Emplace<DecalComponent>(pEnt);
+                pDec.type = DecalType::DockPuddle;
+                pDec.extents = {0.95f + 0.15f * static_cast<float>(pi), 0.30f, 0.78f};
+                pDec.tintColor[0] = 0.10f;
+                pDec.tintColor[1] = 0.16f;
+                pDec.tintColor[2] = 0.22f;
+                pDec.tintColor[3] = 0.76f;
+                pDec.lifetimeSec = 0.0f;
+                pDec.roughnessOverride = 0.08f;
+            }
+
+            // Scenic beach wet footprints leading from HarborDeck West edge onto the golden beach ramp
+            for (int fi = 0; fi < 4; ++fi) {
+                const EntityId fEnt = world.CreateEntity("BeachFootprint_" + std::to_string(fi));
+                auto& fTr = world.Emplace<TransformComponent>(fEnt);
+                const float fx = -4.2f - static_cast<float>(fi) * 0.85f;
+                const float fz = 0.4f + ((fi & 1) ? 0.18f : -0.18f);
+                const float fy = 0.75f + static_cast<float>(fi) * 0.18f;
+                fTr.SetPosition({fx, fy, fz});
+                fTr.SetRotation(Quat::FromAxisAngle({0.0f, 1.0f, 0.0f}, -1.5707963f));
+                auto& fDec = world.Emplace<DecalComponent>(fEnt);
+                fDec.type = DecalType::WetFootprint;
+                fDec.extents = {0.18f, 0.35f, 0.28f};
+                fDec.tintColor[0] = 0.14f;
+                fDec.tintColor[1] = 0.11f;
+                fDec.tintColor[2] = 0.08f;
+                fDec.tintColor[3] = 0.76f;
+                fDec.lifetimeSec = 0.0f;  // Permanent scenic trail on sandy causeway
+                fDec.roughnessOverride = 0.18f;
+            }
         }
 
         // 5h. E9 Camera-Anchored Stormy Night GPU Precipitation Emitter

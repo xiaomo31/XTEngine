@@ -1051,6 +1051,26 @@ void ReflectionRegistry::RegisterBuiltinComponents() {
         ENG_REFLECT_FIELD(prefabNodeIndex, "NODE IDX", FieldType::UInt32, kFieldPersistentState)
         ENG_REFLECT_FIELD(overridesJson, "OVERRIDES", FieldType::String, kFieldDefault)
     ENG_REFLECT_COMPONENT_END(*this);
+
+    ENG_REFLECT_COMPONENT_BEGIN(WaterWakeSourceComponent, "WATER WAKE", "Environment")
+        ENG_REFLECT_FIELD(active, "ACTIVE", FieldType::Bool, kFieldDefault)
+        ENG_REFLECT_RANGE(radius, "RADIUS", FieldType::Float, 0.15f, 8.0f, 0.05f, kFieldDefault)
+        ENG_REFLECT_RANGE(strength, "STRENGTH", FieldType::Float, 0.0f, 4.0f, 0.05f, kFieldDefault)
+        ENG_REFLECT_RANGE(foamIntensity, "FOAM", FieldType::Float, 0.0f, 2.5f, 0.05f, kFieldDefault)
+        ENG_REFLECT_RANGE(minSpeedThreshold, "MIN SPEED", FieldType::Float, 0.0f, 4.0f, 0.05f, kFieldDefault)
+    ENG_REFLECT_COMPONENT_END(*this);
+
+    ENG_REFLECT_COMPONENT_BEGIN(DecalComponent, "PROJECTED DECAL", "Rendering")
+        ENG_REFLECT_FIELD(active, "ACTIVE", FieldType::Bool, kFieldDefault)
+        ENG_REFLECT_ENUM(type, "TYPE", FieldType::EnumU8, kFieldDefault,
+                         "WetFootprint", "DockPuddle", "RockMoss", "GlowingRune")
+        ENG_REFLECT_RANGE(extents, "EXTENTS", FieldType::Vec3, 0.05f, 12.0f, 0.05f, kFieldDefault)
+        ENG_REFLECT_RANGE(tintColor, "TINT RGBA", FieldType::Color4, 0.0f, 1.0f, 0.02f, kFieldDefault)
+        ENG_REFLECT_RANGE(lifetimeSec, "LIFETIME", FieldType::Float, 0.0f, 300.0f, 1.0f, kFieldDefault)
+        ENG_REFLECT_RANGE(fadeOutSec, "FADE OUT", FieldType::Float, 0.0f, 30.0f, 0.25f, kFieldDefault)
+        ENG_REFLECT_RANGE(roughnessOverride, "ROUGHNESS", FieldType::Float, 0.04f, 1.0f, 0.02f, kFieldDefault)
+        ENG_REFLECT_FIELD(ageSec, "AGE SEC", FieldType::Float, kFieldPersistentState)
+    ENG_REFLECT_COMPONENT_END(*this);
 }
 
 }  // namespace engine::reflect
