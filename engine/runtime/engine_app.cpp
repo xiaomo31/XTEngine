@@ -161,11 +161,21 @@ int EngineApp::Run(const EngineAppConfig& config) {
     jobs_.Initialize(config_.jobWorkerThreads);
     vfs_.Mount("assets://", config_.assetsMountRoot);
     vfs_.Mount("res://", config_.assetsMountRoot);
+    if (!config_.gameContentRoot.empty()) {
+        vfs_.Mount("game://", config_.gameContentRoot);
+    } else {
+        vfs_.Mount("game://", config_.assetsMountRoot);
+    }
     vfs_.Mount("user://", config_.userMountRoot);
     if (!config_.autoMountPakBytes.empty()) {
         std::string pakErr;
         if (vfs_.MountPakMemory(config_.autoMountPakBytes, "assets://", 20, "apk://harbor.xtpak",
-                                &pakErr) == 0u) {
+                                &pakErr) != 0u) {
+            (void)vfs_.MountPakMemory(config_.autoMountPakBytes, "res://", 20,
+                                      "apk://harbor.xtpak");
+            (void)vfs_.MountPakMemory(config_.autoMountPakBytes, "game://", 20,
+                                      "apk://harbor.xtpak");
+        } else {
             rhi::platform::AndroidNativeBridge::LogError(
                 "XTEngine", ("MountPakMemory failed: " + pakErr).c_str());
         }
@@ -173,6 +183,7 @@ int EngineApp::Run(const EngineAppConfig& config) {
         std::string pakErr;
         if (vfs_.MountPak(config_.autoMountPakPath, "assets://", 20, &pakErr) != 0u) {
             (void)vfs_.MountPak(config_.autoMountPakPath, "res://", 20);
+            (void)vfs_.MountPak(config_.autoMountPakPath, "game://", 20);
         }
     }
     scripts_.SetShadowDirectory(config_.enableGameplayHotReload
@@ -183,6 +194,9 @@ int EngineApp::Run(const EngineAppConfig& config) {
             return rhi::platform::AndroidNativeBridge::Instance().ReadApkAsset(rel, out);
         });
         vfs_.SetExternalReader("res://", [](std::string_view rel, std::vector<uint8_t>& out) {
+            return rhi::platform::AndroidNativeBridge::Instance().ReadApkAsset(rel, out);
+        });
+        vfs_.SetExternalReader("game://", [](std::string_view rel, std::vector<uint8_t>& out) {
             return rhi::platform::AndroidNativeBridge::Instance().ReadApkAsset(rel, out);
         });
     }

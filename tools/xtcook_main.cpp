@@ -13,7 +13,7 @@ void PrintUsage() {
     std::cout
         << "xtcook — XTEngine E15 Zero-Dependency .xtpak Asset Packer\n"
         << "Usage:\n"
-        << "  xtcook pack <input_dir> <output.xtpak> [--prefix <arc_prefix>] [--no-compress]\n"
+        << "  xtcook pack <input_dir> <output.xtpak> [--prefix <arc_prefix>] [--add <dir> <prefix>] [--no-compress]\n"
         << "  xtcook list <archive.xtpak>\n"
         << "  xtcook verify <archive.xtpak>\n";
 }
@@ -36,6 +36,7 @@ int main(int argc, char** argv) {
         const std::string outputPak = argv[3];
         std::string prefix;
         bool compress = true;
+        std::vector<std::pair<std::string, std::string>> extraDirs;
 
         for (int i = 4; i < argc; ++i) {
             const std::string_view arg = argv[i];
@@ -43,6 +44,10 @@ int main(int argc, char** argv) {
                 compress = false;
             } else if (arg == "--prefix" && i + 1 < argc) {
                 prefix = argv[++i];
+            } else if (arg == "--add" && i + 2 < argc) {
+                std::string d = argv[++i];
+                std::string p = argv[++i];
+                extraDirs.emplace_back(std::move(d), std::move(p));
             } else {
                 std::cerr << "[xtcook] Unknown option: " << arg << "\n";
                 return 1;
@@ -54,6 +59,12 @@ int main(int argc, char** argv) {
         if (!builder.AddDirectory(inputDir, prefix, true, &err)) {
             std::cerr << "[xtcook] AddDirectory failed: " << err << "\n";
             return 2;
+        }
+        for (const auto& [d, p] : extraDirs) {
+            if (!builder.AddDirectory(d, p, true, &err)) {
+                std::cerr << "[xtcook] AddDirectory(" << d << ") failed: " << err << "\n";
+                return 2;
+            }
         }
 
         engine::assets::PakBuildStats stats{};

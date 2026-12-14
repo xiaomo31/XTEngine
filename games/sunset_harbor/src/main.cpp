@@ -3,23 +3,25 @@
 #include <iostream>
 #include <string>
 
-#include "examples/engine_demo/harbor_demo_app.h"
+#include "games/sunset_harbor/src/harbor_game.h"
 
 using namespace engine::runtime;
-using xtengine_demo::XTEngineE1Demo;
+using sunset_harbor::HarborGame;
 
 int main(int argc, char** argv) {
     EngineAppConfig cfg{};
-    cfg.title = "XTEngine E15 — Sunset Harbor Open-World Showcase";
+    cfg.title = "XTEngine — Sunset Harbor";
     cfg.width = 1280u;
     cfg.height = 720u;
     cfg.headlessMaxFrames = 10u;
     cfg.dynamicEntityCapacity = 256u;
     cfg.enableEditor = true;
     cfg.startInPlayMode = true;
+    cfg.assetsMountRoot = ".";
+    cfg.gameContentRoot = "games/sunset_harbor/content";
     cfg.gameplayModulePath = "build/libharbor_gameplay.so";
 
-    XTEngineE1Demo demo;
+    HarborGame game;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--width" && i + 1 < argc) {
@@ -34,7 +36,7 @@ int main(int argc, char** argv) {
             cfg.enableEditor = false;
         } else if (arg == "--edit") {
             cfg.startInPlayMode = false;
-            demo.playerControlCam = false;
+            game.playerControlCam = false;
         } else if (arg == "--script" && i + 1 < argc) {
             cfg.gameplayModulePath = argv[++i];
         } else if (arg == "--no-script") {
@@ -42,28 +44,32 @@ int main(int argc, char** argv) {
         } else if (arg == "--play") {
             cfg.startInPlayMode = true;
         } else if (arg == "--orbit") {
-            demo.orbitCamera = true;
-            demo.startOrbitRequested = true;
-            demo.playerControlCam = false;
+            game.orbitCamera = true;
+            game.startOrbitRequested = true;
+            game.playerControlCam = false;
         } else if (arg == "--no-orbit") {
-            demo.orbitCamera = false;
+            game.orbitCamera = false;
         } else if (arg == "--load-scene" && i + 1 < argc) {
-            demo.initialLoadScenePath = argv[++i];
+            game.initialLoadScenePath = argv[++i];
         } else if (arg == "--save-scene" && i + 1 < argc) {
-            demo.dumpScenePath = argv[++i];
+            game.dumpScenePath = argv[++i];
         } else if (arg == "--pak" && i + 1 < argc) {
             cfg.autoMountPakPath = argv[++i];
+        } else if (arg == "--content" && i + 1 < argc) {
+            cfg.gameContentRoot = argv[++i];
         } else if (arg == "--help" || arg == "-h") {
-            std::cout << "Usage: engine_demo [--width W] [--height H] [--frames N] [--play|--edit] "
-                         "[--orbit] [--script <so>] [--no-script] [--no-editor] [--no-ui] "
-                         "[--pak <archive.xtpak>] [--load-scene <path>] [--save-scene <path>]\n"
-                         "Play Controls: WASD+Shift+Space=Walk/Jump/Swim, E=Board/Sail Boat, "
-                         "T=Day-Night Cycle, N=Weather Preset, B=Drop Crate, R=Wave Mask, "
-                         "M=Mute Audio, H=Hot-Reload .so, P=Toggle 3D Scene Editor (PIE), "
-                         "C=3rd/Free Cam, O=Orbit, Tab=UI, Esc=Quit\n";
+            std::cout
+                << "Usage: sunset_harbor [--width W] [--height H] [--frames N] [--play|--edit] "
+                   "[--orbit] [--script <so>] [--no-script] [--no-editor] [--no-ui] "
+                   "[--pak <archive.xtpak>] [--content <dir>] [--load-scene <path>] "
+                   "[--save-scene <path>]\n"
+                   "Play Controls: WASD+Shift+Space=Walk/Jump/Swim, E=Board/Sail Boat, "
+                   "T=Day-Night Cycle, N=Weather Preset, B=Drop Crate, R=Wave Mask, "
+                   "M=Mute Audio, H=Hot-Reload .so, P=Toggle 3D Scene Editor (PIE), "
+                   "C=3rd/Free Cam, O=Orbit, Tab=UI, Esc=Quit\n";
             return 0;
         }
     }
 
-    return demo.Run(cfg);
+    return game.Run(cfg);
 }

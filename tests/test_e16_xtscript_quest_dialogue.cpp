@@ -249,6 +249,7 @@ void TestReflectionHotReloadAndPerf() {
 
     engine::Vfs vfs;
     vfs.Mount("assets://", ".");
+    vfs.Mount("game://", "games/sunset_harbor/content");
     vfs.Mount("user://", tmpDir.string());
 
     engine::ecs::World world;
@@ -290,7 +291,7 @@ void TestReflectionHotReloadAndPerf() {
             let pos = ecs.getPos(self);
             vfx.burst(pos[0], pos[1], pos[2], 32, 1.0, 0.8, 0.2, 2.5);
             audio.play3d("BuoyBell", pos[0], pos[1], pos[2], 0.8, 1.0);
-            return ecs.spawnPrefab("assets://assets/prefabs/harbor_lantern.prefab.json", pos[0], pos[1], pos[2]);
+            return ecs.spawnPrefab("game://prefabs/harbor_lantern.prefab.json", pos[0], pos[1], pos[2]);
         }
     )xts";
     EXPECT_TRUE(vfs.WriteText("user://lamp_ctrl.xts", v1Src), "Write v1 lamp_ctrl.xts");
@@ -408,6 +409,7 @@ void TestQuestDialogueAndVulkanUi() {
     std::cout << "\n--- Test 3: QuestSystem, Branching Dialogue & Vulkan SDF Flex Bubble ---\n";
     engine::Vfs vfs;
     vfs.Mount("assets://", ".");
+    vfs.Mount("game://", "games/sunset_harbor/content");
 
     engine::ecs::World world;
     const auto warden = world.CreateEntity("HarborWarden");
@@ -437,8 +439,8 @@ void TestQuestDialogueAndVulkanUi() {
     engine::gameplay::DialogueSystem dialogue;
     std::string err;
     EXPECT_TRUE(dialogue.LoadTreeFromVfs(
-                    vfs, "assets://assets/dialogues/harbor_keeper.dialogue.json", &err),
-                "Load real assets/dialogues/harbor_keeper.dialogue.json via VFS");
+                    vfs, "game://dialogues/harbor_keeper.dialogue.json", &err),
+                "Load real games/sunset_harbor/content/dialogues/harbor_keeper.dialogue.json via VFS");
 
     engine::vfx::ParticleSystem particles;
     engine::audio::AudioEngine audio;
@@ -449,9 +451,9 @@ void TestQuestDialogueAndVulkanUi() {
 
     engine::script::XtScriptVm vm;
     vm.SetHostContext({&world, &vfs, &audio, &particles, &quests, &dialogue, &debugUi});
-    EXPECT_TRUE(vm.LoadFromVfs(vfs, "harbor_keeper", "assets://assets/scripts/harbor_keeper.xts",
+    EXPECT_TRUE(vm.LoadFromVfs(vfs, "harbor_keeper", "game://scripts/harbor_keeper.xts",
                                &err, false),
-                "Load real assets/scripts/harbor_keeper.xts via VFS");
+                "Load real games/sunset_harbor/content/scripts/harbor_keeper.xts via VFS");
     EXPECT_TRUE(vm.CallHook("harbor_keeper", "onInit", world, warden, 0.0f) &&
                     quests.HasFlag("warden_met"),
                 "harbor_keeper::onInit sets persistent warden_met flag");

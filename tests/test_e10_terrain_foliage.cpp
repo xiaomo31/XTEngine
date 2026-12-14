@@ -542,7 +542,7 @@ void TestTerrainFoliageGpuEndToEnd() {
 
     sr.ShutdownResources();
 
-    // 2f. Full Sunset Harbor Demo Stack (mirrors examples/engine_demo/harbor_demo_app.h 1:1):
+    // 2f. Full Sunset Harbor Demo Stack (mirrors games/sunset_harbor/src/harbor_game_world.cpp 1:1):
     // VisBuffer + Atmosphere + Clouds + Ocean + Particles + Terrain + CSM + RayTracedShadows +
     // ClusteredLights + PointLights + GTAO + SSR + Bloom + TAA + AutoExposure + HUD
     {
