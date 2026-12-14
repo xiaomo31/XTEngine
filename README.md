@@ -63,12 +63,14 @@
   - `engine/editor/`：`undo_stack.{h,cpp}`（可逆命令栈 + E7 `ReflectedComponentCommand` 通用反射属性撤回）、`gizmo_3d.{h,cpp}`（零额外 Pass 屏幕投影 Move/Rotate/Scale 三轴 3D Transform Gizmo 与选中角标）及 `editor_context.{h,cpp}`（复用 M21 Visibility Buffer 的 1×1 像素级异步鼠标拾取 + Physics BVH 射线回退、Hierarchy 父子树/立体声 VU 表/动态库状态、物理/浮力/KCC/动画 FSM & IK/3D 音频/自动反射 `SCRIPT BEHAVIOR (E7)` 实时 Inspector 与 Play-In-Editor 无损快照沙箱）
   - `engine/streaming/`：E15 `world_partition.{h,cpp}`（开放世界 2D 网格滞回防抖分区流式、`JobSystem` 后台异步解析 `.prefab.json`、`< 1.5 ms` 分片激活、远景 HLOD 代理自动切换与延迟零 `WaitIdle` 回收）与 `save_game.{h,cpp}`（`XTSAVE01` 4 槽位 AutoSave + Manual 1–3 原子写盘、IEEE CRC32 + FastLz 压缩、断电 `.tmp` 隔离与事务性暂存世界校验）
   - `engine/net/`：E18 零依赖局域网 ECS 多人同步模块（`transport.h` + `udp_transport.cpp` 非阻塞 IPv4 POSIX UDP 严格隔离、`loopback_transport.cpp` 确定性丢包/抖动仿真网络、`reliability.{h,cpp}` 16-bit 序号 + 32-bit ACK 位图可靠双通道与 `replication.{h,cpp}` 基于 `ReflectionRegistry` 的位掩码差量快照 + FastLz 压缩、客户端输入预测纠偏、100ms 远端插值与零鬼影断线回收）
-  - `engine/runtime/`：`engine_app.{h,cpp}`（整合 `ReflectionRegistry`、`FixedClock`、`JobSystem`、`EventBus`、`VFS`、`AssetManager`、`World`、`PhysicsWorld`、`AnimationSystem`、`AudioEngine`、`HotReloadManager`、`ParticleSystem`、`TerrainSystem`、`AiSystem`、`SdfFontAtlas`、`WorldPartitionSystem`、`SaveGameManager`、`RenderSceneBridge`、`EditorContext`、`SceneRenderer` 与 `WindowHost` 的统一应用主循环基类）与 `mobile_polish.{h,cpp}`（E13 Vulkan `PipelineCacheStore` VFS 持久化/损坏自愈、`FramePacer` 60/90/120Hz 帧步调与 DRS 预算联动、`PinchGestureRecognizer`、`HudCollapseStateMachine`、Android JNI 触觉微震与进程 RSS 监控）
+  - `engine/runtime/`：`engine_app.{h,cpp}`（统一应用主循环基类）、`app_entry.h` + `entry/{desktop_main.cpp,android_main.cpp}`（跨平台引擎入口引导层，经 `CreateGameEntry()` 工厂与游戏代码完全解耦，零 `engine/ -> games/` 依赖）与 `mobile_polish.{h,cpp}`（E13 Vulkan `PipelineCacheStore` VFS 持久化/损坏自愈、`FramePacer` 60/90/120Hz 帧步调与 DRS 预算联动、`PinchGestureRecognizer`、`HudCollapseStateMachine`、Android JNI 触觉微震与进程 RSS 监控）
 - `tools/xtcook_main.cpp`：E15 零依赖 `.xtpak` 离线打包与校验 CLI（`build/xtcook pack/list/verify`，支持 `--add <dir> <prefix>` 多目录合包、`FastLz` 无损压缩与全量 TOC/Payload CRC32 校验）
-- `games/sunset_harbor/`：**Sunset Harbor** 旗舰 3D 开放世界游戏项目（独立自包含逻辑与内容，严格单向依赖 `engine/`，受 `scripts/ci_check.py` 反向引用守卫，挂载专属 `game://` VFS）：
-  - `games/sunset_harbor/src/`：模块化游戏主逻辑（`harbor_game.h`、`harbor_game_world.cpp`、`harbor_game_update.cpp`、`harbor_game_ui.cpp`、`main.cpp`，编译至 `build/sunset_harbor`）：可操控 15 骨骼关节 KCC 角色、`E` 键登船驾驶带 XPBD 实景风帆与 6 点 M23 FFT 海洋浮力的木帆船、五岛 CDLOD 生态地形与互动尾迹、百灯港夜 M28 ReSTIR DI、UDP `:7777` 局域网联机、4 槽位原子存档、中英文 SDF Flex HUD/任务/对话与 `P` 键一键无缝切换 3D 场景编辑器
+- `games/sunset_harbor/`：**Sunset Harbor** 旗舰 3D 开放世界游戏项目（独立自包含逻辑、内容与各平台工程配置，严格单向依赖 `engine/`，受 `scripts/ci_check.py` 反向引用守卫，挂载专属 `game://` VFS）：
+  - `games/sunset_harbor/src/`：模块化游戏主逻辑（`harbor_game.h`、`harbor_game_world.cpp`、`harbor_game_update.cpp`、`harbor_game_ui.cpp` 与平台无关工厂入口 `game_entry.cpp`，编译至 `build/sunset_harbor`）：可操控 15 骨骼关节 KCC 角色、`E` 键登船驾驶带 XPBD 实景风帆与 6 点 M23 FFT 海洋浮力的木帆船、五岛 CDLOD 生态地形与互动尾迹、百灯港夜 M28 ReSTIR DI、UDP `:7777` 局域网联机、4 槽位原子存档、中英文 SDF Flex HUD/任务/对话与 `P` 键一键无缝切换 3D 场景编辑器
   - `games/sunset_harbor/modules/harbor_gameplay.cpp`：E7 实时热重载 C++ 玩法动态库（编译至 `build/libharbor_gameplay.so`，支持运行期原地重编亚秒热生效）
   - `games/sunset_harbor/content/`：游戏专属资产内容（`prefabs/`、`scripts/`、`dialogues/`，经 `game://` VFS 挂载并由 `xtcook` 打入单文件 `harbor.xtpak`）
+  - `games/sunset_harbor/platforms/{android,linux}/`：游戏专属平台工程配置（Android `AndroidManifest.xml`/`res/`/`config.sh` 与 Linux `.desktop`/`run.sh`/`config.sh`）
+- `dist/<game>/{android,linux}/`（`.gitignore`）：统一的分发产物输出目录，由 `scripts/package.sh` / `make package` 产出各平台最终安装包与 `SHA256SUMS.txt`（与 `build/` 中间产物彻底分离）
 - `examples/window_app/main.cpp`：端到端高阶场景窗口主循环示例（默认启用 `SceneRendererConfig::HighEnd()`，支持 `--gltf <path>`、`--hdr <path>`、`--width <w>`、`--height <h>`、`--orbit` / `--no-orbit`、`--hiz`、`--ibl`、`--skybox`、`--normal-map`、`--point-lights`、`--soft-shadows`、`--bloom`、`--taa`、`--srgb`、`--mipmaps`、`--gtao`、`--auto-exposure`、`--csm`、`--prefer-csm`、`--clustered-lights`、`--ssr`、`--volumetric-fog`、`--fog-density <f>`、`--fog-anisotropy <f>`、`--gi`、`--gi-intensity <f>`、`--no-motion-vectors`、`--anim-speed <f>`、`--pause-anim`、`--no-anim`、`--ultra`、`--debug-view <final|depth|normal|albedo|rm|shadow|ao|meshlet|ssr|clusters|velocity|volumetric|gi>`、`--no-profiler`、`--dump-graph <dot>`、`--dump-trace <json>` 参数；真窗口模式默认开启自动环绕，支持左键/触屏拖拽旋转视角、`WASD`/`QE`/滚轮漫游、`O`/`Space` 开关自动环绕、`1`～`9` 切换 BL/RT/MESH/GTAO/AE/CSM/SSR/CLUSTER/FOG、`I` 开关实时 GI、`M`/`N` 暂停与切换动画倍速、`V`/`0` 切换/重置 13 种调试视图、`P` 开关 GPU 剖析面板、`G` 导出拓扑/Trace 与 `Esc` 退出）
 - `scripts/ci_check.py`：`T-01` 四层依赖、禁止 `engine/` 反向引用 `games/` / `examples/`、零原生图形与 POSIX Socket 头文件泄漏及帧内零 `WaitIdle` CI 静态契约扫描脚本
 - `tests/`：
@@ -130,9 +132,12 @@ VK_ICD_FILENAMES=$PREFIX/share/vulkan/icd.d/lvp_icd.aarch64.json ./build/test_vu
 make USE_GLFW=1 build/sunset_harbor
 DISPLAY=:0 ./build/sunset_harbor
 
-# 在 Termux 中原地编译并签名独立 Android 原生窗口 APK（零 Java NativeActivity + VK_KHR_android_surface + 单文件 assets/harbor.xtpak 零解压直挂）：
-make android-apk
-# 输出签名安装包：build/XTEngine.apk（可复制到 /sdcard/Download/XTEngine.apk 点击安装，支持多点触控虚拟摇杆、拖拽视角、多槽原子存档与原生 AAudio 3D 音效）
+# 统一打包各平台可分发成品包到 dist/<game>/<platform>/（与 build/ 中间缓存隔离）：
+make USE_GLFW=1 package-linux    # 输出自包含免安装绿包与 .tar.gz：dist/sunset_harbor/linux/
+make package-android             #（兼容别名 make android-apk）输出签名 APK：dist/sunset_harbor/android/XTEngine.apk
+make USE_GLFW=1 package          # 一键打包当前游戏全部已支持平台（Linux + Android）
+# 运行脱离仓库的独立 Linux 绿包（自动发现同目录 harbor.xtpak 与 libharbor_gameplay.so）：
+./dist/sunset_harbor/linux/sunset_harbor/run.sh --frames 6
 ```
 
 重新编译并校验全部 `engine/shaders/` 下的 GLSL 着色器（需安装 `glslangValidator` 与 `spirv-val`）：
@@ -150,9 +155,9 @@ make USE_GLFW=1 build/window_app
 DISPLAY=:0 ./build/window_app --gltf assets/models/gi_clearcoat_glass_showcase.glb --hdr assets/env/studio_sunset.hdr --cinematic --render-scale 0.75 --ui
 ```
 
-使用 CMake（自动探测本机 GLFW / SDL2）：
+使用 CMake（自动探测本机 GLFW / SDL2，支持 `CMakePresets.json`）：
 
 ```bash
-cmake -B build && cmake --build build && ctest --test-dir build --output-on-failure
-./build/window_app --gltf assets/models/pbr_showcase.glb --ultra
+cmake --preset linux-release && cmake --build --preset linux-release
+ctest --test-dir build/cmake-linux-release --output-on-failure
 ```

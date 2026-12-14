@@ -169,12 +169,13 @@ int EngineApp::Run(const EngineAppConfig& config) {
     vfs_.Mount("user://", config_.userMountRoot);
     if (!config_.autoMountPakBytes.empty()) {
         std::string pakErr;
-        if (vfs_.MountPakMemory(config_.autoMountPakBytes, "assets://", 20, "apk://harbor.xtpak",
-                                &pakErr) != 0u) {
-            (void)vfs_.MountPakMemory(config_.autoMountPakBytes, "res://", 20,
-                                      "apk://harbor.xtpak");
-            (void)vfs_.MountPakMemory(config_.autoMountPakBytes, "game://", 20,
-                                      "apk://harbor.xtpak");
+        const std::string& pakLabel = config_.autoMountPakLabel.empty()
+                                          ? std::string("memory://game.xtpak")
+                                          : config_.autoMountPakLabel;
+        if (vfs_.MountPakMemory(config_.autoMountPakBytes, "assets://", 20, pakLabel, &pakErr) !=
+            0u) {
+            (void)vfs_.MountPakMemory(config_.autoMountPakBytes, "res://", 20, pakLabel);
+            (void)vfs_.MountPakMemory(config_.autoMountPakBytes, "game://", 20, pakLabel);
         } else {
             rhi::platform::AndroidNativeBridge::LogError(
                 "XTEngine", ("MountPakMemory failed: " + pakErr).c_str());

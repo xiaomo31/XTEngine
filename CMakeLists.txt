@@ -168,7 +168,8 @@ add_executable(sunset_harbor
     games/sunset_harbor/src/harbor_game_world.cpp
     games/sunset_harbor/src/harbor_game_update.cpp
     games/sunset_harbor/src/harbor_game_ui.cpp
-    games/sunset_harbor/src/main.cpp
+    games/sunset_harbor/src/game_entry.cpp
+    engine/runtime/entry/desktop_main.cpp
 )
 target_link_libraries(sunset_harbor PRIVATE xtengine)
 

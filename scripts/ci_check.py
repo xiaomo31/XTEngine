@@ -87,6 +87,10 @@ POSIX_SOCKET_HEADER_LEAK_PATTERNS = [
     (r"#include\s*<arpa/inet\.h>", "POSIX arpa/inet header must stay isolated inside engine/net/udp_transport.cpp"),
 ]
 
+ANDROID_NATIVE_HEADER_LEAK_PATTERNS = [
+    (r"#include\s*<android/", "Android NDK header must stay isolated inside engine/runtime/entry/android_main.cpp"),
+]
+
 
 def scan_dir(root_dir, patterns, exclude_for_patterns=None):
     violations = []
@@ -149,11 +153,13 @@ def main():
 
     # 4. 上层 engine 运行时子模块: 零原生图形/窗口类型、零受控泄漏、零 WaitIdle、禁止直连 RHI 后端或 games/
     for sub in UPPER_ENGINE_SUBDIRS:
-        net_excludes = (
-            {pat: {"udp_transport.cpp"} for pat, _ in POSIX_SOCKET_HEADER_LEAK_PATTERNS}
-            if sub == "net"
-            else {}
-        )
+        sub_excludes = {}
+        if sub == "net":
+            for pat, _ in POSIX_SOCKET_HEADER_LEAK_PATTERNS:
+                sub_excludes[pat] = {"udp_transport.cpp"}
+        elif sub == "runtime":
+            for pat, _ in ANDROID_NATIVE_HEADER_LEAK_PATTERNS:
+                sub_excludes[pat] = {"entry/android_main.cpp"}
         violations.extend(
             scan_dir(
                 os.path.join(engine_root, sub),
@@ -163,8 +169,9 @@ def main():
                 + WAITIDLE_BANNED_PATTERNS
                 + UPPER_ENGINE_BACKEND_LEAK_PATTERNS
                 + POSIX_SOCKET_HEADER_LEAK_PATTERNS
+                + ANDROID_NATIVE_HEADER_LEAK_PATTERNS
                 + GAME_LAYER_REVERSE_DEP_PATTERNS,
-                exclude_for_patterns=net_excludes,
+                exclude_for_patterns=sub_excludes,
             )
         )
 

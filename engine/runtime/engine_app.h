@@ -71,6 +71,7 @@ struct EngineAppConfig {
     bool enableWorldPartition = true;
     std::string autoMountPakPath;
     std::vector<uint8_t> autoMountPakBytes;
+    std::string autoMountPakLabel = "apk://game.xtpak";
 };
 
 // E1: XTEngine application runtime orchestrating FixedClock, JobSystem, EventBus, VFS,
