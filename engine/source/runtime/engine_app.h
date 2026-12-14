@@ -58,7 +58,7 @@ struct EngineAppConfig {
     bool enableAssetHotReload = true;
     std::string gameplayModulePath;
     bool enableGameplayHotReload = true;
-    std::string assetsMountRoot = ".";
+    std::string assetsMountRoot = "engine/assets";
     std::string gameContentRoot;  // Optional per-game content root mounted at game://
     std::string userMountRoot = "build";
     // E13: Android 原生实机精品化（Vulkan PipelineCache 持久化、DRS 闭环自适应稳帧与刷新率步调）

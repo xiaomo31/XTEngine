@@ -170,7 +170,7 @@ void TestVulkanCsmShadows(rhi::Device& dev) {
         cfg.enableSrgbTextures = true;
         cfg.enableHudOverlay = false;
         cfg.debugView = mode;
-        cfg.gltfModelPath = "assets/models/gltf_materials_showcase.glb";
+        cfg.gltfModelPath = "engine/assets/models/gltf_materials_showcase.glb";
 
         renderer::SceneRenderer sr(dev, {}, cfg);
         CHECK(sr.Initialize(rhi::Format::RGBA8Unorm).ok());
@@ -251,7 +251,7 @@ void TestVulkanClusteredLighting(rhi::Device& dev) {
     cfg.enableSkybox = true;
     cfg.enableSrgbTextures = true;
     cfg.enableHudOverlay = false;
-    cfg.gltfModelPath = "assets/models/gltf_materials_showcase.glb";
+    cfg.gltfModelPath = "engine/assets/models/gltf_materials_showcase.glb";
 
     // 先构造 0 光源基线（传空 vector 会生成默认 24 盏，所以传 1 盏零强度光源作为黑暗基线）
     cfg.initialClusterLights = {
@@ -374,7 +374,7 @@ void TestVulkanHiZSsrAndFullStack(rhi::Device& dev) {
     auto renderSsrToggle = [&](bool enableSsr, renderer::DebugViewMode mode,
                                std::vector<uint8_t>& outPx) {
         renderer::SceneRendererConfig cfg = renderer::SceneRendererConfig::HighEnd();
-        cfg.gltfModelPath = "assets/models/gltf_materials_showcase.glb";
+        cfg.gltfModelPath = "engine/assets/models/gltf_materials_showcase.glb";
         cfg.enableHiZOcclusionCulling = true;
         cfg.enableIbl = true;
         cfg.enableSkybox = true;
@@ -439,8 +439,8 @@ void TestVulkanHiZSsrAndFullStack(rhi::Device& dev) {
     // 全量 M12+M11+M10 极限全栈 + OnResize + GpuProfiler 稳定性验证
     {
         renderer::SceneRendererConfig full = renderer::SceneRendererConfig::HighEnd();
-        full.gltfModelPath = "assets/models/gltf_materials_showcase.glb";
-        full.hdrEnvironmentPath = "assets/env/studio_sunset.hdr";
+        full.gltfModelPath = "engine/assets/models/gltf_materials_showcase.glb";
+        full.hdrEnvironmentPath = "engine/assets/env/studio_sunset.hdr";
         full.enableHiZOcclusionCulling = true;
         full.enableTwoPhaseHiZ = true;
         full.enableGpuStatsReadback = true;

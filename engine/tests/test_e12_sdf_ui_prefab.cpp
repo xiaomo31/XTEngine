@@ -319,7 +319,7 @@ void TestPrefabHierarchyAndOverridePropagation() {
 
     // Mount VFS to workspace root + temp scratch output dir
     Vfs vfs;
-    vfs.Mount("assets://", ".");
+    vfs.Mount("assets://", "engine/assets");
     vfs.Mount("game://", "games/sunset_harbor/content");
     const std::string scratchDir = "build/e12_prefab_test_tmp";
     std::filesystem::create_directories(scratchDir);

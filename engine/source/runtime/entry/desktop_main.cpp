@@ -73,7 +73,7 @@ int RunDesktopGameEntry(int argc, char** argv) {
     cfg.dynamicEntityCapacity = 256u;
     cfg.enableEditor = true;
     cfg.startInPlayMode = true;
-    cfg.assetsMountRoot = ".";
+    cfg.assetsMountRoot = "engine/assets";
     cfg.gameContentRoot = desc.defaultContentRoot;
 
     // Detect standalone packaged bundle layout (e.g. dist/<game>/linux/<game>/):

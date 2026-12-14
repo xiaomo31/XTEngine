@@ -19,7 +19,7 @@
 
 ```text
 XTEngine/
-├── engine/                       # 自包含引擎本体（源码、着色器、文档、测试、工具、脚本）
+├── engine/                       # 自包含引擎本体（源码、着色器、共享资产、文档、测试、工具、脚本）
 │   ├── source/                   # 全部 C++20 引擎模块（-Iengine/source 直接按模块名包含）
 │   │   ├── rhi/                  # RHI 抽象核心、Null/Vulkan 后端与 WSI 平台层
 │   │   ├── renderer/             # RenderGraph、Passes、资产解码与 SceneRenderer
@@ -27,13 +27,13 @@ XTEngine/
 │   │   ├── vfx/ terrain/ ai/ ui/ editor/ streaming/ net/ runtime/
 │   │   └── third_party/          # 最小 vendored 头文件（含 Vulkan 1.3 C ABI）
 │   ├── shaders/                  # 94 份 GLSL 450/460 着色器源码
+│   ├── assets/                   # 引擎内置共享展示与测试资产（env/、models/，挂载为 assets://）
 │   ├── docs/                     # 架构与技术设计文档（见 engine/docs/README.md）
 │   ├── tests/                    # 44 套引擎契约与 Adreno/Lavapipe 双端 Vulkan 测试
 │   ├── tools/                    # xtcook_main.cpp（.xtpak 离线多目录合包与校验 CLI）
 │   └── scripts/                  # CI 静态守卫、着色器编译、资产生成与多平台打包脚本
 ├── games/
 │   └── sunset_harbor/            # 旗舰 3D 开放世界游戏（src/、modules/、content/、platforms/{android,linux}/）
-├── assets/                       # 引擎测试共享模型（.glb）与环境贴图（.hdr）
 ├── build/                        # (.gitignore) 编译中间缓存与开发测试二进制
 ├── dist/                         # (.gitignore) 各平台最终可分发安装包与 SHA256SUMS.txt
 ├── Makefile
@@ -85,7 +85,7 @@ make clean
 make shaders
 
 # 离线多目录合包与校验 .xtpak
-./build/xtcook pack games/sunset_harbor/content build/harbor.xtpak --add assets assets
+./build/xtcook pack games/sunset_harbor/content build/harbor.xtpak --add engine/assets ""
 ./build/xtcook verify build/harbor.xtpak
 ```
 

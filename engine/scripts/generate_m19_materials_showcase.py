@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate assets/models/advanced_pbr_materials_showcase.glb for M19 verification.
+"""Generate engine/assets/models/advanced_pbr_materials_showcase.glb for M19 verification.
 
 Zero external dependencies (pure Python stdlib).
 Showcases all four M19 glTF 2.0 advanced PBR material extensions + SVGF GI & RT Reflections:
@@ -18,7 +18,7 @@ import struct
 import zlib
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-OUT_PATH = os.path.join(ROOT_DIR, "assets", "models", "advanced_pbr_materials_showcase.glb")
+OUT_PATH = os.path.join(ROOT_DIR, "engine", "assets", "models", "advanced_pbr_materials_showcase.glb")
 
 
 def normalize3(x, y, z):

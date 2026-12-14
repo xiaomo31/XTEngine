@@ -441,7 +441,7 @@ float ComputeMeanAbsDiff(const std::vector<uint8_t>& a, const std::vector<uint8_
 
 bool TestVulkanGltfSkinningFsmAndIkGpu() {
     renderer::assets::LoadedSceneAsset gltfAsset;
-    const std::string glbPath = "assets/models/animated_robot_showcase.glb";
+    const std::string glbPath = "engine/assets/models/animated_robot_showcase.glb";
     CHECK(renderer::assets::LoadGltfFromFile(glbPath, gltfAsset).ok(),
           "Failed to load animated_robot_showcase.glb");
     CHECK(!gltfAsset.skins.empty() && !gltfAsset.animations.empty(),

@@ -43,7 +43,7 @@ void ExtractAssetDirectory(AAssetManager* mgr, const char* apkSubDir,
     AAssetDir* dir = AAssetManager_openDir(mgr, apkSubDir);
     if (!dir) return;
 
-    const std::filesystem::path dstDir = dstRoot / "assets" / apkSubDir;
+    const std::filesystem::path dstDir = dstRoot / apkSubDir;
     std::error_code ec;
     std::filesystem::create_directories(dstDir, ec);
 

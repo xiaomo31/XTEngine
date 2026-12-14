@@ -158,7 +158,7 @@ void TestCpuGltfAnimator() {
 
     renderer::assets::LoadedSceneAsset animAsset;
     rhi::Result r = renderer::assets::LoadGltfFromFile(
-        "assets/models/animated_robot_showcase.glb", animAsset);
+        "engine/assets/models/animated_robot_showcase.glb", animAsset);
     EXPECT(r.ok(), "LoadGltfFromFile(animated_robot_showcase.glb) should succeed");
     EXPECT(animAsset.HasAnimationsOrSkins(), "animated_robot_showcase.glb must report HasAnimationsOrSkins");
     EXPECT(animAsset.nodes.size() == 9u, "Expected 9 nodes in animated_robot_showcase.glb");
@@ -227,7 +227,7 @@ void TestCpuGltfAnimator() {
 
     // 静态旧 glTF 向后兼容验证
     renderer::assets::LoadedSceneAsset staticAsset;
-    r = renderer::assets::LoadGltfFromFile("assets/models/pbr_showcase.glb", staticAsset);
+    r = renderer::assets::LoadGltfFromFile("engine/assets/models/pbr_showcase.glb", staticAsset);
     EXPECT(r.ok(), "Static pbr_showcase.glb should still load cleanly");
     EXPECT(!staticAsset.HasAnimationsOrSkins(), "Static pbr_showcase.glb must not trigger skinning");
     EXPECT(staticAsset.bindPoseVertices.empty(), "Static glTF should keep zero skinning memory overhead");
@@ -268,8 +268,8 @@ void TestVulkanGpuSkinningAndDynamicShadows(const std::string& dumpDir) {
     // 2A: GPU Skinning 渲染形变 + 循环回归 + 暂停不变性
     {
         renderer::SceneRendererConfig cfg{};
-        cfg.gltfModelPath = "assets/models/animated_robot_showcase.glb";
-        cfg.hdrEnvironmentPath = "assets/env/studio_sunset.hdr";
+        cfg.gltfModelPath = "engine/assets/models/animated_robot_showcase.glb";
+        cfg.hdrEnvironmentPath = "engine/assets/env/studio_sunset.hdr";
         cfg.enableBindlessMaterials = true;
         cfg.enableIbl = true;
         cfg.enableSkybox = true;
@@ -335,7 +335,7 @@ void TestVulkanGpuSkinningAndDynamicShadows(const std::string& dumpDir) {
     // 2B: 动态阴影实时跟随形变肢体 —— 3-Cascade CSM（全硬件通用）
     {
         renderer::SceneRendererConfig cfg{};
-        cfg.gltfModelPath = "assets/models/animated_robot_showcase.glb";
+        cfg.gltfModelPath = "engine/assets/models/animated_robot_showcase.glb";
         cfg.enableBindlessMaterials = true;
         cfg.enableCsmShadows = true;
         cfg.preferCsmOverRayQuery = true;
@@ -369,7 +369,7 @@ void TestVulkanGpuSkinningAndDynamicShadows(const std::string& dumpDir) {
     // 2C: 动态阴影实时跟随形变肢体 —— 硬件 RayQuery + DynamicBlasUpdatePass（若 GPU 支持 rayQuery）
     if (caps.rayQuery) {
         renderer::SceneRendererConfig cfg{};
-        cfg.gltfModelPath = "assets/models/animated_robot_showcase.glb";
+        cfg.gltfModelPath = "engine/assets/models/animated_robot_showcase.glb";
         cfg.enableBindlessMaterials = true;
         cfg.enableRayTracedShadows = true;
         cfg.enableSoftShadows = false;
@@ -410,8 +410,8 @@ void TestVulkanGpuSkinningAndDynamicShadows(const std::string& dumpDir) {
     // 2D: M13 + M12 + M11 + M10 全满血 --ultra 组合 + 动态 Resize + 可选高分辨率截帧
     {
         renderer::SceneRendererConfig cfg = renderer::SceneRendererConfig::HighEnd();
-        cfg.gltfModelPath = "assets/models/animated_robot_showcase.glb";
-        cfg.hdrEnvironmentPath = "assets/env/studio_sunset.hdr";
+        cfg.gltfModelPath = "engine/assets/models/animated_robot_showcase.glb";
+        cfg.hdrEnvironmentPath = "engine/assets/env/studio_sunset.hdr";
         cfg.enableHiZOcclusionCulling = true;
         cfg.enableTwoPhaseHiZ = true;
         cfg.enableIbl = true;

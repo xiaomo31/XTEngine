@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-生成标准 glTF 2.0 二进制示例资产 assets/models/pbr_showcase.glb：
+生成标准 glTF 2.0 二进制示例资产 engine/assets/models/pbr_showcase.glb：
 - 4 个带层次 TRS 变换的 3D 节点（石材展台、高精度金属圆环、悬浮阴影投射球体、翡翠发光方碑）
 - 共 900+ 三角形（可切分为 15+ 真实 Meshlet 簇，用于验证多簇 Task+Mesh 管线与真实三角网格 BLAS 光追）
 - 内嵌 8 张真实 zlib 压缩 PNG 贴图（4 套 Albedo + 4 套 MetallicRoughness-Emissive）
@@ -155,7 +155,7 @@ def make_box(sx, sy, sz):
 
 def main():
     repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    out_path = os.path.join(repo_root, "assets", "models", "pbr_showcase.glb")
+    out_path = os.path.join(repo_root, "engine", "assets", "models", "pbr_showcase.glb")
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
 
     bin_buf = bytearray()
@@ -374,7 +374,7 @@ def build_glass_tint_png(dim=32):
 
 
 def generate_full_materials_showcase(repo_root):
-    out_path = os.path.join(repo_root, "assets", "models", "gltf_materials_showcase.glb")
+    out_path = os.path.join(repo_root, "engine", "assets", "models", "gltf_materials_showcase.glb")
     bin_buf = bytearray()
     buffer_views, accessors, images, textures, materials = [], [], [], [], []
 

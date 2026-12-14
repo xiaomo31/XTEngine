@@ -174,8 +174,8 @@ void RunVulkanM17Tests() {
     std::cout << "[M17-1] Testing Hybrid SSR + Hardware RayQuery Reflections...\n";
     {
         auto cfg = renderer::SceneRendererConfig::HighEnd();
-        cfg.gltfModelPath = "assets/models/gi_clearcoat_glass_showcase.glb";
-        cfg.hdrEnvironmentPath = "assets/env/studio_sunset.hdr";
+        cfg.gltfModelPath = "engine/assets/models/gi_clearcoat_glass_showcase.glb";
+        cfg.hdrEnvironmentPath = "engine/assets/env/studio_sunset.hdr";
         cfg.enableHudOverlay = false;
         cfg.enableIbl = true;
         cfg.enableSkybox = true;
@@ -243,8 +243,8 @@ void RunVulkanM17Tests() {
     {
         auto makeLocalShadowCfg = [&](bool preferAtlas) {
             auto cfg = renderer::SceneRendererConfig::HighEnd();
-            cfg.gltfModelPath = "assets/models/gi_clearcoat_glass_showcase.glb";
-            cfg.hdrEnvironmentPath = "assets/env/studio_sunset.hdr";
+            cfg.gltfModelPath = "engine/assets/models/gi_clearcoat_glass_showcase.glb";
+            cfg.hdrEnvironmentPath = "engine/assets/env/studio_sunset.hdr";
             cfg.enableHudOverlay = false;
             cfg.enableIbl = false;
             cfg.enableClusteredLighting = true;
@@ -346,7 +346,7 @@ void RunVulkanM17Tests() {
     std::cout << "[M17-3] Testing Volumetric Spotlight Shadow Shafts in Froxel 3D Fog...\n";
     {
         auto cfg = renderer::SceneRendererConfig::HighEnd();
-        cfg.gltfModelPath = "assets/models/gi_clearcoat_glass_showcase.glb";
+        cfg.gltfModelPath = "engine/assets/models/gi_clearcoat_glass_showcase.glb";
         cfg.enableHudOverlay = false;
         cfg.enableClusteredLighting = true;
         cfg.enableVolumetricFog = true;
@@ -385,8 +385,8 @@ void RunVulkanM17Tests() {
     std::cout << "[M17-4] Testing Full M17+M16 Cinematic Stack & Dynamic Resize...\n";
     {
         auto cfg = renderer::SceneRendererConfig::HighEnd();
-        cfg.gltfModelPath = "assets/models/gi_clearcoat_glass_showcase.glb";
-        cfg.hdrEnvironmentPath = "assets/env/studio_sunset.hdr";
+        cfg.gltfModelPath = "engine/assets/models/gi_clearcoat_glass_showcase.glb";
+        cfg.hdrEnvironmentPath = "engine/assets/env/studio_sunset.hdr";
         cfg.enableHudOverlay = true;
         cfg.enableHiZOcclusionCulling = true;
         cfg.enableGpuStatsReadback = true;

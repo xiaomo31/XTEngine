@@ -209,7 +209,7 @@ void TestGltfAdvancedMaterialsParsing() {
     std::cout << "[M19-1] Testing glTF 2.0 volume/sheen/anisotropy/iridescence parsing...\n";
 
     renderer::assets::LoadedSceneAsset asset{};
-    EXPECT_OK(renderer::assets::LoadGltfFromFile("assets/models/advanced_pbr_materials_showcase.glb",
+    EXPECT_OK(renderer::assets::LoadGltfFromFile("engine/assets/models/advanced_pbr_materials_showcase.glb",
                                                  asset),
               "Load advanced_pbr_materials_showcase.glb");
     EXPECT_TRUE(asset.materials.size() == 9u, "Expected 9 materials in M19 showcase");
@@ -255,8 +255,8 @@ void TestAdvancedMaterialsGpuShading(rhi::Device& device) {
     constexpr uint32_t kH = 216;
 
     renderer::SceneRendererConfig cfg = renderer::SceneRendererConfig::HighEnd();
-    cfg.gltfModelPath = "assets/models/advanced_pbr_materials_showcase.glb";
-    cfg.hdrEnvironmentPath = "assets/env/studio_sunset.hdr";
+    cfg.gltfModelPath = "engine/assets/models/advanced_pbr_materials_showcase.glb";
+    cfg.hdrEnvironmentPath = "engine/assets/env/studio_sunset.hdr";
     cfg.enableIbl = true;
     cfg.enableSkybox = true;
     cfg.enableSoftShadows = true;
@@ -322,8 +322,8 @@ void TestSvgfDenoiserAndVarianceView(rhi::Device& device) {
     constexpr uint32_t kH = 216;
 
     renderer::SceneRendererConfig cfg = renderer::SceneRendererConfig::HighEnd();
-    cfg.gltfModelPath = "assets/models/gi_clearcoat_glass_showcase.glb";
-    cfg.hdrEnvironmentPath = "assets/env/studio_sunset.hdr";
+    cfg.gltfModelPath = "engine/assets/models/gi_clearcoat_glass_showcase.glb";
+    cfg.hdrEnvironmentPath = "engine/assets/env/studio_sunset.hdr";
     cfg.enableHiZOcclusionCulling = true;
     cfg.enableIbl = true;
     cfg.enableSkybox = true;
@@ -404,8 +404,8 @@ void TestFullM19CinematicStackAndResize(rhi::Device& device) {
     std::cout << "[M19-4] Testing full M19 cinematic stack (SVGF GI + RT Refl + AdvMats) & Resize...\n";
 
     renderer::SceneRendererConfig cfg = renderer::SceneRendererConfig::HighEnd();
-    cfg.gltfModelPath = "assets/models/advanced_pbr_materials_showcase.glb";
-    cfg.hdrEnvironmentPath = "assets/env/studio_sunset.hdr";
+    cfg.gltfModelPath = "engine/assets/models/advanced_pbr_materials_showcase.glb";
+    cfg.hdrEnvironmentPath = "engine/assets/env/studio_sunset.hdr";
     cfg.enableHiZOcclusionCulling = true;
     cfg.enableTwoPhaseHiZ = true;
     cfg.enableIbl = true;

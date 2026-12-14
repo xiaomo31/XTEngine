@@ -321,7 +321,7 @@ XTCOOK_BIN="$BUILD_DIR/xtcook_host"
     engine/tools/xtcook_main.cpp engine/source/assets/pak.cpp engine/source/core/vfs.cpp \
     -o "$XTCOOK_BIN"
 GAME_PAK="$BUILD_DIR/$PAK_NAME"
-"$XTCOOK_BIN" pack "$ROOT_DIR/$GAME_CONTENT_DIR" "$GAME_PAK" --add "$ROOT_DIR/assets" assets
+"$XTCOOK_BIN" pack "$ROOT_DIR/$GAME_CONTENT_DIR" "$GAME_PAK" --add "$ROOT_DIR/engine/assets" ""
 "$XTCOOK_BIN" verify "$GAME_PAK"
 
 echo "=== [4/6] Assembling aligned APK (4B resources.arsc, 16KB .so, single $PAK_NAME) ==="

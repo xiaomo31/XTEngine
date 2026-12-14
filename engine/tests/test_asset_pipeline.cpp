@@ -227,7 +227,7 @@ void TestGltfLoaderGlbJsonAndImageCodecs() {
     // 3.1 加载真实示例 GLB 模型 assets/models/pbr_showcase.glb
     {
         LoadedSceneAsset asset;
-        RHI_EXPECT_OK(LoadGltfFromFile("assets/models/pbr_showcase.glb", asset));
+        RHI_EXPECT_OK(LoadGltfFromFile("engine/assets/models/pbr_showcase.glb", asset));
         RHI_EXPECT_EQ(asset.primitives.size(), 4u);
         RHI_EXPECT_EQ(asset.materials.size(), 4u);
         RHI_EXPECT_EQ(asset.textures.size(), 8u);
@@ -338,7 +338,7 @@ void TestGltfLoaderGlbJsonAndImageCodecs() {
     // 3.5 加载完整材质示例 GLB assets/models/gltf_materials_showcase.glb，校验完整 glTF 2.0 材质字段解析
     {
         LoadedSceneAsset matAsset;
-        RHI_EXPECT_OK(LoadGltfFromFile("assets/models/gltf_materials_showcase.glb", matAsset));
+        RHI_EXPECT_OK(LoadGltfFromFile("engine/assets/models/gltf_materials_showcase.glb", matAsset));
         RHI_EXPECT_EQ(matAsset.primitives.size(), 7u);
         RHI_EXPECT_EQ(matAsset.materials.size(), 6u);
         RHI_EXPECT_EQ(matAsset.textures.size(), 9u);
@@ -379,7 +379,7 @@ void TestGltfLoaderGlbJsonAndImageCodecs() {
     // 3.6 负向契约：不存在文件 / 损坏 JSON / 非法 GLB 魔数均清晰报错
     {
         LoadedSceneAsset bad;
-        RHI_EXPECT(!LoadGltfFromFile("assets/models/does_not_exist.glb", bad).ok());
+        RHI_EXPECT(!LoadGltfFromFile("engine/assets/models/does_not_exist.glb", bad).ok());
         const std::string junk = "{ invalid json";
         RHI_EXPECT(!LoadGltfFromMemory(
             std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(junk.data()), junk.size()),
@@ -476,7 +476,7 @@ void TestVulkanGltfEndToEndHighEndAndConsistency() {
     constexpr uint32_t kH = 128;
 
     renderer::SceneRendererConfig highEndMeshletCfg = renderer::SceneRendererConfig::HighEnd();
-    highEndMeshletCfg.gltfModelPath = "assets/models/pbr_showcase.glb";
+    highEndMeshletCfg.gltfModelPath = "engine/assets/models/pbr_showcase.glb";
     highEndMeshletCfg.enableHudOverlay = false;
     highEndMeshletCfg.enableCulledDiagnosticPass = true;
     highEndMeshletCfg.workerContextCount = 2;
@@ -589,7 +589,7 @@ void TestVulkanFullGltfMaterialsAndSkybox() {
     // 5.1 全特性渲染 gltf_materials_showcase.glb（IBL + Skybox + NormalMap + PointLights + Bloom + TAA + Hi-Z）
     {
         renderer::SceneRendererConfig ultraCfg = renderer::SceneRendererConfig::HighEnd();
-        ultraCfg.gltfModelPath = "assets/models/gltf_materials_showcase.glb";
+        ultraCfg.gltfModelPath = "engine/assets/models/gltf_materials_showcase.glb";
         ultraCfg.enableHudOverlay = false;
         ultraCfg.enableIbl = true;
         ultraCfg.enableSkybox = true;
@@ -621,7 +621,7 @@ void TestVulkanFullGltfMaterialsAndSkybox() {
     //     以及半透明 BLEND 玻璃板在天空盒与不透明物体前的混合效果
     {
         renderer::SceneRendererConfig cfg = renderer::SceneRendererConfig::HighEnd();
-        cfg.gltfModelPath = "assets/models/gltf_materials_showcase.glb";
+        cfg.gltfModelPath = "engine/assets/models/gltf_materials_showcase.glb";
         cfg.enableHudOverlay = false;
         cfg.enableIbl = true;
         cfg.enableSkybox = true;

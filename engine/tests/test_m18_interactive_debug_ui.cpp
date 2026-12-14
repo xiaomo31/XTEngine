@@ -301,8 +301,8 @@ void TestScenePresetJsonRoundTrip() {
     std::cout << "[M18-2] Testing ScenePreset JSON round-trip, clamping & file I/O...\n";
 
     renderer::SceneRendererConfig orig = renderer::SceneRendererConfig::HighEnd();
-    orig.gltfModelPath = "assets/models/gi_clearcoat_glass_showcase.glb";
-    orig.hdrEnvironmentPath = "assets/env/studio_sunset.hdr";
+    orig.gltfModelPath = "engine/assets/models/gi_clearcoat_glass_showcase.glb";
+    orig.hdrEnvironmentPath = "engine/assets/env/studio_sunset.hdr";
     orig.sunAzimuthDeg = 212.5f;
     orig.sunElevationDeg = 28.0f;
     orig.iblIntensity = 1.75f;
@@ -405,8 +405,8 @@ void TestVulkanLiveTuningAndUiOverlay(rhi::Device& device) {
     constexpr uint32_t kH = 216;
 
     renderer::SceneRendererConfig cfg = renderer::SceneRendererConfig::HighEnd();
-    cfg.gltfModelPath = "assets/models/gi_clearcoat_glass_showcase.glb";
-    cfg.hdrEnvironmentPath = "assets/env/studio_sunset.hdr";
+    cfg.gltfModelPath = "engine/assets/models/gi_clearcoat_glass_showcase.glb";
+    cfg.hdrEnvironmentPath = "engine/assets/env/studio_sunset.hdr";
     cfg.enableHiZOcclusionCulling = true;
     cfg.enableIbl = true;
     cfg.enableSkybox = true;
@@ -529,8 +529,8 @@ void TestPlatformFileDropChain() {
     textSvc->AttachWindow(*host, input.get());
 
     const std::array<std::string, 2> dropped{
-        "assets/models/animated_robot_showcase.glb",
-        "assets/env/studio_sunset.hdr",
+        "engine/assets/models/animated_robot_showcase.glb",
+        "engine/assets/env/studio_sunset.hdr",
     };
     textSvc->SimulateFileDrop(*host, dropped);
 

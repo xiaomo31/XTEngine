@@ -145,7 +145,7 @@ void TestRadianceHdrCodecAndAsset() {
 
     // 加载仓库内置 studio_sunset.hdr 样本
     renderer::assets::LoadedHdrImage studio{};
-    RHI_EXPECT_OK(renderer::assets::LoadRadianceHdrFromFile("assets/env/studio_sunset.hdr", studio));
+    RHI_EXPECT_OK(renderer::assets::LoadRadianceHdrFromFile("engine/assets/env/studio_sunset.hdr", studio));
     RHI_EXPECT_EQ(studio.width, 256u);
     RHI_EXPECT_EQ(studio.height, 128u);
     float maxLuma = 0.0f;
@@ -174,7 +174,7 @@ void TestSrgbColorSpaceAndMipmaps(rhi::Device& dev) {
         cfg.enableCulledDiagnosticPass = false;
         cfg.enableMeshletPipeline = false;
         cfg.enableRayTracedShadows = false;
-        cfg.gltfModelPath = "assets/models/gltf_materials_showcase.glb";
+        cfg.gltfModelPath = "engine/assets/models/gltf_materials_showcase.glb";
         cfg.enableIbl = true;
         cfg.enableSrgbTextures = enableSrgb;
         cfg.enableMipmaps = enableMips;
@@ -232,7 +232,7 @@ void TestGtaoContactOcclusion(rhi::Device& dev) {
         cfg.enableCulledDiagnosticPass = false;
         cfg.enableMeshletPipeline = false;
         cfg.enableRayTracedShadows = enableRt;
-        cfg.gltfModelPath = "assets/models/gltf_materials_showcase.glb";
+        cfg.gltfModelPath = "engine/assets/models/gltf_materials_showcase.glb";
         cfg.enableIbl = true;
         cfg.enableSrgbTextures = true;
         cfg.enableGtao = enableGtao;
@@ -311,7 +311,7 @@ void TestAutoExposureAndExternalHdrIbl(rhi::Device& dev) {
         cfg.enableHudOverlay = false;
         cfg.enableCulledDiagnosticPass = false;
         cfg.enableMeshletPipeline = false;
-        cfg.gltfModelPath = "assets/models/gltf_materials_showcase.glb";
+        cfg.gltfModelPath = "engine/assets/models/gltf_materials_showcase.glb";
         cfg.hdrEnvironmentPath = hdrPath;
         cfg.enableIbl = true;
         cfg.iblIntensity = iblGain;
@@ -368,7 +368,7 @@ void TestAutoExposureAndExternalHdrIbl(rhi::Device& dev) {
     renderer::SceneRendererStats stDim{}, stBright{}, stHdr{};
     auto pxDim = runAutoExposureScenario(0.18f, 0.5f, "", 5, stDim);
     auto pxBright = runAutoExposureScenario(2.60f, 24.0f, "", 5, stBright);
-    auto pxHdr = runAutoExposureScenario(1.0f, 4.0f, "assets/env/studio_sunset.hdr", 5, stHdr);
+    auto pxHdr = runAutoExposureScenario(1.0f, 4.0f, "engine/assets/env/studio_sunset.hdr", 5, stHdr);
 
     RHI_EXPECT(stDim.autoExposureActive);
     RHI_EXPECT(stDim.exposureReadbackValid);

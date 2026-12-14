@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate assets/models/gi_clearcoat_glass_showcase.glb for M15 verification.
+"""Generate engine/assets/models/gi_clearcoat_glass_showcase.glb for M15 verification.
 
 Zero external dependencies (pure Python stdlib).
 Showcases:
@@ -19,7 +19,7 @@ import struct
 import zlib
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-OUT_PATH = os.path.join(ROOT_DIR, "assets", "models", "gi_clearcoat_glass_showcase.glb")
+OUT_PATH = os.path.join(ROOT_DIR, "engine", "assets", "models", "gi_clearcoat_glass_showcase.glb")
 
 
 def encode_png_rgba(width, height, rgba_bytes):

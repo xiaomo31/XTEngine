@@ -160,8 +160,8 @@ double MeanAbsRgbDiff(const std::vector<uint8_t>& a, const std::vector<uint8_t>&
 
 renderer::SceneRendererConfig MakeBaseM16Config() {
     auto cfg = renderer::SceneRendererConfig::HighEnd();
-    cfg.gltfModelPath = "assets/models/gi_clearcoat_glass_showcase.glb";
-    cfg.hdrEnvironmentPath = "assets/env/studio_sunset.hdr";
+    cfg.gltfModelPath = "engine/assets/models/gi_clearcoat_glass_showcase.glb";
+    cfg.hdrEnvironmentPath = "engine/assets/env/studio_sunset.hdr";
     cfg.enableHudOverlay = false;
     cfg.enableIbl = true;
     cfg.enableSkybox = true;

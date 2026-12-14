@@ -116,4 +116,4 @@ def generate_studio_sunset_hdr(out_path, width=256, height=128):
 
 if __name__ == "__main__":
     repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    generate_studio_sunset_hdr(os.path.join(repo, "assets", "env", "studio_sunset.hdr"))
+    generate_studio_sunset_hdr(os.path.join(repo, "engine", "assets", "env", "studio_sunset.hdr"))
