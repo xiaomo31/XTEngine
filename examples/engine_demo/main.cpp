@@ -10,7 +10,7 @@ using xtengine_demo::XTEngineE1Demo;
 
 int main(int argc, char** argv) {
     EngineAppConfig cfg{};
-    cfg.title = "XTEngine E8 — Sunset Harbor Playable 3D Showcase";
+    cfg.title = "XTEngine E15 — Sunset Harbor Open-World Showcase";
     cfg.width = 1280u;
     cfg.height = 720u;
     cfg.headlessMaxFrames = 10u;
@@ -51,10 +51,12 @@ int main(int argc, char** argv) {
             demo.initialLoadScenePath = argv[++i];
         } else if (arg == "--save-scene" && i + 1 < argc) {
             demo.dumpScenePath = argv[++i];
+        } else if (arg == "--pak" && i + 1 < argc) {
+            cfg.autoMountPakPath = argv[++i];
         } else if (arg == "--help" || arg == "-h") {
             std::cout << "Usage: engine_demo [--width W] [--height H] [--frames N] [--play|--edit] "
                          "[--orbit] [--script <so>] [--no-script] [--no-editor] [--no-ui] "
-                         "[--load-scene <path>] [--save-scene <path>]\n"
+                         "[--pak <archive.xtpak>] [--load-scene <path>] [--save-scene <path>]\n"
                          "Play Controls: WASD+Shift+Space=Walk/Jump/Swim, E=Board/Sail Boat, "
                          "T=Day-Night Cycle, N=Weather Preset, B=Drop Crate, R=Wave Mask, "
                          "M=Mute Audio, H=Hot-Reload .so, P=Toggle 3D Scene Editor (PIE), "

@@ -19,6 +19,8 @@
 #include "engine/physics/physics_world.h"
 #include "engine/runtime/mobile_polish.h"
 #include "engine/script/hot_reload_manager.h"
+#include "engine/streaming/save_game.h"
+#include "engine/streaming/world_partition.h"
 #include "engine/terrain/terrain_system.h"
 #include "engine/ui/flex_ui.h"
 #include "engine/ui/ttf_sdf_font.h"
@@ -59,6 +61,10 @@ struct EngineAppConfig {
     bool enableDynamicResolution = false;
     float drsMinScale = 0.70f;
     uint32_t targetRefreshHz = 60u;
+    // E15: .xtpak 零散文件挂载与大世界 World Partition 流式分区
+    bool enableWorldPartition = true;
+    std::string autoMountPakPath;
+    std::vector<uint8_t> autoMountPakBytes;
 };
 
 // E1: XTEngine application runtime orchestrating FixedClock, JobSystem, EventBus, VFS,
@@ -130,6 +136,14 @@ public:
     const ai::AiSystem& GetAi() const noexcept { return ai_; }
     ui::SdfFontAtlas& GetSdfFont() noexcept { return sdfFont_; }
     const ui::SdfFontAtlas& GetSdfFont() const noexcept { return sdfFont_; }
+    streaming::WorldPartitionSystem& GetWorldPartition() noexcept { return worldPartition_; }
+    const streaming::WorldPartitionSystem& GetWorldPartition() const noexcept {
+        return worldPartition_;
+    }
+    streaming::SaveGameManager& GetSaveGame() noexcept { return saveGame_; }
+    const streaming::SaveGameManager& GetSaveGame() const noexcept { return saveGame_; }
+    // E15: Rebinds all runtime subsystems cleanly after World deserialization (zero WaitIdle)
+    void RestoreLoadedWorld();
     const PipelineCacheReport& GetPipelineCacheReport() const noexcept {
         return pipelineCacheReport_;
     }
@@ -214,6 +228,8 @@ private:
     terrain::TerrainSystem terrain_;
     ai::AiSystem ai_;
     ui::SdfFontAtlas sdfFont_{};
+    streaming::WorldPartitionSystem worldPartition_;
+    streaming::SaveGameManager saveGame_;
     FramePacer framePacer_{60u};
     PipelineCacheReport pipelineCacheReport_{};
     HudCollapseStateMachine hudCollapse_{};

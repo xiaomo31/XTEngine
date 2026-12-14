@@ -50,6 +50,7 @@ UPPER_ENGINE_SUBDIRS = (
     "ai",
     "ui",
     "editor",
+    "streaming",
     "runtime",
 )
 

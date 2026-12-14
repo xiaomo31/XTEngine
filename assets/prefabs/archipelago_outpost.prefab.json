@@ -1,0 +1,51 @@
+{
+  "schemaVersion": 1,
+  "assetType": "prefab",
+  "name": "ArchipelagoOutpost",
+  "nodes": [
+    {
+      "nodeIndex": 0,
+      "parentNodeIndex": -1,
+      "name": "OutpostPierBase",
+      "components": {
+        "TagComponent": {"name":"OutpostPierBase"},
+        "TransformComponent": {"position":[0,0.45,0],"rotation":[0,0,0,1],"scale":[3.2,0.9,3.2]},
+        "MeshRendererComponent": {"meshId":0,"materialSlot":1,"color":[0.46,0.39,0.32,1],"visible":true,"meshAssetPath":""},
+        "ColliderComponent": {"shape":0,"halfExtents":[1.6,0.45,1.6],"radius":1.2,"halfHeight":0.45,"isTrigger":false},
+        "RigidBodyComponent": {"motionType":0,"mass":0,"linearDamping":0.05,"angularDamping":0.08,"restitution":0.1,"friction":0.7,"gravityScale":0,"lockRotation":true,"allowSleep":true,"linearVelocity":[0,0,0]}
+      }
+    },
+    {
+      "nodeIndex": 1,
+      "parentNodeIndex": 0,
+      "name": "OutpostBeaconTower",
+      "components": {
+        "TagComponent": {"name":"OutpostBeaconTower"},
+        "TransformComponent": {"position":[0,2.25,0],"rotation":[0,0,0,1],"scale":[0.32,3.6,0.32]},
+        "MeshRendererComponent": {"meshId":2,"materialSlot":0,"color":[0.76,0.72,0.66,1],"visible":true,"meshAssetPath":""}
+      }
+    },
+    {
+      "nodeIndex": 2,
+      "parentNodeIndex": 1,
+      "name": "OutpostBeaconFlame",
+      "components": {
+        "TagComponent": {"name":"OutpostBeaconFlame"},
+        "TransformComponent": {"position":[0,0.56,0],"rotation":[0,0,0,1],"scale":[1.75,0.20,1.75]},
+        "MeshRendererComponent": {"meshId":1,"materialSlot":2,"color":[1.0,0.84,0.40,1],"visible":true,"meshAssetPath":""},
+        "LightComponent": {"kind":0,"color":[1.0,0.78,0.38],"intensity":14.0,"range":22.0,"innerConeDeg":25,"outerConeDeg":45,"enabled":true},
+        "ParticleEmitterComponent": {"active":true,"spawnRatePerSec":16.0,"minLife":0.7,"maxLife":1.5,"initialVelocity":[0,0.85,0],"velocitySpread":0.35,"spawnHalfExtents":[0.16,0.08,0.16],"gravityScale":-0.22,"drag":0.82,"sizeStart":0.07,"sizeEnd":0.02,"colorStart":[1.0,0.88,0.44,0.94],"colorEnd":[1.0,0.42,0.12,0.0],"softDepthFade":0.25,"stretchScale":1.0,"additiveBlend":true,"velocityStretch":false,"oceanBounce":false,"cameraAnchored":false}
+      }
+    },
+    {
+      "nodeIndex": 3,
+      "parentNodeIndex": 0,
+      "name": "OutpostSupplyCrate",
+      "components": {
+        "TagComponent": {"name":"OutpostSupplyCrate"},
+        "TransformComponent": {"position":[0.38,0.82,0.32],"rotation":[0,0.22,0,0.975],"scale":[0.24,0.72,0.24]},
+        "MeshRendererComponent": {"meshId":0,"materialSlot":1,"color":[0.68,0.46,0.24,1],"visible":true,"meshAssetPath":""}
+      }
+    }
+  ]
+}

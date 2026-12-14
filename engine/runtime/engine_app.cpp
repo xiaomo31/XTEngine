@@ -87,7 +87,32 @@ void EngineApp::ToggleImmersiveHud() noexcept {
     }
 }
 
+void EngineApp::RestoreLoadedWorld() {
+    worldPartition_.ResetRuntimeEntities(nullptr);
+    if (sceneRenderer_) {
+        bridge_.Reset(sceneRenderer_.get(), &assets_);
+        sceneRenderer_->ResetParticles();
+        sceneRenderer_->ResetWaterWake();
+    }
+    physics_.ResetRuntimeState();
+    animSystem_.Reset();
+    audio_.ResetWorldBindings();
+    particles_.Reset();
+    terrain_.Reset(&physics_);
+    ai_.Reset();
+    (void)world_.UpdateTransformHierarchy();
+    world_.SnapshotPreviousTransforms();
+    OnWorldRestored(world_);
+    terrain_.SyncWorld(world_, config_.enablePhysics ? &physics_ : nullptr, sceneRenderer_.get());
+    if (config_.enablePhysics) {
+        physics_.SyncBroadphase(world_);
+        ai_.BakeNavMesh(world_, physics_);
+    }
+    animSystem_.Update(world_, 0.0f, config_.enablePhysics ? &physics_ : nullptr, nullptr);
+}
+
 void EngineApp::ShutdownAll() {
+    worldPartition_.Shutdown();
     scripts_.UnloadModule(&world_, &audio_, &debugUi_);
     audio_.Shutdown();
     if (sceneRenderer_) {
@@ -130,6 +155,19 @@ int EngineApp::Run(const EngineAppConfig& config) {
     vfs_.Mount("assets://", config_.assetsMountRoot);
     vfs_.Mount("res://", config_.assetsMountRoot);
     vfs_.Mount("user://", config_.userMountRoot);
+    if (!config_.autoMountPakBytes.empty()) {
+        std::string pakErr;
+        if (vfs_.MountPakMemory(config_.autoMountPakBytes, "assets://", 20, "apk://harbor.xtpak",
+                                &pakErr) == 0u) {
+            rhi::platform::AndroidNativeBridge::LogError(
+                "XTEngine", ("MountPakMemory failed: " + pakErr).c_str());
+        }
+    } else if (!config_.autoMountPakPath.empty()) {
+        std::string pakErr;
+        if (vfs_.MountPak(config_.autoMountPakPath, "assets://", 20, &pakErr) != 0u) {
+            (void)vfs_.MountPak(config_.autoMountPakPath, "res://", 20);
+        }
+    }
     scripts_.SetShadowDirectory(config_.enableGameplayHotReload
                                     ? (config_.userMountRoot + "/.hotreload")
                                     : std::string{});
@@ -339,6 +377,11 @@ int EngineApp::Run(const EngineAppConfig& config) {
         initSummary +=
             " | Audio=" + aSt.backendName + "(" + std::to_string(aSt.sampleRate) + "Hz)";
     }
+    const auto mountedPaks = vfs_.GetMountedPaks();
+    if (!mountedPaks.empty()) {
+        initSummary += " | Pak=" + mountedPaks.front().sourceLabel + "(" +
+                       std::to_string(mountedPaks.front().entryCount) + " files)";
+    }
     logInf(initSummary);
 
     // Wire E5 Animation Event -> E6 3D Spatial Audio one-shots + E14 Wet Beach Footprint Decals
@@ -427,6 +470,7 @@ int EngineApp::Run(const EngineAppConfig& config) {
     }
     editor_.SetEnabled(config_.enableEditor);
     editor_.SetWorldRestoredCallback([this](ecs::World& w) {
+        worldPartition_.ResetRuntimeEntities(nullptr);
         physics_.ResetRuntimeState();
         animSystem_.Reset();
         audio_.ResetWorldBindings();
@@ -446,6 +490,7 @@ int EngineApp::Run(const EngineAppConfig& config) {
         animSystem_.Update(w, 0.0f, config_.enablePhysics ? &physics_ : nullptr, nullptr);
     });
     scripts_.SetWorldRestoredCallback([this](ecs::World& w) {
+        worldPartition_.ResetRuntimeEntities(nullptr);
         if (sceneRenderer_) {
             bridge_.Reset(sceneRenderer_.get(), &assets_);
             sceneRenderer_->ResetParticles();
@@ -893,6 +938,13 @@ int EngineApp::Run(const EngineAppConfig& config) {
             if (!dropped.empty()) {
                 OnFilesDropped(std::vector<std::string>(dropped.begin(), dropped.end()));
             }
+        }
+
+        // E15: Non-blocking Open-World 2D Grid WorldPartition streaming (< 1.5ms budget, zero WaitIdle)
+        if (config_.enableWorldPartition && worldPartition_.GetCellCount() > 0u) {
+            const auto cp = sceneRenderer_->GetCamera().GetPosition();
+            worldPartition_.Update(world_, vfs_, jobs_, {cp.x, cp.y, cp.z}, &assets_,
+                                   sceneRenderer_.get());
         }
 
         // Poll FileWatcher hot-reloads & pump frame-budgeted async GPU asset uploads (ENG-C-06)
