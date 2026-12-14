@@ -9,11 +9,11 @@
 #include <string>
 #include <vector>
 
-#include "engine/assets/prefab.h"
-#include "engine/core/math.h"
-#include "engine/ecs/components.h"
-#include "engine/ecs/world.h"
-#include "engine/runtime/engine_app.h"
+#include "assets/prefab.h"
+#include "core/math.h"
+#include "ecs/components.h"
+#include "ecs/world.h"
+#include "runtime/engine_app.h"
 
 namespace sunset_harbor {
 

@@ -2,7 +2,7 @@
 #include <cstdio>
 #include <cstring>
 
-#include "engine/script/gameplay_abi.h"
+#include "script/gameplay_abi.h"
 
 #ifndef HARBOR_GAMEPLAY_VARIANT
 #define HARBOR_GAMEPLAY_VARIANT 1u

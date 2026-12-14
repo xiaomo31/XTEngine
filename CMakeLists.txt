@@ -6,47 +6,47 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_library(rhi_core STATIC
-    engine/rhi/core/format_info.cpp
-    engine/rhi/core/caps_validator.cpp
-    engine/rhi/core/command_context.cpp
-    engine/rhi/core/descriptor_cache.cpp
-    engine/rhi/core/resource_pool.cpp
+    engine/source/rhi/core/format_info.cpp
+    engine/source/rhi/core/caps_validator.cpp
+    engine/source/rhi/core/command_context.cpp
+    engine/source/rhi/core/descriptor_cache.cpp
+    engine/source/rhi/core/resource_pool.cpp
 )
-target_include_directories(rhi_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(rhi_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/engine/source)
 
 add_library(rhi_backends STATIC
-    engine/rhi/backends/device_factory.cpp
-    engine/rhi/backends/null/null_device.cpp
-    engine/rhi/backends/null/null_queue.cpp
-    engine/rhi/backends/null/null_command_list.cpp
-    engine/rhi/backends/null/null_transfer.cpp
-    engine/rhi/backends/null/null_pipeline.cpp
-    engine/rhi/backends/null/null_bindless_transient.cpp
-    engine/rhi/backends/null/null_raytracing.cpp
-    engine/rhi/backends/null/null_swapchain.cpp
-    engine/rhi/backends/vulkan/vk_loader.cpp
-    engine/rhi/backends/vulkan/vk_convert.cpp
-    engine/rhi/backends/vulkan/vk_device.cpp
-    engine/rhi/backends/vulkan/vk_pipeline.cpp
-    engine/rhi/backends/vulkan/vk_bindless_rt.cpp
-    engine/rhi/backends/vulkan/vk_queue_cmd.cpp
-    engine/rhi/backends/vulkan/vk_swapchain.cpp
+    engine/source/rhi/backends/device_factory.cpp
+    engine/source/rhi/backends/null/null_device.cpp
+    engine/source/rhi/backends/null/null_queue.cpp
+    engine/source/rhi/backends/null/null_command_list.cpp
+    engine/source/rhi/backends/null/null_transfer.cpp
+    engine/source/rhi/backends/null/null_pipeline.cpp
+    engine/source/rhi/backends/null/null_bindless_transient.cpp
+    engine/source/rhi/backends/null/null_raytracing.cpp
+    engine/source/rhi/backends/null/null_swapchain.cpp
+    engine/source/rhi/backends/vulkan/vk_loader.cpp
+    engine/source/rhi/backends/vulkan/vk_convert.cpp
+    engine/source/rhi/backends/vulkan/vk_device.cpp
+    engine/source/rhi/backends/vulkan/vk_pipeline.cpp
+    engine/source/rhi/backends/vulkan/vk_bindless_rt.cpp
+    engine/source/rhi/backends/vulkan/vk_queue_cmd.cpp
+    engine/source/rhi/backends/vulkan/vk_swapchain.cpp
 )
-target_include_directories(rhi_backends PRIVATE engine/third_party)
+target_include_directories(rhi_backends PRIVATE engine/source/third_party)
 target_link_libraries(rhi_backends PUBLIC rhi_core)
 find_package(Threads REQUIRED)
 target_link_libraries(rhi_backends PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
 
 add_library(rhi_platform STATIC
-    engine/rhi/platform/vulkan_wsi.cpp
-    engine/rhi/platform/window_host.cpp
-    engine/rhi/platform/android_window_host.cpp
-    engine/rhi/platform/display_manager.cpp
-    engine/rhi/platform/input_system.cpp
-    engine/rhi/platform/text_clipboard.cpp
-    engine/rhi/platform/power_present.cpp
+    engine/source/rhi/platform/vulkan_wsi.cpp
+    engine/source/rhi/platform/window_host.cpp
+    engine/source/rhi/platform/android_window_host.cpp
+    engine/source/rhi/platform/display_manager.cpp
+    engine/source/rhi/platform/input_system.cpp
+    engine/source/rhi/platform/text_clipboard.cpp
+    engine/source/rhi/platform/power_present.cpp
 )
-target_include_directories(rhi_platform PRIVATE engine/third_party)
+target_include_directories(rhi_platform PRIVATE engine/source/third_party)
 target_link_libraries(rhi_platform PUBLIC rhi_core ${CMAKE_DL_LIBS})
 
 # 自动探测桌面 GLFW 或 SDL2 窗口库（均未安装时自动回退 Headless）
@@ -63,118 +63,115 @@ else()
 endif()
 
 add_library(minimal_renderer STATIC
-    engine/renderer/minimal_renderer.cpp
-    engine/renderer/scene_renderer.cpp
-    engine/renderer/scene_preset.cpp
-    engine/renderer/ui/debug_ui.cpp
-    engine/renderer/assets/meshlet_builder.cpp
-    engine/renderer/assets/gltf_loader.cpp
-    engine/renderer/assets/hdr_loader.cpp
-    engine/renderer/assets/ktx2_loader.cpp
-    engine/renderer/graph/gpu_profiler.cpp
-    engine/renderer/graph/render_graph.cpp
-    engine/renderer/passes/gpu_driven_culler.cpp
-    engine/renderer/passes/hiz_pyramid_pass.cpp
-    engine/renderer/passes/gtao_pass.cpp
-    engine/renderer/passes/csm_shadow_pass.cpp
-    engine/renderer/passes/local_shadow_pass.cpp
-    engine/renderer/passes/clustered_light_pass.cpp
-    engine/renderer/passes/ssr_pass.cpp
-    engine/renderer/passes/ibl_baker.cpp
-    engine/renderer/passes/atmosphere_pass.cpp
-    engine/renderer/passes/ocean_pass.cpp
-    engine/renderer/passes/particle_pass.cpp
-    engine/renderer/passes/terrain_foliage_pass.cpp
-    engine/renderer/passes/water_wake_pass.cpp
-    engine/renderer/passes/eco_prop_pass.cpp
-    engine/renderer/passes/decal_pass.cpp
-    engine/renderer/passes/skybox_pass.cpp
-    engine/renderer/passes/skinning_pass.cpp
-    engine/renderer/passes/velocity_pass.cpp
-    engine/renderer/passes/visbuffer_pass.cpp
-    engine/renderer/passes/volumetric_fog_pass.cpp
-    engine/renderer/passes/gi_pass.cpp
-    engine/renderer/passes/restir_di_pass.cpp
-    engine/renderer/passes/cinematic_post_pass.cpp
-    engine/renderer/passes/post_process_pass.cpp
-    engine/renderer/passes/meshlet_pass.cpp
-    engine/renderer/passes/debug_hud_pass.cpp
-    engine/renderer/scene/fps_camera.cpp
-    engine/renderer/scene/gltf_animator.cpp
+    engine/source/renderer/minimal_renderer.cpp
+    engine/source/renderer/scene_renderer.cpp
+    engine/source/renderer/scene_preset.cpp
+    engine/source/renderer/ui/debug_ui.cpp
+    engine/source/renderer/assets/meshlet_builder.cpp
+    engine/source/renderer/assets/gltf_loader.cpp
+    engine/source/renderer/assets/hdr_loader.cpp
+    engine/source/renderer/assets/ktx2_loader.cpp
+    engine/source/renderer/graph/gpu_profiler.cpp
+    engine/source/renderer/graph/render_graph.cpp
+    engine/source/renderer/passes/gpu_driven_culler.cpp
+    engine/source/renderer/passes/hiz_pyramid_pass.cpp
+    engine/source/renderer/passes/gtao_pass.cpp
+    engine/source/renderer/passes/csm_shadow_pass.cpp
+    engine/source/renderer/passes/local_shadow_pass.cpp
+    engine/source/renderer/passes/clustered_light_pass.cpp
+    engine/source/renderer/passes/ssr_pass.cpp
+    engine/source/renderer/passes/ibl_baker.cpp
+    engine/source/renderer/passes/atmosphere_pass.cpp
+    engine/source/renderer/passes/ocean_pass.cpp
+    engine/source/renderer/passes/particle_pass.cpp
+    engine/source/renderer/passes/terrain_foliage_pass.cpp
+    engine/source/renderer/passes/water_wake_pass.cpp
+    engine/source/renderer/passes/eco_prop_pass.cpp
+    engine/source/renderer/passes/decal_pass.cpp
+    engine/source/renderer/passes/skybox_pass.cpp
+    engine/source/renderer/passes/skinning_pass.cpp
+    engine/source/renderer/passes/velocity_pass.cpp
+    engine/source/renderer/passes/visbuffer_pass.cpp
+    engine/source/renderer/passes/volumetric_fog_pass.cpp
+    engine/source/renderer/passes/gi_pass.cpp
+    engine/source/renderer/passes/restir_di_pass.cpp
+    engine/source/renderer/passes/cinematic_post_pass.cpp
+    engine/source/renderer/passes/post_process_pass.cpp
+    engine/source/renderer/passes/meshlet_pass.cpp
+    engine/source/renderer/passes/debug_hud_pass.cpp
+    engine/source/renderer/scene/fps_camera.cpp
+    engine/source/renderer/scene/gltf_animator.cpp
 )
 target_link_libraries(minimal_renderer PUBLIC rhi_core Threads::Threads)
 
 add_library(xtengine STATIC
-    engine/core/job_system.cpp
-    engine/core/vfs.cpp
-    engine/core/reflect.cpp
-    engine/assets/file_watcher.cpp
-    engine/assets/asset_manager.cpp
-    engine/assets/prefab.cpp
-    engine/assets/pak.cpp
-    engine/ecs/world.cpp
-    engine/ecs/render_scene_bridge.cpp
-    engine/physics/dynamic_bvh.cpp
-    engine/physics/ocean_height_field.cpp
-    engine/physics/narrow_phase.cpp
-    engine/physics/joints.cpp
-    engine/physics/cloth_solver.cpp
-    engine/physics/physics_world.cpp
-    engine/animation/pose.cpp
-    engine/animation/blend_tree.cpp
-    engine/animation/ik_solver.cpp
-    engine/animation/procedural_humanoid.cpp
-    engine/animation/animation_system.cpp
-    engine/audio/wav_codec.cpp
-    engine/audio/audio_mixer.cpp
-    engine/audio/audio_engine.cpp
-    engine/audio/backends/null_audio_backend.cpp
-    engine/audio/backends/aaudio_backend.cpp
-    engine/audio/backends/alsa_backend.cpp
-    engine/script/hot_reload_manager.cpp
-    engine/script/xtscript_vm.cpp
-    engine/gameplay/quest_system.cpp
-    engine/gameplay/dialogue_system.cpp
-    engine/vfx/particle_system.cpp
-    engine/terrain/terrain_system.cpp
-    engine/ai/nav_world.cpp
-    engine/ai/behavior_tree.cpp
-    engine/ai/boids_system.cpp
-    engine/ai/ai_system.cpp
-    engine/ui/ttf_sdf_font.cpp
-    engine/ui/flex_ui.cpp
-    engine/editor/undo_stack.cpp
-    engine/editor/gizmo_3d.cpp
-    engine/editor/editor_context.cpp
-    engine/streaming/world_partition.cpp
-    engine/streaming/save_game.cpp
-    engine/net/udp_transport.cpp
-    engine/net/loopback_transport.cpp
-    engine/net/reliability.cpp
-    engine/net/replication.cpp
-    engine/runtime/mobile_polish.cpp
-    engine/runtime/engine_app.cpp
+    engine/source/core/job_system.cpp
+    engine/source/core/vfs.cpp
+    engine/source/core/reflect.cpp
+    engine/source/assets/file_watcher.cpp
+    engine/source/assets/asset_manager.cpp
+    engine/source/assets/prefab.cpp
+    engine/source/assets/pak.cpp
+    engine/source/ecs/world.cpp
+    engine/source/ecs/render_scene_bridge.cpp
+    engine/source/physics/dynamic_bvh.cpp
+    engine/source/physics/ocean_height_field.cpp
+    engine/source/physics/narrow_phase.cpp
+    engine/source/physics/joints.cpp
+    engine/source/physics/cloth_solver.cpp
+    engine/source/physics/physics_world.cpp
+    engine/source/animation/pose.cpp
+    engine/source/animation/blend_tree.cpp
+    engine/source/animation/ik_solver.cpp
+    engine/source/animation/procedural_humanoid.cpp
+    engine/source/animation/animation_system.cpp
+    engine/source/audio/wav_codec.cpp
+    engine/source/audio/audio_mixer.cpp
+    engine/source/audio/audio_engine.cpp
+    engine/source/audio/backends/null_audio_backend.cpp
+    engine/source/audio/backends/aaudio_backend.cpp
+    engine/source/audio/backends/alsa_backend.cpp
+    engine/source/script/hot_reload_manager.cpp
+    engine/source/script/xtscript_vm.cpp
+    engine/source/gameplay/quest_system.cpp
+    engine/source/gameplay/dialogue_system.cpp
+    engine/source/vfx/particle_system.cpp
+    engine/source/terrain/terrain_system.cpp
+    engine/source/ai/nav_world.cpp
+    engine/source/ai/behavior_tree.cpp
+    engine/source/ai/boids_system.cpp
+    engine/source/ai/ai_system.cpp
+    engine/source/ui/ttf_sdf_font.cpp
+    engine/source/ui/flex_ui.cpp
+    engine/source/editor/undo_stack.cpp
+    engine/source/editor/gizmo_3d.cpp
+    engine/source/editor/editor_context.cpp
+    engine/source/streaming/world_partition.cpp
+    engine/source/streaming/save_game.cpp
+    engine/source/net/udp_transport.cpp
+    engine/source/net/loopback_transport.cpp
+    engine/source/net/reliability.cpp
+    engine/source/net/replication.cpp
+    engine/source/runtime/mobile_polish.cpp
+    engine/source/runtime/engine_app.cpp
 )
 target_link_libraries(xtengine PUBLIC minimal_renderer rhi_platform rhi_backends Threads::Threads)
 
 add_library(harbor_gameplay SHARED games/sunset_harbor/modules/harbor_gameplay.cpp)
-target_include_directories(harbor_gameplay PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(harbor_gameplay PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/engine/source)
 set_target_properties(harbor_gameplay PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
-
-add_executable(window_app examples/window_app/main.cpp)
-target_link_libraries(window_app PRIVATE rhi_backends rhi_platform minimal_renderer)
 
 add_executable(sunset_harbor
     games/sunset_harbor/src/harbor_game_world.cpp
     games/sunset_harbor/src/harbor_game_update.cpp
     games/sunset_harbor/src/harbor_game_ui.cpp
     games/sunset_harbor/src/game_entry.cpp
-    engine/runtime/entry/desktop_main.cpp
+    engine/source/runtime/entry/desktop_main.cpp
 )
 target_link_libraries(sunset_harbor PRIVATE xtengine)
 
-add_executable(xtcook tools/xtcook_main.cpp engine/assets/pak.cpp engine/core/vfs.cpp)
-target_include_directories(xtcook PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_executable(xtcook engine/tools/xtcook_main.cpp engine/source/assets/pak.cpp engine/source/core/vfs.cpp)
+target_include_directories(xtcook PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/engine/source)
 
 enable_testing()
 foreach(test_name
@@ -200,7 +197,7 @@ foreach(test_name
     test_m21_visibility_buffer
     test_m22_atmosphere_clouds
     test_m23_fft_ocean)
-    add_executable(${test_name} tests/${test_name}.cpp)
+    add_executable(${test_name} engine/tests/${test_name}.cpp)
     target_link_libraries(${test_name} PRIVATE rhi_backends minimal_renderer)
     add_test(NAME ${test_name} COMMAND ${test_name} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endforeach()
@@ -209,7 +206,7 @@ foreach(plat_test_name
     test_vulkan_backend
     test_window_platform
     test_m18_interactive_debug_ui)
-    add_executable(${plat_test_name} tests/${plat_test_name}.cpp)
+    add_executable(${plat_test_name} engine/tests/${plat_test_name}.cpp)
     target_link_libraries(${plat_test_name} PRIVATE rhi_backends rhi_platform minimal_renderer)
     add_test(NAME ${plat_test_name} COMMAND ${plat_test_name} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endforeach()
@@ -234,7 +231,7 @@ foreach(eng_test_name
     test_e16_xtscript_quest_dialogue
     test_e17_joints_xpbd_cloth
     test_e18_restir_lan_replication)
-    add_executable(${eng_test_name} tests/${eng_test_name}.cpp)
+    add_executable(${eng_test_name} engine/tests/${eng_test_name}.cpp)
     target_link_libraries(${eng_test_name} PRIVATE xtengine)
     add_test(NAME ${eng_test_name} COMMAND ${eng_test_name} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endforeach()

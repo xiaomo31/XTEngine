@@ -1,7 +1,7 @@
 #include <memory>
 #include <string>
 
-#include "engine/runtime/app_entry.h"
+#include "runtime/app_entry.h"
 #include "games/sunset_harbor/src/harbor_game.h"
 
 namespace engine::runtime {
