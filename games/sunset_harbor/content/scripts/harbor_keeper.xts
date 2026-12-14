@@ -50,7 +50,7 @@ fn onAcceptQuest(self, arg) {
 
 fn onGiftLantern(self, arg) {
     let pos = ecs.getPos(self);
-    let spawned = ecs.spawnPrefab("assets://assets/prefabs/harbor_lantern.prefab.json",
+    let spawned = ecs.spawnPrefab("game://prefabs/harbor_lantern.prefab.json",
                                   pos[0] + 1.6, pos[1] - 0.15, pos[2] + 1.1);
     vfx.burst(pos[0] + 1.6, pos[1] + 1.5, pos[2] + 1.1, 48, 0.98, 0.82, 0.42, 2.8);
     audio.play3d("BuoyBell", pos[0], pos[1] + 1.0, pos[2], 0.72, 1.25);
@@ -63,7 +63,7 @@ fn onClaimReward(self, arg) {
     let pos = ecs.getPos(self);
     if (!rewardSpawned) {
         rewardSpawned = true;
-        ecs.spawnPrefab("assets://assets/prefabs/harbor_lantern.prefab.json",
+        ecs.spawnPrefab("game://prefabs/harbor_lantern.prefab.json",
                         pos[0] - 1.5, pos[1] - 0.15, pos[2] + 1.2);
     }
     onFireworks(self, "reward");

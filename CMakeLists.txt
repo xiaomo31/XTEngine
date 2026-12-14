@@ -157,15 +157,20 @@ add_library(xtengine STATIC
 )
 target_link_libraries(xtengine PUBLIC minimal_renderer rhi_platform rhi_backends Threads::Threads)
 
-add_library(harbor_gameplay SHARED examples/gameplay_module/harbor_gameplay.cpp)
+add_library(harbor_gameplay SHARED games/sunset_harbor/modules/harbor_gameplay.cpp)
 target_include_directories(harbor_gameplay PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 set_target_properties(harbor_gameplay PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 
 add_executable(window_app examples/window_app/main.cpp)
 target_link_libraries(window_app PRIVATE rhi_backends rhi_platform minimal_renderer)
 
-add_executable(engine_demo examples/engine_demo/main.cpp)
-target_link_libraries(engine_demo PRIVATE xtengine)
+add_executable(sunset_harbor
+    games/sunset_harbor/src/harbor_game_world.cpp
+    games/sunset_harbor/src/harbor_game_update.cpp
+    games/sunset_harbor/src/harbor_game_ui.cpp
+    games/sunset_harbor/src/main.cpp
+)
+target_link_libraries(sunset_harbor PRIVATE xtengine)
 
 add_executable(xtcook tools/xtcook_main.cpp engine/assets/pak.cpp engine/core/vfs.cpp)
 target_include_directories(xtcook PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -236,4 +241,4 @@ target_compile_definitions(test_e7_reflect_hotreload PRIVATE XTENGINE_CXX="${CMA
 add_dependencies(test_e7_reflect_hotreload harbor_gameplay)
 add_dependencies(test_e8_playable_demo harbor_gameplay)
 add_dependencies(test_e15_pak_streaming_savegame xtcook)
-add_dependencies(engine_demo harbor_gameplay)
+add_dependencies(sunset_harbor harbor_gameplay)

@@ -12,7 +12,7 @@
 #include <vector>
 
 #include "engine/rhi/platform/android_window_host.h"
-#include "examples/engine_demo/harbor_demo_app.h"
+#include "games/sunset_harbor/src/harbor_game.h"
 
 namespace {
 
@@ -182,13 +182,14 @@ void RunEngineThread(AndroidActivityState* state) {
     cfg.drsMinScale = 0.70f;
     cfg.targetRefreshHz = 60u;
     cfg.assetsMountRoot = state->internalDataPath;
+    cfg.gameContentRoot = state->internalDataPath;
     cfg.userMountRoot = state->internalDataPath;
     cfg.autoMountPakBytes = std::move(apkPakBytes);
     if (!state->nativeLibDir.empty()) {
         cfg.gameplayModulePath = state->nativeLibDir + "/libharbor_gameplay.so";
     }
 
-    xtengine_demo::XTEngineE1Demo demo;
+    sunset_harbor::HarborGame demo;
     const int rc = demo.Run(cfg);
     rhi::platform::AndroidNativeBridge::LogInfo(
         "XTEngine", ("Engine thread finished with code " + std::to_string(rc)).c_str());

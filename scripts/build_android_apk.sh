@@ -151,6 +151,9 @@ SRCS=(
     engine/net/replication.cpp
     engine/runtime/mobile_polish.cpp
     engine/runtime/engine_app.cpp
+    games/sunset_harbor/src/harbor_game_world.cpp
+    games/sunset_harbor/src/harbor_game_update.cpp
+    games/sunset_harbor/src/harbor_game_ui.cpp
     android/jni/android_main.cpp
 )
 
@@ -223,7 +226,7 @@ echo "=== [2/6] Linking libxtengine_android.so & libharbor_gameplay.so (16KB ELF
 "$CXX" -std=c++20 -shared -fPIC -O2 -Wall -Wextra \
     -Wl,-z,max-page-size=16384 -Wl,--build-id=sha1 \
     -I"$ROOT_DIR" \
-    examples/gameplay_module/harbor_gameplay.cpp \
+    games/sunset_harbor/modules/harbor_gameplay.cpp \
     -lm \
     -o "$LIB_DIR/libharbor_gameplay.so"
 
@@ -278,7 +281,7 @@ XTCOOK_BIN="$BUILD_DIR/xtcook_host"
     tools/xtcook_main.cpp engine/assets/pak.cpp engine/core/vfs.cpp \
     -o "$XTCOOK_BIN"
 HARBOR_PAK="$BUILD_DIR/harbor.xtpak"
-"$XTCOOK_BIN" pack "$ROOT_DIR/assets" "$HARBOR_PAK" --prefix assets
+"$XTCOOK_BIN" pack "$ROOT_DIR/games/sunset_harbor/content" "$HARBOR_PAK" --add "$ROOT_DIR/assets" assets
 "$XTCOOK_BIN" verify "$HARBOR_PAK"
 
 echo "=== [4/6] Assembling aligned APK (4B resources.arsc, 16KB .so, single harbor.xtpak) ==="

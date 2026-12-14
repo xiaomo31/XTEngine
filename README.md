@@ -64,11 +64,13 @@
   - `engine/streaming/`：E15 `world_partition.{h,cpp}`（开放世界 2D 网格滞回防抖分区流式、`JobSystem` 后台异步解析 `.prefab.json`、`< 1.5 ms` 分片激活、远景 HLOD 代理自动切换与延迟零 `WaitIdle` 回收）与 `save_game.{h,cpp}`（`XTSAVE01` 4 槽位 AutoSave + Manual 1–3 原子写盘、IEEE CRC32 + FastLz 压缩、断电 `.tmp` 隔离与事务性暂存世界校验）
   - `engine/net/`：E18 零依赖局域网 ECS 多人同步模块（`transport.h` + `udp_transport.cpp` 非阻塞 IPv4 POSIX UDP 严格隔离、`loopback_transport.cpp` 确定性丢包/抖动仿真网络、`reliability.{h,cpp}` 16-bit 序号 + 32-bit ACK 位图可靠双通道与 `replication.{h,cpp}` 基于 `ReflectionRegistry` 的位掩码差量快照 + FastLz 压缩、客户端输入预测纠偏、100ms 远端插值与零鬼影断线回收）
   - `engine/runtime/`：`engine_app.{h,cpp}`（整合 `ReflectionRegistry`、`FixedClock`、`JobSystem`、`EventBus`、`VFS`、`AssetManager`、`World`、`PhysicsWorld`、`AnimationSystem`、`AudioEngine`、`HotReloadManager`、`ParticleSystem`、`TerrainSystem`、`AiSystem`、`SdfFontAtlas`、`WorldPartitionSystem`、`SaveGameManager`、`RenderSceneBridge`、`EditorContext`、`SceneRenderer` 与 `WindowHost` 的统一应用主循环基类）与 `mobile_polish.{h,cpp}`（E13 Vulkan `PipelineCacheStore` VFS 持久化/损坏自愈、`FramePacer` 60/90/120Hz 帧步调与 DRS 预算联动、`PinchGestureRecognizer`、`HudCollapseStateMachine`、Android JNI 触觉微震与进程 RSS 监控）
-- `tools/xtcook_main.cpp`：E15 零依赖 `.xtpak` 离线打包与校验 CLI（`build/xtcook pack/list/verify`，支持 `FastLz` 无损压缩与全量 TOC/Payload CRC32 校验）
-- `examples/gameplay_module/harbor_gameplay.cpp`：E7/E8 实时热重载 C++ 玩法动态库示范（编译至 `build/libharbor_gameplay.so`，实现 `HarborBeaconPulse` 航标灯脉冲、`OrreryHarmonicDriver` 星象仪谐波/3D 音频音高反射调制与 `SeaCrystalCollectible` 5 处海上信标收集玩法，支持运行期原地重编亚秒热生效）
-- `examples/engine_demo/main.cpp`：XTEngine E8 端到端可玩 3D 日落海岛港口示范工程（整合 E1～E7 与 M1～M23：可操控 15 骨骼关节 KCC 角色、`E` 键登船驾驶带白帆与 6 点 M23 FFT 海洋浮力的木帆船、`SeaCrystalCollectible` 5 处海上信标收集、3D 空间海浪/浮标钟/脚步/溅水音频、`T` 动态昼夜与 `N` 四套天气海况预设、自动热重载 `build/libharbor_gameplay.so`，清爽游玩态 HUD 支持 `P` 键一键无损切换至全功能内置 3D 场景编辑器）
+- `tools/xtcook_main.cpp`：E15 零依赖 `.xtpak` 离线打包与校验 CLI（`build/xtcook pack/list/verify`，支持 `--add <dir> <prefix>` 多目录合包、`FastLz` 无损压缩与全量 TOC/Payload CRC32 校验）
+- `games/sunset_harbor/`：**Sunset Harbor** 旗舰 3D 开放世界游戏项目（独立自包含逻辑与内容，严格单向依赖 `engine/`，受 `scripts/ci_check.py` 反向引用守卫，挂载专属 `game://` VFS）：
+  - `games/sunset_harbor/src/`：模块化游戏主逻辑（`harbor_game.h`、`harbor_game_world.cpp`、`harbor_game_update.cpp`、`harbor_game_ui.cpp`、`main.cpp`，编译至 `build/sunset_harbor`）：可操控 15 骨骼关节 KCC 角色、`E` 键登船驾驶带 XPBD 实景风帆与 6 点 M23 FFT 海洋浮力的木帆船、五岛 CDLOD 生态地形与互动尾迹、百灯港夜 M28 ReSTIR DI、UDP `:7777` 局域网联机、4 槽位原子存档、中英文 SDF Flex HUD/任务/对话与 `P` 键一键无缝切换 3D 场景编辑器
+  - `games/sunset_harbor/modules/harbor_gameplay.cpp`：E7 实时热重载 C++ 玩法动态库（编译至 `build/libharbor_gameplay.so`，支持运行期原地重编亚秒热生效）
+  - `games/sunset_harbor/content/`：游戏专属资产内容（`prefabs/`、`scripts/`、`dialogues/`，经 `game://` VFS 挂载并由 `xtcook` 打入单文件 `harbor.xtpak`）
 - `examples/window_app/main.cpp`：端到端高阶场景窗口主循环示例（默认启用 `SceneRendererConfig::HighEnd()`，支持 `--gltf <path>`、`--hdr <path>`、`--width <w>`、`--height <h>`、`--orbit` / `--no-orbit`、`--hiz`、`--ibl`、`--skybox`、`--normal-map`、`--point-lights`、`--soft-shadows`、`--bloom`、`--taa`、`--srgb`、`--mipmaps`、`--gtao`、`--auto-exposure`、`--csm`、`--prefer-csm`、`--clustered-lights`、`--ssr`、`--volumetric-fog`、`--fog-density <f>`、`--fog-anisotropy <f>`、`--gi`、`--gi-intensity <f>`、`--no-motion-vectors`、`--anim-speed <f>`、`--pause-anim`、`--no-anim`、`--ultra`、`--debug-view <final|depth|normal|albedo|rm|shadow|ao|meshlet|ssr|clusters|velocity|volumetric|gi>`、`--no-profiler`、`--dump-graph <dot>`、`--dump-trace <json>` 参数；真窗口模式默认开启自动环绕，支持左键/触屏拖拽旋转视角、`WASD`/`QE`/滚轮漫游、`O`/`Space` 开关自动环绕、`1`～`9` 切换 BL/RT/MESH/GTAO/AE/CSM/SSR/CLUSTER/FOG、`I` 开关实时 GI、`M`/`N` 暂停与切换动画倍速、`V`/`0` 切换/重置 13 种调试视图、`P` 开关 GPU 剖析面板、`G` 导出拓扑/Trace 与 `Esc` 退出）
-- `scripts/ci_check.py`：`T-01` 原生类型与 `WaitIdle` CI 静态契约扫描脚本
+- `scripts/ci_check.py`：`T-01` 四层依赖、禁止 `engine/` 反向引用 `games/` / `examples/`、零原生图形与 POSIX Socket 头文件泄漏及帧内零 `WaitIdle` CI 静态契约扫描脚本
 - `tests/`：
   - `test_m1_core_device` / `test_m2_m3_barriers_transfer` / `test_m4_m7_pipeline_query_lost` / `test_m8_m9_bindless_transient_rt`：RHI 核心契约套件
   - `test_vulkan_backend`：真实 Vulkan 后端 M1～M9 全量端到端测试（开启 `VK_LAYER_KHRONOS_validation` 零报错验证）
@@ -114,19 +116,19 @@
 
 ## 构建与运行
 
-默认构建并运行全部 44 套契约/Vulkan 端到端测试、`xtcook`、`libharbor_gameplay.so`、`window_app` 与 `engine_demo`：
+默认构建并运行全部 44 套契约/Vulkan 端到端测试、`xtcook`、`libharbor_gameplay.so`、`window_app` 与 `sunset_harbor`：
 
 ```bash
 make test
-# 打包并校验单文件 .xtpak 资产归档，并直接从 .xtpak 启动日落港示范：
-./build/xtcook pack assets build/harbor.xtpak --prefix assets
+# 打包并校验单文件 .xtpak 资产归档（合包 games/sunset_harbor/content + 共享 assets/），并直接从 .xtpak 启动日落港：
+./build/xtcook pack games/sunset_harbor/content build/harbor.xtpak --add assets assets
 ./build/xtcook verify build/harbor.xtpak
-./build/engine_demo --pak build/harbor.xtpak --frames 6
+./build/sunset_harbor --pak build/harbor.xtpak --frames 6
 # 在多 ICD 环境中按需指定 Lavapipe 覆盖全特性（Mesh/Task + RayTracingPipeline + RayQuery）：
 VK_ICD_FILENAMES=$PREFIX/share/vulkan/icd.d/lvp_icd.aarch64.json ./build/test_vulkan_backend
-# 启动 XTEngine 交互式引擎示范（支持 +/- 实时增删 ECS 实体，S/L 读写 .scene.json，Tab 显隐检查器）：
-make USE_GLFW=1 build/engine_demo
-DISPLAY=:0 ./build/engine_demo
+# 启动 Sunset Harbor 3D 开放世界游戏（支持 +/- 实时增删实体，P 切 3D 场景编辑器，Tab 显隐检查器）：
+make USE_GLFW=1 build/sunset_harbor
+DISPLAY=:0 ./build/sunset_harbor
 
 # 在 Termux 中原地编译并签名独立 Android 原生窗口 APK（零 Java NativeActivity + VK_KHR_android_surface + 单文件 assets/harbor.xtpak 零解压直挂）：
 make android-apk

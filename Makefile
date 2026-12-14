@@ -192,7 +192,7 @@ TEST_BINS := \
 
 .PHONY: all shaders android-apk test ci clean
 
-all: $(TEST_BINS) build/libharbor_gameplay.so build/xtcook build/window_app build/engine_demo
+all: $(TEST_BINS) build/libharbor_gameplay.so build/xtcook build/window_app build/sunset_harbor
 
 shaders:
 	python3 scripts/compile_shaders.py
@@ -212,7 +212,7 @@ build/libxtengine.a: $(ENGINE_OBJS)
 	@mkdir -p $(dir $@)
 	ar rcs $@ $^
 
-build/libharbor_gameplay.so: examples/gameplay_module/harbor_gameplay.cpp engine/script/gameplay_abi.h
+build/libharbor_gameplay.so: games/sunset_harbor/modules/harbor_gameplay.cpp engine/script/gameplay_abi.h
 	@mkdir -p $(dir $@)
 	$(CXX) -std=c++20 -shared -fPIC -Wall -Wextra -O2 -I. $< -o $@
 
@@ -244,11 +244,18 @@ build/window_app: examples/window_app/main.cpp build/librhi.a
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $< build/librhi.a $(LDFLAGS) -o $@
 
-build/engine_demo: examples/engine_demo/main.cpp examples/engine_demo/harbor_demo_app.h build/libxtengine.a build/librhi.a build/libharbor_gameplay.so
-	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $< build/libxtengine.a build/librhi.a $(LDFLAGS) -o $@
+SUNSET_HARBOR_SRCS := \
+	games/sunset_harbor/src/harbor_game_world.cpp \
+	games/sunset_harbor/src/harbor_game_update.cpp \
+	games/sunset_harbor/src/harbor_game_ui.cpp \
+	games/sunset_harbor/src/main.cpp
+SUNSET_HARBOR_OBJS := $(patsubst %.cpp,build/%.o,$(SUNSET_HARBOR_SRCS))
 
--include $(LIB_DEPS)
+build/sunset_harbor: $(SUNSET_HARBOR_OBJS) build/libxtengine.a build/librhi.a build/libharbor_gameplay.so
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(SUNSET_HARBOR_OBJS) build/libxtengine.a build/librhi.a $(LDFLAGS) -o $@
+
+-include $(LIB_DEPS) $(SUNSET_HARBOR_OBJS:.o=.d)
 
 test: all ci
 	@for bin in $(TEST_BINS); do \
@@ -257,9 +264,9 @@ test: all ci
 	done
 	@echo "=== Running build/window_app ==="
 	./build/window_app
-	@echo "=== Running build/engine_demo ==="
-	./build/engine_demo --frames 6
-	@echo "ALL XTENGINE RHI, RENDERER, ECS & APP TESTS PASSED!"
+	@echo "=== Running build/sunset_harbor ==="
+	./build/sunset_harbor --frames 6
+	@echo "ALL XTENGINE RHI, RENDERER, ECS & GAME TESTS PASSED!"
 
 ci:
 	python3 scripts/ci_check.py

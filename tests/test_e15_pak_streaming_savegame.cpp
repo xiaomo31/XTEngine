@@ -84,13 +84,14 @@ void TestPakVfsAndCook() {
                     "FastLz decompression is bit-exact");
     }
 
-    // 1b. Pack real repo assets/ directory via ./build/xtcook CLI & verify with xtcook verify
+    // 1b. Pack real Sunset Harbor content/ + shared assets/ via ./build/xtcook CLI & verify
     const std::filesystem::path basePakPath = tmpDir / "harbor_base.xtpak";
     const std::string packCmd =
-        "./build/xtcook pack assets " + basePakPath.string() + " --prefix assets";
+        "./build/xtcook pack games/sunset_harbor/content " + basePakPath.string() +
+        " --add assets assets";
     const int packRc = std::system(packCmd.c_str());
     EXPECT_TRUE(packRc == 0 && std::filesystem::exists(basePakPath),
-                "xtcook pack creates harbor_base.xtpak from assets/");
+                "xtcook pack creates harbor_base.xtpak from games/sunset_harbor/content + assets/");
 
     const std::string verifyCmd = "./build/xtcook verify " + basePakPath.string();
     const int verifyRc = std::system(verifyCmd.c_str());
@@ -112,7 +113,7 @@ void TestPakVfsAndCook() {
                      std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(patchNote.data()),
                                               patchNote.size()));
         pb.AddMemory(
-            "assets/prefabs/harbor_lantern.prefab.json",
+            "prefabs/harbor_lantern.prefab.json",
             std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(patchedPrefab.data()),
                                      patchedPrefab.size()));
         engine::assets::PakBuildStats st{};
@@ -125,12 +126,12 @@ void TestPakVfsAndCook() {
     const uint32_t mBase = vfs.MountPak(basePakPath.string(), "pak://", 10, &err);
     const uint32_t mPatch = vfs.MountPak(patchPakPath.string(), "pak://", 20, &err);
     EXPECT_TRUE(mBase != 0u && mPatch != 0u, "Vfs::MountPak mounts base + patch paks");
-    EXPECT_TRUE(vfs.Exists("pak://assets/prefabs/archipelago_outpost.prefab.json"),
+    EXPECT_TRUE(vfs.Exists("pak://prefabs/archipelago_outpost.prefab.json"),
                 "Vfs::Exists locates outpost prefab inside mounted .xtpak");
 
     // Verify high-priority override wins, while non-overridden files come from base pak byte-exact
     std::string patchedRead;
-    EXPECT_TRUE(vfs.ReadText("pak://assets/prefabs/harbor_lantern.prefab.json", patchedRead) &&
+    EXPECT_TRUE(vfs.ReadText("pak://prefabs/harbor_lantern.prefab.json", patchedRead) &&
                     patchedRead == "{\"patched\":true,\"version\":2}",
                 "Higher-priority patch .xtpak overrides base .xtpak entry");
 
@@ -142,7 +143,7 @@ void TestPakVfsAndCook() {
     // Unmount patch -> base harbor_lantern.prefab.json shines through again!
     EXPECT_TRUE(vfs.UnmountPak(mPatch), "Vfs::UnmountPak removes patch overlay cleanly");
     std::string restoredLantern;
-    EXPECT_TRUE(vfs.ReadText("pak://assets/prefabs/harbor_lantern.prefab.json", restoredLantern) &&
+    EXPECT_TRUE(vfs.ReadText("pak://prefabs/harbor_lantern.prefab.json", restoredLantern) &&
                     restoredLantern.find("HarborLanternPost") != std::string::npos,
                 "Unmounting patch restores base .xtpak harbor_lantern.prefab.json");
 
@@ -219,7 +220,8 @@ void TestWorldPartition3x3SoakAndVulkan() {
 
     engine::Vfs vfs;
     std::string err;
-    EXPECT_TRUE(vfs.MountPak(basePakPath.string(), "assets://", 20, &err) != 0u,
+    EXPECT_TRUE(vfs.MountPak(basePakPath.string(), "assets://", 20, &err) != 0u &&
+                    vfs.MountPak(basePakPath.string(), "game://", 20, &err) != 0u,
                 "Mount harbor_base.xtpak for WorldPartition streaming test");
 
     engine::JobSystem jobs;
@@ -298,7 +300,7 @@ void TestWorldPartition3x3SoakAndVulkan() {
             d.cellX = cx;
             d.cellZ = cz;
             d.cellName = "Grid_" + std::to_string(cx) + "_" + std::to_string(cz);
-            d.prefabVfsPath = "assets://assets/prefabs/archipelago_outpost.prefab.json";
+            d.prefabVfsPath = "game://prefabs/archipelago_outpost.prefab.json";
             d.enableHlodProxy = true;
             d.hlodPrimitiveMeshId = 2u;
             wp.RegisterCell(d);
@@ -415,6 +417,7 @@ void TestSaveGameAtomicMultiSlot() {
     engine::Vfs vfs;
     vfs.Mount("user://", saveUserRoot.string());
     vfs.Mount("assets://", ".");
+    vfs.Mount("game://", "games/sunset_harbor/content");
 
     engine::JobSystem jobs;
     jobs.Initialize(1u);
@@ -455,7 +458,7 @@ void TestSaveGameAtomicMultiSlot() {
     engine::streaming::WorldPartitionCellDesc cellD{};
     cellD.cellX = 0;
     cellD.cellZ = 0;
-    cellD.prefabVfsPath = "assets://assets/prefabs/archipelago_outpost.prefab.json";
+    cellD.prefabVfsPath = "game://prefabs/archipelago_outpost.prefab.json";
     wp.RegisterCell(cellD);
     wp.Update(world, vfs, jobs, {0.0f, 0.0f, 0.0f});
     wp.WaitForPendingParses();

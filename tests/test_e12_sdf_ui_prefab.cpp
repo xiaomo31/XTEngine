@@ -320,15 +320,16 @@ void TestPrefabHierarchyAndOverridePropagation() {
     // Mount VFS to workspace root + temp scratch output dir
     Vfs vfs;
     vfs.Mount("assets://", ".");
+    vfs.Mount("game://", "games/sunset_harbor/content");
     const std::string scratchDir = "build/e12_prefab_test_tmp";
     std::filesystem::create_directories(scratchDir);
     vfs.Mount("user://", scratchDir);
 
-    const std::string lanternPath = "assets://assets/prefabs/harbor_lantern.prefab.json";
+    const std::string lanternPath = "game://prefabs/harbor_lantern.prefab.json";
     PrefabAsset lanternProto{};
     std::string err;
     EXPECT_TRUE(LoadPrefabFromVfs(vfs, lanternPath, lanternProto, &err),
-                "Loaded shipped assets/prefabs/harbor_lantern.prefab.json via VFS");
+                "Loaded shipped games/sunset_harbor/content/prefabs/harbor_lantern.prefab.json via VFS");
     EXPECT_TRUE(lanternProto.nodes.size() == 2u, "HarborLantern prefab has 2-level hierarchy");
 
     World world;

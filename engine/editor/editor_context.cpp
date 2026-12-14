@@ -1001,7 +1001,10 @@ void EditorContext::BuildInspectorPanel(ecs::World& world, renderer::SceneRender
             } else if (pfAct == 2) {
                 assets::PrefabAsset lantern{};
                 std::string err;
-                const std::string lanternPath = "assets://assets/prefabs/harbor_lantern.prefab.json";
+                const std::string lanternPath =
+                    vfs.Exists("game://prefabs/harbor_lantern.prefab.json")
+                        ? "game://prefabs/harbor_lantern.prefab.json"
+                        : "assets://assets/prefabs/harbor_lantern.prefab.json";
                 if (assets::LoadPrefabFromVfs(vfs, lanternPath, lantern, &err)) {
                     const auto& cam = renderer.GetCamera();
                     const auto cPos = cam.GetPosition();
