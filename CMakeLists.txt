@@ -110,6 +110,7 @@ add_library(xtengine STATIC
     engine/assets/file_watcher.cpp
     engine/assets/asset_manager.cpp
     engine/assets/prefab.cpp
+    engine/assets/pak.cpp
     engine/ecs/world.cpp
     engine/ecs/render_scene_bridge.cpp
     engine/physics/dynamic_bvh.cpp
@@ -139,6 +140,8 @@ add_library(xtengine STATIC
     engine/editor/undo_stack.cpp
     engine/editor/gizmo_3d.cpp
     engine/editor/editor_context.cpp
+    engine/streaming/world_partition.cpp
+    engine/streaming/save_game.cpp
     engine/runtime/mobile_polish.cpp
     engine/runtime/engine_app.cpp
 )
@@ -153,6 +156,9 @@ target_link_libraries(window_app PRIVATE rhi_backends rhi_platform minimal_rende
 
 add_executable(engine_demo examples/engine_demo/main.cpp)
 target_link_libraries(engine_demo PRIVATE xtengine)
+
+add_executable(xtcook tools/xtcook_main.cpp engine/assets/pak.cpp engine/core/vfs.cpp)
+target_include_directories(xtcook PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
 enable_testing()
 foreach(test_name
@@ -207,7 +213,8 @@ foreach(eng_test_name
     test_e11_navmesh_ai_boids
     test_e12_sdf_ui_prefab
     test_e13_mobile_polish
-    test_e14_wake_ecology_decals)
+    test_e14_wake_ecology_decals
+    test_e15_pak_streaming_savegame)
     add_executable(${eng_test_name} tests/${eng_test_name}.cpp)
     target_link_libraries(${eng_test_name} PRIVATE xtengine)
     add_test(NAME ${eng_test_name} COMMAND ${eng_test_name} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
@@ -215,4 +222,5 @@ endforeach()
 target_compile_definitions(test_e7_reflect_hotreload PRIVATE XTENGINE_CXX="${CMAKE_CXX_COMPILER}")
 add_dependencies(test_e7_reflect_hotreload harbor_gameplay)
 add_dependencies(test_e8_playable_demo harbor_gameplay)
+add_dependencies(test_e15_pak_streaming_savegame xtcook)
 add_dependencies(engine_demo harbor_gameplay)

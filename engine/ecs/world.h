@@ -6,6 +6,7 @@
 #include <string_view>
 #include <typeindex>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -129,7 +130,9 @@ public:
     uint32_t UpdateTransformHierarchy();
 
     // Zero-dependency .scene.json serialization & lossless deserialization (ENG-C-10)
-    std::string SerializeSceneJson() const;
+    // Optional excludePackedIds skips transient entities (e.g. E15 WorldPartition streamed cells).
+    std::string SerializeSceneJson(
+        const std::unordered_set<uint64_t>* excludePackedIds = nullptr) const;
     bool DeserializeSceneJson(std::string_view json, std::string* outErr = nullptr);
 
 private:

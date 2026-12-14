@@ -131,17 +131,40 @@ void RunEngineThread(AndroidActivityState* state) {
                      " | libs=" + state->nativeLibDir)
                         .c_str());
 
-    // Unpack bundled APK glTF models + HDR environment + Prefabs once into app-private storage so
-    // AssetManager / gltf_loader / hdr_loader / PrefabSystem access physical files with zero latency.
+    // E15: Prefer zero-extraction direct mount of single-file assets/harbor.xtpak from APK!
+    // Falls back to legacy ExtractAssetDirectory only if harbor.xtpak is absent.
+    std::vector<uint8_t> apkPakBytes;
     if (state->activity && state->activity->assetManager) {
-        const std::filesystem::path dataRoot(state->internalDataPath);
-        ExtractAssetDirectory(state->activity->assetManager, "env", dataRoot);
-        ExtractAssetDirectory(state->activity->assetManager, "models", dataRoot);
-        ExtractAssetDirectory(state->activity->assetManager, "prefabs", dataRoot);
+        AAsset* pakAsset =
+            AAssetManager_open(state->activity->assetManager, "harbor.xtpak", AASSET_MODE_BUFFER);
+        if (pakAsset) {
+            const off_t pakLen = AAsset_getLength(pakAsset);
+            if (pakLen > 0) {
+                apkPakBytes.resize(static_cast<size_t>(pakLen));
+                const int readN =
+                    AAsset_read(pakAsset, apkPakBytes.data(), static_cast<size_t>(pakLen));
+                if (readN != static_cast<int>(pakLen)) {
+                    apkPakBytes.clear();
+                }
+            }
+            AAsset_close(pakAsset);
+        }
+        if (!apkPakBytes.empty()) {
+            rhi::platform::AndroidNativeBridge::LogInfo(
+                "XTEngine",
+                ("E15: Direct-mounted harbor.xtpak from APK (" +
+                 std::to_string(apkPakBytes.size() / 1024u) + " KB, zero loose-file extraction)")
+                    .c_str());
+        } else {
+            const std::filesystem::path dataRoot(state->internalDataPath);
+            ExtractAssetDirectory(state->activity->assetManager, "env", dataRoot);
+            ExtractAssetDirectory(state->activity->assetManager, "models", dataRoot);
+            ExtractAssetDirectory(state->activity->assetManager, "prefabs", dataRoot);
+        }
     }
 
     engine::runtime::EngineAppConfig cfg{};
-    cfg.title = "XTEngine E13 — Sunset Harbor (Android Native)";
+    cfg.title = "XTEngine E15 — Sunset Harbor (Android Native)";
     cfg.width = 1280u;
     cfg.height = 720u;
     cfg.dynamicEntityCapacity = 256u;
@@ -160,6 +183,7 @@ void RunEngineThread(AndroidActivityState* state) {
     cfg.targetRefreshHz = 60u;
     cfg.assetsMountRoot = state->internalDataPath;
     cfg.userMountRoot = state->internalDataPath;
+    cfg.autoMountPakBytes = std::move(apkPakBytes);
     if (!state->nativeLibDir.empty()) {
         cfg.gameplayModulePath = state->nativeLibDir + "/libharbor_gameplay.so";
     }

@@ -504,8 +504,17 @@ uint32_t World::UpdateTransformHierarchy() {
     return updatedCount;
 }
 
-std::string World::SerializeSceneJson() const {
-    const std::vector<EntityId> alive = GetAliveEntities();
+std::string World::SerializeSceneJson(
+    const std::unordered_set<uint64_t>* excludePackedIds) const {
+    std::vector<EntityId> alive = GetAliveEntities();
+    if (excludePackedIds && !excludePackedIds->empty()) {
+        alive.erase(std::remove_if(alive.begin(), alive.end(),
+                                   [&](EntityId e) {
+                                       return excludePackedIds->find(e.Pack()) !=
+                                              excludePackedIds->end();
+                                   }),
+                    alive.end());
+    }
     std::unordered_map<uint64_t, int> idToIndex;
     idToIndex.reserve(alive.size());
     for (size_t i = 0; i < alive.size(); ++i) {

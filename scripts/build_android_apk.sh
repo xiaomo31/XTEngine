@@ -107,6 +107,7 @@ SRCS=(
     engine/assets/file_watcher.cpp
     engine/assets/asset_manager.cpp
     engine/assets/prefab.cpp
+    engine/assets/pak.cpp
     engine/ecs/world.cpp
     engine/ecs/render_scene_bridge.cpp
     engine/physics/dynamic_bvh.cpp
@@ -136,6 +137,8 @@ SRCS=(
     engine/editor/undo_stack.cpp
     engine/editor/gizmo_3d.cpp
     engine/editor/editor_context.cpp
+    engine/streaming/world_partition.cpp
+    engine/streaming/save_game.cpp
     engine/runtime/mobile_polish.cpp
     engine/runtime/engine_app.cpp
     android/jni/android_main.cpp
@@ -259,15 +262,24 @@ aapt2 link \
     -o "$BUILD_DIR/base.apk" \
     "$BUILD_DIR/res_flat/res.zip"
 
-echo "=== [4/6] Assembling aligned APK (4B resources.arsc, 16KB uncompressed .so, assets/) ==="
-python3 - "$BUILD_DIR/base.apk" "$ROOT_DIR/assets" "$BUILD_DIR/lib" "$BUILD_DIR/unsigned_aligned.apk" <<'PY'
+echo "=== [3.5/6] Cooking single-file assets/harbor.xtpak via xtcook (E15 zero-extraction) ==="
+XTCOOK_BIN="$BUILD_DIR/xtcook_host"
+"$CXX" -std=c++20 -O2 -Wall -Wextra -I"$ROOT_DIR" \
+    tools/xtcook_main.cpp engine/assets/pak.cpp engine/core/vfs.cpp \
+    -o "$XTCOOK_BIN"
+HARBOR_PAK="$BUILD_DIR/harbor.xtpak"
+"$XTCOOK_BIN" pack "$ROOT_DIR/assets" "$HARBOR_PAK" --prefix assets
+"$XTCOOK_BIN" verify "$HARBOR_PAK"
+
+echo "=== [4/6] Assembling aligned APK (4B resources.arsc, 16KB .so, single harbor.xtpak) ==="
+python3 - "$BUILD_DIR/base.apk" "$HARBOR_PAK" "$BUILD_DIR/lib" "$BUILD_DIR/unsigned_aligned.apk" <<'PY'
 import os
 import struct
 import sys
 import zipfile
 import zlib
 
-base_apk, assets_dir, lib_root, out_apk = sys.argv[1:5]
+base_apk, harbor_pak, lib_root, out_apk = sys.argv[1:5]
 
 def write_aligned_zip(out_path, entries):
     """Write a ZIP archive where STORED entries have exact byte alignment on file payload offset."""
@@ -338,13 +350,9 @@ for root, _, files in sorted(os.walk(lib_root)):
         with open(full, 'rb') as fp:
             entries.append((rel, fp.read(), zipfile.ZIP_STORED, 16384))
 
-# 3. Runtime glTF models & HDR skybox under assets/
-for root, _, files in sorted(os.walk(assets_dir)):
-    for fn in sorted(files):
-        full = os.path.join(root, fn)
-        rel = 'assets/' + os.path.relpath(full, assets_dir).replace(os.sep, '/')
-        with open(full, 'rb') as fp:
-            entries.append((rel, fp.read(), zipfile.ZIP_DEFLATED, 1))
+# 3. Single-file E15 .xtpak binary archive (STORED + 4-byte aligned for zero-extraction direct AAsset read)
+with open(harbor_pak, 'rb') as fp:
+    entries.append(('assets/harbor.xtpak', fp.read(), zipfile.ZIP_STORED, 4))
 
 write_aligned_zip(out_apk, entries)
 print(f'    Assembled {len(entries)} entries into {out_apk} ({os.path.getsize(out_apk) / 1024:.1f} KB)')

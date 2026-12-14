@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <filesystem>
 #include <fstream>
 #include <thread>
 
@@ -88,6 +89,7 @@ void AssetManager::RegisterWatchIfEnabled(const std::string& vfsPath,
 void AssetManager::DispatchDecodeJob(Entry& entry, bool isHotReload) {
     const AssetId id = entry.id;
     const AssetKind kind = entry.kind;
+    const std::string vfsPath = entry.vfsPath;
     const std::string resolvedPath = entry.resolvedPath;
     const bool srgb = entry.srgb;
 
@@ -96,15 +98,24 @@ void AssetManager::DispatchDecodeJob(Entry& entry, bool isHotReload) {
         entry.state.store(AssetState::Loading, std::memory_order_release);
     }
 
-    auto work = [this, id, kind, resolvedPath, srgb, isHotReload]() {
+    auto work = [this, id, kind, vfsPath, resolvedPath, srgb, isHotReload]() {
         DecodedPayload payload{};
         payload.id = id;
         payload.kind = kind;
         payload.isHotReload = isHotReload;
 
-        if (kind == AssetKind::Mesh) {
+        std::vector<uint8_t> rawBytes;
+        const bool readViaVfs = (vfs_ != nullptr);
+        const bool hasBytes = readViaVfs ? vfs_->ReadBinary(vfsPath, rawBytes)
+                                         : ReadFileBytes(resolvedPath, rawBytes);
+
+        if (!hasBytes || rawBytes.empty()) {
+            payload.ok = false;
+            payload.errorMessage = "Failed to read asset bytes via VFS: " + vfsPath;
+        } else if (kind == AssetKind::Mesh) {
             renderer::assets::LoadedSceneAsset gltf{};
-            const rhi::Result r = renderer::assets::LoadGltfFromFile(resolvedPath, gltf);
+            const std::string baseDir = std::filesystem::path(resolvedPath).parent_path().string();
+            const rhi::Result r = renderer::assets::LoadGltfFromMemory(rawBytes, baseDir, gltf);
             if (!r.ok() || gltf.primitives.empty() || gltf.vertices.empty() ||
                 gltf.indices.empty()) {
                 payload.ok = false;
@@ -138,10 +149,10 @@ void AssetManager::DispatchDecodeJob(Entry& entry, bool isHotReload) {
             }
         } else if (kind == AssetKind::Texture) {
             payload.texSrgb = srgb;
-            const std::string ext = ToLowerExt(resolvedPath);
+            const std::string ext = ToLowerExt(vfsPath);
             if (ext == ".ktx2") {
                 const rhi::Result r =
-                    renderer::assets::LoadKtx2FromFile(resolvedPath, payload.texKtx2);
+                    renderer::assets::LoadKtx2FromMemory(rawBytes, payload.texKtx2);
                 if (r.ok() && !payload.texKtx2.mipLevels.empty()) {
                     payload.ok = true;
                     payload.texWidth = payload.texKtx2.width;
@@ -154,31 +165,25 @@ void AssetManager::DispatchDecodeJob(Entry& entry, bool isHotReload) {
                     payload.errorMessage = r.ok() ? "Empty KTX2 texture" : r.message;
                 }
             } else {
-                std::vector<uint8_t> rawBytes;
-                if (!ReadFileBytes(resolvedPath, rawBytes)) {
-                    payload.ok = false;
-                    payload.errorMessage = "Failed to read texture file: " + resolvedPath;
+                renderer::assets::LoadedTexture decoded{};
+                const rhi::Result r = renderer::assets::DecodeImageBytes(rawBytes, decoded);
+                if (r.ok() && decoded.width > 0u && decoded.height > 0u) {
+                    payload.ok = true;
+                    payload.texWidth = decoded.width;
+                    payload.texHeight = decoded.height;
+                    payload.texMipCount = 1u;
+                    payload.texCompressed = false;
+                    payload.texFormat =
+                        srgb ? rhi::Format::RGBA8UnormSrgb : rhi::Format::RGBA8Unorm;
+                    payload.texRgba8 = std::move(decoded.rgba8);
                 } else {
-                    renderer::assets::LoadedTexture decoded{};
-                    const rhi::Result r = renderer::assets::DecodeImageBytes(rawBytes, decoded);
-                    if (r.ok() && decoded.width > 0u && decoded.height > 0u) {
-                        payload.ok = true;
-                        payload.texWidth = decoded.width;
-                        payload.texHeight = decoded.height;
-                        payload.texMipCount = 1u;
-                        payload.texCompressed = false;
-                        payload.texFormat =
-                            srgb ? rhi::Format::RGBA8UnormSrgb : rhi::Format::RGBA8Unorm;
-                        payload.texRgba8 = std::move(decoded.rgba8);
-                    } else {
-                        payload.ok = false;
-                        payload.errorMessage = r.ok() ? "Decoded empty image" : r.message;
-                    }
+                    payload.ok = false;
+                    payload.errorMessage = r.ok() ? "Decoded empty image" : r.message;
                 }
             }
         } else if (kind == AssetKind::EnvironmentHdr) {
             const rhi::Result r =
-                renderer::assets::LoadRadianceHdrFromFile(resolvedPath, payload.envHdr);
+                renderer::assets::LoadRadianceHdrFromMemory(rawBytes, payload.envHdr);
             if (r.ok() && payload.envHdr.width > 0u && payload.envHdr.height > 0u) {
                 payload.ok = true;
             } else {

@@ -128,6 +128,10 @@ protected:
             r->GetCamera().SetPosition(6.6f, 5.5f, 13.6f);
             r->GetCamera().SetAngles(-0.36f, -0.31f);
         }
+
+        // E15: Register outer archipelago WorldPartition streaming cells & inspect SaveGame slots
+        RegisterArchipelagoPartitionCells();
+        (void)GetSaveGame().InspectAllSlots(GetVfs());
     }
 
     void OnWorldRestored(World& world) override {
@@ -758,11 +762,14 @@ protected:
                 ++total;
                 if (sb.stateTag != 0) ++collected;
             });
-        // E13: Tactile haptic feedback when collecting a Sea Beacon
+        // E13 + E15: Tactile haptic feedback & atomic AutoSave (Slot 0) when collecting a Sea Beacon
         if (collected > lastCollectedBeacons_) {
             (void)TriggerHaptic(HapticPattern::BeaconCollect);
+            lastCollectedBeacons_ = collected;
+            SaveGameToSlot(world, streaming::SaveGameManager::kAutoSaveSlot, true);
+        } else {
+            lastCollectedBeacons_ = collected;
         }
-        lastCollectedBeacons_ = collected;
 
         const ui::SafeAreaInsets safe{16.0f, 14.0f, 16.0f, 16.0f};
         bool captured = false;
@@ -840,21 +847,21 @@ protected:
         ui::UiCanvas::EvaluateAndEmit(bar, font, viewportW, viewportH, safe, pointer,
                                       outOverlayVerts, &clicked, &captured);
 
-        // 2. 居中双语暂停、预制体工坊与 E13 移动端性能面板（Flex 弹性列布局）
+        // 2. 居中双语暂停、多槽位原子存档、预制体工坊与 E13/E15 实机调优面板（Flex 弹性列布局）
         if (pauseMenuOpen_) {
             auto menu = ui::UiCanvas::MakePanel("e12_pause_menu", ui::FlexDirection::Column,
-                                                {0.04f, 0.07f, 0.13f, 0.93f}, 18.0f, 16.0f, 9.0f);
+                                                {0.04f, 0.07f, 0.13f, 0.94f}, 16.0f, 12.0f, 7.0f);
             menu.interactive = true;
             menu.style.anchor = ui::FlexAnchor::Center;
-            menu.style.minWidth = std::min(460.0f, viewportW - 48.0f);
+            menu.style.minWidth = std::min(480.0f, viewportW - 44.0f);
             menu.style.borderWidth = 2.0f;
             menu.style.borderColor = {0.32f, 0.84f, 0.98f, 0.85f};
 
             auto hdr = ui::UiCanvas::MakeLabel(
                 "menu_hdr",
-                chineseUi_ ? "日落海岛 · 菜单与移动实机调优 (E12/E13)"
-                           : "SUNSET HARBOR · MENU & MOBILE POLISH (E12/E13)",
-                20.0f, {1.0f, 0.90f, 0.56f, 1.0f});
+                chineseUi_ ? "日落海岛 · 存档 / 分区流式 / 实机调优 (E12-E15)"
+                           : "SUNSET HARBOR · SAVES / STREAMING / POLISH (E12-E15)",
+                18.5f, {1.0f, 0.90f, 0.56f, 1.0f});
             hdr.style.centerText = true;
             menu.AddChild(std::move(hdr));
 
@@ -863,45 +870,124 @@ protected:
             const auto fp = GetFramePacer().GetStats();
             const auto drs = GetRenderer() ? GetRenderer()->GetDrsTelemetry()
                                            : renderer::SceneRenderer::DrsTelemetry{};
+            const auto wp = GetWorldPartition().GetStats();
+            const auto paks = GetVfs().GetMountedPaks();
             const uint64_t rssMb = ReadProcessRssKb() / 1024u;
 
-            char statBuf[180];
+            char statBuf[200];
             if (chineseUi_) {
                 std::snprintf(statBuf, sizeof(statBuf),
-                              "SDF 字形 %u/%u | 缓存:%s | DRS:%s(%d%%) | %uHz | RAM:%lluMB",
-                              fs.activeGlyphs, fs.capacity, pc.StateLabel(),
-                              drs.enabled ? "开" : "关",
+                              "缓存:%s | DRS:%s(%d%%) %uHz | 分区:%u/%u(HLOD %u) | %s | %lluMB",
+                              pc.StateLabel(), drs.enabled ? "开" : "关",
                               static_cast<int>(drs.currentScale * 100.0f + 0.5f),
-                              fp.targetRefreshHz, static_cast<unsigned long long>(rssMb));
+                              fp.targetRefreshHz, wp.loadedCells, wp.totalCells, wp.hlodProxyCells,
+                              paks.empty() ? "散文件" : "PAK",
+                              static_cast<unsigned long long>(rssMb));
             } else {
                 std::snprintf(statBuf, sizeof(statBuf),
-                              "SDF %u/%u | PCache:%s | DRS:%s(%d%%) | %uHz | RAM:%lluMB",
-                              fs.activeGlyphs, fs.capacity, pc.StateLabel(),
-                              drs.enabled ? "ON" : "OFF",
+                              "PC:%s | DRS:%s(%d%%) %uHz | WP:%u/%u(HLOD %u) | %s | %lluMB | SDF:%u",
+                              pc.StateLabel(), drs.enabled ? "ON" : "OFF",
                               static_cast<int>(drs.currentScale * 100.0f + 0.5f),
-                              fp.targetRefreshHz, static_cast<unsigned long long>(rssMb));
+                              fp.targetRefreshHz, wp.loadedCells, wp.totalCells, wp.hlodProxyCells,
+                              paks.empty() ? "LOOSE" : "XTPAK",
+                              static_cast<unsigned long long>(rssMb), fs.activeGlyphs);
             }
-            menu.AddChild(ui::UiCanvas::MakeLabel("menu_sdf_stat", statBuf, 14.5f,
+            menu.AddChild(ui::UiCanvas::MakeLabel("menu_sdf_stat", statBuf, 13.5f,
                                                   {0.62f, 0.92f, 0.96f, 1.0f}));
 
             menu.AddChild(ui::UiCanvas::MakeButton(
-                "menu_resume", chineseUi_ ? "继续探索  (RESUME)" : "RESUME EXPLORATION", 16.5f,
+                "menu_resume", chineseUi_ ? "继续探索  (RESUME)" : "RESUME EXPLORATION", 15.5f,
                 {0.14f, 0.36f, 0.44f, 0.95f}));
+
+            // E15: Multi-Slot Atomic Save / Load (Slot 0 AutoSave + Slots 1..3 Manual)
+            const auto& slots = GetSaveGame().GetCachedSlots();
+            auto slotRow = ui::UiCanvas::MakePanel("menu_save_slots", ui::FlexDirection::Row,
+                                                   {0.0f, 0.0f, 0.0f, 0.0f}, 0.0f, 0.0f, 6.0f);
+            slotRow.style.borderWidth = 0.0f;
+            for (uint32_t s = 0u; s < streaming::SaveGameManager::kSlotCount; ++s) {
+                const bool sel = (selectedSaveSlot_ == s);
+                const bool hasValid = slots[s].exists && slots[s].valid;
+                char sLbl[48];
+                if (s == 0u) {
+                    std::snprintf(sLbl, sizeof(sLbl), "%s%s",
+                                  chineseUi_ ? "自动" : "AUTO", hasValid ? " *" : "");
+                } else {
+                    std::snprintf(sLbl, sizeof(sLbl), "%s%u%s",
+                                  chineseUi_ ? "槽" : "S", s, hasValid ? " *" : "");
+                }
+                const ui::UiColor bg = sel ? ui::UiColor{0.52f, 0.36f, 0.14f, 0.96f}
+                                           : (hasValid ? ui::UiColor{0.16f, 0.28f, 0.38f, 0.94f}
+                                                       : ui::UiColor{0.12f, 0.16f, 0.24f, 0.90f});
+                auto btnS = ui::UiCanvas::MakeButton("menu_slot_" + std::to_string(s), sLbl, 14.0f,
+                                                     bg);
+                btnS.style.flexGrow = 1.0f;
+                slotRow.AddChild(std::move(btnS));
+            }
+            menu.AddChild(std::move(slotRow));
+
+            const auto& curMeta = slots[selectedSaveSlot_];
+            char slotInfo[192];
+            if (curMeta.exists && curMeta.valid) {
+                if (chineseUi_) {
+                    std::snprintf(slotInfo, sizeof(slotInfo),
+                                  "槽位%u: %s | 信标 %u/%u | %s | %.1fKB",
+                                  selectedSaveSlot_, curMeta.timestampIso.c_str(),
+                                  curMeta.collectedBeacons, curMeta.totalBeacons,
+                                  curMeta.weatherName.c_str(),
+                                  static_cast<double>(curMeta.fileBytes) / 1024.0);
+                } else {
+                    std::snprintf(slotInfo, sizeof(slotInfo),
+                                  "Slot %u: %s | Beacons %u/%u | %s | %.1fKB",
+                                  selectedSaveSlot_, curMeta.timestampIso.c_str(),
+                                  curMeta.collectedBeacons, curMeta.totalBeacons,
+                                  curMeta.weatherName.c_str(),
+                                  static_cast<double>(curMeta.fileBytes) / 1024.0);
+                }
+            } else if (curMeta.exists && !curMeta.valid) {
+                std::snprintf(slotInfo, sizeof(slotInfo),
+                              chineseUi_ ? "槽位%u: 存档校验失败 (CRC32损坏)"
+                                         : "Slot %u: CORRUPT SAVE (CRC32 FAILED)",
+                              selectedSaveSlot_);
+            } else {
+                std::snprintf(slotInfo, sizeof(slotInfo),
+                              chineseUi_ ? "槽位%u: 空槽位 (点击下方原子存档)"
+                                         : "Slot %u: EMPTY (click Save below)",
+                              selectedSaveSlot_);
+            }
+            menu.AddChild(ui::UiCanvas::MakeLabel(
+                "menu_slot_info", slotInfo, 13.5f,
+                (curMeta.exists && !curMeta.valid) ? ui::UiColor{0.98f, 0.45f, 0.38f, 1.0f}
+                                                   : ui::UiColor{0.92f, 0.88f, 0.70f, 1.0f}));
+
+            auto saveActRow = ui::UiCanvas::MakePanel("menu_save_act", ui::FlexDirection::Row,
+                                                      {0.0f, 0.0f, 0.0f, 0.0f}, 0.0f, 0.0f, 8.0f);
+            saveActRow.style.borderWidth = 0.0f;
+            auto bSave = ui::UiCanvas::MakeButton(
+                "menu_save_slot", chineseUi_ ? "原子存档  (SAVE)" : "ATOMIC SAVE", 14.5f,
+                {0.18f, 0.40f, 0.26f, 0.95f});
+            bSave.style.flexGrow = 1.0f;
+            auto bLoad = ui::UiCanvas::MakeButton(
+                "menu_load_slot", chineseUi_ ? "读取存档  (LOAD)" : "LOAD SLOT", 14.5f,
+                {0.26f, 0.30f, 0.46f, 0.95f});
+            bLoad.style.flexGrow = 1.0f;
+            saveActRow.AddChild(std::move(bSave));
+            saveActRow.AddChild(std::move(bLoad));
+            menu.AddChild(std::move(saveActRow));
 
             auto e13Row = ui::UiCanvas::MakePanel("menu_e13_row", ui::FlexDirection::Row,
                                                   {0.0f, 0.0f, 0.0f, 0.0f}, 0.0f, 0.0f, 8.0f);
             e13Row.style.borderWidth = 0.0f;
             char hzLabel[64];
             std::snprintf(hzLabel, sizeof(hzLabel),
-                          chineseUi_ ? "帧率步调: %uHz" : "PACING: %uHz", fp.targetRefreshHz);
-            auto bHz = ui::UiCanvas::MakeButton("menu_cycle_hz", hzLabel, 15.5f,
+                          chineseUi_ ? "帧率: %uHz" : "PACING: %uHz", fp.targetRefreshHz);
+            auto bHz = ui::UiCanvas::MakeButton("menu_cycle_hz", hzLabel, 14.5f,
                                                 {0.18f, 0.30f, 0.44f, 0.95f});
             bHz.style.flexGrow = 1.0f;
             auto bDrs = ui::UiCanvas::MakeButton(
                 "menu_toggle_drs",
-                chineseUi_ ? (drs.enabled ? "DRS 稳帧: 开启" : "DRS 稳帧: 关闭")
+                chineseUi_ ? (drs.enabled ? "DRS: 开启" : "DRS: 关闭")
                            : (drs.enabled ? "DRS: ON" : "DRS: OFF"),
-                15.5f,
+                14.5f,
                 drs.enabled ? ui::UiColor{0.16f, 0.38f, 0.30f, 0.95f}
                             : ui::UiColor{0.24f, 0.24f, 0.32f, 0.95f});
             bDrs.style.flexGrow = 1.0f;
@@ -909,23 +995,35 @@ protected:
             e13Row.AddChild(std::move(bDrs));
             menu.AddChild(std::move(e13Row));
 
-            menu.AddChild(ui::UiCanvas::MakeButton(
-                "menu_spawn_lantern",
-                chineseUi_ ? "生成港口灯笼预制体  (.prefab.json)" : "SPAWN HARBOR LANTERN PREFAB",
-                16.0f, {0.20f, 0.36f, 0.24f, 0.95f}));
-            menu.AddChild(ui::UiCanvas::MakeButton(
-                "menu_sync_proto",
-                chineseUi_ ? "同步灯笼原型至全部实例  (保留覆写)"
-                           : "SYNC LANTERN PROTOTYPE (KEEP OVERRIDES)",
-                16.0f, {0.30f, 0.26f, 0.42f, 0.95f}));
-            menu.AddChild(ui::UiCanvas::MakeButton(
-                "menu_immersive",
-                chineseUi_ ? "进入沉浸观景模式  (隐藏全部 HUD)" : "ENTER IMMERSIVE CLEAN VIEW",
-                16.0f, {0.14f, 0.30f, 0.36f, 0.95f}));
-            menu.AddChild(ui::UiCanvas::MakeButton(
-                "menu_toggle_lang", chineseUi_ ? "切换界面语言: 中文 -> English"
-                                               : "SWITCH LANGUAGE: English -> 中文",
-                16.0f, {0.18f, 0.24f, 0.36f, 0.95f}));
+            auto prefabRow = ui::UiCanvas::MakePanel("menu_prefab_row", ui::FlexDirection::Row,
+                                                     {0.0f, 0.0f, 0.0f, 0.0f}, 0.0f, 0.0f, 8.0f);
+            prefabRow.style.borderWidth = 0.0f;
+            auto bLantern = ui::UiCanvas::MakeButton(
+                "menu_spawn_lantern", chineseUi_ ? "+港口灯笼" : "+LANTERN", 14.5f,
+                {0.20f, 0.36f, 0.24f, 0.95f});
+            bLantern.style.flexGrow = 1.0f;
+            auto bSync = ui::UiCanvas::MakeButton(
+                "menu_sync_proto", chineseUi_ ? "同步灯笼原型" : "SYNC PROTOTYPE", 14.5f,
+                {0.30f, 0.26f, 0.42f, 0.95f});
+            bSync.style.flexGrow = 1.0f;
+            prefabRow.AddChild(std::move(bLantern));
+            prefabRow.AddChild(std::move(bSync));
+            menu.AddChild(std::move(prefabRow));
+
+            auto bottomRow = ui::UiCanvas::MakePanel("menu_bottom_row", ui::FlexDirection::Row,
+                                                     {0.0f, 0.0f, 0.0f, 0.0f}, 0.0f, 0.0f, 8.0f);
+            bottomRow.style.borderWidth = 0.0f;
+            auto bImm = ui::UiCanvas::MakeButton(
+                "menu_immersive", chineseUi_ ? "沉浸模式" : "CLEAN VIEW", 14.5f,
+                {0.14f, 0.30f, 0.36f, 0.95f});
+            bImm.style.flexGrow = 1.0f;
+            auto bLang = ui::UiCanvas::MakeButton(
+                "menu_toggle_lang", chineseUi_ ? "语言: EN" : "LANG: 中文", 14.5f,
+                {0.18f, 0.24f, 0.36f, 0.95f});
+            bLang.style.flexGrow = 1.0f;
+            bottomRow.AddChild(std::move(bImm));
+            bottomRow.AddChild(std::move(bLang));
+            menu.AddChild(std::move(bottomRow));
 
             bool menuCap = false;
             ui::UiCanvas::EvaluateAndEmit(menu, font, viewportW, viewportH, safe, pointer,
@@ -939,7 +1037,26 @@ protected:
                 (void)TriggerHaptic(HapticPattern::LightTap);
             } else if (cid == "btn_pause_menu" || cid == "menu_resume") {
                 pauseMenuOpen_ = !pauseMenuOpen_;
+                if (pauseMenuOpen_) {
+                    (void)GetSaveGame().InspectAllSlots(GetVfs());
+                }
                 (void)TriggerHaptic(HapticPattern::LightTap);
+            } else if (cid == "menu_slot_0") {
+                selectedSaveSlot_ = 0u;
+                (void)TriggerHaptic(HapticPattern::LightTap);
+            } else if (cid == "menu_slot_1") {
+                selectedSaveSlot_ = 1u;
+                (void)TriggerHaptic(HapticPattern::LightTap);
+            } else if (cid == "menu_slot_2") {
+                selectedSaveSlot_ = 2u;
+                (void)TriggerHaptic(HapticPattern::LightTap);
+            } else if (cid == "menu_slot_3") {
+                selectedSaveSlot_ = 3u;
+                (void)TriggerHaptic(HapticPattern::LightTap);
+            } else if (cid == "menu_save_slot") {
+                SaveGameToSlot(world, selectedSaveSlot_, false);
+            } else if (cid == "menu_load_slot") {
+                LoadGameFromSlot(world, selectedSaveSlot_);
             } else if (cid == "btn_immersive" || cid == "menu_immersive") {
                 pauseMenuOpen_ = false;
                 ToggleImmersiveHud();
@@ -2199,6 +2316,134 @@ private:
         GetDebugUi().ShowToast("DESPAWNED LAST PROP (SLOT RECYCLED)", 1.8f, false);
     }
 
+    void RegisterArchipelagoPartitionCells() {
+        auto& wp = GetWorldPartition();
+        wp.ClearCells(nullptr);
+        streaming::WorldPartitionConfig cfg{};
+        cfg.cellSize = 64.0f;
+        cfg.loadRadius = 60.0f;
+        cfg.unloadRadius = 82.0f;
+        cfg.hlodRadius = 260.0f;
+        cfg.frameBudgetMs = 1.5f;
+        cfg.maxActivationsPerFrame = 2u;
+        cfg.maxDeactivationsPerFrame = 2u;
+        wp.Configure(cfg);
+
+        struct OutpostSpec {
+            int32_t cx;
+            int32_t cz;
+            const char* name;
+            float color[3];
+        };
+        static const OutpostSpec kOutposts[4] = {
+            {1, 0, "EastSignalReef", {0.92f, 0.76f, 0.42f}},
+            {-1, 0, "WestBeaconShoal", {0.62f, 0.84f, 0.94f}},
+            {0, 1, "NorthHarborOutpost", {0.94f, 0.62f, 0.42f}},
+            {0, -1, "SouthChannelWatch", {0.72f, 0.90f, 0.64f}},
+        };
+        for (const auto& op : kOutposts) {
+            streaming::WorldPartitionCellDesc d{};
+            d.cellX = op.cx;
+            d.cellZ = op.cz;
+            d.cellName = op.name;
+            d.centerOffset = {0.0f, -0.35f, 0.0f};
+            d.prefabVfsPath = "assets://assets/prefabs/archipelago_outpost.prefab.json";
+            d.enableHlodProxy = true;
+            d.hlodPrimitiveMeshId = static_cast<uint32_t>(PrimitiveMesh::Cylinder);
+            d.hlodScale = {1.15f, 4.2f, 1.15f};
+            d.hlodColor[0] = op.color[0];
+            d.hlodColor[1] = op.color[1];
+            d.hlodColor[2] = op.color[2];
+            d.hlodColor[3] = 1.0f;
+            wp.RegisterCell(d);
+        }
+    }
+
+    void SaveGameToSlot(const World& world, uint32_t slotIndex, bool silentAuto) {
+        static const char* kWeatherNames[4] = {"SUNSET", "STORM", "DAWN", "NOON"};
+        streaming::SaveSlotMetadata meta{};
+        meta.slotIndex = slotIndex;
+        meta.isAutoSave = (slotIndex == streaming::SaveGameManager::kAutoSaveSlot);
+        meta.displayName = meta.isAutoSave ? "AutoSave" : ("Slot " + std::to_string(slotIndex));
+        meta.weatherPreset = weatherPreset % 4u;
+        meta.weatherName = kWeatherNames[meta.weatherPreset];
+        meta.collectedBeacons = lastCollectedBeacons_;
+        meta.totalBeacons = 5u;
+        meta.playTimeSeconds = simTime_;
+        meta.sailingBoat = sailingBoat;
+        if (const auto* pTr = world.TryGet<TransformComponent>(playerEntity_)) {
+            meta.playerPosition = pTr->worldMatrix.ExtractTranslation();
+        }
+
+        char gpBuf[256];
+        std::snprintf(gpBuf, sizeof(gpBuf),
+                      "{\"weatherPreset\":%u,\"sailingBoat\":%d,\"playerControlCam\":%d,"
+                      "\"orbitCamera\":%d,\"simTime\":%.3f,\"spawnedLanterns\":%u,"
+                      "\"collectedBeacons\":%u}",
+                      weatherPreset % 4u, sailingBoat ? 1 : 0, playerControlCam ? 1 : 0,
+                      orbitCamera ? 1 : 0, simTime_, spawnedLanternCount_, lastCollectedBeacons_);
+
+        std::string err;
+        if (GetSaveGame().SaveSlot(GetVfs(), slotIndex, world, meta, gpBuf, &GetWorldPartition(),
+                                   &err)) {
+            if (!silentAuto) {
+                (void)TriggerHaptic(HapticPattern::LightTap);
+                char msg[96];
+                std::snprintf(msg, sizeof(msg),
+                              slotIndex == 0u ? "AUTO-SAVED (SLOT 0)" : "SAVED SLOT %u (CRC32 OK)",
+                              slotIndex);
+                GetDebugUi().ShowToast(msg, 2.0f, false);
+            }
+        } else {
+            GetDebugUi().ShowToast("SAVE FAILED: " + err, 2.6f, true);
+        }
+    }
+
+    void LoadGameFromSlot(World& world, uint32_t slotIndex) {
+        streaming::SaveSlotMetadata meta{};
+        std::string gpJson;
+        std::string err;
+        if (!GetSaveGame().LoadSlot(GetVfs(), slotIndex, world, &meta, &gpJson, &err)) {
+            GetDebugUi().ShowToast("LOAD FAILED: " + err, 2.6f, true);
+            return;
+        }
+        weatherPreset = meta.weatherPreset % 4u;
+        sailingBoat = meta.sailingBoat;
+        simTime_ = meta.playTimeSeconds;
+        lastCollectedBeacons_ = meta.collectedBeacons;
+        if (!gpJson.empty()) {
+            uint32_t wIdx = weatherPreset;
+            int sb = sailingBoat ? 1 : 0;
+            int pcc = playerControlCam ? 1 : 0;
+            int oc = orbitCamera ? 1 : 0;
+            float st = simTime_;
+            uint32_t lanterns = spawnedLanternCount_;
+            uint32_t beacons = lastCollectedBeacons_;
+            if (std::sscanf(gpJson.c_str(),
+                            "{\"weatherPreset\":%u,\"sailingBoat\":%d,\"playerControlCam\":%d,"
+                            "\"orbitCamera\":%d,\"simTime\":%f,\"spawnedLanterns\":%u,"
+                            "\"collectedBeacons\":%u}",
+                            &wIdx, &sb, &pcc, &oc, &st, &lanterns, &beacons) >= 4) {
+                weatherPreset = wIdx % 4u;
+                sailingBoat = (sb != 0);
+                playerControlCam = (pcc != 0);
+                orbitCamera = (oc != 0);
+                simTime_ = st;
+                spawnedLanternCount_ = lanterns;
+                lastCollectedBeacons_ = beacons;
+            }
+        }
+        hasChaseCam_ = false;
+        hasPlayerCam_ = false;
+        RestoreLoadedWorld();
+        ApplyWeatherPreset(world, weatherPreset);
+        pauseMenuOpen_ = false;
+        (void)TriggerHaptic(HapticPattern::LightTap);
+        char msg[96];
+        std::snprintf(msg, sizeof(msg), "LOADED SLOT %u (CRC32 VERIFIED)", slotIndex);
+        GetDebugUi().ShowToast(msg, 2.2f, false);
+    }
+
     void SaveSceneToVfs(const World& world) {
         const std::string json = world.SerializeSceneJson();
         if (GetVfs().WriteText("user://e1_scene.json", json)) {
@@ -2252,6 +2497,7 @@ private:
     bool protoSyncToggle_ = false;
     uint32_t spawnedLanternCount_ = 0u;
     uint32_t lastCollectedBeacons_ = 0u;
+    uint32_t selectedSaveSlot_ = 1u;
 };
 
 }  // namespace xtengine_demo

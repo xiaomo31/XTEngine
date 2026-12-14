@@ -94,6 +94,7 @@ ENGINE_SRCS := \
 	engine/assets/file_watcher.cpp \
 	engine/assets/asset_manager.cpp \
 	engine/assets/prefab.cpp \
+	engine/assets/pak.cpp \
 	engine/ecs/world.cpp \
 	engine/ecs/render_scene_bridge.cpp \
 	engine/physics/dynamic_bvh.cpp \
@@ -123,6 +124,8 @@ ENGINE_SRCS := \
 	engine/editor/undo_stack.cpp \
 	engine/editor/gizmo_3d.cpp \
 	engine/editor/editor_context.cpp \
+	engine/streaming/world_partition.cpp \
+	engine/streaming/save_game.cpp \
 	engine/runtime/mobile_polish.cpp \
 	engine/runtime/engine_app.cpp
 
@@ -171,11 +174,12 @@ TEST_BINS := \
 	build/test_e11_navmesh_ai_boids \
 	build/test_e12_sdf_ui_prefab \
 	build/test_e13_mobile_polish \
-	build/test_e14_wake_ecology_decals
+	build/test_e14_wake_ecology_decals \
+	build/test_e15_pak_streaming_savegame
 
 .PHONY: all shaders android-apk test ci clean
 
-all: $(TEST_BINS) build/libharbor_gameplay.so build/window_app build/engine_demo
+all: $(TEST_BINS) build/libharbor_gameplay.so build/xtcook build/window_app build/engine_demo
 
 shaders:
 	python3 scripts/compile_shaders.py
@@ -206,6 +210,14 @@ build/test_e7_reflect_hotreload: tests/test_e7_reflect_hotreload.cpp build/libxt
 build/test_e8_playable_demo: tests/test_e8_playable_demo.cpp build/libxtengine.a build/librhi.a build/libharbor_gameplay.so
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $< build/libxtengine.a build/librhi.a $(LDFLAGS) -o $@
+
+build/test_e15_pak_streaming_savegame: tests/test_e15_pak_streaming_savegame.cpp build/libxtengine.a build/librhi.a build/xtcook
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $< build/libxtengine.a build/librhi.a $(LDFLAGS) -o $@
+
+build/xtcook: tools/xtcook_main.cpp build/engine/assets/pak.o build/engine/core/vfs.o
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $^ $(LDFLAGS) -o $@
 
 build/test_e%: tests/test_e%.cpp build/libxtengine.a build/librhi.a
 	@mkdir -p $(dir $@)
