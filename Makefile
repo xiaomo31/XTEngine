@@ -100,6 +100,8 @@ ENGINE_SRCS := \
 	engine/physics/dynamic_bvh.cpp \
 	engine/physics/ocean_height_field.cpp \
 	engine/physics/narrow_phase.cpp \
+	engine/physics/joints.cpp \
+	engine/physics/cloth_solver.cpp \
 	engine/physics/physics_world.cpp \
 	engine/animation/pose.cpp \
 	engine/animation/blend_tree.cpp \
@@ -179,7 +181,8 @@ TEST_BINS := \
 	build/test_e13_mobile_polish \
 	build/test_e14_wake_ecology_decals \
 	build/test_e15_pak_streaming_savegame \
-	build/test_e16_xtscript_quest_dialogue
+	build/test_e16_xtscript_quest_dialogue \
+	build/test_e17_joints_xpbd_cloth
 
 .PHONY: all shaders android-apk test ci clean
 

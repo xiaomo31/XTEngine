@@ -1895,42 +1895,55 @@ private:
             mMr.color[2] = 0.42f;
             world.SetParent(mast, boat);
 
-            const EntityId sailLo = world.CreateEntity("BoatSail_Lower");
-            auto& slTr = world.Emplace<TransformComponent>(sailLo);
-            slTr.SetPosition({0.0f, 1.25f, 0.48f});
-            slTr.SetRotation(Quat::FromAxisAngle({1.0f, 0.0f, 0.0f}, 1.48f));
-            slTr.SetUniformScale(1.38f);
-            auto& slMr = world.Emplace<MeshRendererComponent>(sailLo);
-            slMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Plane);
-            slMr.materialSlot = 0u;
-            slMr.color[0] = 0.98f;
-            slMr.color[1] = 0.94f;
-            slMr.color[2] = 0.86f;
-            world.SetParent(sailLo, boat);
+            // E17: Live XPBD Wind-Driven Mainsail Cloth (10x13 = 130 nodes, pinned at yardarm & lower corners,
+            //      mast capsule anti-penetration, coupled to OceanComponent::windSpeed & boat pitch/roll!)
+            const EntityId sailCloth = world.CreateEntity("BoatSail_XPBD");
+            auto& scTr = world.Emplace<TransformComponent>(sailCloth);
+            scTr.SetPosition({0.0f, 1.68f, 0.46f});
+            auto& scCl = world.Emplace<ClothComponent>(sailCloth);
+            scCl.gridWidth = 10u;
+            scCl.gridHeight = 13u;
+            scCl.sizeWidth = 1.95f;
+            scCl.sizeHeight = 2.35f;
+            scCl.stretchCompliance = 0.00018f;
+            scCl.bendCompliance = 0.035f;
+            scCl.windLiftDrag = 1.15f;
+            scCl.damping = 0.014f;
+            scCl.gravityScale = 0.72f;
+            scCl.pinMask = 0x11u;  // Top yardarm + bottom tack/clew corners
+            scCl.substeps = 4u;
+            scCl.enableCapsuleCollider = true;
+            scCl.capsuleStart = {0.0f, -1.25f, -0.14f};
+            scCl.capsuleEnd = {0.0f, 1.25f, -0.14f};
+            scCl.capsuleRadius = 0.14f;
+            scCl.materialSlot = 0u;
+            scCl.color[0] = 0.99f;
+            scCl.color[1] = 0.95f;
+            scCl.color[2] = 0.87f;
+            scCl.color[3] = 1.0f;
+            world.SetParent(sailCloth, boat);
 
-            const EntityId sailHi = world.CreateEntity("BoatSail_Upper");
-            auto& shTr = world.Emplace<TransformComponent>(sailHi);
-            shTr.SetPosition({0.0f, 2.25f, 0.42f});
-            shTr.SetRotation(Quat::FromAxisAngle({1.0f, 0.0f, 0.0f}, 1.54f));
-            shTr.SetUniformScale(0.96f);
-            auto& shMr = world.Emplace<MeshRendererComponent>(sailHi);
-            shMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Plane);
-            shMr.materialSlot = 0u;
-            shMr.color[0] = 0.99f;
-            shMr.color[1] = 0.96f;
-            shMr.color[2] = 0.90f;
-            world.SetParent(sailHi, boat);
-
+            // E17: Masthead Pennant Flag (XPBD cloth 7x6 = 42 nodes pinned along mast luff)
             const EntityId pennant = world.CreateEntity("BoatPennant");
             auto& pnTr = world.Emplace<TransformComponent>(pennant);
-            pnTr.SetPosition({0.0f, 2.88f, 0.25f});
-            pnTr.SetUniformScale(0.24f);
-            auto& pnMr = world.Emplace<MeshRendererComponent>(pennant);
-            pnMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Sphere);
-            pnMr.materialSlot = 3u;
-            pnMr.color[0] = 0.98f;
-            pnMr.color[1] = 0.34f;
-            pnMr.color[2] = 0.22f;
+            pnTr.SetPosition({0.48f, 2.95f, 0.35f});
+            auto& pnCl = world.Emplace<ClothComponent>(pennant);
+            pnCl.gridWidth = 7u;
+            pnCl.gridHeight = 6u;
+            pnCl.sizeWidth = 0.96f;
+            pnCl.sizeHeight = 0.44f;
+            pnCl.stretchCompliance = 0.00025f;
+            pnCl.bendCompliance = 0.045f;
+            pnCl.windLiftDrag = 1.35f;
+            pnCl.damping = 0.012f;
+            pnCl.gravityScale = 0.55f;
+            pnCl.pinMask = 0x2u;  // Left edge pinned to masthead
+            pnCl.substeps = 4u;
+            pnCl.materialSlot = 1u;
+            pnCl.color[0] = 0.96f;
+            pnCl.color[1] = 0.24f;
+            pnCl.color[2] = 0.16f;
+            pnCl.color[3] = 1.0f;
             world.SetParent(pennant, boat);
 
             const EntityId lantern = world.CreateEntity("BoatLantern");
@@ -2271,6 +2284,117 @@ private:
                 gAud.minDistance = 6.0f;
                 gAud.maxDistance = 42.0f;
             }
+        }
+
+        // 7. E17: Two Harbor Flagpoles with Wind-Driven XPBD Flags (total 256 XPBD nodes across sail + 3 flags)
+        //    + Rigid-Body Chained Mooring Buoy (Spring) & BallSocket Swinging Pier Lantern
+        {
+            struct FlagSpec {
+                const char* poleName;
+                const char* flagName;
+                Vec3 poleBase;
+                float r, g, b;
+            };
+            static const FlagSpec kFlags[2] = {
+                {"HarborFlagpole_West", "HarborFlag_West", {-6.8f, 1.45f, 4.4f}, 0.18f, 0.62f, 0.94f},
+                {"HarborFlagpole_East", "HarborFlag_East", {6.4f, 1.45f, 4.4f}, 0.96f, 0.74f, 0.20f},
+            };
+            for (const auto& fs : kFlags) {
+                const EntityId pole = world.CreateEntity(fs.poleName);
+                auto& pTr = world.Emplace<TransformComponent>(pole);
+                pTr.SetPosition({fs.poleBase.x, fs.poleBase.y + 1.8f, fs.poleBase.z});
+                pTr.SetScale({0.10f, 3.6f, 0.10f});
+                auto& pMr = world.Emplace<MeshRendererComponent>(pole);
+                pMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Cylinder);
+                pMr.materialSlot = 2u;
+                pMr.color[0] = 0.78f;
+                pMr.color[1] = 0.74f;
+                pMr.color[2] = 0.66f;
+
+                const EntityId flag = world.CreateEntity(fs.flagName);
+                auto& fTr = world.Emplace<TransformComponent>(flag);
+                fTr.SetPosition({fs.poleBase.x + 0.78f, fs.poleBase.y + 3.05f, fs.poleBase.z});
+                auto& fCl = world.Emplace<ClothComponent>(flag);
+                fCl.gridWidth = 7u;
+                fCl.gridHeight = 6u;
+                fCl.sizeWidth = 1.45f;
+                fCl.sizeHeight = 0.85f;
+                fCl.stretchCompliance = 0.00025f;
+                fCl.bendCompliance = 0.045f;
+                fCl.windLiftDrag = 1.30f;
+                fCl.damping = 0.014f;
+                fCl.gravityScale = 0.65f;
+                fCl.pinMask = 0x2u;  // Left edge pinned to flagpole
+                fCl.substeps = 4u;
+                fCl.materialSlot = 0u;
+                fCl.color[0] = fs.r;
+                fCl.color[1] = fs.g;
+                fCl.color[2] = fs.b;
+                fCl.color[3] = 1.0f;
+            }
+
+            // Chained Mooring Buoy tethered by JointType::Spring to harbor seafloor anchor
+            const EntityId buoy = world.CreateEntity("MooringBuoy_Spring");
+            auto& mbTr = world.Emplace<TransformComponent>(buoy);
+            mbTr.SetPosition({-5.8f, 0.25f, 9.5f});
+            mbTr.SetUniformScale(0.55f);
+            auto& mbMr = world.Emplace<MeshRendererComponent>(buoy);
+            mbMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Sphere);
+            mbMr.materialSlot = 2u;
+            mbMr.color[0] = 0.96f;
+            mbMr.color[1] = 0.42f;
+            mbMr.color[2] = 0.14f;
+            auto& mbRb = world.Emplace<RigidBodyComponent>(buoy);
+            mbRb.motionType = BodyMotionType::Dynamic;
+            mbRb.mass = 45.0f;
+            mbRb.linearDamping = 0.35f;
+            mbRb.angularDamping = 0.45f;
+            auto& mbCol = world.Emplace<ColliderComponent>(buoy);
+            mbCol.shape = ColliderShape::Sphere;
+            mbCol.radius = 0.55f;
+            auto& mbBu = world.Emplace<BuoyancyComponent>(buoy);
+            mbBu.waterDensity = 1025.0f;
+            mbBu.volumeScale = 1.35f;
+            auto& mbJt = world.Emplace<JointComponent>(buoy);
+            mbJt.type = JointType::Spring;
+            mbJt.localAnchorA = {0.0f, -0.45f, 0.0f};
+            mbJt.localAnchorB = {-5.8f, -2.4f, 9.5f};  // World-space seafloor mooring anchor
+            mbJt.restLength = 2.1f;
+            mbJt.stiffness = 180.0f;
+            mbJt.damping = 18.0f;
+
+            // Swinging Pier Lantern hung by JointType::BallSocket from overhead crane pivot
+            const EntityId swingLantern = world.CreateEntity("SwingingPierLantern");
+            auto& sltTr = world.Emplace<TransformComponent>(swingLantern);
+            sltTr.SetPosition({4.4f, 3.1f, 4.1f});
+            sltTr.SetUniformScale(0.32f);
+            auto& sltMr = world.Emplace<MeshRendererComponent>(swingLantern);
+            sltMr.meshId = static_cast<uint32_t>(PrimitiveMesh::Sphere);
+            sltMr.materialSlot = 2u;
+            sltMr.color[0] = 1.0f;
+            sltMr.color[1] = 0.86f;
+            sltMr.color[2] = 0.44f;
+            auto& sltLt = world.Emplace<LightComponent>(swingLantern);
+            sltLt.kind = LightComponent::Kind::Point;
+            sltLt.color[0] = 1.0f;
+            sltLt.color[1] = 0.78f;
+            sltLt.color[2] = 0.38f;
+            sltLt.intensity = 9.0f;
+            sltLt.range = 12.0f;
+            auto& sltRb = world.Emplace<RigidBodyComponent>(swingLantern);
+            sltRb.motionType = BodyMotionType::Dynamic;
+            sltRb.mass = 8.0f;
+            sltRb.linearDamping = 0.08f;
+            sltRb.angularDamping = 0.12f;
+            sltRb.linearVelocity = {1.2f, 0.0f, 0.4f};
+            auto& sltCol = world.Emplace<ColliderComponent>(swingLantern);
+            sltCol.shape = ColliderShape::Sphere;
+            sltCol.radius = 0.32f;
+            auto& sltJt = world.Emplace<JointComponent>(swingLantern);
+            sltJt.type = JointType::BallSocket;
+            sltJt.localAnchorA = {0.0f, 1.15f, 0.0f};
+            sltJt.localAnchorB = {4.4f, 4.25f, 4.1f};
+            sltJt.compliance = 0.0002f;
         }
     }
 

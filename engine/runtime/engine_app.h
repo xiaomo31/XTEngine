@@ -18,6 +18,7 @@
 #include "engine/editor/editor_context.h"
 #include "engine/gameplay/dialogue_system.h"
 #include "engine/gameplay/quest_system.h"
+#include "engine/physics/cloth_solver.h"
 #include "engine/physics/physics_world.h"
 #include "engine/runtime/mobile_polish.h"
 #include "engine/script/hot_reload_manager.h"
@@ -125,6 +126,8 @@ public:
     editor::EditorContext& GetEditor() noexcept { return editor_; }
     physics::PhysicsWorld& GetPhysics() noexcept { return physics_; }
     const physics::PhysicsWorld& GetPhysics() const noexcept { return physics_; }
+    physics::ClothSolver& GetCloth() noexcept { return cloth_; }
+    const physics::ClothSolver& GetCloth() const noexcept { return cloth_; }
     animation::AnimationSystem& GetAnimation() noexcept { return animSystem_; }
     const animation::AnimationSystem& GetAnimation() const noexcept { return animSystem_; }
     audio::AudioEngine& GetAudio() noexcept { return audio_; }
@@ -230,6 +233,7 @@ private:
     ecs::BridgeSyncStats lastBridgeStats_{};
     editor::EditorContext editor_;
     physics::PhysicsWorld physics_;
+    physics::ClothSolver cloth_;
     animation::AnimationSystem animSystem_;
     audio::AudioEngine audio_;
     script::HotReloadManager scripts_;

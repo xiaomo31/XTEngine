@@ -113,6 +113,8 @@ SRCS=(
     engine/physics/dynamic_bvh.cpp
     engine/physics/ocean_height_field.cpp
     engine/physics/narrow_phase.cpp
+    engine/physics/joints.cpp
+    engine/physics/cloth_solver.cpp
     engine/physics/physics_world.cpp
     engine/animation/pose.cpp
     engine/animation/blend_tree.cpp

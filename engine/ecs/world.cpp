@@ -845,6 +845,62 @@ std::string World::SerializeSceneJson(
             os << "        \"ageSec\": " << FmtFloat(dc->ageSec) << "\n";
             os << "      }";
         }
+        if (const auto* jc = TryGet<JointComponent>(e)) {
+            std::string partnerName = jc->connectedEntityName;
+            if (partnerName.empty() && jc->connectedEntity.IsValid() &&
+                IsAlive(jc->connectedEntity)) {
+                if (const auto* pTag = TryGet<TagComponent>(jc->connectedEntity)) {
+                    partnerName = pTag->name;
+                }
+            }
+            os << ",\n      \"joint\": {\n";
+            os << "        \"enabled\": " << (jc->enabled ? "true" : "false") << ",\n";
+            os << "        \"type\": " << static_cast<uint32_t>(jc->type) << ",\n";
+            os << "        \"connectedEntityName\": \"" << EscapeJson(partnerName) << "\",\n";
+            os << "        \"localAnchorA\": [" << FmtFloat(jc->localAnchorA.x) << ", "
+               << FmtFloat(jc->localAnchorA.y) << ", " << FmtFloat(jc->localAnchorA.z) << "],\n";
+            os << "        \"localAnchorB\": [" << FmtFloat(jc->localAnchorB.x) << ", "
+               << FmtFloat(jc->localAnchorB.y) << ", " << FmtFloat(jc->localAnchorB.z) << "],\n";
+            os << "        \"localAxisA\": [" << FmtFloat(jc->localAxisA.x) << ", "
+               << FmtFloat(jc->localAxisA.y) << ", " << FmtFloat(jc->localAxisA.z) << "],\n";
+            os << "        \"localAxisB\": [" << FmtFloat(jc->localAxisB.x) << ", "
+               << FmtFloat(jc->localAxisB.y) << ", " << FmtFloat(jc->localAxisB.z) << "],\n";
+            os << "        \"restLength\": " << FmtFloat(jc->restLength) << ",\n";
+            os << "        \"compliance\": " << FmtFloat(jc->compliance) << ",\n";
+            os << "        \"stiffness\": " << FmtFloat(jc->stiffness) << ",\n";
+            os << "        \"damping\": " << FmtFloat(jc->damping) << ",\n";
+            os << "        \"breakForce\": " << FmtFloat(jc->breakForce) << ",\n";
+            os << "        \"collideConnected\": " << (jc->collideConnected ? "true" : "false")
+               << ",\n";
+            os << "        \"broken\": " << (jc->broken ? "true" : "false") << "\n";
+            os << "      }";
+        }
+        if (const auto* cl = TryGet<ClothComponent>(e)) {
+            os << ",\n      \"cloth\": {\n";
+            os << "        \"active\": " << (cl->active ? "true" : "false") << ",\n";
+            os << "        \"gridWidth\": " << cl->gridWidth << ",\n";
+            os << "        \"gridHeight\": " << cl->gridHeight << ",\n";
+            os << "        \"sizeWidth\": " << FmtFloat(cl->sizeWidth) << ",\n";
+            os << "        \"sizeHeight\": " << FmtFloat(cl->sizeHeight) << ",\n";
+            os << "        \"stretchCompliance\": " << FmtFloat(cl->stretchCompliance) << ",\n";
+            os << "        \"bendCompliance\": " << FmtFloat(cl->bendCompliance) << ",\n";
+            os << "        \"windLiftDrag\": " << FmtFloat(cl->windLiftDrag) << ",\n";
+            os << "        \"damping\": " << FmtFloat(cl->damping) << ",\n";
+            os << "        \"gravityScale\": " << FmtFloat(cl->gravityScale) << ",\n";
+            os << "        \"pinMask\": " << cl->pinMask << ",\n";
+            os << "        \"substeps\": " << cl->substeps << ",\n";
+            os << "        \"enableCapsuleCollider\": "
+               << (cl->enableCapsuleCollider ? "true" : "false") << ",\n";
+            os << "        \"capsuleStart\": [" << FmtFloat(cl->capsuleStart.x) << ", "
+               << FmtFloat(cl->capsuleStart.y) << ", " << FmtFloat(cl->capsuleStart.z) << "],\n";
+            os << "        \"capsuleEnd\": [" << FmtFloat(cl->capsuleEnd.x) << ", "
+               << FmtFloat(cl->capsuleEnd.y) << ", " << FmtFloat(cl->capsuleEnd.z) << "],\n";
+            os << "        \"capsuleRadius\": " << FmtFloat(cl->capsuleRadius) << ",\n";
+            os << "        \"materialSlot\": " << cl->materialSlot << ",\n";
+            os << "        \"color\": [" << FmtFloat(cl->color[0]) << ", " << FmtFloat(cl->color[1])
+               << ", " << FmtFloat(cl->color[2]) << ", " << FmtFloat(cl->color[3]) << "]\n";
+            os << "      }";
+        }
         os << "\n    }" << ((i + 1 < alive.size()) ? "," : "") << "\n";
     }
     os << "  ]\n}\n";
@@ -907,6 +963,10 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
         WaterWakeSourceComponent waterWakeSource{};
         bool hasDecal = false;
         DecalComponent decal{};
+        bool hasJoint = false;
+        JointComponent joint{};
+        bool hasCloth = false;
+        ClothComponent cloth{};
     };
 
     std::vector<ParsedEntity> parsed;
@@ -1851,6 +1911,189 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
                                             break;
                                         }
                                     }
+                                } else if (ek == "joint") {
+                                    pe.hasJoint = true;
+                                    if (!r.Consume('{')) return fail("Expected joint object");
+                                    if (!r.Consume('}')) {
+                                        while (true) {
+                                            std::string jk;
+                                            if (!r.ReadString(jk) || !r.Consume(':'))
+                                                return fail("Bad joint key");
+                                            if (jk == "enabled") {
+                                                if (!r.ReadBool(pe.joint.enabled))
+                                                    return fail("Bad joint.enabled");
+                                            } else if (jk == "type") {
+                                                int iv = 0;
+                                                if (!r.ReadInt(iv)) return fail("Bad joint.type");
+                                                pe.joint.type =
+                                                    static_cast<JointType>(std::clamp(iv, 0, 3));
+                                            } else if (jk == "connectedEntityName") {
+                                                if (!r.ReadString(pe.joint.connectedEntityName))
+                                                    return fail("Bad joint.connectedEntityName");
+                                            } else if (jk == "localAnchorA") {
+                                                float arr[3];
+                                                if (!r.ReadFloatArray(arr, 3))
+                                                    return fail("Bad joint.localAnchorA");
+                                                pe.joint.localAnchorA = {arr[0], arr[1], arr[2]};
+                                            } else if (jk == "localAnchorB") {
+                                                float arr[3];
+                                                if (!r.ReadFloatArray(arr, 3))
+                                                    return fail("Bad joint.localAnchorB");
+                                                pe.joint.localAnchorB = {arr[0], arr[1], arr[2]};
+                                            } else if (jk == "localAxisA") {
+                                                float arr[3];
+                                                if (!r.ReadFloatArray(arr, 3))
+                                                    return fail("Bad joint.localAxisA");
+                                                pe.joint.localAxisA = {arr[0], arr[1], arr[2]};
+                                            } else if (jk == "localAxisB") {
+                                                float arr[3];
+                                                if (!r.ReadFloatArray(arr, 3))
+                                                    return fail("Bad joint.localAxisB");
+                                                pe.joint.localAxisB = {arr[0], arr[1], arr[2]};
+                                            } else if (jk == "restLength") {
+                                                double d = 1.0;
+                                                if (!r.ReadDouble(d))
+                                                    return fail("Bad joint.restLength");
+                                                pe.joint.restLength = static_cast<float>(d);
+                                            } else if (jk == "compliance") {
+                                                double d = 0.0;
+                                                if (!r.ReadDouble(d))
+                                                    return fail("Bad joint.compliance");
+                                                pe.joint.compliance = static_cast<float>(d);
+                                            } else if (jk == "stiffness") {
+                                                double d = 45.0;
+                                                if (!r.ReadDouble(d))
+                                                    return fail("Bad joint.stiffness");
+                                                pe.joint.stiffness = static_cast<float>(d);
+                                            } else if (jk == "damping") {
+                                                double d = 3.5;
+                                                if (!r.ReadDouble(d))
+                                                    return fail("Bad joint.damping");
+                                                pe.joint.damping = static_cast<float>(d);
+                                            } else if (jk == "breakForce") {
+                                                double d = 0.0;
+                                                if (!r.ReadDouble(d))
+                                                    return fail("Bad joint.breakForce");
+                                                pe.joint.breakForce = static_cast<float>(d);
+                                            } else if (jk == "collideConnected") {
+                                                if (!r.ReadBool(pe.joint.collideConnected))
+                                                    return fail("Bad joint.collideConnected");
+                                            } else if (jk == "broken") {
+                                                if (!r.ReadBool(pe.joint.broken))
+                                                    return fail("Bad joint.broken");
+                                            } else if (!r.SkipValue()) {
+                                                return fail("Bad joint field");
+                                            }
+                                            if (r.Consume(',')) continue;
+                                            if (!r.Consume('}')) return fail("Unclosed joint");
+                                            break;
+                                        }
+                                    }
+                                } else if (ek == "cloth") {
+                                    pe.hasCloth = true;
+                                    if (!r.Consume('{')) return fail("Expected cloth object");
+                                    if (!r.Consume('}')) {
+                                        while (true) {
+                                            std::string ck;
+                                            if (!r.ReadString(ck) || !r.Consume(':'))
+                                                return fail("Bad cloth key");
+                                            if (ck == "active") {
+                                                if (!r.ReadBool(pe.cloth.active))
+                                                    return fail("Bad cloth.active");
+                                            } else if (ck == "gridWidth") {
+                                                int iv = 9;
+                                                if (!r.ReadInt(iv))
+                                                    return fail("Bad cloth.gridWidth");
+                                                pe.cloth.gridWidth =
+                                                    static_cast<uint32_t>(std::clamp(iv, 2, 32));
+                                            } else if (ck == "gridHeight") {
+                                                int iv = 11;
+                                                if (!r.ReadInt(iv))
+                                                    return fail("Bad cloth.gridHeight");
+                                                pe.cloth.gridHeight =
+                                                    static_cast<uint32_t>(std::clamp(iv, 2, 32));
+                                            } else if (ck == "sizeWidth") {
+                                                double d = 2.2;
+                                                if (!r.ReadDouble(d))
+                                                    return fail("Bad cloth.sizeWidth");
+                                                pe.cloth.sizeWidth = static_cast<float>(d);
+                                            } else if (ck == "sizeHeight") {
+                                                double d = 3.2;
+                                                if (!r.ReadDouble(d))
+                                                    return fail("Bad cloth.sizeHeight");
+                                                pe.cloth.sizeHeight = static_cast<float>(d);
+                                            } else if (ck == "stretchCompliance") {
+                                                double d = 0.0002;
+                                                if (!r.ReadDouble(d))
+                                                    return fail("Bad cloth.stretchCompliance");
+                                                pe.cloth.stretchCompliance = static_cast<float>(d);
+                                            } else if (ck == "bendCompliance") {
+                                                double d = 0.04;
+                                                if (!r.ReadDouble(d))
+                                                    return fail("Bad cloth.bendCompliance");
+                                                pe.cloth.bendCompliance = static_cast<float>(d);
+                                            } else if (ck == "windLiftDrag") {
+                                                double d = 1.0;
+                                                if (!r.ReadDouble(d))
+                                                    return fail("Bad cloth.windLiftDrag");
+                                                pe.cloth.windLiftDrag = static_cast<float>(d);
+                                            } else if (ck == "damping") {
+                                                double d = 0.015;
+                                                if (!r.ReadDouble(d))
+                                                    return fail("Bad cloth.damping");
+                                                pe.cloth.damping = static_cast<float>(d);
+                                            } else if (ck == "gravityScale") {
+                                                double d = 0.85;
+                                                if (!r.ReadDouble(d))
+                                                    return fail("Bad cloth.gravityScale");
+                                                pe.cloth.gravityScale = static_cast<float>(d);
+                                            } else if (ck == "pinMask") {
+                                                int iv = 1;
+                                                if (!r.ReadInt(iv))
+                                                    return fail("Bad cloth.pinMask");
+                                                pe.cloth.pinMask =
+                                                    static_cast<uint32_t>(std::max(0, iv));
+                                            } else if (ck == "substeps") {
+                                                int iv = 4;
+                                                if (!r.ReadInt(iv))
+                                                    return fail("Bad cloth.substeps");
+                                                pe.cloth.substeps =
+                                                    static_cast<uint32_t>(std::clamp(iv, 1, 8));
+                                            } else if (ck == "enableCapsuleCollider") {
+                                                if (!r.ReadBool(pe.cloth.enableCapsuleCollider))
+                                                    return fail("Bad cloth.enableCapsuleCollider");
+                                            } else if (ck == "capsuleStart") {
+                                                float arr[3];
+                                                if (!r.ReadFloatArray(arr, 3))
+                                                    return fail("Bad cloth.capsuleStart");
+                                                pe.cloth.capsuleStart = {arr[0], arr[1], arr[2]};
+                                            } else if (ck == "capsuleEnd") {
+                                                float arr[3];
+                                                if (!r.ReadFloatArray(arr, 3))
+                                                    return fail("Bad cloth.capsuleEnd");
+                                                pe.cloth.capsuleEnd = {arr[0], arr[1], arr[2]};
+                                            } else if (ck == "capsuleRadius") {
+                                                double d = 0.14;
+                                                if (!r.ReadDouble(d))
+                                                    return fail("Bad cloth.capsuleRadius");
+                                                pe.cloth.capsuleRadius = static_cast<float>(d);
+                                            } else if (ck == "materialSlot") {
+                                                int iv = 0;
+                                                if (!r.ReadInt(iv))
+                                                    return fail("Bad cloth.materialSlot");
+                                                pe.cloth.materialSlot =
+                                                    static_cast<uint32_t>(std::max(0, iv));
+                                            } else if (ck == "color") {
+                                                if (!r.ReadFloatArray(pe.cloth.color, 4))
+                                                    return fail("Bad cloth.color");
+                                            } else if (!r.SkipValue()) {
+                                                return fail("Bad cloth field");
+                                            }
+                                            if (r.Consume(',')) continue;
+                                            if (!r.Consume('}')) return fail("Unclosed cloth");
+                                            break;
+                                        }
+                                    }
                                 } else if (!r.SkipValue()) {
                                     return fail("Bad entity field");
                                 }
@@ -1924,6 +2167,12 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
         if (pe.hasPrefabInstance) Emplace<PrefabInstanceComponent>(e, pe.prefabInstance);
         if (pe.hasWaterWakeSource) Emplace<WaterWakeSourceComponent>(e, pe.waterWakeSource);
         if (pe.hasDecal) Emplace<DecalComponent>(e, pe.decal);
+        if (pe.hasJoint) Emplace<JointComponent>(e, pe.joint);
+        if (pe.hasCloth) {
+            auto cl = pe.cloth;
+            cl.dirty = true;
+            Emplace<ClothComponent>(e, cl);
+        }
     }
     for (size_t i = 0; i < parsed.size(); ++i) {
         const int pIdx = parsed[i].parent;
@@ -1931,6 +2180,18 @@ bool World::DeserializeSceneJson(std::string_view json, std::string* outErr) {
             (void)SetParent(created[i], created[static_cast<size_t>(pIdx)]);
         }
     }
+    // Resolve JointComponent::connectedEntityName -> live EntityId after all entities exist
+    ForEach<JointComponent>([&](EntityId, JointComponent& jc) {
+        if (!jc.connectedEntityName.empty()) {
+            jc.connectedEntity = kInvalidEntity;
+            for (size_t i = 0; i < parsed.size(); ++i) {
+                if (parsed[i].name == jc.connectedEntityName) {
+                    jc.connectedEntity = created[i];
+                    break;
+                }
+            }
+        }
+    });
     UpdateTransformHierarchy();
     return true;
 }
