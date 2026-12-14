@@ -14,10 +14,10 @@ namespace {
 
 const char* kGltfPresets[5] = {
     "(NONE / PRIMITIVE)",
-    "assets://assets/models/animated_robot_showcase.glb",
-    "assets://assets/models/pbr_showcase.glb",
-    "assets://assets/models/gltf_materials_showcase.glb",
-    "assets://assets/models/gi_clearcoat_glass_showcase.glb",
+    "assets://models/animated_robot_showcase.glb",
+    "assets://models/pbr_showcase.glb",
+    "assets://models/gltf_materials_showcase.glb",
+    "assets://models/gi_clearcoat_glass_showcase.glb",
 };
 
 const char* kGltfShortNames[5] = {
@@ -1004,7 +1004,7 @@ void EditorContext::BuildInspectorPanel(ecs::World& world, renderer::SceneRender
                 const std::string lanternPath =
                     vfs.Exists("game://prefabs/harbor_lantern.prefab.json")
                         ? "game://prefabs/harbor_lantern.prefab.json"
-                        : "assets://assets/prefabs/harbor_lantern.prefab.json";
+                        : "assets://prefabs/harbor_lantern.prefab.json";
                 if (assets::LoadPrefabFromVfs(vfs, lanternPath, lantern, &err)) {
                     const auto& cam = renderer.GetCamera();
                     const auto cPos = cam.GetPosition();

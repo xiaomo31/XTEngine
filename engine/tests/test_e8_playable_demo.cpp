@@ -157,9 +157,9 @@ HarborHandles BuildPlayableHarborWorld(World& world, bool includeStreamedGltf) {
     // Optional E2 Async Streamed glTF Showcase Exhibits
     if (includeStreamedGltf) {
         const char* models[3] = {
-            "assets://assets/models/animated_robot_showcase.glb",
-            "assets://assets/models/pbr_showcase.glb",
-            "assets://assets/models/gi_clearcoat_glass_showcase.glb",
+            "assets://models/animated_robot_showcase.glb",
+            "assets://models/pbr_showcase.glb",
+            "assets://models/gi_clearcoat_glass_showcase.glb",
         };
         const float xs[3] = {0.0f, -2.35f, 2.35f};
         const float zs[3] = {2.35f, 0.0f, 0.0f};
@@ -560,11 +560,11 @@ bool TestVulkanFullStackLongRunSoakAnd60FpsBudget() {
     JobSystem jobs;
     jobs.Initialize(0u);
     Vfs vfs;
-    vfs.Mount("assets://", ".");
+    vfs.Mount("assets://", "engine/assets");
     vfs.Mount("user://", "build");
     AssetManager assets;
     assets.Initialize(jobs, vfs, false);
-    auto envHandle = assets.LoadEnvironmentAsync("assets://assets/env/studio_sunset.hdr");
+    auto envHandle = assets.LoadEnvironmentAsync("assets://env/studio_sunset.hdr");
     (void)envHandle;
 
     World world;

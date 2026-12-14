@@ -254,7 +254,7 @@ int main() {
     jobs.Initialize(4u);
 
     Vfs vfs;
-    vfs.Mount("assets://", ".");
+    vfs.Mount("assets://", "engine/assets");
     vfs.Mount("user://", "build/test_e2_assets");
 
     const std::string ktxPath = vfs.ResolvePath("user://sample_astc4x4.ktx2");
@@ -268,19 +268,19 @@ int main() {
     // Test 1: Deterministic 128-bit AssetId + Multi-Type Async Loading + Dedup + Error Handling
     // -------------------------------------------------------------------------
     {
-        const AssetId idA = AssetId::FromPath("mesh:assets://assets/models/pbr_showcase.glb");
-        const AssetId idB = AssetId::FromPath("mesh:assets://assets/models/pbr_showcase.glb");
-        const AssetId idC = AssetId::FromPath("mesh:assets://assets/models/animated_robot_showcase.glb");
+        const AssetId idA = AssetId::FromPath("mesh:assets://models/pbr_showcase.glb");
+        const AssetId idB = AssetId::FromPath("mesh:assets://models/pbr_showcase.glb");
+        const AssetId idC = AssetId::FromPath("mesh:assets://models/animated_robot_showcase.glb");
         EXPECT_TRUE(idA.IsValid() && idA == idB && idA != idC, "128-bit AssetId deterministic & unique");
         EXPECT_TRUE(idA.ToHexString().size() == 32u, "AssetId hex string is 32 chars");
 
-        auto hPbr1 = assets.LoadMeshAsync("assets://assets/models/pbr_showcase.glb");
-        auto hPbr2 = assets.LoadMeshAsync("assets://assets/models/pbr_showcase.glb");
-        auto hMat = assets.LoadMeshAsync("assets://assets/models/gltf_materials_showcase.glb");
-        auto hGlass = assets.LoadMeshAsync("assets://assets/models/gi_clearcoat_glass_showcase.glb");
-        auto hEnv = assets.LoadEnvironmentAsync("assets://assets/env/studio_sunset.hdr");
+        auto hPbr1 = assets.LoadMeshAsync("assets://models/pbr_showcase.glb");
+        auto hPbr2 = assets.LoadMeshAsync("assets://models/pbr_showcase.glb");
+        auto hMat = assets.LoadMeshAsync("assets://models/gltf_materials_showcase.glb");
+        auto hGlass = assets.LoadMeshAsync("assets://models/gi_clearcoat_glass_showcase.glb");
+        auto hEnv = assets.LoadEnvironmentAsync("assets://env/studio_sunset.hdr");
         auto hKtx = assets.LoadTextureAsync("user://sample_astc4x4.ktx2", false);
-        auto hMissing = assets.LoadMeshAsync("assets://assets/models/does_not_exist.glb");
+        auto hMissing = assets.LoadMeshAsync("assets://models/does_not_exist.glb");
 
         EXPECT_TRUE(hPbr1 == hPbr2, "Duplicate LoadMeshAsync returns identical AssetHandle");
         EXPECT_TRUE(assets.GetRefCount(hPbr1.id) == 2u, "Duplicate load bumped refCount to 2");
@@ -355,7 +355,7 @@ int main() {
     rTr.SetPosition({-1.7f, 1.1f, 0.0f});
     rTr.SetUniformScale(1.45f);
     auto& rMr = world.Emplace<MeshRendererComponent>(eRobot);
-    rMr.meshAssetPath = "assets://assets/models/animated_robot_showcase.glb";
+    rMr.meshAssetPath = "assets://models/animated_robot_showcase.glb";
     rMr.placeholderMeshId = static_cast<uint32_t>(PrimitiveMesh::Cube);
     rMr.materialSlot = 1u;
     rMr.color[0] = 0.96f;
@@ -367,7 +367,7 @@ int main() {
     pTr.SetPosition({1.7f, 1.1f, 0.0f});
     pTr.SetUniformScale(1.45f);
     auto& pMr = world.Emplace<MeshRendererComponent>(ePbr);
-    pMr.meshAssetPath = "assets://assets/models/pbr_showcase.glb";
+    pMr.meshAssetPath = "assets://models/pbr_showcase.glb";
     pMr.placeholderMeshId = static_cast<uint32_t>(PrimitiveMesh::Cube);
     pMr.materialSlot = 2u;
     pMr.color[0] = 0.30f;
@@ -417,8 +417,8 @@ int main() {
         const EntityId tmp = world.CreateEntity("CycleEntity");
         world.Emplace<TransformComponent>(tmp).SetPosition({0.0f, 1.0f, 0.0f});
         auto& mr = world.Emplace<MeshRendererComponent>(tmp);
-        mr.meshAssetPath = (cycle % 2 == 0) ? "assets://assets/models/pbr_showcase.glb"
-                                            : "assets://assets/models/animated_robot_showcase.glb";
+        mr.meshAssetPath = (cycle % 2 == 0) ? "assets://models/pbr_showcase.glb"
+                                            : "assets://models/animated_robot_showcase.glb";
         (void)bridge.Sync(world, 1.0f, sr, false, &assets);
         EXPECT_TRUE(assets.WaitForAllPending(&sr, 5000u), "Cycle async upload ready");
         (void)bridge.Sync(world, 1.0f, sr, false, &assets);
@@ -441,7 +441,7 @@ int main() {
     // Test 4: FileWatcher Disk Hot-Reload (Live Mesh Swap on Vulkan, Zero WaitIdle)
     // -------------------------------------------------------------------------
     const std::string hotDiskPath = vfs.ResolvePath("user://hot_prop.glb");
-    EXPECT_TRUE(CopyFileBytes("assets/models/pbr_showcase.glb", hotDiskPath, 0),
+    EXPECT_TRUE(CopyFileBytes("engine/assets/models/pbr_showcase.glb", hotDiskPath, 0),
                 "Stage initial hot_prop.glb (pbr_showcase)");
 
     const EntityId eHot = world.CreateEntity("HotReloadTarget");
@@ -467,7 +467,7 @@ int main() {
     }
 
     // Overwrite file on disk with a different .glb and bump mtime (+5s)
-    EXPECT_TRUE(CopyFileBytes("assets/models/animated_robot_showcase.glb", hotDiskPath, 5),
+    EXPECT_TRUE(CopyFileBytes("engine/assets/models/animated_robot_showcase.glb", hotDiskPath, 5),
                 "Overwrite hot_prop.glb with animated_robot_showcase.glb");
     const uint32_t triggered = assets.PollHotReloads(1.0f, true);
     EXPECT_TRUE(triggered == 1u, "FileWatcher detected modified hot_prop.glb");

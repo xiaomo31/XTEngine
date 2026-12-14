@@ -183,7 +183,7 @@ void TestGltfM15Extensions() {
     std::cout << "[M15-1] Testing glTF 2.0 KHR_materials_clearcoat & KHR_materials_transmission parsing...\n";
     renderer::assets::LoadedSceneAsset asset;
     rhi::Result r = renderer::assets::LoadGltfFromFile(
-        "assets/models/gi_clearcoat_glass_showcase.glb", asset);
+        "engine/assets/models/gi_clearcoat_glass_showcase.glb", asset);
     EXPECT(r.ok(), "LoadGltfFromFile(gi_clearcoat_glass_showcase.glb) should succeed");
     EXPECT(asset.materials.size() == 5u, "Expected 5 materials in M15 showcase");
     if (asset.materials.size() >= 5u) {
@@ -230,8 +230,8 @@ void RunVulkanM15Tests(const std::string& dumpDir) {
         std::vector<uint8_t> noGiImg, withGiImg, giDebugT0, giDebugT1;
         {
             renderer::SceneRendererConfig cfg{};
-            cfg.gltfModelPath = "assets/models/gi_clearcoat_glass_showcase.glb";
-            cfg.hdrEnvironmentPath = "assets/env/studio_sunset.hdr";
+            cfg.gltfModelPath = "engine/assets/models/gi_clearcoat_glass_showcase.glb";
+            cfg.hdrEnvironmentPath = "engine/assets/env/studio_sunset.hdr";
             cfg.enableBindlessMaterials = true;
             cfg.enableIbl = true;
             cfg.enableSkybox = true;
@@ -252,8 +252,8 @@ void RunVulkanM15Tests(const std::string& dumpDir) {
         }
         {
             renderer::SceneRendererConfig cfg{};
-            cfg.gltfModelPath = "assets/models/gi_clearcoat_glass_showcase.glb";
-            cfg.hdrEnvironmentPath = "assets/env/studio_sunset.hdr";
+            cfg.gltfModelPath = "engine/assets/models/gi_clearcoat_glass_showcase.glb";
+            cfg.hdrEnvironmentPath = "engine/assets/env/studio_sunset.hdr";
             cfg.enableBindlessMaterials = true;
             cfg.enableIbl = true;
             cfg.enableSkybox = true;
@@ -330,8 +330,8 @@ void RunVulkanM15Tests(const std::string& dumpDir) {
     std::cout << "[M15-3] Testing Full M15+M14+M13+M12+M11+M10 --ultra Stack & Resize...\n";
     {
         renderer::SceneRendererConfig cfg = renderer::SceneRendererConfig::HighEnd();
-        cfg.gltfModelPath = "assets/models/gi_clearcoat_glass_showcase.glb";
-        cfg.hdrEnvironmentPath = "assets/env/studio_sunset.hdr";
+        cfg.gltfModelPath = "engine/assets/models/gi_clearcoat_glass_showcase.glb";
+        cfg.hdrEnvironmentPath = "engine/assets/env/studio_sunset.hdr";
         cfg.enableHiZOcclusionCulling = true;
         cfg.enableTwoPhaseHiZ = true;
         cfg.enableIbl = true;

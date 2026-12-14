@@ -67,7 +67,7 @@ make "${MAKE_ARGS[@]}" "${TARGETS[@]}"
 echo "=== [2/4] Cooking single-file $PAK_NAME via xtcook ==="
 mkdir -p "$BUNDLE_DIR" "$DIST_DIR"
 PAK_OUT="$BUNDLE_DIR/$PAK_NAME"
-"$ROOT_DIR/build/xtcook" pack "$ROOT_DIR/$GAME_CONTENT_DIR" "$PAK_OUT" --add "$ROOT_DIR/assets" assets
+"$ROOT_DIR/build/xtcook" pack "$ROOT_DIR/$GAME_CONTENT_DIR" "$PAK_OUT" --add "$ROOT_DIR/engine/assets" ""
 "$ROOT_DIR/build/xtcook" verify "$PAK_OUT"
 
 echo "=== [3/4] Assembling standalone Linux bundle at $BUNDLE_DIR ==="

@@ -201,7 +201,7 @@ void RunM14Tests(const std::string& dumpDir) {
     std::cout << "[M14-1] Testing Per-Pixel Dynamic Motion Vectors (VelocityPass)...\n";
     {
         renderer::SceneRendererConfig cfg{};
-        cfg.gltfModelPath = "assets/models/animated_robot_showcase.glb";
+        cfg.gltfModelPath = "engine/assets/models/animated_robot_showcase.glb";
         cfg.enableBindlessMaterials = true;
         cfg.enableTaa = true;
         cfg.enableMotionVectors = true;
@@ -253,8 +253,8 @@ void RunM14Tests(const std::string& dumpDir) {
     {
         auto renderAnimSeq = [&](bool useTaa, bool useMotionVecs, std::vector<uint8_t>& outFrame) {
             renderer::SceneRendererConfig cfg{};
-            cfg.gltfModelPath = "assets/models/animated_robot_showcase.glb";
-            cfg.hdrEnvironmentPath = "assets/env/studio_sunset.hdr";
+            cfg.gltfModelPath = "engine/assets/models/animated_robot_showcase.glb";
+            cfg.hdrEnvironmentPath = "engine/assets/env/studio_sunset.hdr";
             cfg.enableBindlessMaterials = true;
             cfg.enableIbl = true;
             cfg.enableSkybox = true;
@@ -306,8 +306,8 @@ void RunM14Tests(const std::string& dumpDir) {
         std::vector<uint8_t> noFogImg, csmFogImg, csmVolT0, csmVolT1;
         {
             renderer::SceneRendererConfig cfg{};
-            cfg.gltfModelPath = "assets/models/animated_robot_showcase.glb";
-            cfg.hdrEnvironmentPath = "assets/env/studio_sunset.hdr";
+            cfg.gltfModelPath = "engine/assets/models/animated_robot_showcase.glb";
+            cfg.hdrEnvironmentPath = "engine/assets/env/studio_sunset.hdr";
             cfg.enableBindlessMaterials = true;
             cfg.enableIbl = true;
             cfg.enableSkybox = true;
@@ -329,8 +329,8 @@ void RunM14Tests(const std::string& dumpDir) {
         }
         {
             renderer::SceneRendererConfig cfg{};
-            cfg.gltfModelPath = "assets/models/animated_robot_showcase.glb";
-            cfg.hdrEnvironmentPath = "assets/env/studio_sunset.hdr";
+            cfg.gltfModelPath = "engine/assets/models/animated_robot_showcase.glb";
+            cfg.hdrEnvironmentPath = "engine/assets/env/studio_sunset.hdr";
             cfg.enableBindlessMaterials = true;
             cfg.enableIbl = true;
             cfg.enableSkybox = true;
@@ -381,8 +381,8 @@ void RunM14Tests(const std::string& dumpDir) {
         // 3B: RayQuery TLAS 实时体积光束（硬件/Lavapipe 支持 rayQuery 时）
         if (caps.rayQuery) {
             renderer::SceneRendererConfig cfg{};
-            cfg.gltfModelPath = "assets/models/animated_robot_showcase.glb";
-            cfg.hdrEnvironmentPath = "assets/env/studio_sunset.hdr";
+            cfg.gltfModelPath = "engine/assets/models/animated_robot_showcase.glb";
+            cfg.hdrEnvironmentPath = "engine/assets/env/studio_sunset.hdr";
             cfg.enableBindlessMaterials = true;
             cfg.enableRayTracedShadows = true;
             cfg.enableClusteredLighting = true;
@@ -427,8 +427,8 @@ void RunM14Tests(const std::string& dumpDir) {
     std::cout << "[M14-4] Testing Full M14+M13+M12+M11+M10 --ultra Stack & Resize...\n";
     {
         renderer::SceneRendererConfig cfg = renderer::SceneRendererConfig::HighEnd();
-        cfg.gltfModelPath = "assets/models/animated_robot_showcase.glb";
-        cfg.hdrEnvironmentPath = "assets/env/studio_sunset.hdr";
+        cfg.gltfModelPath = "engine/assets/models/animated_robot_showcase.glb";
+        cfg.hdrEnvironmentPath = "engine/assets/env/studio_sunset.hdr";
         cfg.enableHiZOcclusionCulling = true;
         cfg.enableTwoPhaseHiZ = true;
         cfg.enableIbl = true;

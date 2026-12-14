@@ -88,7 +88,7 @@ void TestPakVfsAndCook() {
     const std::filesystem::path basePakPath = tmpDir / "harbor_base.xtpak";
     const std::string packCmd =
         "./build/xtcook pack games/sunset_harbor/content " + basePakPath.string() +
-        " --add assets assets";
+        " --add engine/assets \"\"";
     const int packRc = std::system(packCmd.c_str());
     EXPECT_TRUE(packRc == 0 && std::filesystem::exists(basePakPath),
                 "xtcook pack creates harbor_base.xtpak from games/sunset_harbor/content + assets/");
@@ -136,8 +136,8 @@ void TestPakVfsAndCook() {
                 "Higher-priority patch .xtpak overrides base .xtpak entry");
 
     std::vector<uint8_t> pakGlb, diskGlb;
-    EXPECT_TRUE(vfs.ReadBinary("pak://assets/models/pbr_showcase.glb", pakGlb) &&
-                    ReadFileRaw("assets/models/pbr_showcase.glb", diskGlb) && pakGlb == diskGlb,
+    EXPECT_TRUE(vfs.ReadBinary("pak://models/pbr_showcase.glb", pakGlb) &&
+                    ReadFileRaw("engine/assets/models/pbr_showcase.glb", diskGlb) && pakGlb == diskGlb,
                 "Base .xtpak returns byte-exact pbr_showcase.glb payload");
 
     // Unmount patch -> base harbor_lantern.prefab.json shines through again!
@@ -160,8 +160,8 @@ void TestPakVfsAndCook() {
     jobs.Initialize(2u);
     engine::assets::AssetManager assets;
     assets.Initialize(jobs, memVfs, false);
-    const auto meshH = assets.LoadMeshAsync("apk://assets/models/pbr_showcase.glb", 0u);
-    const auto envH = assets.LoadEnvironmentAsync("apk://assets/env/studio_sunset.hdr");
+    const auto meshH = assets.LoadMeshAsync("apk://models/pbr_showcase.glb", 0u);
+    const auto envH = assets.LoadEnvironmentAsync("apk://env/studio_sunset.hdr");
     EXPECT_TRUE(assets.WaitForAllPending(nullptr, 5000u),
                 "AssetManager drains async decode jobs from in-memory .xtpak");
     EXPECT_TRUE(assets.IsReady(meshH.id) && assets.TryGetMesh(meshH) != nullptr &&
@@ -416,7 +416,7 @@ void TestSaveGameAtomicMultiSlot() {
 
     engine::Vfs vfs;
     vfs.Mount("user://", saveUserRoot.string());
-    vfs.Mount("assets://", ".");
+    vfs.Mount("assets://", "engine/assets");
     vfs.Mount("game://", "games/sunset_harbor/content");
 
     engine::JobSystem jobs;

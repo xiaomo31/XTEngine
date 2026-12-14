@@ -213,7 +213,7 @@ int main() {
     JobSystem jobs;
     jobs.Initialize(4u);
     Vfs vfs;
-    vfs.Mount("assets://", ".");
+    vfs.Mount("assets://", "engine/assets");
     vfs.Mount("user://", "build/test_e3_editor");
     AssetManager assets;
     assets.Initialize(jobs, vfs, false);
@@ -239,7 +239,7 @@ int main() {
     world.Emplace<TransformComponent>(eCenter).SetPosition({0.0f, 1.2f, 0.0f});
     world.TryGet<TransformComponent>(eCenter)->SetUniformScale(1.25f);
     auto& cMr = world.Emplace<MeshRendererComponent>(eCenter);
-    cMr.meshAssetPath = "assets://assets/models/animated_robot_showcase.glb";
+    cMr.meshAssetPath = "assets://models/animated_robot_showcase.glb";
     cMr.placeholderMeshId = static_cast<uint32_t>(PrimitiveMesh::Sphere);
     cMr.materialSlot = 1u;
 

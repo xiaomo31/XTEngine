@@ -248,7 +248,7 @@ void TestReflectionHotReloadAndPerf() {
     std::filesystem::create_directories(tmpDir, ec);
 
     engine::Vfs vfs;
-    vfs.Mount("assets://", ".");
+    vfs.Mount("assets://", "engine/assets");
     vfs.Mount("game://", "games/sunset_harbor/content");
     vfs.Mount("user://", tmpDir.string());
 
@@ -408,7 +408,7 @@ void TestReflectionHotReloadAndPerf() {
 void TestQuestDialogueAndVulkanUi() {
     std::cout << "\n--- Test 3: QuestSystem, Branching Dialogue & Vulkan SDF Flex Bubble ---\n";
     engine::Vfs vfs;
-    vfs.Mount("assets://", ".");
+    vfs.Mount("assets://", "engine/assets");
     vfs.Mount("game://", "games/sunset_harbor/content");
 
     engine::ecs::World world;

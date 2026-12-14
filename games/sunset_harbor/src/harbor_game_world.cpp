@@ -66,7 +66,7 @@ void HarborGame::OnInit(World& world) {
     }
 
     // Preload HDR environment asynchronously via E2 AssetManager (non-blocking worker job)
-    envHandle_ = GetAssets().LoadEnvironmentAsync("assets://assets/env/studio_sunset.hdr");
+    envHandle_ = GetAssets().LoadEnvironmentAsync("assets://env/studio_sunset.hdr");
 
     // Configure seamless Play-Mode HUD vs full Edit-Mode 3D Scene Editor (E8)
     if (GetEditor().IsEnabled()) {
@@ -557,11 +557,11 @@ void HarborGame::BuildDefaultShowcaseWorld(World& world) {
         float r, g, b;
     };
     const StreamedExhibit exhibits[3] = {
-        {"StreamedGltf_Robot", "assets://assets/models/animated_robot_showcase.glb",
+        {"StreamedGltf_Robot", "assets://models/animated_robot_showcase.glb",
          0.0f, 1.25f, 2.35f, 0.88f, 1u, 0.96f, 0.86f, 0.72f},
-        {"StreamedGltf_Pbr", "assets://assets/models/pbr_showcase.glb",
+        {"StreamedGltf_Pbr", "assets://models/pbr_showcase.glb",
          -2.35f, 1.15f, 0.0f, 0.82f, 2u, 0.78f, 0.92f, 1.0f},
-        {"StreamedGltf_Glass", "assets://assets/models/gi_clearcoat_glass_showcase.glb",
+        {"StreamedGltf_Glass", "assets://models/gi_clearcoat_glass_showcase.glb",
          2.35f, 1.15f, 0.0f, 0.82f, 3u, 1.0f, 0.82f, 0.68f},
     };
     for (const auto& ex : exhibits) {
@@ -1462,10 +1462,10 @@ void HarborGame::SpawnDynamicProp(World& world) {
 
 void HarborGame::SpawnStreamedGltfProp(World& world, const std::string& customPath) {
     static const char* kBuiltinModels[4] = {
-        "assets://assets/models/animated_robot_showcase.glb",
-        "assets://assets/models/pbr_showcase.glb",
-        "assets://assets/models/gltf_materials_showcase.glb",
-        "assets://assets/models/gi_clearcoat_glass_showcase.glb",
+        "assets://models/animated_robot_showcase.glb",
+        "assets://models/pbr_showcase.glb",
+        "assets://models/gltf_materials_showcase.glb",
+        "assets://models/gi_clearcoat_glass_showcase.glb",
     };
     const uint32_t idx = ++spawnCounter_;
     const std::string chosen =

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate assets/models/animated_robot_showcase.glb for M13 verification.
+"""Generate engine/assets/models/animated_robot_showcase.glb for M13 verification.
 
 Zero external dependencies (pure Python stdlib: math, struct, json, zlib).
 Produces a self-contained glTF 2.0 binary (.glb) featuring:
@@ -18,7 +18,7 @@ import struct
 import zlib
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-OUT_PATH = os.path.join(ROOT_DIR, "assets", "models", "animated_robot_showcase.glb")
+OUT_PATH = os.path.join(ROOT_DIR, "engine", "assets", "models", "animated_robot_showcase.glb")
 
 
 # ---------------------------------------------------------------------------

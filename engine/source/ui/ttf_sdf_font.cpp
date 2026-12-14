@@ -907,8 +907,8 @@ uint32_t SdfFontAtlas::LoadDefaultSystemFonts() {
     };
 
     // 1. 项目可选内置字体优先
-    tryLoad("assets/fonts/default.ttf");
-    tryLoad("assets/fonts/NotoSansSC-Regular.ttf");
+    tryLoad("engine/assets/fonts/default.ttf");
+    tryLoad("engine/assets/fonts/NotoSansSC-Regular.ttf");
 
     // 2. Android / Linux 轻量化清晰拉丁主字体
     const char* kLatinCandidates[] = {

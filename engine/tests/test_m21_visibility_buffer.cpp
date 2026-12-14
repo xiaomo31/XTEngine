@@ -213,7 +213,7 @@ void TestM21GltfSurfaceMrtAndVisBufDebugView(rhi::Device& device) {
     uint64_t frameIdx = 0;
 
     renderer::SceneRendererConfig cfg{};
-    cfg.gltfModelPath = "assets/models/advanced_pbr_materials_showcase.glb";
+    cfg.gltfModelPath = "engine/assets/models/advanced_pbr_materials_showcase.glb";
     cfg.enableBindlessMaterials = true;
     cfg.enableIbl = true;
     cfg.enableSkybox = true;

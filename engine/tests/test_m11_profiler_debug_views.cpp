@@ -271,7 +271,7 @@ void TestVulkanGpuProfilerAndExport(rhi::Device& dev) {
     rhi::Handle<rhi::Texture> tex2 = makeTarget(kW2, kH2, "M11ProfTarget2");
 
     renderer::SceneRendererConfig cfg = renderer::SceneRendererConfig::HighEnd();
-    cfg.gltfModelPath = "assets/models/gltf_materials_showcase.glb";
+    cfg.gltfModelPath = "engine/assets/models/gltf_materials_showcase.glb";
     cfg.enableIbl = true;
     cfg.enableSkybox = true;
     cfg.enableNormalMapping = true;
@@ -382,7 +382,7 @@ void TestVulkanDebugViewModes(rhi::Device& dev) {
     CHECK(dev.CreateTexture(td, targetTex).ok());
 
     renderer::SceneRendererConfig cfg = renderer::SceneRendererConfig::HighEnd();
-    cfg.gltfModelPath = "assets/models/gltf_materials_showcase.glb";
+    cfg.gltfModelPath = "engine/assets/models/gltf_materials_showcase.glb";
     cfg.enableIbl = true;
     cfg.enableSkybox = true;
     cfg.enableNormalMapping = true;
