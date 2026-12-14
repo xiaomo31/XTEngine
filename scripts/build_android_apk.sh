@@ -126,6 +126,9 @@ SRCS=(
     engine/audio/backends/aaudio_backend.cpp
     engine/audio/backends/alsa_backend.cpp
     engine/script/hot_reload_manager.cpp
+    engine/script/xtscript_vm.cpp
+    engine/gameplay/quest_system.cpp
+    engine/gameplay/dialogue_system.cpp
     engine/vfx/particle_system.cpp
     engine/terrain/terrain_system.cpp
     engine/ai/nav_world.cpp

@@ -113,6 +113,8 @@ void EngineApp::RestoreLoadedWorld() {
 
 void EngineApp::ShutdownAll() {
     worldPartition_.Shutdown();
+    dialogue_.ClearAll();
+    xtScript_.ClearModules();
     scripts_.UnloadModule(&world_, &audio_, &debugUi_);
     audio_.Shutdown();
     if (sceneRenderer_) {
@@ -463,6 +465,8 @@ int EngineApp::Run(const EngineAppConfig& config) {
     terrain_.Reset(&physics_);
     ai_.Reset();
     scripts_.SetParticleSystem(&particles_);
+    xtScript_.SetHostContext(
+        {&world_, &vfs_, &audio_, &particles_, &quests_, &dialogue_, &debugUi_});
     lastOceanFieldGen_ = 0u;
     if (config_.enablePhysics && config_.enableOceanBuoyancyReadback &&
         sceneRenderer_->IsOceanActive()) {
@@ -870,9 +874,12 @@ int EngineApp::Run(const EngineAppConfig& config) {
             sceneRenderer_->SetCustomOverlayVertices({});
         }
 
-        // E7: Sub-second C++ .so gameplay hot-reload check (transactional JSON world snapshot)
+        // E7 + E16: Sub-second C++ .so gameplay hot-reload & zero-compile XTScript .xts hot-reload
         if (config_.enableGameplayHotReload && !config_.gameplayModulePath.empty()) {
             (void)scripts_.PollAndReload(dtSeconds, world_, &audio_, &debugUi_);
+        }
+        if (config_.enableAssetHotReload) {
+            (void)xtScript_.PollHotReloads(dtSeconds, vfs_);
         }
 
         // Fixed-timestep simulation ticks (paused in Editor Edit mode; live in PIE Play mode!)

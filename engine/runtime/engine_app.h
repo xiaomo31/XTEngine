@@ -16,9 +16,12 @@
 #include "engine/ecs/render_scene_bridge.h"
 #include "engine/ecs/world.h"
 #include "engine/editor/editor_context.h"
+#include "engine/gameplay/dialogue_system.h"
+#include "engine/gameplay/quest_system.h"
 #include "engine/physics/physics_world.h"
 #include "engine/runtime/mobile_polish.h"
 #include "engine/script/hot_reload_manager.h"
+#include "engine/script/xtscript_vm.h"
 #include "engine/streaming/save_game.h"
 #include "engine/streaming/world_partition.h"
 #include "engine/terrain/terrain_system.h"
@@ -128,6 +131,12 @@ public:
     const audio::AudioEngine& GetAudio() const noexcept { return audio_; }
     script::HotReloadManager& GetScripts() noexcept { return scripts_; }
     const script::HotReloadManager& GetScripts() const noexcept { return scripts_; }
+    script::XtScriptVm& GetXtScript() noexcept { return xtScript_; }
+    const script::XtScriptVm& GetXtScript() const noexcept { return xtScript_; }
+    gameplay::QuestSystem& GetQuests() noexcept { return quests_; }
+    const gameplay::QuestSystem& GetQuests() const noexcept { return quests_; }
+    gameplay::DialogueSystem& GetDialogue() noexcept { return dialogue_; }
+    const gameplay::DialogueSystem& GetDialogue() const noexcept { return dialogue_; }
     vfx::ParticleSystem& GetParticles() noexcept { return particles_; }
     const vfx::ParticleSystem& GetParticles() const noexcept { return particles_; }
     terrain::TerrainSystem& GetTerrain() noexcept { return terrain_; }
@@ -224,6 +233,9 @@ private:
     animation::AnimationSystem animSystem_;
     audio::AudioEngine audio_;
     script::HotReloadManager scripts_;
+    script::XtScriptVm xtScript_;
+    gameplay::QuestSystem quests_;
+    gameplay::DialogueSystem dialogue_;
     vfx::ParticleSystem particles_;
     terrain::TerrainSystem terrain_;
     ai::AiSystem ai_;

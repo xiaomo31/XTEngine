@@ -129,6 +129,9 @@ add_library(xtengine STATIC
     engine/audio/backends/aaudio_backend.cpp
     engine/audio/backends/alsa_backend.cpp
     engine/script/hot_reload_manager.cpp
+    engine/script/xtscript_vm.cpp
+    engine/gameplay/quest_system.cpp
+    engine/gameplay/dialogue_system.cpp
     engine/vfx/particle_system.cpp
     engine/terrain/terrain_system.cpp
     engine/ai/nav_world.cpp
@@ -214,7 +217,8 @@ foreach(eng_test_name
     test_e12_sdf_ui_prefab
     test_e13_mobile_polish
     test_e14_wake_ecology_decals
-    test_e15_pak_streaming_savegame)
+    test_e15_pak_streaming_savegame
+    test_e16_xtscript_quest_dialogue)
     add_executable(${eng_test_name} tests/${eng_test_name}.cpp)
     target_link_libraries(${eng_test_name} PRIVATE xtengine)
     add_test(NAME ${eng_test_name} COMMAND ${eng_test_name} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
