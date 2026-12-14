@@ -506,4 +506,16 @@ struct ClothComponent {
     bool dirty = true;
 };
 
+// --- E18: LAN Multiplayer ECS Replication Identity Component (ENG-C-20) ---
+
+struct NetworkIdentityComponent {
+    uint32_t netId = 0u;              // Stable cross-peer entity ID (0 = unassigned, auto-assigned by Host)
+    uint32_t ownerPeerId = 0u;        // 0 = Authoritative Host, 1..N = owning client peer
+    uint32_t replicateRateHz = 20u;   // Snapshot replication frequency (1..60 Hz)
+    bool interpolateRemote = true;    // 100ms remote interpolation buffer on non-owning peers
+    bool replicateTransform = true;   // Replicate TransformComponent (quantized delta)
+    bool replicateReflected = true;   // Replicate Light/ScriptBehavior/MeshRenderer via ReflectionRegistry delta
+    std::string archetypeTag;         // Semantic tag for remote spawning ("player", "boat", "lantern", "prop")
+};
+
 }  // namespace engine::ecs

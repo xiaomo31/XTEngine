@@ -94,6 +94,7 @@ add_library(minimal_renderer STATIC
     engine/renderer/passes/visbuffer_pass.cpp
     engine/renderer/passes/volumetric_fog_pass.cpp
     engine/renderer/passes/gi_pass.cpp
+    engine/renderer/passes/restir_di_pass.cpp
     engine/renderer/passes/cinematic_post_pass.cpp
     engine/renderer/passes/post_process_pass.cpp
     engine/renderer/passes/meshlet_pass.cpp
@@ -147,6 +148,10 @@ add_library(xtengine STATIC
     engine/editor/editor_context.cpp
     engine/streaming/world_partition.cpp
     engine/streaming/save_game.cpp
+    engine/net/udp_transport.cpp
+    engine/net/loopback_transport.cpp
+    engine/net/reliability.cpp
+    engine/net/replication.cpp
     engine/runtime/mobile_polish.cpp
     engine/runtime/engine_app.cpp
 )
@@ -221,7 +226,8 @@ foreach(eng_test_name
     test_e14_wake_ecology_decals
     test_e15_pak_streaming_savegame
     test_e16_xtscript_quest_dialogue
-    test_e17_joints_xpbd_cloth)
+    test_e17_joints_xpbd_cloth
+    test_e18_restir_lan_replication)
     add_executable(${eng_test_name} tests/${eng_test_name}.cpp)
     target_link_libraries(${eng_test_name} PRIVATE xtengine)
     add_test(NAME ${eng_test_name} COMMAND ${eng_test_name} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

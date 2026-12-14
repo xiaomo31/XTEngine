@@ -18,6 +18,7 @@
 #include "engine/editor/editor_context.h"
 #include "engine/gameplay/dialogue_system.h"
 #include "engine/gameplay/quest_system.h"
+#include "engine/net/replication.h"
 #include "engine/physics/cloth_solver.h"
 #include "engine/physics/physics_world.h"
 #include "engine/runtime/mobile_polish.h"
@@ -154,6 +155,8 @@ public:
     }
     streaming::SaveGameManager& GetSaveGame() noexcept { return saveGame_; }
     const streaming::SaveGameManager& GetSaveGame() const noexcept { return saveGame_; }
+    net::NetSession& GetNetSession() noexcept { return netSession_; }
+    const net::NetSession& GetNetSession() const noexcept { return netSession_; }
     // E15: Rebinds all runtime subsystems cleanly after World deserialization (zero WaitIdle)
     void RestoreLoadedWorld();
     const PipelineCacheReport& GetPipelineCacheReport() const noexcept {
@@ -246,6 +249,7 @@ private:
     ui::SdfFontAtlas sdfFont_{};
     streaming::WorldPartitionSystem worldPartition_;
     streaming::SaveGameManager saveGame_;
+    net::NetSession netSession_;
     FramePacer framePacer_{60u};
     PipelineCacheReport pipelineCacheReport_{};
     HudCollapseStateMachine hudCollapse_{};

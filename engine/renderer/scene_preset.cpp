@@ -91,6 +91,7 @@ const char* DebugViewToJsonName(DebugViewMode m) noexcept {
         case DebugViewMode::Particles: return "particles";
         case DebugViewMode::Terrain: return "terrain";
         case DebugViewMode::WakeDecal: return "wake";
+        case DebugViewMode::RestirDi: return "restir";
         case DebugViewMode::Final:
         case DebugViewMode::Count: break;
     }
@@ -120,6 +121,7 @@ DebugViewMode DebugViewFromJsonName(const std::string& s) noexcept {
     if (s == "particles" || s == "vfx") return DebugViewMode::Particles;
     if (s == "terrain" || s == "foliage") return DebugViewMode::Terrain;
     if (s == "wake" || s == "decal" || s == "ecoprop") return DebugViewMode::WakeDecal;
+    if (s == "restir" || s == "restir-di") return DebugViewMode::RestirDi;
     return DebugViewMode::Final;
 }
 
@@ -301,6 +303,8 @@ std::string SerializeRenderPresetJson(const SceneRendererConfig& cfg) {
     os << "  \"enableParticles\": " << bstr(cfg.enableParticles) << ",\n";
     os << "  \"enableTerrain\": " << bstr(cfg.enableTerrain) << ",\n";
     os << "  \"terrainFoliageDensity\": " << fmtFloat(cfg.terrainFoliageDensity) << ",\n";
+    os << "  \"enableRestirDi\": " << bstr(cfg.enableRestirDi) << ",\n";
+    os << "  \"restirIntensity\": " << fmtFloat(cfg.restirIntensity) << ",\n";
     os << "  \"oceanWaterLevel\": " << fmtFloat(cfg.oceanWaterLevel) << ",\n";
     os << "  \"oceanWindSpeed\": " << fmtFloat(cfg.oceanWindSpeed) << ",\n";
     os << "  \"oceanChoppiness\": " << fmtFloat(cfg.oceanChoppiness) << ",\n";
@@ -441,6 +445,8 @@ bool DeserializeRenderPresetJson(std::string_view jsonText, SceneRendererConfig&
         else if (key == "filmGrainStrength") ok = readFloat(tmp.filmGrainStrength, 0.0f, 0.25f);
         else if (key == "animationPaused") ok = readBool(tmp.animationPaused);
         else if (key == "animationSpeed") ok = readFloat(tmp.animationSpeed, 0.1f, 5.0f);
+        else if (key == "enableRestirDi") ok = readBool(tmp.enableRestirDi);
+        else if (key == "restirIntensity") ok = readFloat(tmp.restirIntensity, 0.0f, 4.0f);
         else if (key == "debugView") {
             std::string s;
             ok = readString(s);

@@ -26,6 +26,7 @@
 #include "engine/renderer/passes/ocean_pass.h"
 #include "engine/renderer/passes/particle_pass.h"
 #include "engine/renderer/passes/post_process_pass.h"
+#include "engine/renderer/passes/restir_di_pass.h"
 #include "engine/renderer/passes/skinning_pass.h"
 #include "engine/renderer/passes/skybox_pass.h"
 #include "engine/renderer/passes/ssr_pass.h"
@@ -72,7 +73,8 @@ enum class DebugViewMode : uint32_t {
     Particles = 20,
     Terrain = 21,
     WakeDecal = 22,
-    Count = 23,
+    RestirDi = 23,
+    Count = 24,
 };
 
 inline const char* DebugViewModeName(DebugViewMode mode) noexcept {
@@ -100,6 +102,7 @@ inline const char* DebugViewModeName(DebugViewMode mode) noexcept {
         case DebugViewMode::Particles: return "PARTICLES";
         case DebugViewMode::Terrain: return "TERRAIN";
         case DebugViewMode::WakeDecal: return "WAKE";
+        case DebugViewMode::RestirDi: return "RESTIR";
         case DebugViewMode::Count: break;
     }
     return "FINAL";
@@ -267,6 +270,10 @@ struct SceneRendererConfig {
     bool enableEcoProps = false;
     bool enableDecals = false;
 
+    // M28 / E18：硬件光追 ReSTIR DI 多光源时空蓄水池重采样（支持最多 1024 动态光源 + 无光追自动回退 Clustered）
+    bool enableRestirDi = false;
+    float restirIntensity = 1.0f;
+
     // XTEngine E1/E2：零重建动态实体池与流式网格 Mega-Buffer（预构建 Cube/Sphere/Cylinder/Plane 4 图元 + 4 BLAS，
     // 支持运行期 RegisterDynamicMesh / UnregisterDynamicMesh 与 SyncDynamicInstance 零 WaitIdle 异步流式注册 glTF 网格）
     bool enableDynamicEntityPool = false;
@@ -430,6 +437,10 @@ struct SceneRendererStats {
     uint32_t activeWakeSources = 0;
     uint32_t activeEcoProps = 0;
     uint32_t activeDecals = 0;
+    // M28 / E18：ReSTIR DI 多光源时空蓄水池状态（无光追设备自动报告回退至 Clustered Forward+）
+    bool restirDiActive = false;
+    bool restirFallbackClustered = false;
+    uint32_t restirLightCount = 0;
     // XTEngine E1：动态实体池运行态
     bool dynamicEntityPoolActive = false;
     uint32_t dynamicEntityCapacity = 0;
@@ -600,6 +611,12 @@ public:
     bool SetGiEnabled(bool enabled) noexcept;
     bool SetSsrEnabled(bool enabled) noexcept;
     bool SetVolumetricFogEnabled(bool enabled) noexcept;
+    // M28 / E18：运行期零重建开关 ReSTIR DI 硬件光追多光源重采样（无 RayQuery 自动回退 Clustered）
+    bool SetRestirDiEnabled(bool enabled) noexcept;
+    bool IsRestirDiActive() const noexcept { return restirDiActive_; }
+    bool IsRestirDiSupported() const noexcept { return restirDiPass_.IsSupported(); }
+    void SetRestirIntensity(float intensity) noexcept;
+    float GetRestirIntensity() const noexcept { return config_.restirIntensity; }
 
     // M16：运行期零重建即时调节电影级后处理、TAAU 渲染比例、色调映射与 3D LUT 风格
     bool SetMotionBlurEnabled(bool enabled) noexcept;
@@ -833,6 +850,9 @@ private:
     bool motionVectorsActive_ = false;
     bool volumetricFogActive_ = false;
     bool giActive_ = false;
+    bool restirDiActive_ = false;
+    bool restirHistoryValid_ = false;
+    uint32_t currRestirSlot_ = 0;
     bool motionBlurActive_ = false;
     bool dofActive_ = false;
     bool rtReflectionsActive_ = false;
@@ -1001,6 +1021,7 @@ private:
     passes::VelocityPass velocityPass_;
     passes::VolumetricFogPass volumetricFogPass_;
     passes::GiPass giPass_;
+    passes::RestirDiPass restirDiPass_;
     passes::CinematicPostPass cinematicPass_;
     passes::PostProcessPass postPass_;
     passes::DebugHudPass hudPass_;
@@ -1176,6 +1197,7 @@ private:
     std::unordered_map<uint32_t, CachedViewEntry> pooledVelocityViews_;
     std::unordered_map<uint32_t, CachedViewEntry> pooledHdrVolViews_;
     std::unordered_map<uint32_t, CachedViewEntry> pooledHdrGiViews_;
+    std::unordered_map<uint32_t, CachedViewEntry> pooledHdrRestirViews_;
     std::unordered_map<uint32_t, CachedViewEntry> pooledOpaqueBgViews_;
     std::unordered_map<uint32_t, CachedViewEntry> pooledOceanDepthCopyViews_;
     std::unordered_map<uint32_t, CachedViewEntry> pooledHdrMotionBlurViews_;

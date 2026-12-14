@@ -164,7 +164,7 @@ void RunEngineThread(AndroidActivityState* state) {
     }
 
     engine::runtime::EngineAppConfig cfg{};
-    cfg.title = "XTEngine E17 — Sunset Harbor (Android Native)";
+    cfg.title = "XTEngine E18 — Sunset Harbor (Android Native)";
     cfg.width = 1280u;
     cfg.height = 720u;
     cfg.dynamicEntityCapacity = 256u;

@@ -1,0 +1,324 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform CameraUBO {
+    mat4 viewProj;
+    vec4 cameraPosAndTime;
+    vec4 lightDirAndAmbient;
+    mat4 invViewProj;
+    vec4 invViewportAndFlags;
+    uvec4 bindlessSlots;
+    mat4 prevViewProj;
+    vec4 hizParams;
+    vec4 jitterAndPrevJitter;
+    uvec4 extraSlots;
+    vec4 lightingParams;
+    vec4 reserved[4];
+} uCam;
+
+struct ClusterLightGpu {
+    vec4 posAndRadius;
+    vec4 colorAndIntensity;
+    vec4 dirAndInnerCos;
+    vec4 outerCosAndType;
+};
+
+struct RestirReservoir {
+    uint lightIndex;
+    float weightSum;
+    float W;
+    uint M;
+    vec4 hitLightPosAndPdf;
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer ClusterLightBuf {
+    ClusterLightGpu lights[];
+} bLights;
+
+layout(std430, set = 0, binding = 2) readonly buffer InitialReservoirBuf {
+    RestirReservoir reservoirs[];
+} bInitial;
+
+layout(std430, set = 0, binding = 3) readonly buffer PrevHistoryReservoirBuf {
+    RestirReservoir reservoirs[];
+} bPrevHistory;
+
+layout(std430, set = 0, binding = 4) writeonly buffer CurrHistoryReservoirBuf {
+    RestirReservoir reservoirs[];
+} bOutHistory;
+
+layout(set = 0, binding = 5) uniform texture2D tDepth;
+layout(set = 0, binding = 6) uniform texture2D tSurface;
+layout(set = 0, binding = 7) uniform texture2D tVelocity;
+layout(set = 0, binding = 8) uniform texture2D tPrevGeo;
+layout(set = 0, binding = 9) uniform sampler sPoint;
+layout(set = 0, binding = 10, rgba16f) uniform writeonly image2D uOutCurrGeo;
+
+layout(push_constant) uniform RestirReusePC {
+    uint halfWidth;
+    uint halfHeight;
+    uint lightCount;
+    uint flags;  // bit0=historyValid, bit1=useVelocity, bits[16..31]=frameIndex
+} pc;
+
+const float kPi = 3.14159265359;
+const uint kInvalidLight = 0xFFFFFFFFu;
+const uint kMaxHistoryM = 20u;
+
+uint PcgHash(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float Rand01(inout uint rng) {
+    rng = PcgHash(rng);
+    return float(rng & 0x00FFFFFFu) * (1.0 / 16777216.0);
+}
+
+vec3 OctDecode(vec2 e) {
+    vec3 v = vec3(e.xy, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0) {
+        vec2 signNotZero = vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+        v.xy = (1.0 - abs(v.yx)) * signNotZero;
+    }
+    return normalize(v);
+}
+
+vec3 ReconstructWorldPos(vec2 uv, float depth) {
+    vec4 ndc = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    vec4 wp = uCam.invViewProj * ndc;
+    return wp.xyz / max(abs(wp.w), 1e-6) * (wp.w < 0.0 ? -1.0 : 1.0);
+}
+
+float LinearizeDepth(float d) {
+    float nearP = max(uCam.reserved[0].y, 1e-3);
+    float farP = max(uCam.reserved[0].z, 1.0);
+    return (nearP * farP) / max(farP - d * (farP - nearP), 1e-5);
+}
+
+void DecodeSurfaceOrDepthNormal(vec2 uv, float d, vec3 worldPos, vec2 invFullDims,
+                                out vec3 N, out float roughness, out float metallic) {
+    vec4 surf = texture(sampler2D(tSurface, sPoint), uv);
+    bool unsetSurface = (dot(surf.rg, surf.rg) < 1e-6 && surf.b > 0.999 && surf.a < 1e-4);
+    if (!unsetSurface) {
+        N = OctDecode(surf.rg);
+        roughness = clamp(surf.b, 0.04, 1.0);
+        metallic = clamp(surf.a, 0.0, 1.0);
+        return;
+    }
+    vec2 uvR = min(uv + vec2(invFullDims.x * 2.0, 0.0), vec2(0.999));
+    vec2 uvD = min(uv + vec2(0.0, invFullDims.y * 2.0), vec2(0.999));
+    float dR = texture(sampler2D(tDepth, sPoint), uvR).r;
+    float dD = texture(sampler2D(tDepth, sPoint), uvD).r;
+    vec3 pR = ReconstructWorldPos(uvR, (dR < 0.9997) ? dR : d);
+    vec3 pD = ReconstructWorldPos(uvD, (dD < 0.9997) ? dD : d);
+    vec3 geoN = cross(pD - worldPos, pR - worldPos);
+    float lenSq = dot(geoN, geoN);
+    N = (lenSq > 1e-10) ? (geoN * inversesqrt(lenSq)) : vec3(0.0, 1.0, 0.0);
+    vec3 V = normalize(uCam.cameraPosAndTime.xyz - worldPos);
+    if (dot(N, V) < 0.0) N = -N;
+    roughness = 0.85;
+    metallic = 0.0;
+}
+
+float EvaluateTargetPdf(ClusterLightGpu cl, vec3 worldPos, vec3 N, vec3 V,
+                        float roughness, float metallic) {
+    vec3 toLight = cl.posAndRadius.xyz - worldPos;
+    float distSq = dot(toLight, toLight);
+    float radius = max(cl.posAndRadius.w, 0.01);
+    if (distSq >= radius * radius) return 0.0;
+
+    float dist = sqrt(max(distSq, 1e-4));
+    vec3 L = toLight / dist;
+    float NdotL = max(dot(N, L), 0.0);
+    if (NdotL <= 1e-4) return 0.0;
+
+    float ratio = dist / radius;
+    float r2 = ratio * ratio;
+    float smoothWin = clamp(1.0 - r2 * r2, 0.0, 1.0);
+    float atten = (smoothWin * smoothWin) / (distSq + 0.25);
+
+    if (cl.outerCosAndType.y > 0.5) {
+        float cosTheta = dot(-L, normalize(cl.dirAndInnerCos.xyz));
+        float outerC = cl.outerCosAndType.x;
+        float innerC = max(cl.dirAndInnerCos.w, outerC + 0.005);
+        float spotFade = clamp((cosTheta - outerC) / (innerC - outerC), 0.0, 1.0);
+        atten *= spotFade * spotFade;
+    }
+    if (atten <= 1e-5) return 0.0;
+
+    vec3 H = normalize(V + L);
+    float NdotH = max(dot(N, H), 0.0);
+    float a = roughness * roughness;
+    float a2 = max(a * a, 0.002);
+    float denom = (NdotH * NdotH * (a2 - 1.0) + 1.0);
+    float specPeak = a2 / max(kPi * denom * denom, 1e-4);
+    float brdfScalar = mix(0.72 / kPi, 0.10 / kPi, metallic) + min(specPeak, 8.0) * 0.25;
+
+    vec3 rad = cl.colorAndIntensity.rgb * max(cl.colorAndIntensity.w, 0.0) * atten;
+    float lum = dot(rad, vec3(0.2126, 0.7152, 0.0722));
+    return max(lum * NdotL * brdfScalar, 0.0);
+}
+
+void CombineReservoir(inout RestirReservoir dst, RestirReservoir src, float pHatAtDst,
+                      uint clampedSrcM, inout uint rng) {
+    if (clampedSrcM == 0u) return;
+    float w = pHatAtDst * max(src.W, 0.0) * float(clampedSrcM);
+    dst.weightSum += w;
+    dst.M += clampedSrcM;
+    if (w > 0.0 && src.lightIndex != kInvalidLight && (Rand01(rng) * dst.weightSum <= w)) {
+        dst.lightIndex = src.lightIndex;
+        dst.hitLightPosAndPdf = vec4(src.hitLightPosAndPdf.xyz, pHatAtDst);
+    }
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= int(pc.halfWidth) || gid.y >= int(pc.halfHeight)) return;
+    uint outIdx = uint(gid.y) * pc.halfWidth + uint(gid.x);
+
+    vec2 halfDims = vec2(float(pc.halfWidth), float(pc.halfHeight));
+    vec2 uv = (vec2(gid) + vec2(0.5)) / halfDims;
+    float d = texture(sampler2D(tDepth, sPoint), uv).r;
+
+    RestirReservoir initR = bInitial.reservoirs[outIdx];
+    if (d >= 0.9997 || pc.lightCount == 0u) {
+        imageStore(uOutCurrGeo, gid, vec4(0.0, 0.0, 0.0, 0.0));
+        bOutHistory.reservoirs[outIdx] = initR;
+        return;
+    }
+
+    vec3 worldPos = ReconstructWorldPos(uv, d);
+    float linZ = LinearizeDepth(d);
+    vec3 N;
+    float roughness, metallic;
+    DecodeSurfaceOrDepthNormal(uv, d, worldPos, uCam.invViewportAndFlags.xy, N, roughness, metallic);
+    vec3 V = normalize(uCam.cameraPosAndTime.xyz - worldPos);
+
+    // Store current frame half-res geometric signature for next frame's disocclusion rejection
+    imageStore(uOutCurrGeo, gid, vec4(N, linZ));
+
+    uint frameIdx = (pc.flags >> 16u) & 0xFFFFu;
+    bool historyValid = (pc.flags & 1u) != 0u;
+    bool useVelocity = (pc.flags & 2u) != 0u;
+    uint lightCount = min(pc.lightCount, 1024u);
+
+    uint rng = uint(gid.x) * 3571u ^ uint(gid.y) * 7919u ^ (frameIdx * 18457u + 1337u);
+    rng = PcgHash(rng);
+
+    RestirReservoir combined;
+    combined.lightIndex = kInvalidLight;
+    combined.weightSum = 0.0;
+    combined.W = 0.0;
+    combined.M = 0u;
+    combined.hitLightPosAndPdf = vec4(0.0);
+
+    // 1. Seed with current frame's visibility-tested initial reservoir
+    float initPHat = (initR.lightIndex < lightCount) ? initR.hitLightPosAndPdf.w : 0.0;
+    CombineReservoir(combined, initR, initPHat, max(initR.M, 1u), rng);
+
+    // 2. Temporal Reuse (reprojected via M14 velocity or prevViewProj, clamped to M <= 20)
+    if (historyValid) {
+        vec2 prevUv = uv;
+        bool validReproj = false;
+        if (useVelocity) {
+            vec2 vel = texture(sampler2D(tVelocity, sPoint), uv).rg;
+            prevUv = uv - vel;
+            validReproj = all(greaterThanEqual(prevUv, vec2(0.001))) &&
+                          all(lessThanEqual(prevUv, vec2(0.999)));
+        } else {
+            vec4 prevClip = uCam.prevViewProj * vec4(worldPos, 1.0);
+            if (prevClip.w > 1e-5) {
+                vec2 prevNdc = prevClip.xy / prevClip.w;
+                prevUv = vec2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+                validReproj = all(greaterThanEqual(prevUv, vec2(0.001))) &&
+                              all(lessThanEqual(prevUv, vec2(0.999)));
+            }
+        }
+
+        if (validReproj) {
+            ivec2 prevGid = clamp(ivec2(prevUv * halfDims), ivec2(0),
+                                  ivec2(int(pc.halfWidth) - 1, int(pc.halfHeight) - 1));
+            vec4 prevGeo = texture(sampler2D(tPrevGeo, sPoint), prevUv);
+            float prevLinZ = prevGeo.a;
+            vec3 prevN = prevGeo.rgb;
+            float relZ = abs(prevLinZ - linZ) / max(linZ, 0.15);
+            if (prevLinZ > 1e-4 && relZ < 0.12 && dot(N, prevN) > 0.85) {
+                uint prevIdx = uint(prevGid.y) * pc.halfWidth + uint(prevGid.x);
+                RestirReservoir prevR = bPrevHistory.reservoirs[prevIdx];
+                uint clampedPrevM = min(prevR.M, kMaxHistoryM);
+                if (clampedPrevM > 0u && prevR.lightIndex < lightCount && prevR.W > 0.0) {
+                    ClusterLightGpu cl = bLights.lights[prevR.lightIndex];
+                    float pHatCurr = EvaluateTargetPdf(cl, worldPos, N, V, roughness, metallic);
+                    prevR.hitLightPosAndPdf.xyz = cl.posAndRadius.xyz;
+                    CombineReservoir(combined, prevR, pHatCurr, clampedPrevM, rng);
+                } else if (clampedPrevM > 0u) {
+                    // Carry empty history count conservatively (capped) to avoid brightening occluded regions
+                    combined.M += min(clampedPrevM, 4u);
+                }
+            }
+        }
+    }
+
+    // 3. Spatial Reuse (4 blue-noise / rotated 3x3 neighborhood taps from initial reservoirs)
+    const ivec2 kOffsets[4] = ivec2[4](
+        ivec2(-1,  0),
+        ivec2( 1,  0),
+        ivec2( 0, -1),
+        ivec2( 0,  1)
+    );
+    const ivec2 kDiagOffsets[4] = ivec2[4](
+        ivec2(-1, -1),
+        ivec2( 1, -1),
+        ivec2(-1,  1),
+        ivec2( 1,  1)
+    );
+    bool useDiag = ((frameIdx + uint(gid.x) + uint(gid.y)) & 1u) != 0u;
+    int radiusStep = 1 + int(Rand01(rng) * 2.0);  // radius 1..2 half-res pixels (~2..4 full-res px)
+
+    for (int k = 0; k < 4; ++k) {
+        ivec2 off = (useDiag ? kDiagOffsets[k] : kOffsets[k]) * radiusStep;
+        ivec2 nGid = gid + off;
+        if (nGid.x < 0 || nGid.y < 0 || nGid.x >= int(pc.halfWidth) ||
+            nGid.y >= int(pc.halfHeight)) {
+            continue;
+        }
+        vec2 nUv = (vec2(nGid) + vec2(0.5)) / halfDims;
+        float nD = texture(sampler2D(tDepth, sPoint), nUv).r;
+        if (nD >= 0.9997) continue;
+        float nLinZ = LinearizeDepth(nD);
+        if (abs(nLinZ - linZ) / max(linZ, 0.15) > 0.10) continue;
+
+        vec3 nWorldPos = ReconstructWorldPos(nUv, nD);
+        vec3 nN;
+        float nR, nM;
+        DecodeSurfaceOrDepthNormal(nUv, nD, nWorldPos, uCam.invViewportAndFlags.xy, nN, nR, nM);
+        if (dot(N, nN) < 0.85) continue;
+
+        uint nIdx = uint(nGid.y) * pc.halfWidth + uint(nGid.x);
+        RestirReservoir nRes = bInitial.reservoirs[nIdx];
+        if (nRes.M == 0u) continue;
+        uint nClampedM = min(nRes.M, 2u);
+        if (nRes.lightIndex < lightCount && nRes.W > 0.0) {
+            ClusterLightGpu cl = bLights.lights[nRes.lightIndex];
+            float pHatAtCurr = EvaluateTargetPdf(cl, worldPos, N, V, roughness, metallic);
+            nRes.hitLightPosAndPdf.xyz = cl.posAndRadius.xyz;
+            CombineReservoir(combined, nRes, pHatAtCurr, nClampedM, rng);
+        } else {
+            combined.M += nClampedM;
+        }
+    }
+
+    // Finalize unbiased reservoir weight & strictly clamp M <= 20 against temporal lag
+    if (combined.lightIndex < lightCount && combined.hitLightPosAndPdf.w > 1e-6 && combined.M > 0u) {
+        combined.W = combined.weightSum / max(float(combined.M) * combined.hitLightPosAndPdf.w, 1e-6);
+        // Clamp extreme W outliers to avoid sparse fireflies
+        combined.W = min(combined.W, 32.0);
+    } else {
+        combined.W = 0.0;
+    }
+    combined.M = min(combined.M, kMaxHistoryM);
+    bOutHistory.reservoirs[outIdx] = combined;
+}

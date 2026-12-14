@@ -115,6 +115,7 @@ void EngineApp::RestoreLoadedWorld() {
 }
 
 void EngineApp::ShutdownAll() {
+    netSession_.Stop(&world_);
     worldPartition_.Shutdown();
     dialogue_.ClearAll();
     xtScript_.ClearModules();
@@ -907,6 +908,9 @@ int EngineApp::Run(const EngineAppConfig& config) {
                 (void)world_.UpdateTransformHierarchy();
                 if (config_.enablePhysics) {
                     cloth_.Step(world_, fixedDt, &jobs_);
+                }
+                if (netSession_.IsActive()) {
+                    netSession_.Update(world_, static_cast<double>(fixedDt));
                 }
             }
         } else {
