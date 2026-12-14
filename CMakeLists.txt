@@ -116,6 +116,8 @@ add_library(xtengine STATIC
     engine/physics/dynamic_bvh.cpp
     engine/physics/ocean_height_field.cpp
     engine/physics/narrow_phase.cpp
+    engine/physics/joints.cpp
+    engine/physics/cloth_solver.cpp
     engine/physics/physics_world.cpp
     engine/animation/pose.cpp
     engine/animation/blend_tree.cpp
@@ -218,7 +220,8 @@ foreach(eng_test_name
     test_e13_mobile_polish
     test_e14_wake_ecology_decals
     test_e15_pak_streaming_savegame
-    test_e16_xtscript_quest_dialogue)
+    test_e16_xtscript_quest_dialogue
+    test_e17_joints_xpbd_cloth)
     add_executable(${eng_test_name} tests/${eng_test_name}.cpp)
     target_link_libraries(${eng_test_name} PRIVATE xtengine)
     add_test(NAME ${eng_test_name} COMMAND ${eng_test_name} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

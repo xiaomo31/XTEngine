@@ -1071,6 +1071,49 @@ void ReflectionRegistry::RegisterBuiltinComponents() {
         ENG_REFLECT_RANGE(roughnessOverride, "ROUGHNESS", FieldType::Float, 0.04f, 1.0f, 0.02f, kFieldDefault)
         ENG_REFLECT_FIELD(ageSec, "AGE SEC", FieldType::Float, kFieldPersistentState)
     ENG_REFLECT_COMPONENT_END(*this);
+
+    ENG_REFLECT_COMPONENT_BEGIN(JointComponent, "PHYSICS JOINT", "Physics")
+        ENG_REFLECT_FIELD(enabled, "ENABLED", FieldType::Bool, kFieldDefault)
+        ENG_REFLECT_ENUM(type, "JOINT TYPE", FieldType::EnumU8, kFieldDefault,
+                         "Distance", "BallSocket", "Hinge", "Spring")
+        ENG_REFLECT_FIELD(connectedEntityName, "PARTNER", FieldType::String, kFieldDefault)
+        ENG_REFLECT_RANGE(localAnchorA, "ANCHOR A", FieldType::Vec3, -20.0f, 20.0f, 0.05f, kFieldDefault)
+        ENG_REFLECT_RANGE(localAnchorB, "ANCHOR B", FieldType::Vec3, -20.0f, 20.0f, 0.05f, kFieldDefault)
+        ENG_REFLECT_RANGE(localAxisA, "AXIS A", FieldType::Vec3, -1.0f, 1.0f, 0.05f, kFieldDefault)
+        ENG_REFLECT_RANGE(localAxisB, "AXIS B", FieldType::Vec3, -1.0f, 1.0f, 0.05f, kFieldDefault)
+        ENG_REFLECT_RANGE(restLength, "REST LEN", FieldType::Float, 0.0f, 30.0f, 0.05f, kFieldDefault)
+        ENG_REFLECT_RANGE(compliance, "COMPLIANCE", FieldType::Float, 0.0f, 0.5f, 0.0005f, kFieldDefault)
+        ENG_REFLECT_RANGE(stiffness, "STIFFNESS", FieldType::Float, 0.0f, 500.0f, 1.0f, kFieldDefault)
+        ENG_REFLECT_RANGE(damping, "DAMPING", FieldType::Float, 0.0f, 50.0f, 0.2f, kFieldDefault)
+        ENG_REFLECT_RANGE(breakForce, "BREAK FORCE", FieldType::Float, 0.0f, 5000.0f, 5.0f, kFieldDefault)
+        ENG_REFLECT_FIELD(collideConnected, "COLLIDE PAIR", FieldType::Bool, kFieldDefault)
+        ENG_REFLECT_FIELD(broken, "BROKEN", FieldType::Bool, kFieldPersistentState)
+        ENG_REFLECT_FIELD(lastAppliedForce, "LAST FORCE", FieldType::Float, kFieldTelemetry)
+    ENG_REFLECT_COMPONENT_END(*this);
+
+    ENG_REFLECT_COMPONENT_BEGIN(ClothComponent, "XPBD CLOTH", "Physics")
+        ENG_REFLECT_FIELD(active, "ACTIVE", FieldType::Bool, kFieldDefault)
+        ENG_REFLECT_RANGE(gridWidth, "GRID W", FieldType::UInt32, 2.0f, 32.0f, 1.0f, kFieldDefaultDirty)
+        ENG_REFLECT_RANGE(gridHeight, "GRID H", FieldType::UInt32, 2.0f, 32.0f, 1.0f, kFieldDefaultDirty)
+        ENG_REFLECT_RANGE(sizeWidth, "WIDTH", FieldType::Float, 0.2f, 16.0f, 0.05f, kFieldDefaultDirty)
+        ENG_REFLECT_RANGE(sizeHeight, "HEIGHT", FieldType::Float, 0.2f, 16.0f, 0.05f, kFieldDefaultDirty)
+        ENG_REFLECT_RANGE(stretchCompliance, "STRETCH", FieldType::Float, 0.0f, 0.1f, 0.0002f, kFieldDefault)
+        ENG_REFLECT_RANGE(bendCompliance, "BEND", FieldType::Float, 0.0f, 1.0f, 0.005f, kFieldDefault)
+        ENG_REFLECT_RANGE(windLiftDrag, "WIND DRAG", FieldType::Float, 0.0f, 4.0f, 0.05f, kFieldDefault)
+        ENG_REFLECT_RANGE(damping, "DAMPING", FieldType::Float, 0.0f, 0.25f, 0.005f, kFieldDefault)
+        ENG_REFLECT_RANGE(gravityScale, "GRAVITY", FieldType::Float, 0.0f, 3.0f, 0.05f, kFieldDefault)
+        ENG_REFLECT_FIELD(pinMask, "PIN MASK", FieldType::UInt32, kFieldDefaultDirty)
+        ENG_REFLECT_RANGE(substeps, "SUBSTEPS", FieldType::UInt32, 1.0f, 8.0f, 1.0f, kFieldDefault)
+        ENG_REFLECT_FIELD(enableCapsuleCollider, "MAST CAPSULE", FieldType::Bool, kFieldDefault)
+        ENG_REFLECT_RANGE(capsuleStart, "CAP START", FieldType::Vec3, -10.0f, 10.0f, 0.05f, kFieldDefault)
+        ENG_REFLECT_RANGE(capsuleEnd, "CAP END", FieldType::Vec3, -10.0f, 10.0f, 0.05f, kFieldDefault)
+        ENG_REFLECT_RANGE(capsuleRadius, "CAP RAD", FieldType::Float, 0.02f, 2.0f, 0.02f, kFieldDefault)
+        ENG_REFLECT_FIELD(materialSlot, "MAT SLOT", FieldType::UInt32, kFieldDefault)
+        ENG_REFLECT_RANGE(color, "COLOR RGBA", FieldType::Color4, 0.0f, 1.0f, 0.02f, kFieldDefault)
+        ENG_REFLECT_POST_EDIT([](void* ptr) {
+            static_cast<ClothComponent*>(ptr)->dirty = true;
+        })
+    ENG_REFLECT_COMPONENT_END(*this);
 }
 
 }  // namespace engine::reflect

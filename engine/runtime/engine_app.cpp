@@ -89,6 +89,7 @@ void EngineApp::ToggleImmersiveHud() noexcept {
 
 void EngineApp::RestoreLoadedWorld() {
     worldPartition_.ResetRuntimeEntities(nullptr);
+    cloth_.Reset(sceneRenderer_.get());
     if (sceneRenderer_) {
         bridge_.Reset(sceneRenderer_.get(), &assets_);
         sceneRenderer_->ResetParticles();
@@ -108,6 +109,8 @@ void EngineApp::RestoreLoadedWorld() {
         physics_.SyncBroadphase(world_);
         ai_.BakeNavMesh(world_, physics_);
     }
+    cloth_.Step(world_, 0.0f, &jobs_);
+    cloth_.SyncToRenderer(world_, sceneRenderer_.get());
     animSystem_.Update(world_, 0.0f, config_.enablePhysics ? &physics_ : nullptr, nullptr);
 }
 
@@ -119,6 +122,7 @@ void EngineApp::ShutdownAll() {
     audio_.Shutdown();
     if (sceneRenderer_) {
         OnShutdown(world_);
+        cloth_.Reset(sceneRenderer_.get());
         bridge_.Reset(sceneRenderer_.get(), &assets_);
         assets_.Shutdown(sceneRenderer_.get());
         sceneRenderer_->ShutdownResources();
@@ -475,6 +479,7 @@ int EngineApp::Run(const EngineAppConfig& config) {
     editor_.SetEnabled(config_.enableEditor);
     editor_.SetWorldRestoredCallback([this](ecs::World& w) {
         worldPartition_.ResetRuntimeEntities(nullptr);
+        cloth_.Reset(sceneRenderer_.get());
         physics_.ResetRuntimeState();
         animSystem_.Reset();
         audio_.ResetWorldBindings();
@@ -495,6 +500,7 @@ int EngineApp::Run(const EngineAppConfig& config) {
     });
     scripts_.SetWorldRestoredCallback([this](ecs::World& w) {
         worldPartition_.ResetRuntimeEntities(nullptr);
+        cloth_.Reset(sceneRenderer_.get());
         if (sceneRenderer_) {
             bridge_.Reset(sceneRenderer_.get(), &assets_);
             sceneRenderer_->ResetParticles();
@@ -899,6 +905,9 @@ int EngineApp::Run(const EngineAppConfig& config) {
                                    &events_);
                 events_.Flush();
                 (void)world_.UpdateTransformHierarchy();
+                if (config_.enablePhysics) {
+                    cloth_.Step(world_, fixedDt, &jobs_);
+                }
             }
         } else {
             for (uint32_t s = 0; s < fixedSteps; ++s) {
@@ -961,6 +970,9 @@ int EngineApp::Run(const EngineAppConfig& config) {
         // Sync E10 CDLOD Island Terrain & shared exact HeightField collider (zero WaitIdle)
         terrain_.SyncWorld(world_, config_.enablePhysics ? &physics_ : nullptr,
                            sceneRenderer_.get());
+
+        // E17: Sync XPBD wind-driven cloth dynamic meshes to SceneRenderer (zero WaitIdle)
+        cloth_.SyncToRenderer(world_, sceneRenderer_.get());
 
         // Zero-WaitIdle incremental ECS World -> SceneRenderer synchronization
         lastBridgeStats_ = bridge_.Sync(world_, static_cast<float>(clock_.GetInterpAlpha()),

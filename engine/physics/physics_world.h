@@ -9,6 +9,7 @@
 #include "engine/ecs/entity.h"
 #include "engine/ecs/world.h"
 #include "engine/physics/dynamic_bvh.h"
+#include "engine/physics/joints.h"
 #include "engine/physics/narrow_phase.h"
 #include "engine/physics/ocean_height_field.h"
 
@@ -52,6 +53,8 @@ struct PhysicsStats {
     uint32_t bvhNodeCount = 0u;
     uint32_t broadphasePairs = 0u;
     uint32_t activeContacts = 0u;
+    uint32_t activeJoints = 0u;
+    uint32_t brokenJoints = 0u;
     uint64_t oceanFieldGeneration = 0u;
     float lastStepMs = 0.0f;
 };
@@ -180,7 +183,7 @@ private:
 
     void RebuildBodiesAndBvh(ecs::World& world);
     void ApplyExternalAndBuoyancyForces(ecs::World& world, float fixedDt);
-    void SolveConstraints(float fixedDt);
+    void SolveConstraints(ecs::World& world, float fixedDt);
     void StepCharacterControllers(ecs::World& world, float fixedDt);
     bool ResolveCapsuleDepenetration(const WorldShape& cap, uint32_t excludeEntityIndex,
                                      Vec3& ioCenter, Vec3& outMaxNormal,
@@ -199,6 +202,7 @@ private:
     std::vector<std::pair<uint32_t, uint32_t>> candidatePairs_;
     std::vector<SolverConstraint> constraints_;
     std::vector<ContactEvent> contactEvents_;
+    JointConstraintSolver jointSolver_;
     std::unordered_map<uint64_t, std::vector<Triangle>> staticMeshes_;
     std::unordered_map<uint64_t, TerrainHeightFieldData> heightFields_;
     std::unordered_map<uint64_t, std::vector<StaticObstacleCollider>> staticObstacles_;

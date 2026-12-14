@@ -3122,6 +3122,57 @@ uint32_t SceneRenderer::RegisterDynamicMesh(std::span<const assets::SceneVertex>
     return meshId;
 }
 
+bool SceneRenderer::UpdateDynamicMeshVertices(uint32_t meshId,
+                                              std::span<const assets::SceneVertex> vertices,
+                                              bool updateRayTracingBlas) {
+    if (!dynamicEntityPoolActive_ || meshId < 4u || meshId >= dynamicMeshRanges_.size()) {
+        return false;
+    }
+    const auto& rng = dynamicMeshRanges_[meshId];
+    if (!rng.active || vertices.size() != rng.vertexCount || vertices.empty()) {
+        return false;
+    }
+    const uint32_t firstVertex = static_cast<uint32_t>(rng.vertexOffset);
+
+    // Coalesce repeated per-frame vertex updates for the same dynamic mesh range
+    for (auto& existing : pendingDynamicMeshUploads_) {
+        if (existing.firstVertex == firstVertex && existing.indices.empty() &&
+            existing.vertices.size() == vertices.size()) {
+            std::memcpy(existing.vertices.data(), vertices.data(),
+                        vertices.size() * sizeof(assets::SceneVertex));
+            if (updateRayTracingBlas && !existing.blasPositions.empty()) {
+                for (size_t v = 0; v < vertices.size(); ++v) {
+                    existing.blasPositions[v * 3u + 0u] = vertices[v].px;
+                    existing.blasPositions[v * 3u + 1u] = vertices[v].py;
+                    existing.blasPositions[v * 3u + 2u] = vertices[v].pz;
+                }
+            }
+            return true;
+        }
+    }
+
+    PendingDynamicMeshUpload upload{};
+    upload.firstVertex = firstVertex;
+    upload.firstIndex = rng.firstIndex;
+    upload.vertices.assign(vertices.begin(), vertices.end());
+    upload.blasIndex = rng.blasIndex;
+    if (updateRayTracingBlas && rayTracedShadowsActive_ && rng.blasIndex >= 4u &&
+        rng.blasIndex < primitiveBlases_.size() && blasPositionBuffer_.IsValid()) {
+        upload.blasPositions.resize(vertices.size() * 3u);
+        for (size_t v = 0; v < vertices.size(); ++v) {
+            upload.blasPositions[v * 3u + 0u] = vertices[v].px;
+            upload.blasPositions[v * 3u + 1u] = vertices[v].py;
+            upload.blasPositions[v * 3u + 2u] = vertices[v].pz;
+        }
+        if (std::find(pendingStreamedBlasBuilds_.begin(), pendingStreamedBlasBuilds_.end(),
+                      rng.blasIndex) == pendingStreamedBlasBuilds_.end()) {
+            pendingStreamedBlasBuilds_.push_back(rng.blasIndex);
+        }
+    }
+    pendingDynamicMeshUploads_.push_back(std::move(upload));
+    return true;
+}
+
 bool SceneRenderer::UnregisterDynamicMesh(uint32_t meshId) {
     // Built-in catalog meshes 0..3 are permanent
     if (!dynamicEntityPoolActive_ || meshId < 4u || meshId >= dynamicMeshRanges_.size()) {
@@ -5135,10 +5186,14 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
             return r;
         }
         for (size_t i = 0; i < frameMeshUploads.size(); ++i) {
-            std::memcpy(static_cast<uint8_t*>(vbMapped) + streamCopySpans[i].srcVbOff,
-                        frameMeshUploads[i].vertices.data(), streamCopySpans[i].vbBytes);
-            std::memcpy(static_cast<uint8_t*>(ibMapped) + streamCopySpans[i].srcIbOff,
-                        frameMeshUploads[i].indices.data(), streamCopySpans[i].ibBytes);
+            if (streamCopySpans[i].vbBytes > 0ull) {
+                std::memcpy(static_cast<uint8_t*>(vbMapped) + streamCopySpans[i].srcVbOff,
+                            frameMeshUploads[i].vertices.data(), streamCopySpans[i].vbBytes);
+            }
+            if (streamCopySpans[i].ibBytes > 0ull) {
+                std::memcpy(static_cast<uint8_t*>(ibMapped) + streamCopySpans[i].srcIbOff,
+                            frameMeshUploads[i].indices.data(), streamCopySpans[i].ibBytes);
+            }
         }
         device_.UnmapBuffer(pooledStreamVbUpload);
         device_.UnmapBuffer(pooledStreamIbUpload);
@@ -5176,8 +5231,10 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                                 frameMeshUploads[i].blasPositions.data(),
                                 streamCopySpans[i].blasPosBytes);
                 }
-                std::memcpy(static_cast<uint8_t*>(biMapped) + streamCopySpans[i].srcIbOff,
-                            frameMeshUploads[i].indices.data(), streamCopySpans[i].ibBytes);
+                if (streamCopySpans[i].ibBytes > 0ull) {
+                    std::memcpy(static_cast<uint8_t*>(biMapped) + streamCopySpans[i].srcIbOff,
+                                frameMeshUploads[i].indices.data(), streamCopySpans[i].ibBytes);
+                }
             }
             device_.UnmapBuffer(pooledStreamBlasPosUpload);
             device_.UnmapBuffer(pooledStreamBlasIdxUpload);
@@ -6894,15 +6951,21 @@ rhi::Result SceneRenderer::ExecuteFrameGraph(
                 const auto dstVb = res.GetBuffer(vSceneVertexBuf);
                 const auto dstIb = res.GetBuffer(vSceneIndexBuf);
                 for (const auto& sp : streamCopySpans) {
-                    cl.CopyBuffer(dstVb, sp.dstVbOff, pooledStreamVbUpload, sp.srcVbOff,
-                                  sp.vbBytes);
-                    cl.CopyBuffer(dstIb, sp.dstIbOff, pooledStreamIbUpload, sp.srcIbOff,
-                                  sp.ibBytes);
+                    if (sp.vbBytes > 0ull) {
+                        cl.CopyBuffer(dstVb, sp.dstVbOff, pooledStreamVbUpload, sp.srcVbOff,
+                                      sp.vbBytes);
+                    }
+                    if (sp.ibBytes > 0ull) {
+                        cl.CopyBuffer(dstIb, sp.dstIbOff, pooledStreamIbUpload, sp.srcIbOff,
+                                      sp.ibBytes);
+                    }
                     if (copyBlasBufs && sp.blasPosBytes > 0ull) {
                         cl.CopyBuffer(res.GetBuffer(vBlasPosBuf), sp.dstBlasPosOff,
                                       pooledStreamBlasPosUpload, sp.srcBlasPosOff, sp.blasPosBytes);
-                        cl.CopyBuffer(res.GetBuffer(vBlasIdxBuf), sp.dstIbOff,
-                                      pooledStreamBlasIdxUpload, sp.srcIbOff, sp.ibBytes);
+                        if (sp.ibBytes > 0ull) {
+                            cl.CopyBuffer(res.GetBuffer(vBlasIdxBuf), sp.dstIbOff,
+                                          pooledStreamBlasIdxUpload, sp.srcIbOff, sp.ibBytes);
+                        }
                     }
                 }
             });

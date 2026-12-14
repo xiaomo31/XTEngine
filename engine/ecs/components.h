@@ -448,4 +448,62 @@ struct DecalComponent {
     float ageSec = 0.0f;
 };
 
+// --- E17: Rigid-Body Joint Constraints & XPBD Multi-Core Wind-Driven Cloth (ENG-C-19) ---
+
+enum class JointType : uint8_t {
+    Distance = 0u,
+    BallSocket = 1u,
+    Hinge = 2u,
+    Spring = 3u,
+};
+
+struct JointComponent {
+    JointType type = JointType::Distance;
+    // Partner entity: resolved via connectedEntity or connectedEntityName (empty => pinned to world space!)
+    EntityId connectedEntity = kInvalidEntity;
+    std::string connectedEntityName;
+    Vec3 localAnchorA{0.0f, 0.0f, 0.0f};
+    Vec3 localAnchorB{0.0f, 0.0f, 0.0f};
+    Vec3 localAxisA{0.0f, 1.0f, 0.0f};  // Hinge axis in body A local space
+    Vec3 localAxisB{0.0f, 1.0f, 0.0f};  // Hinge axis in body B local space
+    float restLength = 1.0f;
+    float compliance = 0.0005f;         // XPBD compliance (0 = infinitely stiff)
+    float stiffness = 45.0f;            // Hooke spring stiffness (N/m) for JointType::Spring
+    float damping = 3.5f;               // Spring velocity damping
+    float breakForce = 0.0f;            // > 0: auto-breaks when applied force exceeds threshold
+    bool collideConnected = false;
+    bool enabled = true;
+
+    // Persistent runtime state (serialized cleanly for PIE & SaveGame)
+    bool broken = false;
+    float lastAppliedForce = 0.0f;
+};
+
+struct ClothComponent {
+    uint32_t gridWidth = 9u;            // Columns (clamped [2..32])
+    uint32_t gridHeight = 11u;          // Rows (clamped [2..32])
+    float sizeWidth = 2.2f;             // Physical width (meters)
+    float sizeHeight = 3.2f;            // Physical height (meters)
+    float stretchCompliance = 0.0002f;  // Structural XPBD stretch compliance
+    float bendCompliance = 0.04f;       // Cross-cell / diagonal bending compliance
+    float windLiftDrag = 1.0f;          // Aerodynamic wind & boat-velocity coupling factor
+    float damping = 0.015f;             // Per-substep velocity damping
+    float gravityScale = 0.85f;
+    // bit0=top edge, bit1=left edge (mast), bit2=top corners, bit3=bottom edge, bit4=bottom corners
+    uint32_t pinMask = 0x1u;
+    uint32_t substeps = 4u;
+    // Optional local-space mast/pole capsule anti-penetration collider
+    bool enableCapsuleCollider = false;
+    Vec3 capsuleStart{0.0f, -1.6f, 0.0f};
+    Vec3 capsuleEnd{0.0f, 1.6f, 0.0f};
+    float capsuleRadius = 0.14f;
+    // Rendering appearance
+    uint32_t materialSlot = 0u;
+    float color[4] = {0.96f, 0.94f, 0.88f, 1.0f};
+    bool active = true;
+
+    // Runtime dirty flag (rebuilds grid topology & GPU mesh range when dimensions change)
+    bool dirty = true;
+};
+
 }  // namespace engine::ecs

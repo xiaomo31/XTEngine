@@ -509,6 +509,9 @@ public:
     uint32_t RegisterDynamicMesh(std::span<const assets::SceneVertex> vertices,
                                  std::span<const uint32_t> indices,
                                  bool normalizeToUnitSphere = true);
+    // E17: Zero-WaitIdle in-place pooled vertex stream update for live XPBD cloth/softbody meshes
+    bool UpdateDynamicMeshVertices(uint32_t meshId, std::span<const assets::SceneVertex> vertices,
+                                   bool updateRayTracingBlas = false);
     bool UnregisterDynamicMesh(uint32_t meshId);
     bool IsDynamicMeshValid(uint32_t meshId) const noexcept;
     bool IsDynamicEntityPoolActive() const noexcept { return dynamicEntityPoolActive_; }

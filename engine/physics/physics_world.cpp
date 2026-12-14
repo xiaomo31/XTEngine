@@ -179,6 +179,7 @@ void PhysicsWorld::ResetRuntimeState() {
     candidatePairs_.clear();
     constraints_.clear();
     contactEvents_.clear();
+    jointSolver_.Reset();
     stats_ = {};
     stats_.oceanFieldGeneration = ocean_.GetGeneration();
 }
@@ -487,7 +488,32 @@ void PhysicsWorld::ApplyExternalAndBuoyancyForces(ecs::World& world, float fixed
     stats_.buoyantBodies = buoyantCount;
 }
 
-void PhysicsWorld::SolveConstraints(float fixedDt) {
+void PhysicsWorld::SolveConstraints(ecs::World& world, float fixedDt) {
+    // 0. E17: Build entity->body lookup & prepare rigid-body joint constraints (warm-start + skip pairs)
+    std::unordered_map<uint64_t, uint32_t> entityToBodyIdx;
+    entityToBodyIdx.reserve(bodies_.size());
+    std::vector<JointBodyView> jointBodyViews;
+    jointBodyViews.reserve(bodies_.size());
+    for (uint32_t bi = 0u; bi < bodies_.size(); ++bi) {
+        auto& b = bodies_[bi];
+        if (!b.isStaticObstacle && b.entity.IsValid()) {
+            entityToBodyIdx[b.entity.Pack()] = bi;
+        }
+        JointBodyView v{};
+        v.position = &b.position;
+        v.rotation = &b.rotation;
+        v.linearVelocity = &b.linearVelocity;
+        v.angularVelocity = &b.angularVelocity;
+        v.invInertiaWorld = &b.invInertiaWorld;
+        v.invMass = b.invMass;
+        v.lockRotation = b.lockRotation;
+        v.sleeping = &b.sleeping;
+        jointBodyViews.push_back(v);
+    }
+    std::unordered_set<uint64_t> skipJointPairs;
+    jointSolver_.PrepareAndWarmStart(world, entityToBodyIdx, jointBodyViews, fixedDt,
+                                     skipJointPairs);
+
     // 1. Broad-phase overlapping candidate pairs via DynamicBvh
     bvh_.CollectOverlappingPairs(candidatePairs_);
     stats_.broadphasePairs = static_cast<uint32_t>(candidatePairs_.size());
@@ -498,6 +524,11 @@ void PhysicsWorld::SolveConstraints(float fixedDt) {
     // 2. Narrow-phase manifold generation & wake-up propagation
     uint32_t totalContacts = 0u;
     for (const auto& [idxA, idxB] : candidatePairs_) {
+        if (!skipJointPairs.empty() &&
+            skipJointPairs.find(JointConstraintSolver::PackBodyPairKey(idxA, idxB)) !=
+                skipJointPairs.end()) {
+            continue;
+        }
         SimBody& a = bodies_[idxA];
         SimBody& b = bodies_[idxB];
 
@@ -536,7 +567,12 @@ void PhysicsWorld::SolveConstraints(float fixedDt) {
     }
     stats_.activeContacts = totalContacts;
 
-    if (constraints_.empty()) return;
+    const bool hasJoints = (jointSolver_.GetStats().activeJoints > 0u);
+    if (constraints_.empty() && !hasJoints) {
+        stats_.activeJoints = jointSolver_.GetStats().activeJoints;
+        stats_.brokenJoints = jointSolver_.GetStats().brokenJoints;
+        return;
+    }
 
     // 3. Precompute contact effective masses, tangent frames & Baumgarte stabilization bias
     struct PrePoint {
@@ -660,7 +696,13 @@ void PhysicsWorld::SolveConstraints(float fixedDt) {
                 }
             }
         }
+        // E17: Coupled Sequential Impulse joint iteration
+        jointSolver_.SolveVelocityIteration(jointBodyViews, fixedDt);
     }
+
+    jointSolver_.FinalizeStep(fixedDt);
+    stats_.activeJoints = jointSolver_.GetStats().activeJoints;
+    stats_.brokenJoints = jointSolver_.GetStats().brokenJoints;
 
     // 5. Gentle direct positional projection to eliminate deep residual sink-in
     for (const auto& sc : constraints_) {
@@ -1008,8 +1050,8 @@ void PhysicsWorld::Step(ecs::World& world, float fixedDt) {
     // 2. Apply gravity, external forces & multi-point M23 FFT Ocean buoyancy
     ApplyExternalAndBuoyancyForces(world, fixedDt);
 
-    // 3. Broad-phase + Narrow-phase + 8-iteration Sequential Impulse contact solver
-    SolveConstraints(fixedDt);
+    // 3. Broad-phase + Narrow-phase + 8-iteration Sequential Impulse contact & joint solver
+    SolveConstraints(world, fixedDt);
 
     // 4. Integrate dynamic body positions & orientations, evaluate Sleeping, write back to ECS
     uint32_t dynCount = 0u;
