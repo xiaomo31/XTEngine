@@ -197,18 +197,42 @@ static void TestVulkanBackendEndToEnd() {
     RHI_EXPECT(!cacheBlob.empty());
     RHI_EXPECT_ERR(dev->SetPipelineCacheBlob(cacheBlob), ErrorCode::InvalidState);
 
-    // 6. VulkanTransientPool 内存别名测试
+    // 6. VulkanTransientPool 内存别名测试（线性兼容 + DAG 可达性约束）
     Handle<TransientResourcePool> tph;
-    RHI_EXPECT_OK(dev->CreateTransientPool({0, 4, 4}, tph));
+    RHI_EXPECT_OK(dev->CreateTransientPool({0, 8, 8}, tph));
     TransientResourcePool* pool = dev->GetTransientPool(tph);
     pool->BeginFrame(1);
     RHI_EXPECT_OK(pool->DeclarePasses(2));
     Handle<Buffer> tb1, tb2;
     RHI_EXPECT_OK(pool->AcquireBuffer({{4096, BufferUsage::Storage, MemoryType::GpuOnly}, 1, 1}, tb1));
     RHI_EXPECT_OK(pool->AcquireBuffer({{4096, BufferUsage::Storage, MemoryType::GpuOnly}, 2, 2}, tb2));
+    const uint64_t linearPeak = pool->GetPeakBytes();
+    RHI_EXPECT(linearPeak >= 4096u);
     RHI_EXPECT_ERR(dev->Destroy(tb1), ErrorCode::ValidationFailed);
     RHI_EXPECT_OK(pool->EndFrame());
     RHI_EXPECT_ERR(dev->Destroy(tb1), ErrorCode::StaleHandle);
+
+    // 6b. 空同步图（两并发 Pass 间无可达边）禁止复用，峰值显存须翻倍（至少 2x linearPeak）
+    pool->BeginFrame(2);
+    RHI_EXPECT_OK(pool->DeclarePasses(2));
+    const std::array<TransientPassSyncEdge, 2> badCycle{{{1, 2}, {2, 1}}};
+    RHI_EXPECT_ERR(pool->DeclarePassSyncGraph(badCycle), ErrorCode::ValidationFailed);
+    RHI_EXPECT_OK(pool->DeclarePassSyncGraph({}));
+    RHI_EXPECT_OK(pool->AcquireBuffer({{4096, BufferUsage::Storage, MemoryType::GpuOnly}, 1, 1}, tb1));
+    RHI_EXPECT_OK(pool->AcquireBuffer({{4096, BufferUsage::Storage, MemoryType::GpuOnly}, 2, 2}, tb2));
+    RHI_EXPECT(pool->GetPeakBytes() >= linearPeak * 2u);
+    RHI_EXPECT_OK(pool->EndFrame());
+
+    // 6c. 声明同步边 1 -> 2 后，允许安全别名且不再额外增长峰值显存
+    const uint64_t peakBeforeSynced = pool->GetPeakBytes();
+    pool->BeginFrame(3);
+    RHI_EXPECT_OK(pool->DeclarePasses(2));
+    const std::array<TransientPassSyncEdge, 1> sync12{{{1, 2}}};
+    RHI_EXPECT_OK(pool->DeclarePassSyncGraph(sync12));
+    RHI_EXPECT_OK(pool->AcquireBuffer({{4096, BufferUsage::Storage, MemoryType::GpuOnly}, 1, 1}, tb1));
+    RHI_EXPECT_OK(pool->AcquireBuffer({{4096, BufferUsage::Storage, MemoryType::GpuOnly}, 2, 2}, tb2));
+    RHI_EXPECT_EQ(pool->GetPeakBytes(), peakBeforeSynced);
+    RHI_EXPECT_OK(pool->EndFrame());
 
     // 7. 清理与 Shutdown 幂等
     RHI_EXPECT_OK(dev->WaitIdle());

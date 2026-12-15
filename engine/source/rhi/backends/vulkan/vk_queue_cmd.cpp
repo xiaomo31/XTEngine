@@ -548,10 +548,23 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
             if (cur != target || prevW || isWrite) {
                 auto srcM = ToVkStateMapping(cur);
                 auto dstM = ToVkStateMapping(target);
+                const bool needAliasBarrier = (cur == ResourceState::Undefined && b->isAliasedReuse);
+                if (needAliasBarrier) {
+                    VkMemoryBarrier2 amb{};
+                    amb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+                    amb.srcStageMask = filterStages(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+                    amb.srcAccessMask = filterAccess(VK_ACCESS_2_MEMORY_WRITE_BIT);
+                    amb.dstStageMask = filterStages(dstM.stageMask);
+                    amb.dstAccessMask = filterAccess(dstM.accessMask | VK_ACCESS_2_MEMORY_READ_BIT |
+                                                     VK_ACCESS_2_MEMORY_WRITE_BIT);
+                    pendingMemBarriers.push_back(amb);
+                }
                 VkBufferMemoryBarrier2 bmb{};
                 bmb.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
-                bmb.srcStageMask = filterStages(srcM.stageMask);
-                bmb.srcAccessMask = filterAccess(srcM.accessMask);
+                bmb.srcStageMask = filterStages(needAliasBarrier ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT
+                                                                 : srcM.stageMask);
+                bmb.srcAccessMask =
+                    filterAccess(needAliasBarrier ? VK_ACCESS_2_MEMORY_WRITE_BIT : srcM.accessMask);
                 bmb.dstStageMask = filterStages(dstM.stageMask);
                 bmb.dstAccessMask = filterAccess(dstM.accessMask);
                 bmb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -578,10 +591,23 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
             if (cur != target || prevW || isWrite) {
                 auto srcM = ToVkStateMapping(cur);
                 auto dstM = ToVkStateMapping(target);
+                const bool needAliasBarrier = (cur == ResourceState::Undefined && t->isAliasedReuse);
+                if (needAliasBarrier) {
+                    VkMemoryBarrier2 amb{};
+                    amb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+                    amb.srcStageMask = filterStages(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+                    amb.srcAccessMask = filterAccess(VK_ACCESS_2_MEMORY_WRITE_BIT);
+                    amb.dstStageMask = filterStages(dstM.stageMask);
+                    amb.dstAccessMask = filterAccess(dstM.accessMask | VK_ACCESS_2_MEMORY_READ_BIT |
+                                                     VK_ACCESS_2_MEMORY_WRITE_BIT);
+                    pendingMemBarriers.push_back(amb);
+                }
                 VkImageMemoryBarrier2 imb{};
                 imb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-                imb.srcStageMask = filterStages(srcM.stageMask);
-                imb.srcAccessMask = filterAccess(srcM.accessMask);
+                imb.srcStageMask = filterStages(needAliasBarrier ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT
+                                                                 : srcM.stageMask);
+                imb.srcAccessMask =
+                    filterAccess(needAliasBarrier ? VK_ACCESS_2_MEMORY_WRITE_BIT : srcM.accessMask);
                 imb.dstStageMask = filterStages(dstM.stageMask);
                 imb.dstAccessMask = filterAccess(dstM.accessMask);
                 imb.oldLayout = srcM.layout;
@@ -1518,10 +1544,28 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                              bd.after == ResourceState::AccelerationStructureWrite);
                         if (bd.buffer.IsValid()) {
                             if (auto* b = device_->buffers_.Get(bd.buffer, device_->GetId())) {
+                                const bool needAliasBarrier =
+                                    (bd.before == ResourceState::Undefined && b->isAliasedReuse);
+                                if (needAliasBarrier) {
+                                    VkMemoryBarrier2 amb{};
+                                    amb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+                                    amb.srcStageMask =
+                                        filterStages(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+                                    amb.srcAccessMask = filterAccess(VK_ACCESS_2_MEMORY_WRITE_BIT);
+                                    amb.dstStageMask = filterStages(dstM.stageMask);
+                                    amb.dstAccessMask = filterAccess(
+                                        dstM.accessMask | VK_ACCESS_2_MEMORY_READ_BIT |
+                                        VK_ACCESS_2_MEMORY_WRITE_BIT);
+                                    manualMemBarriers.push_back(amb);
+                                }
                                 VkBufferMemoryBarrier2 bmb{};
                                 bmb.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
-                                bmb.srcStageMask = filterStages(srcM.stageMask);
-                                bmb.srcAccessMask = filterAccess(srcM.accessMask);
+                                bmb.srcStageMask = filterStages(
+                                    needAliasBarrier ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT
+                                                     : srcM.stageMask);
+                                bmb.srcAccessMask = filterAccess(
+                                    needAliasBarrier ? VK_ACCESS_2_MEMORY_WRITE_BIT
+                                                     : srcM.accessMask);
                                 bmb.dstStageMask = filterStages(dstM.stageMask);
                                 bmb.dstAccessMask = filterAccess(dstM.accessMask);
                                 bmb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -1542,10 +1586,28 @@ Result VulkanQueue::Submit(const SubmitDesc& desc, SubmissionToken* out) {
                                     (bd.range.arrayLayerCount == 0)
                                         ? (t->info.arrayLayers - bd.range.baseArrayLayer)
                                         : bd.range.arrayLayerCount;
+                                const bool needAliasBarrier =
+                                    (bd.before == ResourceState::Undefined && t->isAliasedReuse);
+                                if (needAliasBarrier) {
+                                    VkMemoryBarrier2 amb{};
+                                    amb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+                                    amb.srcStageMask =
+                                        filterStages(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+                                    amb.srcAccessMask = filterAccess(VK_ACCESS_2_MEMORY_WRITE_BIT);
+                                    amb.dstStageMask = filterStages(dstM.stageMask);
+                                    amb.dstAccessMask = filterAccess(
+                                        dstM.accessMask | VK_ACCESS_2_MEMORY_READ_BIT |
+                                        VK_ACCESS_2_MEMORY_WRITE_BIT);
+                                    manualMemBarriers.push_back(amb);
+                                }
                                 VkImageMemoryBarrier2 imb{};
                                 imb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-                                imb.srcStageMask = filterStages(srcM.stageMask);
-                                imb.srcAccessMask = filterAccess(srcM.accessMask);
+                                imb.srcStageMask = filterStages(
+                                    needAliasBarrier ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT
+                                                     : srcM.stageMask);
+                                imb.srcAccessMask = filterAccess(
+                                    needAliasBarrier ? VK_ACCESS_2_MEMORY_WRITE_BIT
+                                                     : srcM.accessMask);
                                 imb.dstStageMask = filterStages(dstM.stageMask);
                                 imb.dstAccessMask = filterAccess(dstM.accessMask);
                                 imb.oldLayout = srcM.layout;
@@ -3076,20 +3138,52 @@ VulkanTransientPool::~VulkanTransientPool() {
     chunks_.clear();
 }
 
+bool VulkanTransientPool::IsChunkIdleFromPriorFrames(const MemoryChunk& c) const {
+    for (uint32_t i = 0; i < c.inFlightWatermarkCount && i < kMaxQueues; ++i) {
+        if (c.inFlightWatermarks[i].queue &&
+            c.inFlightWatermarks[i].queue->GetCompletedValue() < c.inFlightWatermarks[i].value) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void VulkanTransientPool::BeginFrame(uint64_t) {
     frameActive_ = true;
     declaredPasses_ = 0;
+    syncGraphDeclared_ = false;
     passActive_ = 0;
     nextPass_ = 1;
     liveTextures_ = 0;
     liveBuffers_ = 0;
-    for (auto& c : chunks_) c.intervals.clear();
+    reachability_.Reset();
+    for (auto& c : chunks_) {
+        c.usedSets.clear();
+        c.usedInCurrentFrame = false;
+    }
 }
 
 Result VulkanTransientPool::DeclarePasses(uint32_t passCount) {
-    if (!frameActive_ || declaredPasses_ != 0) return Result::Failure(ErrorCode::InvalidState);
+    if (!frameActive_ || declaredPasses_ != 0 || liveTextures_ > 0 || liveBuffers_ > 0) {
+        return Result::Failure(ErrorCode::InvalidState);
+    }
     if (passCount == 0) return Result::Failure(ErrorCode::InvalidArgument);
+    Result r = reachability_.ConfigureLinear(passCount);
+    if (!r.ok()) return r;
     declaredPasses_ = passCount;
+    return Result::Success();
+}
+
+Result VulkanTransientPool::DeclarePassSyncGraph(std::span<const TransientPassSyncEdge> edges) {
+    if (!frameActive_ || declaredPasses_ == 0 || syncGraphDeclared_ || liveTextures_ > 0 ||
+        liveBuffers_ > 0) {
+        return Result::Failure(
+            ErrorCode::InvalidState,
+            "DeclarePassSyncGraph must be called once after DeclarePasses and before Acquire");
+    }
+    Result r = reachability_.ConfigureSyncGraph(declaredPasses_, edges);
+    if (!r.ok()) return r;
+    syncGraphDeclared_ = true;
     return Result::Success();
 }
 
@@ -3105,8 +3199,10 @@ void VulkanTransientPool::EndPass() {
 Result VulkanTransientPool::AcquireBuffer(const TransientBufferDesc& d, Handle<Buffer>& out) {
     out = {};
     if (!frameActive_ || declaredPasses_ == 0) return Result::Failure(ErrorCode::InvalidState);
-    if (d.firstUse < 1 || d.lastUse < d.firstUse || d.lastUse > declaredPasses_ ||
-        d.desc.size == 0 || d.desc.memory != MemoryType::GpuOnly ||
+    TransientPassReachability::ResourceUseSet useSet{};
+    Result ur = reachability_.BuildUseSet(d.firstUse, d.lastUse, d.usePasses, useSet);
+    if (!ur.ok()) return ur;
+    if (d.desc.size == 0 || d.desc.memory != MemoryType::GpuOnly ||
         d.desc.sharing != SharingMode::Exclusive ||
         d.desc.initialState != ResourceState::Undefined) {
         return Result::Failure(ErrorCode::InvalidArgument);
@@ -3129,22 +3225,24 @@ Result VulkanTransientPool::AcquireBuffer(const TransientBufferDesc& d, Handle<B
     uint32_t memIdx =
         device_->FindMemoryTypeIndex(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 
-    // 寻找无区间重叠且兼容 memoryType 的已有 VkDeviceMemory 别名块
+    // 寻找无帧间在飞冲突且满足 DAG 可达性约束的已有 VkDeviceMemory 别名块
     MemoryChunk* chosen = nullptr;
     bool aliased = false;
     for (auto& c : chunks_) {
         if (c.memoryTypeIndex != memIdx || c.sizeBytes < req.size) continue;
-        bool overlap = false;
-        for (const auto& [a, b] : c.intervals) {
-            if (!(d.lastUse < a || d.firstUse > b)) {
-                overlap = true;
+        if (!c.usedInCurrentFrame && !IsChunkIdleFromPriorFrames(c)) continue;
+        bool conflict = false;
+        for (const auto& existing : c.usedSets) {
+            if (!reachability_.CanAlias(useSet, existing)) {
+                conflict = true;
                 break;
             }
         }
-        if (!overlap) {
-            chosen = &c;
-            aliased = !c.intervals.empty();
-            break;
+        if (!conflict) {
+            if (!chosen || c.sizeBytes < chosen->sizeBytes) {
+                chosen = &c;
+                aliased = !c.usedSets.empty();
+            }
         }
     }
     if (!chosen) {
@@ -3162,7 +3260,11 @@ Result VulkanTransientPool::AcquireBuffer(const TransientBufferDesc& d, Handle<B
             device_->Dp().vkDestroyBuffer(device_->GetVkDevice(), vkBuf, nullptr);
             return VkResultToRhi(vr, "vkAllocateMemory(Transient)");
         }
-        chunks_.push_back({mem, req.size, memIdx, {}});
+        MemoryChunk nc{};
+        nc.memory = mem;
+        nc.sizeBytes = req.size;
+        nc.memoryTypeIndex = memIdx;
+        chunks_.push_back(std::move(nc));
         chosen = &chunks_.back();
         currentBytes_ += req.size;
         uint64_t prev = peakBytes_.load();
@@ -3174,7 +3276,8 @@ Result VulkanTransientPool::AcquireBuffer(const TransientBufferDesc& d, Handle<B
         device_->Dp().vkDestroyBuffer(device_->GetVkDevice(), vkBuf, nullptr);
         return VkResultToRhi(vr, "vkBindBufferMemory(Transient)");
     }
-    chosen->intervals.emplace_back(d.firstUse, d.lastUse);
+    chosen->usedSets.push_back(std::move(useSet));
+    chosen->usedInCurrentFrame = true;
 
     auto obj = std::make_unique<VkBufferObj>();
     obj->buffer = vkBuf;
@@ -3194,8 +3297,10 @@ Result VulkanTransientPool::AcquireBuffer(const TransientBufferDesc& d, Handle<B
 Result VulkanTransientPool::AcquireTexture(const TransientTextureDesc& d, Handle<Texture>& out) {
     out = {};
     if (!frameActive_ || declaredPasses_ == 0) return Result::Failure(ErrorCode::InvalidState);
-    if (d.firstUse < 1 || d.lastUse < d.firstUse || d.lastUse > declaredPasses_ ||
-        d.desc.memory != MemoryType::GpuOnly || d.desc.sharing != SharingMode::Exclusive ||
+    TransientPassReachability::ResourceUseSet useSet{};
+    Result ur = reachability_.BuildUseSet(d.firstUse, d.lastUse, d.usePasses, useSet);
+    if (!ur.ok()) return ur;
+    if (d.desc.memory != MemoryType::GpuOnly || d.desc.sharing != SharingMode::Exclusive ||
         Has(d.desc.usage, TextureUsage::Present) ||
         d.desc.initialState != ResourceState::Undefined) {
         return Result::Failure(ErrorCode::InvalidArgument);
@@ -3231,17 +3336,19 @@ Result VulkanTransientPool::AcquireTexture(const TransientTextureDesc& d, Handle
     bool aliased = false;
     for (auto& c : chunks_) {
         if (c.memoryTypeIndex != memIdx || c.sizeBytes < req.size) continue;
-        bool overlap = false;
-        for (const auto& [a, b] : c.intervals) {
-            if (!(d.lastUse < a || d.firstUse > b)) {
-                overlap = true;
+        if (!c.usedInCurrentFrame && !IsChunkIdleFromPriorFrames(c)) continue;
+        bool conflict = false;
+        for (const auto& existing : c.usedSets) {
+            if (!reachability_.CanAlias(useSet, existing)) {
+                conflict = true;
                 break;
             }
         }
-        if (!overlap) {
-            chosen = &c;
-            aliased = !c.intervals.empty();
-            break;
+        if (!conflict) {
+            if (!chosen || c.sizeBytes < chosen->sizeBytes) {
+                chosen = &c;
+                aliased = !c.usedSets.empty();
+            }
         }
     }
     if (!chosen) {
@@ -3259,7 +3366,11 @@ Result VulkanTransientPool::AcquireTexture(const TransientTextureDesc& d, Handle
             device_->Dp().vkDestroyImage(device_->GetVkDevice(), img, nullptr);
             return VkResultToRhi(vr, "vkAllocateMemory(TransientImage)");
         }
-        chunks_.push_back({mem, req.size, memIdx, {}});
+        MemoryChunk nc{};
+        nc.memory = mem;
+        nc.sizeBytes = req.size;
+        nc.memoryTypeIndex = memIdx;
+        chunks_.push_back(std::move(nc));
         chosen = &chunks_.back();
         currentBytes_ += req.size;
         uint64_t prev = peakBytes_.load();
@@ -3271,7 +3382,8 @@ Result VulkanTransientPool::AcquireTexture(const TransientTextureDesc& d, Handle
         device_->Dp().vkDestroyImage(device_->GetVkDevice(), img, nullptr);
         return VkResultToRhi(vr, "vkBindImageMemory(Transient)");
     }
-    chosen->intervals.emplace_back(d.firstUse, d.lastUse);
+    chosen->usedSets.push_back(std::move(useSet));
+    chosen->usedInCurrentFrame = true;
 
     auto obj = std::make_unique<VkTextureObj>();
     obj->image = img;
@@ -3327,10 +3439,22 @@ Result VulkanTransientPool::EndFrame() {
     for (auto bh : frameBuffers_) {
         (void)device_->buffers_.MarkPendingDelete(bh, device_->GetId(), wms, n, true);
     }
+    for (auto& c : chunks_) {
+        if (c.usedInCurrentFrame) {
+            c.inFlightWatermarkCount = n;
+            for (uint32_t i = 0; i < n && i < kMaxQueues; ++i) {
+                c.inFlightWatermarks[i] = wms[i];
+            }
+            c.usedInCurrentFrame = false;
+        }
+        c.usedSets.clear();
+    }
+    reachability_.Reset();
     frameTextures_.clear();
     frameBuffers_.clear();
     frameActive_ = false;
     declaredPasses_ = 0;
+    syncGraphDeclared_ = false;
     liveTextures_ = 0;
     liveBuffers_ = 0;
     return Result::Success();

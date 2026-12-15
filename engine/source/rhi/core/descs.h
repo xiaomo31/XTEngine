@@ -566,16 +566,26 @@ struct BindlessHeapDesc {
 // ============================================================================
 // 4.15 TransientResourcePool 描述
 // ============================================================================
+struct TransientPassSyncEdge {
+    uint32_t srcPass = 0;  // 1-indexed pass guaranteed to finish before dstPass starts
+    uint32_t dstPass = 0;  // 1-indexed pass
+};
+
 struct TransientTextureDesc {
     TextureDesc desc{};
     uint32_t firstUse = 0;
     uint32_t lastUse = 0;
+    // Optional exact 1-indexed pass list using this resource. When non-empty and
+    // DeclarePassSyncGraph() is active, aliasing checks require strict DAG happens-before
+    // across all passes in `usePasses` instead of linear [firstUse, lastUse].
+    std::span<const uint32_t> usePasses{};
 };
 
 struct TransientBufferDesc {
     BufferDesc desc{};
     uint32_t firstUse = 0;
     uint32_t lastUse = 0;
+    std::span<const uint32_t> usePasses{};
 };
 
 struct TransientPoolDesc {

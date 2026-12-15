@@ -1123,6 +1123,151 @@ void TestGpuDrivenCullingAndFallback_T07_T08() {
     }
 }
 
+static void TestRenderGraphMultiQueueDagTransientAliasing() {
+    std::unique_ptr<Device> dev;
+    DeviceDesc dd{};
+    dd.backend = BackendType::Null;
+    std::array<QueueType, 2> reqQueues{QueueType::Graphics, QueueType::Compute};
+    dd.requestedQueues = reqQueues;
+    RHI_EXPECT_OK(CreateDevice(dd, dev));
+    RHI_EXPECT(dev->GetCaps().computeQueue && dev->GetQueue(QueueType::Compute) != nullptr);
+
+    std::unique_ptr<CommandContext> ctx;
+    RHI_EXPECT_OK(CreateCommandContext(*dev, {}, ctx));
+
+    constexpr uint64_t kLargeBytes = 65536u;
+    constexpr uint64_t kBridgeBytes = 256u;
+    Handle<Buffer> extG{}, extC{}, extOut{};
+    RHI_EXPECT_OK(dev->CreateBuffer({256, BufferUsage::Storage, MemoryType::GpuOnly}, extG));
+    RHI_EXPECT_OK(dev->CreateBuffer({256, BufferUsage::Storage, MemoryType::GpuOnly}, extC));
+    RHI_EXPECT_OK(dev->CreateBuffer({256, BufferUsage::Storage, MemoryType::GpuOnly}, extOut));
+
+    // 1. 两条无数据依赖的并行分支（Graphics + AsyncCompute）：
+    //    拓扑线性序为 [1,1] 与 [2,2]，但 DAG 同步图中两者无可达边 -> 禁止别名（峰值 == 2 * 64KB）
+    {
+        RHI_EXPECT_OK(ctx->BeginFrame(0));
+        renderer::graph::RenderGraph rg;
+        uint32_t bufG = rg.CreateTransientBuffer({kLargeBytes, BufferUsage::Storage, MemoryType::GpuOnly});
+        uint32_t bufC = rg.CreateTransientBuffer({kLargeBytes, BufferUsage::Storage, MemoryType::GpuOnly});
+        uint32_t outG = rg.ImportExternalBuffer(extG, ResourceState::Undefined, ResourceState::Common);
+        uint32_t outC = rg.ImportExternalBuffer(extC, ResourceState::Undefined, ResourceState::Common);
+
+        std::array<renderer::graph::PassResourceUsage, 2> uG{{
+            {bufG, renderer::graph::ResourceAccess::WriteStorage, {}},
+            {outG, renderer::graph::ResourceAccess::WriteStorage, {}},
+        }};
+        std::array<renderer::graph::PassResourceUsage, 2> uC{{
+            {bufC, renderer::graph::ResourceAccess::WriteStorage, {}},
+            {outC, renderer::graph::ResourceAccess::WriteStorage, {}},
+        }};
+        rg.AddPass("ParallelGraphics", QueueType::Graphics, uG,
+                   [](CommandList&, const renderer::graph::RenderGraphPassResources&) {});
+        rg.AddPass("ParallelAsyncCompute", QueueType::Compute, uC,
+                   [](CommandList&, const renderer::graph::RenderGraphPassResources&) {});
+
+        RHI_EXPECT_OK(rg.Compile(*dev));
+        RHI_EXPECT(rg.GetStats().asyncOverlapPasses >= 1u);
+        RHI_EXPECT_EQ(rg.GetPassSyncEdges().size(), 0u);
+        RHI_EXPECT_OK(rg.Execute(*dev, *ctx));
+        RHI_EXPECT_EQ(rg.GetStats().transientPeakBytes, kLargeBytes * 2u);
+        rg.Shutdown(*dev);
+    }
+
+    // 2. Fork-Join 跨队列汇聚：
+    //    ParallelGraphics(bufG=64KB) 与 ParallelCompute(bufC=64KB, bridge=256B) 并发执行（两者不别名），
+    //    随后 JoinGraphics 同时依赖同队列顺序与 Compute 信号量，其 64KB 瞬态 bufJoin 可安全复用其中一块 64KB！
+    {
+        RHI_EXPECT_OK(ctx->BeginFrame(1));
+        renderer::graph::RenderGraph rg;
+        uint32_t bufG = rg.CreateTransientBuffer({kLargeBytes, BufferUsage::Storage, MemoryType::GpuOnly});
+        uint32_t bufC = rg.CreateTransientBuffer({kLargeBytes, BufferUsage::Storage, MemoryType::GpuOnly});
+        uint32_t bridge = rg.CreateTransientBuffer({kBridgeBytes, BufferUsage::Storage, MemoryType::GpuOnly});
+        uint32_t bufJoin = rg.CreateTransientBuffer({kLargeBytes, BufferUsage::Storage, MemoryType::GpuOnly});
+        uint32_t outG = rg.ImportExternalBuffer(extG, ResourceState::Undefined, ResourceState::Common);
+        uint32_t outFinal =
+            rg.ImportExternalBuffer(extOut, ResourceState::Undefined, ResourceState::Common);
+
+        std::array<renderer::graph::PassResourceUsage, 2> uG{{
+            {bufG, renderer::graph::ResourceAccess::WriteStorage, {}},
+            {outG, renderer::graph::ResourceAccess::WriteStorage, {}},
+        }};
+        std::array<renderer::graph::PassResourceUsage, 2> uC{{
+            {bufC, renderer::graph::ResourceAccess::WriteStorage, {}},
+            {bridge, renderer::graph::ResourceAccess::WriteStorage, {}},
+        }};
+        std::array<renderer::graph::PassResourceUsage, 3> uJoin{{
+            {bridge, renderer::graph::ResourceAccess::ReadStorage, {}},
+            {bufJoin, renderer::graph::ResourceAccess::WriteStorage, {}},
+            {outFinal, renderer::graph::ResourceAccess::WriteStorage, {}},
+        }};
+        rg.AddPass("ForkGraphics", QueueType::Graphics, uG,
+                   [](CommandList&, const renderer::graph::RenderGraphPassResources&) {});
+        rg.AddPass("ForkCompute", QueueType::Compute, uC,
+                   [](CommandList&, const renderer::graph::RenderGraphPassResources&) {});
+        rg.AddPass("JoinGraphics", QueueType::Graphics, uJoin,
+                   [](CommandList&, const renderer::graph::RenderGraphPassResources&) {});
+
+        RHI_EXPECT_OK(rg.Compile(*dev));
+        RHI_EXPECT(rg.GetStats().crossQueueSyncCount >= 1u);
+        RHI_EXPECT_OK(rg.Execute(*dev, *ctx));
+        // 2 * 64KB (并发的 bufG + bufC) + 256B (bridge)；bufJoin 成功复用已释放的 64KB 块！
+        RHI_EXPECT_EQ(rg.GetStats().transientPeakBytes, kLargeBytes * 2u + kBridgeBytes);
+        rg.Shutdown(*dev);
+    }
+
+    // 3. 跨队列多读者部分同步反例：
+    //    G1 写 bufA(64KB) -> G2(Graphics) 与 C1(Compute) 并行读取 bufA；
+    //    G3(Graphics) 仅在 G2 之后运行、未等待 C1(Compute)，写入 bufB(64KB)。
+    //    尽管线性区间不重叠，但 C1 与 G3 可并发 -> bufB 严禁别名 bufA（峰值 == 2 * 64KB）！
+    {
+        RHI_EXPECT_OK(ctx->BeginFrame(2));
+        renderer::graph::RenderGraph rg;
+        uint32_t bufA = rg.CreateTransientBuffer({kLargeBytes, BufferUsage::Storage, MemoryType::GpuOnly});
+        uint32_t bufB = rg.CreateTransientBuffer({kLargeBytes, BufferUsage::Storage, MemoryType::GpuOnly});
+        uint32_t outG = rg.ImportExternalBuffer(extG, ResourceState::Undefined, ResourceState::Common);
+        uint32_t outC = rg.ImportExternalBuffer(extC, ResourceState::Undefined, ResourceState::Common);
+        uint32_t outFinal =
+            rg.ImportExternalBuffer(extOut, ResourceState::Undefined, ResourceState::Common);
+
+        std::array<renderer::graph::PassResourceUsage, 1> uG1{{
+            {bufA, renderer::graph::ResourceAccess::WriteStorage, {}},
+        }};
+        std::array<renderer::graph::PassResourceUsage, 2> uG2{{
+            {bufA, renderer::graph::ResourceAccess::ReadStorage, {}},
+            {outG, renderer::graph::ResourceAccess::WriteStorage, {}},
+        }};
+        std::array<renderer::graph::PassResourceUsage, 2> uC1{{
+            {bufA, renderer::graph::ResourceAccess::ReadStorage, {}},
+            {outC, renderer::graph::ResourceAccess::WriteStorage, {}},
+        }};
+        std::array<renderer::graph::PassResourceUsage, 3> uG3{{
+            {outG, renderer::graph::ResourceAccess::ReadStorage, {}},
+            {bufB, renderer::graph::ResourceAccess::WriteStorage, {}},
+            {outFinal, renderer::graph::ResourceAccess::WriteStorage, {}},
+        }};
+        rg.AddPass("G1_WriteA", QueueType::Graphics, uG1,
+                   [](CommandList&, const renderer::graph::RenderGraphPassResources&) {});
+        rg.AddPass("G2_ReadA", QueueType::Graphics, uG2,
+                   [](CommandList&, const renderer::graph::RenderGraphPassResources&) {});
+        rg.AddPass("C1_AsyncReadA", QueueType::Compute, uC1,
+                   [](CommandList&, const renderer::graph::RenderGraphPassResources&) {});
+        rg.AddPass("G3_WriteB_NoWaitC1", QueueType::Graphics, uG3,
+                   [](CommandList&, const renderer::graph::RenderGraphPassResources&) {});
+
+        RHI_EXPECT_OK(rg.Compile(*dev));
+        RHI_EXPECT_OK(rg.Execute(*dev, *ctx));
+        RHI_EXPECT_EQ(rg.GetStats().transientPeakBytes, kLargeBytes * 2u);
+        rg.Shutdown(*dev);
+    }
+
+    RHI_EXPECT_OK(dev->Destroy(extOut));
+    RHI_EXPECT_OK(dev->Destroy(extC));
+    RHI_EXPECT_OK(dev->Destroy(extG));
+    ctx.reset();
+    RHI_EXPECT_OK(dev->WaitIdle());
+    RHI_EXPECT_OK(dev->Shutdown());
+}
+
 }  // namespace
 
 int main() {
@@ -1130,6 +1275,7 @@ int main() {
     TestCommandContextAndParallelSecondary_T03_T04();
     TestResourcePoolAndDescriptorCache_T04_T05();
     TestRenderGraphCompileAndExecute_T06_C08_C09_C10();
+    TestRenderGraphMultiQueueDagTransientAliasing();
     TestGpuDrivenCullingAndFallback_T07_T08();
     return rhi_test::Summary("Graphics_Architecture_M1_M5");
 }

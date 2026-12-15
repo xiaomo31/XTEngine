@@ -720,10 +720,11 @@ rhi::Result RenderGraph::Compile(rhi::Device& device) {
         }
     }
 
-    // 5. 计算瞬态资源的 1-indexed [firstUse, lastUse] 生存区间（C-10）
+    // 5. 计算瞬态资源的 1-indexed [firstUse, lastUse] 生存区间与精确使用 Pass 集合（C-10）
     CompiledPlan built{};
     built.signature = sig;
     built.lifetimes.resize(numRes);
+    built.resourceUsePasses.resize(numRes);
 
     built.passes.resize(sortedLive.size());
     std::vector<int32_t> origToLive(numPasses, -1);
@@ -743,6 +744,10 @@ rhi::Result RenderGraph::Compile(rhi::Device& device) {
             } else {
                 lt.firstUse = std::min(lt.firstUse, passNumber1Based);
                 lt.lastUse = std::max(lt.lastUse, passNumber1Based);
+            }
+            auto& usePasses = built.resourceUsePasses[u.virtualResourceId];
+            if (usePasses.empty() || usePasses.back() != passNumber1Based) {
+                usePasses.push_back(passNumber1Based);
             }
         }
     }
@@ -929,6 +934,38 @@ rhi::Result RenderGraph::Compile(rhi::Device& device) {
         }
     }
 
+    // 8. 构建真实执行同步 DAG 边集（同队列连续顺序边 + 跨队列信号量 waitBatchIndices 边），
+    //    供 RHI TransientResourcePool 按 DAG 可达性精确约束多队列瞬态资源复用
+    auto addSyncEdge = [&](uint32_t srcPass1, uint32_t dstPass1) {
+        if (srcPass1 == 0 || dstPass1 == 0 || srcPass1 == dstPass1) return;
+        for (const auto& e : built.passSyncEdges) {
+            if (e.srcPass == srcPass1 && e.dstPass == dstPass1) return;
+        }
+        built.passSyncEdges.push_back({srcPass1, dstPass1});
+    };
+    {
+        std::map<rhi::QueueType, uint32_t> lastPassOnQueue;
+        for (size_t idx = 0; idx < built.passes.size(); ++idx) {
+            const rhi::QueueType q = built.passes[idx].resolvedQueue;
+            const uint32_t pass1 = static_cast<uint32_t>(idx + 1);
+            auto it = lastPassOnQueue.find(q);
+            if (it != lastPassOnQueue.end()) {
+                addSyncEdge(it->second, pass1);
+            }
+            lastPassOnQueue[q] = pass1;
+        }
+        for (uint32_t bIdx = 0; bIdx < static_cast<uint32_t>(built.batches.size()); ++bIdx) {
+            const auto& batch = built.batches[bIdx];
+            const uint32_t dstFirstPass1 = batch.firstCompiledPass + 1u;
+            for (uint32_t srcBatchIdx : batch.waitBatchIndices) {
+                if (srcBatchIdx >= bIdx) continue;
+                const auto& srcBatch = built.batches[srcBatchIdx];
+                const uint32_t srcLastPass1 = srcBatch.firstCompiledPass + srcBatch.passCount;
+                addSyncEdge(srcLastPass1, dstFirstPass1);
+            }
+        }
+    }
+
     auto planPtr = std::make_unique<CompiledPlan>(std::move(built));
     activePlan_ = planPtr.get();
     planCache_.insert(planCache_.begin(), std::move(planPtr));
@@ -1024,7 +1061,15 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
     if (transientPool) {
         transientPool->BeginFrame(execFrame);
         rhi::Result dr = transientPool->DeclarePasses(numLivePasses);
-        if (!dr.ok()) return dr;
+        if (!dr.ok()) {
+            (void)transientPool->EndFrame();
+            return dr;
+        }
+        rhi::Result sr = transientPool->DeclarePassSyncGraph(plan.passSyncEdges);
+        if (!sr.ok()) {
+            (void)transientPool->EndFrame();
+            return sr;
+        }
     }
 
     RenderGraphPassResources passRes{};
@@ -1072,7 +1117,8 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
         } else if (rn.kind == ResourceKind::TransientTexture && lt.isLive) {
             rhi::Handle<rhi::Texture> th{};
             if (transientPool) {
-                rhi::TransientTextureDesc ttd{rn.texDesc, lt.firstUse, lt.lastUse};
+                rhi::TransientTextureDesc ttd{rn.texDesc, lt.firstUse, lt.lastUse,
+                                              plan.resourceUsePasses[rid]};
                 rhi::Result ar = transientPool->AcquireTexture(ttd, th);
                 if (!ar.ok()) {
                     cleanupTempResources();
@@ -1091,7 +1137,8 @@ rhi::Result RenderGraph::ExecuteParallel(rhi::Device& device,
         } else if (rn.kind == ResourceKind::TransientBuffer && lt.isLive) {
             rhi::Handle<rhi::Buffer> bh{};
             if (transientPool) {
-                rhi::TransientBufferDesc tbd{rn.bufDesc, lt.firstUse, lt.lastUse};
+                rhi::TransientBufferDesc tbd{rn.bufDesc, lt.firstUse, lt.lastUse,
+                                             plan.resourceUsePasses[rid]};
                 rhi::Result ar = transientPool->AcquireBuffer(tbd, bh);
                 if (!ar.ok()) {
                     cleanupTempResources();
@@ -1444,6 +1491,13 @@ LifetimeInterval RenderGraph::GetResourceLifetime(uint32_t virtualResourceId) co
         return {};
     }
     return activePlan_->lifetimes[virtualResourceId];
+}
+
+std::span<const rhi::TransientPassSyncEdge> RenderGraph::GetPassSyncEdges() const noexcept {
+    if (!isCompiled_ || !activePlan_) {
+        return {};
+    }
+    return activePlan_->passSyncEdges;
 }
 
 std::vector<std::string> RenderGraph::GetCompiledPassNames() const {

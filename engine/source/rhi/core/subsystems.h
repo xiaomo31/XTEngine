@@ -47,6 +47,13 @@ public:
 
     virtual void BeginFrame(uint64_t frameIndex) = 0;
     [[nodiscard]] virtual Result DeclarePasses(uint32_t passCount) = 0;
+    // Optional DAG execution-synchronization graph (same-queue sequential edges + cross-queue
+    // semaphore sync edges). Must be called after DeclarePasses() and before Acquire*.
+    // When declared, two transient resources may alias physical memory ONLY IF every pass using
+    // one strictly reaches every pass using the other in the transitive closure of `edges`.
+    // When omitted, the pool falls back to legacy single-queue linear order (1 -> 2 -> ... -> N).
+    [[nodiscard]] virtual Result DeclarePassSyncGraph(
+        std::span<const TransientPassSyncEdge> edges) = 0;
     virtual uint32_t BeginPass() = 0;
     virtual void EndPass() = 0;
     [[nodiscard]] virtual Result AcquireTexture(const TransientTextureDesc&,

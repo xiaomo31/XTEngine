@@ -182,6 +182,67 @@ static void TestTransientResourcePool_T24_T25() {
     RHI_EXPECT_OK(dev->GetQueue(QueueType::Graphics)->Submit({okSub}));
     RHI_EXPECT_OK(pool->EndFrame());
 
+    // DAG 可达性约束多队列瞬态资源复用测试
+    {
+        // 1) 空同步图：Pass 1 与 Pass 2 可在异构队列并发 -> 禁止别名（4096B 预算下返回 OutOfMemory）
+        pool->BeginFrame(3);
+        RHI_EXPECT_OK(pool->DeclarePasses(4));
+        RHI_EXPECT_OK(pool->DeclarePassSyncGraph({}));
+        RHI_EXPECT_ERR(pool->DeclarePassSyncGraph({}), ErrorCode::InvalidState);
+
+        Handle<Buffer> p1{}, p2{};
+        TransientBufferDesc td1{};
+        td1.desc = {4096, BufferUsage::Storage, MemoryType::GpuOnly};
+        td1.firstUse = 1;
+        td1.lastUse = 1;
+        RHI_EXPECT_OK(pool->AcquireBuffer(td1, p1));
+
+        TransientBufferDesc td2 = td1;
+        td2.firstUse = 2;
+        td2.lastUse = 2;
+        RHI_EXPECT_ERR(pool->AcquireBuffer(td2, p2), ErrorCode::OutOfMemory);
+        RHI_EXPECT_OK(pool->EndFrame());
+
+        // 2) 多读者跨队列分叉：1->2, 1->3, 2->4（Pass 3 不达 Pass 4）
+        //    资源 A 使用 {1, 2, 3}（线性 [1,3]），资源 B 使用 {4}（线性 [4,4]）。
+        //    尽管线性区间不重叠，但 Pass 3 与 Pass 4 可并发 -> 禁止别名！
+        pool->BeginFrame(4);
+        RHI_EXPECT_OK(pool->DeclarePasses(4));
+        const std::array<TransientPassSyncEdge, 3> forkEdges{{{1, 2}, {1, 3}, {2, 4}}};
+        RHI_EXPECT_OK(pool->DeclarePassSyncGraph(forkEdges));
+        const std::array<uint32_t, 3> usesA{1, 2, 3};
+        const std::array<uint32_t, 1> usesB{4};
+        TransientBufferDesc dA{{4096, BufferUsage::Storage, MemoryType::GpuOnly}, 1, 3, usesA};
+        TransientBufferDesc dB{{4096, BufferUsage::Storage, MemoryType::GpuOnly}, 4, 4, usesB};
+        Handle<Buffer> bA{}, bB{};
+        RHI_EXPECT_OK(pool->AcquireBuffer(dA, bA));
+        RHI_EXPECT_ERR(pool->AcquireBuffer(dB, bB), ErrorCode::OutOfMemory);
+        RHI_EXPECT_OK(pool->EndFrame());
+
+        // 3) 补齐汇聚边 3 -> 4 后，A 的全部使用点 {1, 2, 3} 均严格可达 {4} -> 允许安全别名复用
+        pool->BeginFrame(5);
+        RHI_EXPECT_OK(pool->DeclarePasses(4));
+        const std::array<TransientPassSyncEdge, 4> joinEdges{{{1, 2}, {1, 3}, {2, 4}, {3, 4}}};
+        RHI_EXPECT_OK(pool->DeclarePassSyncGraph(joinEdges));
+        RHI_EXPECT_OK(pool->AcquireBuffer(dA, bA));
+        RHI_EXPECT_OK(pool->AcquireBuffer(dB, bB));
+        RHI_EXPECT_EQ(pool->GetPeakBytes(), 4096u);
+        RHI_EXPECT_OK(pool->EndFrame());
+
+        // 4) 负例：环形同步图、自环、越界边、Acquire 后声明同步图均按契约拒绝
+        pool->BeginFrame(6);
+        RHI_EXPECT_OK(pool->DeclarePasses(3));
+        const std::array<TransientPassSyncEdge, 2> cycleEdges{{{1, 2}, {2, 1}}};
+        RHI_EXPECT_ERR(pool->DeclarePassSyncGraph(cycleEdges), ErrorCode::ValidationFailed);
+        const std::array<TransientPassSyncEdge, 1> selfLoop{{{2, 2}}};
+        RHI_EXPECT_ERR(pool->DeclarePassSyncGraph(selfLoop), ErrorCode::ValidationFailed);
+        const std::array<TransientPassSyncEdge, 1> oobEdge{{{1, 5}}};
+        RHI_EXPECT_ERR(pool->DeclarePassSyncGraph(oobEdge), ErrorCode::InvalidArgument);
+        RHI_EXPECT_OK(pool->AcquireBuffer(td1, p1));
+        RHI_EXPECT_ERR(pool->DeclarePassSyncGraph({}), ErrorCode::InvalidState);
+        RHI_EXPECT_OK(pool->EndFrame());
+    }
+
     RHI_EXPECT_OK(dev->Shutdown());
 }
 
