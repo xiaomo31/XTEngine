@@ -112,23 +112,14 @@ RHI 是渲染器与具体图形 API 之间的唯一屏障。渲染器通过 RHI 
 
 ## 2. 架构分层
 
-```
-+--------------------------------------+
-|              Renderer                |
-|  场景 / 材质 / 剔除 / 渲染图 / 后处理   |
-+------------------+-------------------+
-                   | 仅依赖 RHI 契约
-+------------------v-------------------+
-|                RHI                   |
-| Adapter / Device / Resource /        |
-| CommandList / Pipeline / BindingSet /|
-| Queue / Upload / Readback / Query /  |
-| Stats / Caps / Debug                 |
-+------------------+-------------------+
-                   | 后端实现
-+------------------v-------------------+
-|   Vulkan / D3D12 / Metal / Null      |
-+--------------------------------------+
+```mermaid
+flowchart TD
+    Renderer["Renderer<br/>场景 / 材质 / 剔除 / 渲染图 / 后处理"]
+    RHI["RHI<br/>Adapter / Device / Resource / CommandList / Pipeline / BindingSet<br/>Queue / Upload / Readback / Query / Stats / Caps / Debug"]
+    Backends["Vulkan / D3D12 / Metal / Null"]
+
+    Renderer -->|"仅依赖 RHI 契约"| RHI
+    RHI -->|"后端实现"| Backends
 ```
 
 ### 2.1 模块划分
@@ -477,16 +468,20 @@ frame f:
 
 ### 4.5 上传与回读时序
 
-```
-CPU                       UploadManager             GPU
- |-- UploadBuffer(data) ----->|                      |
- |   (拷贝到暂存)              |                      |
- |-- Flush(list) ------------>| 插入 Copy + 状态转换  |
- |-- record Draw ----------------(必须在 Flush 之后)   |
- |-- Submit ----------------->|--------------------->| 执行 Copy
- |                            |                      | 执行 Draw
- |-- Device::WaitForToken(token, timeoutNs) ---------->|
- |   (此时才可假设数据可见)                             |
+```mermaid
+sequenceDiagram
+    participant CPU
+    participant UploadManager
+    participant GPU
+
+    CPU->>UploadManager: UploadBuffer(data)（拷贝到暂存）
+    CPU->>UploadManager: Flush(list)（插入 Copy + 状态转换）
+    Note over CPU,UploadManager: record Draw（必须在 Flush 之后）
+    CPU->>UploadManager: Submit
+    UploadManager->>GPU: 执行 Copy
+    Note over GPU: 执行 Draw
+    CPU->>GPU: Device::WaitForToken(token, timeoutNs)
+    Note over CPU,GPU: 此时才可假设数据可见
 ```
 
 可见性规则：
@@ -649,22 +644,25 @@ public:
 
 M2 最小绘制需验证以下闭环：
 
-```
-CreateBuffer/Texture
-  → CreateTextureView (如需非默认视图)
-  → UploadManager::Upload*
-  → CommandList::Begin
-  → Flush (Recording 状态)
-  → CreatePipelineLayout/BindingLayout
-  → CreatePipeline/BindingSet
-  → AcquireNextImage (得到 imageIndex + imageReady)
-  → BeginRenderPass → SetViewport → SetPipeline → SetBindingSet → Draw
-  → EndRenderPass
-  → PrepareForPresent(swapChain, imageIndex)
-  → End
-  → Queue::Submit (waitTokens={imageReady}，得到 SubmissionToken token)
-  → Present(queue, imageIndex, renderComplete = token)
-  → Device::WaitForToken(token, timeoutNs)
+```mermaid
+flowchart TD
+    CreateRes["CreateBuffer / Texture"]
+    CreateView["CreateTextureView (如需非默认视图)"]
+    Upload["UploadManager::Upload*"]
+    Begin["CommandList::Begin"]
+    Flush["Flush (Recording 状态)"]
+    CreateLayout["CreatePipelineLayout / BindingLayout"]
+    CreatePipe["CreatePipeline / BindingSet"]
+    Acquire["AcquireNextImage (得到 imageIndex + imageReady)"]
+    Draw["BeginRenderPass → SetViewport → SetPipeline → SetBindingSet → Draw"]
+    EndRP["EndRenderPass"]
+    Prep["PrepareForPresent(swapChain, imageIndex)"]
+    EndCL["End"]
+    Submit["Queue::Submit (waitTokens={imageReady}，得到 SubmissionToken token)"]
+    Present["Present(queue, imageIndex, renderComplete = token)"]
+    Wait["Device::WaitForToken(token, timeoutNs)"]
+
+    CreateRes --> CreateView --> Upload --> Begin --> Flush --> CreateLayout --> CreatePipe --> Acquire --> Draw --> EndRP --> Prep --> EndCL --> Submit --> Present --> Wait
 ```
 
 闭环必须满足：
@@ -678,14 +676,17 @@ CreateBuffer/Texture
 
 **查询时序：**
 
-```
-CreateQueryPool (per frame, 环形复用)
-  → CommandList::ResetQueryPool
-  → WriteTimestamp / BeginQuery..EndQuery
-  → End → Submit → SubmissionToken
-  → Device::IsTokenComplete(token)
-  → Device::GetQueryResults(pool, first, out, timeoutNs=0)
-  → out[i].available == true 时读取 value
+```mermaid
+flowchart TD
+    CreateQP["CreateQueryPool (per frame, 环形复用)"]
+    ResetQP["CommandList::ResetQueryPool"]
+    WriteQ["WriteTimestamp / BeginQuery..EndQuery"]
+    SubmitQ["End → Submit → SubmissionToken"]
+    CheckQ["Device::IsTokenComplete(token)"]
+    GetQ["Device::GetQueryResults(pool, first, out, timeoutNs=0)"]
+    ReadQ["out[i].available == true 时读取 value"]
+
+    CreateQP --> ResetQP --> WriteQ --> SubmitQ --> CheckQ --> GetQ --> ReadQ
 ```
 
 - 查询池按帧环形复用：第 N 帧的结果在 `N + framesInFlight` 帧后才读取，避免等待。

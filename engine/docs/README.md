@@ -4,34 +4,26 @@
 
 ## 1. 整体分层
 
-```
-+-----------------------------------------------------------------------+
-|                   games/ (独立游戏项目 / 平台配置入口)                   |
-+-----------------------------------+-----------------------------------+
-                                    | 仅依赖 engine/ (E1~E18 已达成，禁止反向引用)
-                                    v
-+-----------------------------------------------------------------------+
-|         engine/source/ (XTEngine 全量引擎源码，Phase 1~3 E1~E18 达成)    |
-|  [上层运行时] core/ecs/assets/physics/animation/audio/script/editor/rt |
-|              vfx/terrain/ai/ui/streaming/gameplay/net                  |
-|                     规范: 引擎架构设计文档.md (ENG-)                    |
-+-------------------+-----------------------------------+---------------+
-                    | RenderScene 增量提取               | 窗口/输入/拖放
-                    v                                   v
-+---------------------------------------+   +---------------------------+
-| engine/source/renderer/ + shaders/    |   | engine/source/rhi/platform|
-| RenderGraph / VisBuf / Ocean / Clouds |   | Window / WSI / Display /  |
-| Particles / Terrain / ReSTIR / 24 Views |   | Input / IME / Drop / Power|
-| 规范: 渲染架构设计文档.md (RA-)         |   | 规范: 平台与窗口设计文档.md (WIN-) |
-+-------------------+-------------------+   +-------------+-------------+
-                    | 仅依赖 rhi/core（零原生类型）         | 受控 WSI 桥接
-                    v                                     v
-+-----------------------------------------------------------------------+
-| engine/source/rhi/core/ + backends/ (RHI 抽象层与多后端实现)            |
-| Device / CommandList / Queue / Bindless / RT / Mesh / SwapChain /     |
-| CommandContext / DescriptorCache / ResourcePool / Null & Vulkan 后端   |
-| 规范: RHI设计文档.md (RHI-)                                             |
-+-----------------------------------------------------------------------+
+```mermaid
+flowchart TD
+    Games["games/（独立游戏项目 / 平台配置入口）"]
+
+    subgraph Engine["engine/（XTEngine 全量引擎，Phase 1~3 E1~E18 达成）"]
+        Runtime["engine/source/ 上层运行时<br/>core / ecs / assets / physics / animation / audio / script / editor / runtime<br/>vfx / terrain / ai / ui / streaming / gameplay / net<br/>规范: 引擎架构设计文档.md (ENG-)"]
+
+        Renderer["engine/source/renderer/ + engine/shaders/<br/>RenderGraph / VisBuf / Ocean / Clouds<br/>Particles / Terrain / ReSTIR / 24 Views<br/>规范: 渲染架构设计文档.md (RA-)"]
+
+        Platform["engine/source/rhi/platform/<br/>Window / WSI / Display<br/>Input / IME / Drop / Power<br/>规范: 平台与窗口设计文档.md (WIN-)"]
+
+        RHI["engine/source/rhi/core/ + backends/（RHI 抽象层与多后端实现）<br/>Device / CommandList / Queue / Bindless / RT / Mesh / SwapChain<br/>CommandContext / DescriptorCache / ResourcePool / Null & Vulkan 后端<br/>规范: RHI设计文档.md (RHI-)"]
+
+        Runtime -->|"RenderScene 增量提取"| Renderer
+        Runtime -->|"窗口 / 输入 / 拖放"| Platform
+        Renderer -->|"仅依赖 rhi/core（零原生类型）"| RHI
+        Platform -->|"受控 WSI 桥接"| RHI
+    end
+
+    Games -->|"仅依赖 engine/（E1~E18 已达成，禁止反向引用）"| Runtime
 ```
 
 ## 2. 文档地图与目录归属
