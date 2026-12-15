@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "assets/asset_manager.h"
+#include "ecs/command_buffer.h"
 #include "ecs/entity.h"
 #include "ecs/world.h"
 #include "renderer/scene_renderer.h"
@@ -86,7 +87,7 @@ private:
     std::vector<renderer::passes::ParticleEmitterInput> scratchParticles_;
     std::vector<renderer::passes::WaterWakeSourceGpu> scratchWakeSources_;
     std::vector<renderer::passes::DecalInstanceGpu> scratchDecals_;
-    std::vector<EntityId> scratchExpiredDecals_;
+    CommandBuffer deferredCommands_;
 };
 
 }  // namespace engine::ecs
