@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <sstream>
+#include <stdexcept>
 
 namespace engine::ecs {
 
@@ -203,12 +204,40 @@ EntityId World::CreateEntity(std::string_view name) {
     }
     slots_[idx].alive = true;
     ++aliveCount_;
+    ++structuralVersion_;
     const EntityId e{idx, slots_[idx].generation};
 
     Emplace<TagComponent>(e, TagComponent{std::string(name)});
     Emplace<TransformComponent>(e);
     Emplace<HierarchyComponent>(e);
     return e;
+}
+
+void World::ReportStructuralViolation(std::string_view reason) const {
+    ++structuralViolationCount_;
+    lastStructuralViolation_.assign(reason.data(), reason.size());
+    if (violationCallback_) {
+        violationCallback_(lastStructuralViolation_);
+    }
+    if (violationPolicy_ == StructuralViolationPolicy::Throw) {
+#if defined(__cpp_exceptions)
+        throw std::logic_error(lastStructuralViolation_);
+#else
+        std::fprintf(stderr, "[ECS FATAL] %s\n", lastStructuralViolation_.c_str());
+        std::abort();
+#endif
+    } else if (violationPolicy_ == StructuralViolationPolicy::Abort) {
+        std::fprintf(stderr, "[ECS FATAL] %s\n", lastStructuralViolation_.c_str());
+        std::abort();
+    }
+}
+
+void World::HandleForEachStructuralViolation(std::string_view reason) const {
+    if (violationReportedInActiveIteration_) {
+        return;
+    }
+    violationReportedInActiveIteration_ = true;
+    ReportStructuralViolation(reason);
 }
 
 bool World::IsAlive(EntityId e) const noexcept {
@@ -251,6 +280,7 @@ void World::DestroyEntity(EntityId e) {
         freeIndices_.push_back(victim.index);
         if (aliveCount_ > 0u) --aliveCount_;
     }
+    ++structuralVersion_;
 }
 
 std::vector<EntityId> World::GetAliveEntities() const {
@@ -286,6 +316,7 @@ void World::Clear() {
     topoNodes_.clear();
     updatedMask_.clear();
     topoDirty_ = true;
+    ++structuralVersion_;
 }
 
 bool World::IsDescendantOf(EntityId candidate, EntityId potentialAncestor) const noexcept {

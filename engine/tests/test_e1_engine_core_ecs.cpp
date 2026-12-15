@@ -3,7 +3,9 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <memory>
 #include <numeric>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -12,6 +14,7 @@
 #include "core/job_system.h"
 #include "core/math.h"
 #include "core/vfs.h"
+#include "ecs/command_buffer.h"
 #include "ecs/components.h"
 #include "ecs/world.h"
 
@@ -381,6 +384,372 @@ void TestSceneJsonRoundTrip() {
     EXPECT_TRUE(foundBeacon && foundEnv && foundCam, "All named entities survived JSON round-trip");
 }
 
+void TestForEachStructuralModificationDetection() {
+    // 1. Structural version tracking
+    {
+        World world;
+        const uint64_t v0 = world.GetStructuralVersion();
+        const EntityId e0 = world.CreateEntity("A");
+        const uint64_t v1 = world.GetStructuralVersion();
+        EXPECT_TRUE(v1 > v0, "CreateEntity bumps structural version");
+
+        // Replacing an existing component or mutating fields is NOT a structural change
+        world.Emplace<TransformComponent>(e0).SetPosition({1.0f, 2.0f, 3.0f});
+        EXPECT_TRUE(world.GetStructuralVersion() == v1,
+                    "Overwriting existing component keeps structural version unchanged");
+
+        // Removing an absent component is a no-op
+        world.Remove<LightComponent>(e0);
+        EXPECT_TRUE(world.GetStructuralVersion() == v1,
+                    "Removing absent component keeps structural version unchanged");
+
+        // Adding a new component/pool bumps structural version
+        world.Emplace<LightComponent>(e0);
+        const uint64_t v2 = world.GetStructuralVersion();
+        EXPECT_TRUE(v2 > v1, "Emplace of new component bumps structural version");
+
+        // Removing a present component bumps structural version
+        world.Remove<LightComponent>(e0);
+        const uint64_t v3 = world.GetStructuralVersion();
+        EXPECT_TRUE(v3 > v2, "Remove of existing component bumps structural version");
+
+        // Destroying an alive entity bumps structural version
+        world.DestroyEntity(e0);
+        const uint64_t v4 = world.GetStructuralVersion();
+        EXPECT_TRUE(v4 > v3, "DestroyEntity bumps structural version");
+
+        // Destroying an already-dead entity is a no-op
+        world.DestroyEntity(e0);
+        EXPECT_TRUE(world.GetStructuralVersion() == v4,
+                    "DestroyEntity on dead entity keeps structural version unchanged");
+
+        // Clear bumps structural version
+        world.Clear();
+        EXPECT_TRUE(world.GetStructuralVersion() > v4, "Clear bumps structural version");
+    }
+
+    // 2. Default policy (Throw): detect DestroyEntity, CreateEntity, Emplace, Remove, Clear,
+    //    direct SparseSet pool mutation, and CommandBuffer::Flush during ForEach.
+    {
+        World world;
+        std::vector<EntityId> ents;
+        for (int i = 0; i < 4; ++i) {
+            EntityId e = world.CreateEntity("Ent_" + std::to_string(i));
+            world.Emplace<MeshRendererComponent>(e).meshId = static_cast<uint32_t>(i);
+            ents.push_back(e);
+        }
+
+        // 2a. DestroyEntity inside ForEach<T>
+        bool caughtDestroy = false;
+        uint32_t visited = 0u;
+        try {
+            world.ForEach<TransformComponent>([&](EntityId e, TransformComponent&) {
+                ++visited;
+                world.DestroyEntity(e);
+            });
+        } catch (const std::logic_error&) {
+            caughtDestroy = true;
+        }
+        EXPECT_TRUE(caughtDestroy, "DestroyEntity inside ForEach<T> throws std::logic_error");
+        EXPECT_TRUE(visited == 1u, "ForEach aborts immediately after first illegal DestroyEntity");
+        EXPECT_TRUE(!world.IsIterating(), "IsIterating restored after exception");
+
+        // 2b. CreateEntity inside ForEach<T>
+        bool caughtCreate = false;
+        try {
+            world.ForEach<TransformComponent>([&](EntityId, TransformComponent&) {
+                (void)world.CreateEntity("IllegalSpawn");
+            });
+        } catch (const std::logic_error&) {
+            caughtCreate = true;
+        }
+        EXPECT_TRUE(caughtCreate, "CreateEntity inside ForEach<T> throws std::logic_error");
+        EXPECT_TRUE(!world.IsIterating(), "IsIterating restored after CreateEntity violation");
+
+        // 2c. Emplace new component/pool inside ForEach<T>
+        bool caughtEmplace = false;
+        try {
+            world.ForEach<TransformComponent>([&](EntityId e, TransformComponent&) {
+                world.Emplace<LightComponent>(e);
+            });
+        } catch (const std::logic_error&) {
+            caughtEmplace = true;
+        }
+        EXPECT_TRUE(caughtEmplace, "Emplace new component inside ForEach<T> throws std::logic_error");
+
+        // 2d. Remove inside 2-component ForEach<T1, T2> (including on the last/only element)
+        World singleWorld;
+        EntityId solo = singleWorld.CreateEntity("Solo");
+        singleWorld.Emplace<MeshRendererComponent>(solo);
+        bool caughtRemove2 = false;
+        try {
+            singleWorld.ForEach<TransformComponent, MeshRendererComponent>(
+                [&](EntityId e, TransformComponent&, MeshRendererComponent&) {
+                    singleWorld.Remove<MeshRendererComponent>(e);
+                });
+        } catch (const std::logic_error&) {
+            caughtRemove2 = true;
+        }
+        EXPECT_TRUE(caughtRemove2,
+                    "Remove inside ForEach<T1, T2> on last/only element throws std::logic_error");
+        EXPECT_TRUE(!singleWorld.IsIterating(), "IsIterating restored on 2-component ForEach");
+
+        // 2e. Clear inside ForEach<T>
+        bool caughtClear = false;
+        try {
+            world.ForEach<TagComponent>([&](EntityId, const TagComponent&) { world.Clear(); });
+        } catch (const std::logic_error&) {
+            caughtClear = true;
+        }
+        EXPECT_TRUE(caughtClear, "Clear inside ForEach<T> throws std::logic_error");
+
+        // 2f. Direct SparseSet mutation bypassing World::Remove is caught via pool->Version()
+        World poolWorld;
+        EntityId p0 = poolWorld.CreateEntity("P0");
+        EntityId p1 = poolWorld.CreateEntity("P1");
+        poolWorld.Emplace<MeshRendererComponent>(p0);
+        poolWorld.Emplace<MeshRendererComponent>(p1);
+        bool caughtDirectPool = false;
+        try {
+            poolWorld.ForEach<MeshRendererComponent>([&](EntityId e, MeshRendererComponent&) {
+                poolWorld.TryGetPool<MeshRendererComponent>()->RemoveIfPresent(e);
+            });
+        } catch (const std::logic_error&) {
+            caughtDirectPool = true;
+        }
+        EXPECT_TRUE(caughtDirectPool,
+                    "Direct SparseSet mutation during ForEach caught via pool version");
+
+        // 2g. CommandBuffer::Flush inside ForEach throws without executing commands
+        World flushWorld;
+        EntityId f0 = flushWorld.CreateEntity("F0");
+        CommandBuffer cmd;
+        cmd.DestroyEntity(f0);
+        bool caughtFlush = false;
+        try {
+            flushWorld.ForEach<TagComponent>(
+                [&](EntityId, const TagComponent&) { (void)cmd.Flush(flushWorld); });
+        } catch (const std::logic_error&) {
+            caughtFlush = true;
+        }
+        EXPECT_TRUE(caughtFlush, "CommandBuffer::Flush inside ForEach throws std::logic_error");
+        EXPECT_TRUE(flushWorld.IsAlive(f0), "Rejected Flush inside ForEach did not mutate World");
+        EXPECT_TRUE(cmd.Size() == 1u, "Rejected Flush kept recorded commands intact");
+    }
+
+    // 3. RecordAndBreak policy + nested ForEach (valid read-only & invalid inner mutation) + const ForEach
+    {
+        World world;
+        world.SetStructuralViolationPolicy(StructuralViolationPolicy::RecordAndBreak);
+        std::string lastCallbackMsg;
+        uint32_t callbackHits = 0u;
+        world.SetStructuralViolationCallback([&](std::string_view msg) {
+            ++callbackHits;
+            lastCallbackMsg = std::string(msg);
+        });
+
+        EntityId a = world.CreateEntity("A");
+        EntityId b = world.CreateEntity("B");
+        EntityId c = world.CreateEntity("C");
+        world.Emplace<MeshRendererComponent>(a);
+        world.Emplace<MeshRendererComponent>(b);
+        world.Emplace<MeshRendererComponent>(c);
+
+        // Valid nested read-only ForEach + const World ForEach
+        uint32_t pairVisits = 0u;
+        const bool nestedOk = world.ForEach<MeshRendererComponent>(
+            [&](EntityId, MeshRendererComponent&) {
+                const World& cworld = world;
+                const bool innerOk = cworld.ForEach<TagComponent>(
+                    [&](EntityId, const TagComponent&) { ++pairVisits; });
+                EXPECT_TRUE(innerOk, "Nested const ForEach completed cleanly");
+            });
+        EXPECT_TRUE(nestedOk, "Nested read-only ForEach succeeded");
+        EXPECT_TRUE(pairVisits == 9u, "Nested read-only ForEach visited all 3x3 pairs");
+        EXPECT_TRUE(world.GetStructuralViolationCount() == 0u, "Zero violations on valid nested ForEach");
+
+        // Nested ForEach with illegal mutation inside inner loop
+        uint32_t outerHits = 0u;
+        uint32_t innerHits = 0u;
+        const bool aborted = world.ForEach<MeshRendererComponent>(
+            [&](EntityId, MeshRendererComponent&) {
+                ++outerHits;
+                const bool innerRes = world.ForEach<TagComponent>([&](EntityId e, const TagComponent&) {
+                    ++innerHits;
+                    world.DestroyEntity(e);
+                });
+                EXPECT_TRUE(!innerRes, "Inner ForEach returned false on RecordAndBreak violation");
+            });
+        EXPECT_TRUE(!aborted, "Outer ForEach also returned false after inner structural violation");
+        EXPECT_TRUE(outerHits == 1u && innerHits == 1u,
+                    "Both inner and outer ForEach stopped immediately after mutation");
+        EXPECT_TRUE(world.GetStructuralViolationCount() == 1u,
+                    "Nested violation counted once without double-reporting");
+        EXPECT_TRUE(callbackHits == 1u && !lastCallbackMsg.empty(),
+                    "Structural violation callback invoked once with diagnostic message");
+        EXPECT_TRUE(!world.IsIterating(), "IsIterating==false after RecordAndBreak unwind");
+    }
+}
+
+void TestCommandBufferDeferredStructuralOps() {
+    struct MoveOnlyTag {
+        std::unique_ptr<int> token;
+        MoveOnlyTag() = default;
+        explicit MoveOnlyTag(int v) : token(std::make_unique<int>(v)) {}
+        MoveOnlyTag(MoveOnlyTag&&) noexcept = default;
+        MoveOnlyTag& operator=(MoveOnlyTag&&) noexcept = default;
+        MoveOnlyTag(const MoveOnlyTag&) = delete;
+        MoveOnlyTag& operator=(const MoveOnlyTag&) = delete;
+    };
+
+    World world;
+    std::vector<EntityId> initial;
+    for (int i = 0; i < 8; ++i) {
+        EntityId e = world.CreateEntity("Node_" + std::to_string(i));
+        world.Emplace<TransformComponent>(e).SetPosition({static_cast<float>(i), 0.0f, 0.0f});
+        world.Emplace<MeshRendererComponent>(e).meshId = static_cast<uint32_t>(i);
+        world.Emplace<LightComponent>(e).intensity = static_cast<float>(i + 1);
+        initial.push_back(e);
+    }
+
+    CommandBuffer cmd;
+    std::vector<DeferredEntity> spawnedParents;
+    std::vector<DeferredEntity> spawnedChildren;
+    const uint64_t versionBeforeLoop = world.GetStructuralVersion();
+    uint32_t visitedCount = 0u;
+
+    // Record mixed Destroy / Remove / Emplace / CreateEntity / SetParent during ForEach
+    const bool ok = world.ForEach<TransformComponent, MeshRendererComponent>(
+        [&](EntityId e, TransformComponent& tr, const MeshRendererComponent& mr) {
+            ++visitedCount;
+            if ((mr.meshId % 2u) == 0u) {
+                cmd.DestroyEntity(e);
+                // Recording an Emplace after Destroy on the same entity must safely no-op at Flush
+                cmd.Emplace<CameraComponent>(e);
+            } else {
+                tr.SetPosition({tr.position.x, 5.0f, 0.0f});
+                cmd.Remove<LightComponent>(e);
+                CameraComponent cam{};
+                cam.fovYDeg = 60.0f + static_cast<float>(mr.meshId);
+                cmd.Emplace<CameraComponent>(e, cam);
+
+                DeferredEntity child = cmd.CreateEntity("ChildOf_" + std::to_string(mr.meshId));
+                TransformComponent cTr{};
+                cTr.SetPosition({0.0f, 2.0f, 0.0f});
+                cmd.Emplace<TransformComponent>(child, cTr);
+                cmd.Emplace<MoveOnlyTag>(child, static_cast<int>(mr.meshId * 10u));
+                cmd.SetParent(child, e);
+                spawnedParents.push_back(child);
+
+                DeferredEntity grand = cmd.CreateEntity("GrandOf_" + std::to_string(mr.meshId));
+                TransformComponent gTr{};
+                gTr.SetPosition({0.0f, 3.0f, 0.0f});
+                cmd.Emplace<TransformComponent>(grand, gTr);
+                cmd.SetParent(grand, child);
+                spawnedChildren.push_back(grand);
+            }
+        });
+
+    EXPECT_TRUE(ok, "ForEach with CommandBuffer recording completed cleanly");
+    EXPECT_TRUE(visitedCount == 8u, "All 8 entities visited without swap-and-pop skips");
+    EXPECT_TRUE(world.GetStructuralVersion() == versionBeforeLoop,
+                "Structural version untouched until CommandBuffer::Flush");
+    EXPECT_TRUE(world.GetAliveEntityCount() == 8u, "No entities created/destroyed before Flush");
+    EXPECT_TRUE(!cmd.Empty(), "CommandBuffer holds deferred commands");
+
+    const size_t flushed = cmd.Flush(world);
+    EXPECT_TRUE(flushed > 0u && cmd.Empty(), "Flush executed recorded commands and cleared queue");
+    EXPECT_TRUE(world.GetStructuralVersion() > versionBeforeLoop, "Flush advanced structural version");
+
+    // 4 even destroyed, 4 odd survived + 4 spawned children + 4 spawned grandchildren = 12 alive
+    EXPECT_TRUE(world.GetAliveEntityCount() == 12u, "Expected 12 alive entities after deferred Flush");
+
+    // Verify existing -> deferred child -> deferred grandchild hierarchy from the loop Flush
+    (void)world.UpdateTransformHierarchy();
+    EXPECT_TRUE(spawnedParents.size() == 4u && spawnedChildren.size() == 4u,
+                "Recorded 4 deferred child and 4 deferred grandchild spawns");
+    for (size_t k = 0; k < spawnedParents.size(); ++k) {
+        const EntityId chId = cmd.Resolve(spawnedParents[k]);
+        const EntityId grId = cmd.Resolve(spawnedChildren[k]);
+        EXPECT_TRUE(world.IsAlive(chId) && world.IsAlive(grId),
+                    "Deferred child & grandchild resolved to live EntityIds");
+        EXPECT_TRUE(world.GetParent(grId) == chId, "Deferred grandchild parented to deferred child");
+        const auto* grTr = world.TryGet<TransformComponent>(grId);
+        EXPECT_TRUE(grTr != nullptr, "Grandchild has TransformComponent");
+        if (grTr) {
+            const Vec3 gw = grTr->worldMatrix.ExtractTranslation();
+            // Existing odd parent y=5 + child y=2 + grandchild y=3 => world y=10
+            EXPECT_NEAR(gw.y, 10.0f, 1e-3f, "3-level deferred hierarchy world Y == 10");
+        }
+    }
+    EXPECT_TRUE(cmd.Flush(world) == 0u, "Second Flush on empty CommandBuffer is a no-op");
+
+    for (int i = 0; i < 8; ++i) {
+        if (i % 2 == 0) {
+            EXPECT_TRUE(!world.IsAlive(initial[i]), "Even entity destroyed on Flush");
+            EXPECT_TRUE(world.TryGet<CameraComponent>(initial[i]) == nullptr,
+                        "Deferred Emplace after Destroy safely skipped");
+        } else {
+            // Re-query by EntityId after Flush (never reuse pre-Flush component pointers)
+            EXPECT_TRUE(world.IsAlive(initial[i]), "Odd entity survived Flush");
+            EXPECT_TRUE(!world.Has<LightComponent>(initial[i]), "Deferred Remove stripped Light");
+            const auto* cam = world.TryGet<CameraComponent>(initial[i]);
+            EXPECT_TRUE(cam != nullptr, "Deferred Emplace attached Camera");
+            if (cam) {
+                EXPECT_NEAR(cam->fovYDeg, 60.0f + static_cast<float>(i), 1e-4f,
+                            "Deferred Camera fovY preserved");
+            }
+            const auto* tr = world.TryGet<TransformComponent>(initial[i]);
+            EXPECT_TRUE(tr != nullptr, "Surviving entity re-queried by EntityId after Flush");
+            if (tr) {
+                EXPECT_NEAR(tr->position.y, 5.0f, 1e-4f, "In-iteration transform edit preserved");
+            }
+        }
+    }
+
+    // Verify resolved DeferredEntity hierarchy & MoveOnlyTag payload
+    // Note: re-run a fresh deferred spawn batch so Resolve() inspects the most recent Flush.
+    CommandBuffer spawnCmd;
+    DeferredEntity dParent = spawnCmd.CreateEntity("DeferredRoot");
+    TransformComponent rootTr{};
+    rootTr.SetPosition({10.0f, 0.0f, 0.0f});
+    spawnCmd.Emplace<TransformComponent>(dParent, rootTr);
+    DeferredEntity dChild = spawnCmd.CreateEntity("DeferredLeaf");
+    TransformComponent leafTr{};
+    leafTr.SetPosition({0.0f, 4.0f, 0.0f});
+    spawnCmd.Emplace<TransformComponent>(dChild, leafTr);
+    spawnCmd.Emplace<MoveOnlyTag>(dChild, 777);
+    spawnCmd.SetParent(dChild, dParent);
+    EXPECT_TRUE(spawnCmd.Flush(world) == 6u, "Spawn CommandBuffer flushed 6 FIFO commands");
+
+    const EntityId realParent = spawnCmd.Resolve(dParent);
+    const EntityId realChild = spawnCmd.Resolve(dChild);
+    EXPECT_TRUE(world.IsAlive(realParent) && world.IsAlive(realChild),
+                "Resolve() maps DeferredEntity handles to live EntityIds");
+    EXPECT_TRUE(world.GetParent(realChild) == realParent,
+                "Deferred SetParent linked deferred child -> deferred parent");
+    const auto* moveTag = world.TryGet<MoveOnlyTag>(realChild);
+    EXPECT_TRUE(moveTag && moveTag->token && *moveTag->token == 777,
+                "Move-only component emplaced cleanly through CommandBuffer");
+
+    (void)world.UpdateTransformHierarchy();
+    const Vec3 leafWorld = world.TryGet<TransformComponent>(realChild)->worldMatrix.ExtractTranslation();
+    EXPECT_NEAR(leafWorld.x, 10.0f, 1e-3f, "Deferred hierarchy world X");
+    EXPECT_NEAR(leafWorld.y, 4.0f, 1e-3f, "Deferred hierarchy world Y");
+
+    // Re-entrant Defer recording during Flush queues safely for subsequent Flush
+    CommandBuffer reentrantCmd;
+    reentrantCmd.Defer([&](World&) { (void)reentrantCmd.CreateEntity("NextFlushEntity"); });
+    EXPECT_TRUE(reentrantCmd.Flush(world) == 1u, "Defer callback executed in first Flush");
+    EXPECT_TRUE(reentrantCmd.Size() == 1u, "Command recorded during Flush queued for next Flush");
+    EXPECT_TRUE(reentrantCmd.Flush(world) == 1u, "Second Flush executed re-entrantly queued command");
+
+    // ClearWorld via CommandBuffer
+    reentrantCmd.ClearWorld();
+    EXPECT_TRUE(reentrantCmd.Flush(world) == 1u, "ClearWorld executed via CommandBuffer");
+    EXPECT_TRUE(world.GetAliveEntityCount() == 0u, "World cleared via CommandBuffer");
+}
+
 }  // namespace
 
 int main() {
@@ -391,6 +760,8 @@ int main() {
     TestGenerationalEntityLifecycle();
     TestHierarchyAndPerformance();
     TestSceneJsonRoundTrip();
+    TestForEachStructuralModificationDetection();
+    TestCommandBufferDeferredStructuralOps();
 
     if (gFailures > 0) {
         std::cerr << "[FAIL] test_e1_engine_core_ecs finished with " << gFailures

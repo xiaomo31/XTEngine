@@ -341,7 +341,7 @@ BridgeSyncStats RenderSceneBridge::Sync(World& world, float interpAlpha,
     // 5C. E14: Screen-Space Depth-Projected OBB Decals sync & temporary lifetime expiration
     if (renderer.IsDecalsSupported()) {
         scratchDecals_.clear();
-        scratchExpiredDecals_.clear();
+        deferredCommands_.Clear();
         const float safeDt = std::max(dtSeconds, 0.0f);
 
         world.ForEach<TransformComponent, DecalComponent>(
@@ -350,7 +350,7 @@ BridgeSyncStats RenderSceneBridge::Sync(World& world, float interpAlpha,
                 if (dc.lifetimeSec > 0.0f) {
                     dc.ageSec += safeDt;
                     if (dc.ageSec >= dc.lifetimeSec) {
-                        scratchExpiredDecals_.push_back(e);
+                        deferredCommands_.DestroyEntity(e);
                         return;
                     }
                 }
@@ -411,9 +411,7 @@ BridgeSyncStats RenderSceneBridge::Sync(World& world, float interpAlpha,
                 scratchDecals_.push_back(gpu);
             });
 
-        for (EntityId expired : scratchExpiredDecals_) {
-            world.DestroyEntity(expired);
-        }
+        deferredCommands_.Flush(world);
         renderer.SetDecals(scratchDecals_);
         stats.activeDecals = static_cast<uint32_t>(scratchDecals_.size());
     }
