@@ -293,9 +293,11 @@ void NullTransientResourcePool::BeginFrame(uint64_t /*frameIndex*/) {
     declaredPasses_ = 0;
     passActive_ = 0;
     nextPass_ = 1;
+    syncGraphDeclared_ = false;
     liveTextures_ = 0;
     liveBuffers_ = 0;
     currentBytes_ = 0;
+    reachability_.Reset();
     blocks_.clear();
     frameTextures_.clear();
     frameBuffers_.clear();
@@ -309,7 +311,23 @@ Result NullTransientResourcePool::DeclarePasses(uint32_t passCount) {
     if (passCount == 0) {
         return Result::Failure(ErrorCode::InvalidArgument, "DeclarePasses passCount must be >= 1");
     }
+    Result r = reachability_.ConfigureLinear(passCount);
+    if (!r.ok()) return r;
     declaredPasses_ = passCount;
+    return Result::Success();
+}
+
+Result NullTransientResourcePool::DeclarePassSyncGraph(
+    std::span<const TransientPassSyncEdge> edges) {
+    if (!frameActive_ || declaredPasses_ == 0 || syncGraphDeclared_ || liveTextures_ > 0 ||
+        liveBuffers_ > 0) {
+        return Result::Failure(
+            ErrorCode::InvalidState,
+            "DeclarePassSyncGraph must be called once after DeclarePasses and before Acquire");
+    }
+    Result r = reachability_.ConfigureSyncGraph(declaredPasses_, edges);
+    if (!r.ok()) return r;
+    syncGraphDeclared_ = true;
     return Result::Success();
 }
 
@@ -327,28 +345,28 @@ void NullTransientResourcePool::EndPass() {
     --passActive_;
 }
 
-bool NullTransientResourcePool::FindOrAllocBlock(uint64_t sizeBytes, uint32_t firstUse,
-                                                 uint32_t lastUse, bool& outAliasedReuse) {
+bool NullTransientResourcePool::FindOrAllocBlock(
+    uint64_t sizeBytes, TransientPassReachability::ResourceUseSet useSet, bool& outAliasedReuse) {
     outAliasedReuse = false;
-    // 在已有块中查找区间完全不重叠的 best-fit 块（C-36）
+    // 在已有块中查找满足 DAG 可达性约束（或线性无重叠）的 best-fit 块（C-36）
     IntervalBlock* best = nullptr;
     for (auto& blk : blocks_) {
         if (blk.sizeBytes < sizeBytes) continue;
-        bool overlaps = false;
-        for (const auto& [a, b] : blk.usedIntervals) {
-            if (!(lastUse < a || firstUse > b)) {
-                overlaps = true;
+        bool conflict = false;
+        for (const auto& existing : blk.usedSets) {
+            if (!reachability_.CanAlias(useSet, existing)) {
+                conflict = true;
                 break;
             }
         }
-        if (!overlaps) {
+        if (!conflict) {
             if (!best || blk.sizeBytes < best->sizeBytes) {
                 best = &blk;
             }
         }
     }
     if (best) {
-        best->usedIntervals.emplace_back(firstUse, lastUse);
+        best->usedSets.push_back(std::move(useSet));
         outAliasedReuse = true;
         return true;
     }
@@ -358,7 +376,7 @@ bool NullTransientResourcePool::FindOrAllocBlock(uint64_t sizeBytes, uint32_t fi
     }
     IntervalBlock nb{};
     nb.sizeBytes = sizeBytes;
-    nb.usedIntervals.emplace_back(firstUse, lastUse);
+    nb.usedSets.push_back(std::move(useSet));
     blocks_.push_back(std::move(nb));
     currentBytes_ += sizeBytes;
     uint64_t prevPeak = peakBytes_.load(std::memory_order_relaxed);
@@ -375,10 +393,9 @@ Result NullTransientResourcePool::AcquireTexture(const TransientTextureDesc& d,
         return Result::Failure(ErrorCode::InvalidState,
                                "AcquireTexture requires BeginFrame and DeclarePasses");
     }
-    if (d.firstUse < 1 || d.lastUse < d.firstUse || d.lastUse > declaredPasses_) {
-        return Result::Failure(ErrorCode::InvalidArgument,
-                               "TransientTexture [firstUse, lastUse] out of declaredPasses range");
-    }
+    TransientPassReachability::ResourceUseSet useSet{};
+    Result ur = reachability_.BuildUseSet(d.firstUse, d.lastUse, d.usePasses, useSet);
+    if (!ur.ok()) return ur;
     if (d.desc.memory != MemoryType::GpuOnly || d.desc.sharing != SharingMode::Exclusive ||
         Has(d.desc.usage, TextureUsage::Present) ||
         d.desc.initialState != ResourceState::Undefined) {
@@ -396,7 +413,7 @@ Result NullTransientResourcePool::AcquireTexture(const TransientTextureDesc& d,
                          std::max<uint32_t>(1, d.desc.extent.depth) * bpb;
 
     bool aliasedReuse = false;
-    if (!FindOrAllocBlock(sizeBytes, d.firstUse, d.lastUse, aliasedReuse)) {
+    if (!FindOrAllocBlock(sizeBytes, std::move(useSet), aliasedReuse)) {
         return Result::Failure(ErrorCode::OutOfMemory, "TransientPool budgetBytes exceeded (C-38)");
     }
 
@@ -412,10 +429,9 @@ Result NullTransientResourcePool::AcquireBuffer(const TransientBufferDesc& d, Ha
         return Result::Failure(ErrorCode::InvalidState,
                                "AcquireBuffer requires BeginFrame and DeclarePasses");
     }
-    if (d.firstUse < 1 || d.lastUse < d.firstUse || d.lastUse > declaredPasses_) {
-        return Result::Failure(ErrorCode::InvalidArgument,
-                               "TransientBuffer [firstUse, lastUse] out of declaredPasses range");
-    }
+    TransientPassReachability::ResourceUseSet useSet{};
+    Result ur = reachability_.BuildUseSet(d.firstUse, d.lastUse, d.usePasses, useSet);
+    if (!ur.ok()) return ur;
     if (d.desc.size == 0 || d.desc.memory != MemoryType::GpuOnly ||
         d.desc.sharing != SharingMode::Exclusive ||
         d.desc.initialState != ResourceState::Undefined) {
@@ -427,7 +443,7 @@ Result NullTransientResourcePool::AcquireBuffer(const TransientBufferDesc& d, Ha
     }
 
     bool aliasedReuse = false;
-    if (!FindOrAllocBlock(d.desc.size, d.firstUse, d.lastUse, aliasedReuse)) {
+    if (!FindOrAllocBlock(d.desc.size, std::move(useSet), aliasedReuse)) {
         return Result::Failure(ErrorCode::OutOfMemory, "TransientPool budgetBytes exceeded (C-38)");
     }
 
@@ -446,8 +462,10 @@ Result NullTransientResourcePool::EndFrame() {
     frameTextures_.clear();
     frameBuffers_.clear();
     blocks_.clear();
+    reachability_.Reset();
     frameActive_ = false;
     declaredPasses_ = 0;
+    syncGraphDeclared_ = false;
     passActive_ = 0;
     nextPass_ = 1;
     liveTextures_ = 0;

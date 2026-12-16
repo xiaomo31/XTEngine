@@ -17,6 +17,7 @@
 
 #include "rhi/core/rhi.h"
 #include "rhi/core/format_info.h"
+#include "rhi/core/transient_dag.h"
 #include "vk_convert.h"
 #include "vk_loader.h"
 
@@ -886,6 +887,7 @@ public:
 
     void BeginFrame(uint64_t frameIndex) override;
     Result DeclarePasses(uint32_t passCount) override;
+    Result DeclarePassSyncGraph(std::span<const TransientPassSyncEdge> edges) override;
     uint32_t BeginPass() override;
     void EndPass() override;
     Result AcquireTexture(const TransientTextureDesc&, Handle<Texture>& out) override;
@@ -900,19 +902,26 @@ private:
         VkDeviceMemory memory = VK_NULL_HANDLE;
         uint64_t sizeBytes = 0;
         uint32_t memoryTypeIndex = 0;
-        std::vector<std::pair<uint32_t, uint32_t>> intervals;
+        std::vector<TransientPassReachability::ResourceUseSet> usedSets;
+        VkQueueWatermark inFlightWatermarks[kMaxQueues]{};
+        uint32_t inFlightWatermarkCount = 0;
+        bool usedInCurrentFrame = false;
     };
+
+    bool IsChunkIdleFromPriorFrames(const MemoryChunk& c) const;
 
     VulkanDevice* device_ = nullptr;
     TransientPoolDesc desc_{};
     bool frameActive_ = false;
     uint32_t declaredPasses_ = 0;
+    bool syncGraphDeclared_ = false;
     uint32_t passActive_ = 0;
     uint32_t nextPass_ = 1;
     uint32_t liveTextures_ = 0;
     uint32_t liveBuffers_ = 0;
     uint64_t currentBytes_ = 0;
     std::atomic<uint64_t> peakBytes_{0};
+    TransientPassReachability reachability_;
     std::vector<MemoryChunk> chunks_;
     std::vector<Handle<Texture>> frameTextures_;
     std::vector<Handle<Buffer>> frameBuffers_;

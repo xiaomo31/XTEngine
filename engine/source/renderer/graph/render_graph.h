@@ -171,6 +171,7 @@ public:
         rhi::SubmissionToken* outLastToken = nullptr);
 
     LifetimeInterval GetResourceLifetime(uint32_t virtualResourceId) const;
+    std::span<const rhi::TransientPassSyncEdge> GetPassSyncEdges() const noexcept;
     std::vector<std::string> GetCompiledPassNames() const;
     std::string ExportGraphvizDot() const;
     std::string ExportMermaid() const;
@@ -237,6 +238,8 @@ private:
         std::vector<CompiledPass> passes;
         std::vector<std::pair<uint32_t, uint32_t>> liveEdges;  // (srcLiveIdx, dstLiveIdx)
         std::vector<LifetimeInterval> lifetimes;
+        std::vector<std::vector<uint32_t>> resourceUsePasses;  // 1-indexed live passes per resource
+        std::vector<rhi::TransientPassSyncEdge> passSyncEdges;  // execution-order sync DAG
         std::vector<PlannedBarrier> epilogueBarriers;
         std::vector<SubmissionBatch> batches;
         uint32_t crossQueueSyncCount = 0;

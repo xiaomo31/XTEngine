@@ -859,7 +859,7 @@ Result TransientResourcePool::EndFrame() {
 
 要点：
 
-1. **区间推导在渲染器**：池只消费 `[firstUse, lastUse]`，不做依赖图、拓扑排序或 pass 重排。`firstUse/lastUse` 必须落在 `DeclarePasses` 声明的 `[1, passCount]` 内；`BeginPass/EndPass` 只用于括号校验与调试，不限制 Acquire 必须发生在 `lastUse` 之前。区间给错（例如 `lastUse < firstUse`、引用未声明的 pass）属使用错误，Acquire 返回 `InvalidArgument`，Debug 层用屏障/使用记录尽力检测并告警。
+1. **区间与同步图推导在渲染器**：池消费 `[firstUse, lastUse]` 与可选的 `DeclarePassSyncGraph(edges)` + `usePasses`，不做 pass 重排。未调用 `DeclarePassSyncGraph` 时退化为单队列线性全序（`1 → 2 → ... → N`）；多队列并行提交时，渲染器在 `DeclarePasses` 后、`Acquire*` 前调用 `DeclarePassSyncGraph(edges)` 传入真实执行同步边（同队列顺序边 + 跨队列信号量等待边），池基于 DAG 严格传递可达性要求两个复用资源的所有使用点满足严格的 `happens-before` 偏序关系才允许共享物理内存块。`firstUse/lastUse` 及 `usePasses` 必须落在 `[1, passCount]` 内，环路同步图返回 `ValidationFailed`，越界返回 `InvalidArgument`。
 2. 内存按用途分 block（颜色/深度/存储/顶点索引）；同一 block 内用 best-fit 空闲链表切分，跨帧保留大 block 以避免反复申请。
 3. 别名安全由三件事共同保证：区间不重叠才共享内存；每次复用在提交期由屏障解析器插入别名内存屏障：自动模式下在资源于 IR 中的**首次使用事件**之前合并发射 `Undefined → target` 状态转换，手动模式下仅发射纯别名内存屏障且必须位于复用资源于 IR 中的**首次显式 `ResourceBarrier` 或首次使用事件（取两者较早者）之前**（避免布局转换先于别名屏障执行引发数据竞争或验证错误，状态转换由调用者显式 `ResourceBarrier` 负责），不对已结束使用的资源追加回退转换；物理复用前等待旧帧 token 完成。`firstUse`/`lastUse` 用于帧内内存区间分配与冲突检测，`BeginPass`/`EndPass` 仅作括号校验与调试。
 4. 别名资源的内容**从不保留**：`LoadOp::Load` 在首次使用被拒绝；`StoreOp` 可正常使用，但下一帧同内存可能被其他资源覆盖。
